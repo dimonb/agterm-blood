@@ -1,6 +1,7 @@
 // The parts of AppKit that Blood's window library has no call for: web pages over a session, and window
 // placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <WebKit/WebKit.h>
 #include <signal.h>
 
@@ -36,6 +37,34 @@ static NSColor *ns_color(NSString *hex, NSColor *fallback) {
 }
 
 // MARK: - leaving
+
+// MARK: - keyboard
+
+/// The key that types `scalar` in `layout`, with Shift or without: its virtual code plus one, 0 for none.
+static uint64_t key_typing(const UCKeyboardLayout *layout, uint32_t scalar) {
+    static const UInt32 kShift = shiftKey >> 8;
+    for (UInt16 vk = 0; vk <= kVK_ANSI_Grave; vk++) {
+        for (int shifted = 0; shifted < 2; shifted++) {
+            UInt32 dead = 0;
+            UniChar out[4];
+            UniCharCount n = 0;
+            OSStatus err = UCKeyTranslate(layout, vk, kUCKeyActionDown, shifted ? kShift : 0, LMGetKbdType(),
+                                          kUCKeyTranslateNoDeadKeysMask, &dead, 4, &n, out);
+            if (err == noErr && n == 1 && out[0] == scalar) return vk + 1u;
+        }
+    }
+    return 0;
+}
+
+/// `key_typing` in the layout in use now.
+uint64_t agb_typed_key(uint64_t scalar) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) return 0;
+    CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    uint64_t key = data ? key_typing((const UCKeyboardLayout *)CFDataGetBytePtr(data), (uint32_t)scalar) : 0;
+    CFRelease(source);
+    return key;
+}
 
 // MARK: - pages
 

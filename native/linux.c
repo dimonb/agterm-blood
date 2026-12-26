@@ -19,3 +19,4 @@ uint64_t agb_file_check(const void *a0, size_t a1, const void *a2, size_t a3) { 
 uint64_t agb_window_state(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_move(uint64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_window_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
