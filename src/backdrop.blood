@@ -1,0 +1,276 @@
+/// `session.background`: a picture, a line of text or a color behind a terminal.
+namespace bterm
+
+priv const BK_FITS: [str; 4] = ["contain", "cover", "stretch", "none"]
+priv const BK_MAX_TEXT: u64 = 256u64
+/// Most copies of a repeated picture. The native side joins small ones, so a pane rarely needs more.
+priv const BK_MAX_TILES: u64 = 1_024u64
+
+/// In points.
+@derive(Copy)
+priv struct BkSize {
+    priv w: f32,
+    priv h: f32,
+}
+
+/// A picture on the GPU and its own size.
+priv struct BkImage {
+    priv key: str,
+    priv id: ui.ImageId,
+    priv size: BkSize,
+    priv back: TrBack,
+}
+
+priv fn bk_known(words: [str], word: str) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}
+
+/// agterm's color grammar: six hex digits, with or without a `#`.
+priv fn bk_is_color(s: str) -> bool {
+    let from: u64 = if s.starts_with("#") { 1u64 } else { 0u64 }
+    if s.len() != from + 6u64 { return false }
+    for i in from..s.len() { if ch_hex_digit(s.byte(i)) is .None { return false } }
+    true
+}
+
+priv fn bk_color(s: str) -> Option<ui.terminal.Srgb> {
+    if !bk_is_color(s) { return .None }
+    let n: u32 = 0u32
+    for i in s.len() - 6u64..s.len() { n = n * 16u32 + (ch_hex_digit(s.byte(i)) ?? 0u32) }
+    .Some(ui.terminal.Srgb { r: ((n >> 16u32) & 255u32).to_u8(), g: ((n >> 8u32) & 255u32).to_u8(), b: (n & 255u32).to_u8() })
+}
+
+/// The background `args` ask for, `.None` to clear it.
+priv fn bk_parse(args: std.json.DocNode) -> Result<Option<TrBack>, str> {
+    let fit: str = ca_str(args, "fit") ?? ""
+    if ca_str(args, "fit") is .Some(_) && !bk_known(BK_FITS, fit) { return .Err("invalid fit: ${fit} (contain|cover|stretch|none)") }
+    let position: str = ca_str(args, "position") ?? ""
+    if ca_str(args, "position") is .Some(_) && !bk_known(TR_HUD_POSITIONS, position) { return .Err("invalid position: ${position}") }
+    let opacity: Option<f64> = ca_f64(args, "opacity")
+    if opacity is .Some(o) && !(o >= 0.0f64 && o <= 1.0f64) { return .Err("invalid opacity: ${o} (0.0-1.0)") }
+    let color: str = ca_str(args, "color") ?? ""
+    let made: TrBack = TrBack { kind: ca_str(args, "mode") ?? "clear", opacity, fit, position }
+    match made.kind {
+        "image" => {
+            let path: str = ca_str(args, "path") ?? ""
+            if path.is_empty() { return .Err("session.background image requires a path") }
+            for i in 0..path.len() { if path.byte(i) < 32u8 { return .Err("image path must not contain control characters") } }
+            let low: str = tr_lower(path)
+            if !(low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")) { return .Err("unsupported image (PNG or JPEG only): ${path}") }
+            made.imagePath = path
+            made.repeats = ca_bool(args, "repeats")
+        }
+        "text" => {
+            let text: str = ca_str(args, "text") ?? ""
+            if text.is_empty() { return .Err("session.background text requires text") }
+            let count: u64 = 0u64
+            for _ in text.chars() { count += 1u64 }
+            if count > BK_MAX_TEXT { return .Err("session.background text too long (max ${BK_MAX_TEXT} characters)") }
+            if ca_str(args, "color") is .Some(_) && !bk_is_color(color) { return .Err("invalid color: ${color} (#rrggbb)") }
+            made.text = text
+            made.colorHex = color
+        }
+        "color" => {
+            if color.is_empty() { return .Err("session.background color requires a color") }
+            if !bk_is_color(color) { return .Err("invalid color: ${color} (#rrggbb)") }
+            return .Ok(.Some(TrBack { kind: "color", colorHex: color }))
+        }
+        "clear" => return .Ok(.None),
+        other => return .Err("invalid background mode: ${other} (image|text|color|clear)"),
+    }
+    .Ok(.Some(move made))
+}
+
+priv fn bk_command(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes needs { std.sys.Fs } {
+    let back: Option<TrBack> = match bk_parse(args) { .Ok(b) => b.clone(), .Err(e) => return .Fail(e.clone()) }
+    if back is .Some(b) && b.kind == "image" {
+        let there: bool = try { std.sys.Fs.exists(b.imagePath)? } catch { _ => false }
+        if !there { return .Fail("no such image file: ${b.imagePath}") }
+    }
+    let (wi, i): (u64, u64) = (at.wi, at.i)
+    let id: str = app.wins[wi].model.tree.sessions[i].id.clone()
+    match ca_str(args, "pane") {
+        .None => { app.wins[wi].model.tree.sessions[i].back = back }
+        .Some("scratch") => {
+            let .Some(k) = tr_cover_of(app.wins[wi].model.tree.sessions[i], .Scratch) else { return .Fail("session has no scratch terminal") }
+            app.wins[wi].model.tree.sessions[i].covers[k].back = back
+        }
+        .Some(role) => {
+            let pane: PaneId = match ca_pane(app.wins[wi].model, i, args) {
+                .Ok(p) => p,
+                .Err(e) => return .Fail(if e == "session has no split" { "session has no split pane" } else { e.clone() }),
+            }
+            for k in 0..app.wins[wi].model.tree.sessions[i].panes.len() {
+                if app.wins[wi].model.tree.sessions[i].panes[k].pane == pane { app.wins[wi].model.tree.sessions[i].panes[k].back = back.clone() }
+            }
+        }
+    }
+    tr_touch(mut app.wins[wi].model.tree)
+    .Id(id)
+}
+
+priv fn bk_write(mut w: std.json.Writer, b: TrBack) {
+    w.begin_object()
+    w.field_str("kind", b.kind)
+    for (key, value) in [("imagePath", b.imagePath.clone()), ("text", b.text.clone()), ("colorHex", b.colorHex.clone()), ("fit", b.fit.clone()), ("position", b.position.clone())] {
+        if !value.is_empty() { w.field_str(key, value) }
+    }
+    if b.opacity is .Some(o) { w.field_f64("opacity", o) }
+    if b.repeats { w.field_bool("repeats", true) }
+    w.end_object()
+}
+
+/// `background` and `paneBackgrounds` of a session's tree node.
+priv fn bk_node(mut w: std.json.Writer, m: BtWinModel, s: TrSession) {
+    if s.back is .Some(b) {
+        w.key("background")
+        bk_write(mut w, b)
+    }
+    let own: Vec<(str, TrBack)> = Vec.new<(str, TrBack)>()
+    if tr_tab_index(m.ws, s.tab) is .Some(ti) {
+        for p in s.panes { if p.back is .Some(b) { own.push((tr_role_name(tr_pane_role(m.ws.tabs[ti], p.pane)), b.clone())) } }
+    }
+    if tr_cover_of(s, .Scratch) is .Some(k) { if s.covers[k].back is .Some(b) { own.push(("scratch", b.clone())) } }
+    if own.is_empty() { return }
+    w.key("paneBackgrounds")
+    w.begin_object()
+    for (role, b) in own {
+        w.key(role)
+        bk_write(mut w, b)
+    }
+    w.end_object()
+}
+
+/// What `pane` shows behind its text: its own background, else its session's. An overlay has only its own.
+priv fn bk_of(t: TrTree, pane: PaneId) -> Option<TrBack> {
+    for s in t.sessions {
+        for p in s.panes { if p.pane == pane { return if p.back is .Some(_) { p.back.clone() } else { s.back.clone() } } }
+        for c in s.covers {
+            if c.pane == pane { return if c.back is .Some(_) || c.kind != .Scratch { c.back.clone() } else { s.back.clone() } }
+        }
+    }
+    .None
+}
+
+priv fn bk_key(b: TrBack, ink: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    bk_write(mut w, b)
+    if b.kind == "text" && b.colorHex.is_empty() { std.text.concat(std.json.Writer.finish(move w), ink) } else { std.json.Writer.finish(move w) }
+}
+
+/// Decodes the picture, or draws the text, and hands it to the GPU.
+priv fn bk_load(mut win: BtWin, b: TrBack, ink: str) -> Option<(ui.ImageId, BkSize)> needs { NvSys, ui.WindowHost } {
+    let text: bool = b.kind == "text"
+    let source: str = if text { b.text.clone() } else { b.imagePath.clone() }
+    let size: [u64; 4] = [0u64; 4]
+    let tile: u64 = if b.repeats && b.fit == "none" { 1u64 } else { 0u64 }
+    let count: u64 = NvSys.picture_load(if text { 1u64 } else { 0u64 }, nv(source).view_of(), nv(if b.colorHex.is_empty() { ink.clone() } else { b.colorHex.clone() }).view_of(), tile, mut size)
+    if count == 0u64 { return .None }
+    let pixels: buf<u8> = std.buf.filled<u8>(count, 0u8)
+    let id: ui.ImageId = {
+        let into: [u8] = std.buf.slice_u8_mut(mut pixels, 0u64, count)
+        let _ = NvSys.picture_take(mut into)
+        win.sh.upload_image(into, size[0u64], size[1u64])
+    }
+    if id.is_none() { return .None }
+    let scale: f32 = dm_window_scale(win.sh, false)
+    .Some((id, BkSize { w: size[2u64].to_f32() / scale, h: size[3u64].to_f32() / scale }))
+}
+
+/// Gives every terminal the background its session asks for, and frees the pictures none shows any more.
+priv fn bk_sync(mut win: BtWin) needs { NvSys, ui.WindowHost } {
+    let ink: str = pg_hex(win.model.theme.fg)
+    let changed: bool = false
+    for pi in 0..win.model.panes.len() {
+        let want: Option<TrBack> = bk_of(win.model.tree, win.model.panes[pi].id)
+        let key: str = if want is .Some(b) { bk_key(b, ink) } else { "" }
+        if win.model.panes[pi].back == key { continue }
+        changed = true
+        let theme: ui.terminal.Theme = bt_clone_theme(win.model.theme)
+        let alpha: f32 = bt_effective_bg_alpha(win.model.cfg)
+        if want is .Some(b) {
+            if b.kind == "color" {
+                if bk_color(b.colorHex) is .Some(c) { theme.bg = c }
+            } else {
+                let have: bool = false
+                for i in win.model.back_images { if i.key == key { have = true } }
+                if !have && bk_load(mut win, b, ink) is .Some((id, size)) {
+                    win.model.back_images.push(BkImage { key: key.clone(), id, size, back: b.clone() })
+                    have = true
+                }
+                if have { alpha = 0.0 }
+            }
+        }
+        let kind: ui.terminal.ThemeKind = win.model.panes[pi].state.theme_kind()
+        win.model.panes[pi].state.set_custom_theme(move theme, kind)
+        win.model.panes[pi].state.bg_alpha = alpha
+        win.model.panes[pi].state.dirty = true
+        win.model.panes[pi].back = key
+    }
+    if changed { win.model.dirty = true }
+    let k: u64 = 0u64
+    while k < win.model.back_images.len() {
+        let used: bool = false
+        for p in win.model.panes { if p.back == win.model.back_images[k].key { used = true } }
+        if used { k += 1u64; continue }
+        let id: ui.ImageId = win.model.back_images[k].id
+        win.sh.release_image(id)
+        let _ = win.model.back_images.try_remove(k)
+    }
+}
+
+/// The size of one copy of a picture in a pane of `w` by `h` points.
+priv fn bk_fit(b: TrBack, size: BkSize, w: f32, h: f32) -> BkSize {
+    let (sx, sy): (f32, f32) = (w / size.w, h / size.h)
+    if b.fit == "none" { return size }
+    if b.fit == "stretch" { return BkSize { w, h } }
+    let scale: f32 = if b.fit == "cover" { std.f32.max(sx, sy) } else { std.f32.min(sx, sy) }
+    BkSize { w: size.w * scale, h: size.h * scale }
+}
+
+/// How many copies cover `span`. Around a centered one there are as many on each side.
+priv fn bk_copies(span: f32, one: f32, centered: bool) -> u64 {
+    if centered { 2u64 * std.f32.ceil(std.f32.max(0.0, span / one - 1.0) / 2.0).to_u64() + 1u64 } else { std.f32.ceil(span / one).to_u64() }
+}
+
+/// The opacity that looks like `alpha`: the GPU blends in linear light, where a half on a dark ground is
+/// already nearly full.
+priv fn bk_opacity(alpha: f32, dark: bool) -> f32 {
+    if dark { std.f32.pow(alpha, 2.2) } else { 1.0 - std.f32.pow(1.0 - alpha, 2.2) }
+}
+
+/// Draws a terminal over its background, in a stack `w` by `h` points large.
+priv fn bk_view_pane(m: BtWinModel, pi: u64, w: f32, h: f32, mut v: ui.View<BtMsg>) {
+    for i in m.back_images {
+        if i.key != m.panes[pi].back { continue }
+        let bg: vt.Rgb = m.panes[pi].state.snap_palette.get(.Background)
+        let at: u64 = 4u64
+        for k in 0u64..9u64 { if TR_HUD_POSITIONS[k] == i.back.position { at = k } }
+        let sides: [ui.Align; 3] = [ui.Align.Start, ui.Align.Center, ui.Align.End]
+        let one: BkSize = bk_fit(i.back, i.size, w, h)
+        let (nx, ny): (u64, u64) = (1u64, 1u64)
+        if i.back.repeats {
+            nx = bk_copies(w, one.w, at % 3u64 == 1u64)
+            ny = bk_copies(h, one.h, at / 3u64 == 1u64)
+            if nx * ny > BK_MAX_TILES { nx = 1u64; ny = 1u64 }
+        }
+        let faded: ui.StyleId = v.style(ui.Style { opacity: bk_opacity((i.back.opacity ?? 1.0f64).to_f32(), m.is_dark) })
+        let ground: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(bg.r, bg.g, bg.b, 1.0)), clip_children: true })
+        // Only alignment across a row or a column lets a child larger than its parent hang over both edges.
+        v.col("backdrop", ui.Box { w: .Fill, h: .Fill, align: sides[at % 3u64], style: ground }) { mut v =>
+            v.decorative()
+            v.row("across", ui.Box { w: .Fixed { pt: one.w * nx.to_f32() }, h: .Fill, align: sides[at / 3u64] }) { mut v =>
+                v.col("copies", ui.Box { w: .Fixed { pt: one.w * nx.to_f32() }, h: .Fixed { pt: one.h * ny.to_f32() } }) { mut v =>
+                    for y in 0u64..ny {
+                        v.row_ix(y, ui.Box { w: .Fill, h: .Fixed { pt: one.h } }) { mut v =>
+                            for x in 0u64..nx { v.image_styled("copy${x}", ui.Size { w: one.w, h: one.h }, i.id, faded) }
+                        }
+                    }
+                }
+            }
+        }
+        break
+    }
+    ui.terminal.view_pane(m.panes[pi].state, mut v)
+}
