@@ -1,0 +1,355 @@
+/// The control socket: agterm's wire protocol, so an unmodified `agtermctl` drives this app.
+///
+/// One connection carries one newline-terminated JSON request and one JSON reply line. A worker thread
+/// owns every descriptor and moves bytes; requests run on the UI thread, which owns all the state.
+namespace bterm
+
+priv const CT_LISTENER_TOKEN: u64 = 1u64
+priv const CT_WAKER_TOKEN: u64 = 2u64
+priv const CT_CONN_TOKEN_BASE: u64 = 16u64
+/// agterm's own request cap.
+priv const CT_MAX_REQUEST: u64 = 1_048_576u64
+priv const CT_MAX_CONNS: u64 = 64u64
+/// A peer that has not sent a whole request, or not read its reply, by then is dropped.
+priv const CT_STALL_NS: u64 = 30_000_000_000u64
+priv const CT_SOCKET_NAME: str = "agterm.sock"
+priv const CT_LOCK_NAME: str = "agterm.lock"
+
+@derive(Eq, Show)
+priv struct CtRequest {
+    priv conn: u64,
+    priv line: str,
+}
+
+@derive(Eq, Show)
+priv struct CtReply {
+    priv conn: u64,
+    priv line: str,
+}
+
+priv struct CtShared {
+    priv poller_init: Option<std.sys.Poller>,
+    /// Handed to the worker the same way, since a fork cannot take a linear local.
+    priv listener_init: Option<std.os.Fd>,
+    priv requests: Vec<CtRequest>,
+    priv replies: Vec<CtReply>,
+    priv shutdown: bool,
+}
+
+priv enum BtCtl {
+    None,
+    Active {
+        shared: std.sync.Shared<std.sync.Mutex<Vec<CtShared>>>,
+        waker: std.sys.Waker,
+    },
+}
+
+priv struct CtConn {
+    priv id: u64,
+    priv fd: std.os.Fd,
+    priv raw: i32,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv has_reply: bool,
+    priv asked: bool,
+    priv watch: u8,
+    priv since_ns: u64,
+}
+
+/// The directory holding this instance's socket and saved tree. `AGTERM_STATE_DIR` is never read: a
+/// launch from a shell inside the real agterm would inherit the live app's directory.
+priv fn ct_state_dir(home: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("AGTERM_BLOOD_STATE_DIR") {
+        .Some(d) => d,
+        .None => if home.is_empty() { "" } else { std.text.concat(home, "/Library/Application Support/agterm-blood") },
+    }
+}
+
+priv fn ct_socket_path(state_dir: str) -> str {
+    if state_dir.is_empty() { "" } else { "${state_dir}/${CT_SOCKET_NAME}" }
+}
+
+priv enum CtOwn {
+    Owned { lock: std.os.Fd, listener: std.os.Fd },
+    Failed(str),
+}
+
+/// Takes the state directory and binds its socket. The lock outlives a crash's leftover socket file,
+/// so only a holder ever unlinks it, and never one that still answers.
+priv fn ct_acquire(state_dir: str) -> CtOwn needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let made: bool = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { _ => false }
+    if !made { return .Failed("cannot create ${state_dir}") }
+    let lock_res: Result<std.os.Fd, std.os.Errno> = try std.os.lock_file("${state_dir}/${CT_LOCK_NAME}")
+    let lock: std.os.Fd = match move lock_res {
+        .Ok(fd) => move fd,
+        .Err(_) => return .Failed("another instance owns ${state_dir}"),
+    }
+    let path: str = ct_socket_path(state_dir)
+    let peer_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+    match move peer_res {
+        .Ok(peer) => {
+            std.os.close_quiet(move peer)
+            std.os.close_quiet(move lock)
+            return .Failed("${path} is already served by another instance")
+        }
+        .Err(_) => {}
+    }
+    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(path, 64i32, 0o600u32)
+    match move bound {
+        .Ok(listener) => {
+            try { std.sys.Net.set_nonblocking(listener, true)? } catch { _ => {} }
+            .Owned { lock: move lock, listener: move listener }
+        }
+        .Err(e) => {
+            std.os.close_quiet(move lock)
+            .Failed("cannot bind ${path}: ${std.text.show(e)}")
+        }
+    }
+}
+
+priv fn ct_new_shared(move poller: std.sys.Poller, move listener: std.os.Fd) -> std.sync.Shared<std.sync.Mutex<Vec<CtShared>>> {
+    let boxed: Vec<CtShared> = Vec.with_capacity<CtShared>(1u64)
+    boxed.push(CtShared {
+        poller_init: .Some(move poller),
+        listener_init: .Some(move listener),
+        requests: Vec.new<CtRequest>(),
+        replies: Vec.new<CtReply>(),
+        shutdown: false,
+    })
+    std.sync.Shared.new_mutex<Vec<CtShared>>(move boxed)
+}
+
+priv fn ct_release_shared(move shared: std.sync.Shared<std.sync.Mutex<Vec<CtShared>>>) needs { std.sys.Poll, std.os.Libc, std.Log } {
+    std.sync.Shared.release_mutex_with<Vec<CtShared>>(move shared, |move stb| {
+        for st in move stb {
+            let CtShared { poller_init, listener_init, .. } = move st
+            if move poller_init is .Some(poller) { dm_close_poller(mut poller) }
+            if move listener_init is .Some(fd) { std.os.close_quiet(move fd) }
+        }
+    })
+}
+
+priv fn bt_ctl_release(move ctl: BtCtl) needs { std.sys.Poll, std.os.Libc, std.Log } {
+    match move ctl {
+        .None => {}
+        .Active { shared, waker } => {
+            std.sys.Waker.release(move waker)
+            ct_release_shared(move shared)
+        }
+    }
+}
+
+/// Requests waiting for the UI thread.
+priv fn bt_ctl_take(ctl: view BtCtl) -> Vec<CtRequest> {
+    match ctl {
+        .None => Vec.new<CtRequest>(),
+        .Active { shared, .. } => std.sync.Shared.with_mutex<Vec<CtShared>, Vec<CtRequest>>(shared, |mut stb: Vec<CtShared>| -> Vec<CtRequest> {
+            std.mem.replace(mut stb[0u64].requests, Vec.new<CtRequest>())
+        }),
+    }
+}
+
+priv fn bt_ctl_reply(ctl: view BtCtl, conn: u64, move line: str) {
+    if ctl is .Active { shared, waker } {
+        std.sync.Shared.with_mutex<Vec<CtShared>, ()>(shared, |mut stb: Vec<CtShared>| {
+            stb[0u64].replies.push(CtReply { conn, line: move line })
+        })
+        std.sys.Waker.wake(waker)
+    }
+}
+
+priv fn ct_signal_shutdown(shared: view std.sync.Shared<std.sync.Mutex<Vec<CtShared>>>, waker: std.sys.Waker) {
+    std.sync.Shared.with_mutex<Vec<CtShared>, ()>(shared, |mut stb: Vec<CtShared>| { stb[0u64].shutdown = true })
+    std.sys.Waker.wake(waker)
+}
+
+priv fn ct_error_line(message: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", message)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// The request line in `rx` without its newline, once it is whole.
+priv fn ct_first_line(rx: [u8]) -> Option<u64> {
+    for i in 0..rx.len() { if rx[i] == 10u8 { return .Some(i) } }
+    .None
+}
+
+priv fn ct_queue_reply(mut c: CtConn, line: str) {
+    c.tx.clear()
+    c.tx.push_str(line)
+    c.tx.push_byte(10u8)
+    c.tx_off = 0u64
+    c.has_reply = true
+}
+
+/// Writes what the socket takes. `true` once the reply is out or the peer is gone.
+priv fn ct_flush(mut c: CtConn) -> bool needs { std.sys.Net } {
+    while c.tx_off < c.tx.len() {
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(c.fd, c.tx, c.tx_off)
+        match sent {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                c.tx_off += n
+            }
+            .Err(e) => return !(e.kind is .WouldBlock),
+        }
+    }
+    true
+}
+
+priv enum CtRead { More, Line(str), Gone }
+
+priv fn ct_read(mut c: CtConn) -> CtRead needs { std.sys.Net } {
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.rx, 65_536u64)
+        match got {
+            .Ok(n) => if n == 0u64 { return .Gone },
+            .Err(e) => return if e.kind is .WouldBlock { .More } else { .Gone },
+        }
+        if ct_first_line(c.rx.view_of()) is .Some(end) {
+            let line: Result<str, std.Malformed> = try std.text.from_utf8_slice(c.rx.view_of()[0u64..end])
+            return match line { .Ok(s) => .Line(s), .Err(_) => .Line("") }
+        }
+        if c.rx.len() > CT_MAX_REQUEST { return .Line("") }
+    }
+}
+
+priv fn ct_drop_conn(mut conns: Vec<CtConn>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.os.Libc } {
+    if conns.try_remove(i) is .Some(c) {
+        let CtConn { fd, raw, watch, .. } = move c
+        if watch != 0u8 { let _ = dm_deregister_pty_watch(mut poller, raw) }
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn ct_accept_all(
+    listener: std.os.Fd, mut conns: Vec<CtConn>, mut next_id: u64, now_ns: u64,
+) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    loop {
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+        match move got {
+            .Ok(fd) => {
+                let ready: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+                if !ready || conns.len() >= CT_MAX_CONNS {
+                    std.os.close_quiet(move fd)
+                    continue
+                }
+                let raw: i32 = fd.borrow().raw_fd()
+                conns.push(CtConn {
+                    id: next_id, fd: move fd, raw, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+                    tx_off: 0u64, has_reply: false, asked: false, watch: 0u8, since_ns: now_ns,
+                })
+                next_id += 1u64
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn ct_wake_ui(mux: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>) needs { DmHostPostSys } {
+    let hosts: Vec<u64> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Vec<u64>>(mux, |mut stb: Vec<BtMuxShared>| -> Vec<u64> {
+        stb[0u64].host_handles.clone()
+    })
+    for h in hosts { let _ = dm_wake_ui(h) }
+}
+
+/// Serves the socket until shutdown. Owns the listener and every accepted descriptor.
+priv fn bt_ctl_worker_main(
+    parent_tid: u64,
+    move shared: std.sync.Shared<std.sync.Mutex<Vec<CtShared>>>,
+    move mux: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+) needs { DmHostPostSys, std.sys.Unix, std.sys.Net, std.sys.Poll, std.os.Libc, std.Log, std.sys.Clock, pty.PtySys } {
+    let init: Option<(std.sys.Poller, std.os.Fd)> = if std.perf.thread_id() == parent_tid { .None } else {
+        std.sync.Shared.with_mutex<Vec<CtShared>, Option<(std.sys.Poller, std.os.Fd)>>(shared, |mut stb: Vec<CtShared>| -> Option<(std.sys.Poller, std.os.Fd)> {
+            let .Some(p) = std.mem.replace(mut stb[0u64].poller_init, .None) else { return .None }
+            match std.mem.replace(mut stb[0u64].listener_init, .None) {
+                .Some(l) => .Some((move p, move l)),
+                .None => { stb[0u64].poller_init = .Some(move p); .None }
+            }
+        })
+    }
+    let .Some((poller, listener)) = move init else {
+        ct_release_shared(move shared)
+        bt_mux_release_shared(move mux)
+        return
+    }
+    let listen_watch: u8 = 0u8
+    let _ = dm_sync_pty_watch_token(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: CT_LISTENER_TOKEN }, 1u8, mut listen_watch)
+    let conns: Vec<CtConn> = Vec.new<CtConn>()
+    let next_id: u64 = CT_CONN_TOKEN_BASE
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
+    let reported: bool = false
+    loop {
+        let stop: bool = false
+        let replies: Vec<CtReply> = std.sync.Shared.with_mutex<Vec<CtShared>, Vec<CtReply>>(shared, |mut stb: Vec<CtShared>| -> Vec<CtReply> {
+            stop = stb[0u64].shutdown
+            std.mem.replace(mut stb[0u64].replies, Vec.new<CtReply>())
+        })
+        let now_ns: u64 = std.sys.Clock.now()
+        for r in replies {
+            for i in 0..conns.len() {
+                if conns[i].id == r.conn {
+                    ct_queue_reply(mut conns[i], r.line)
+                    conns[i].since_ns = now_ns
+                }
+            }
+        }
+        if !stop { ct_accept_all(listener, mut conns, mut next_id, now_ns) }
+        let asks: Vec<CtRequest> = Vec.new<CtRequest>()
+        let i: u64 = 0u64
+        while i < conns.len() {
+            let done: bool = false
+            if !conns[i].asked {
+                match ct_read(mut conns[i]) {
+                    .More => {}
+                    .Gone => { done = true }
+                    .Line(line) => {
+                        conns[i].asked = true
+                        if line.is_empty() {
+                            ct_queue_reply(mut conns[i], ct_error_line("invalid request"))
+                        } else {
+                            asks.push(CtRequest { conn: conns[i].id, line })
+                        }
+                    }
+                }
+            }
+            if conns[i].has_reply && ct_flush(mut conns[i]) { done = true }
+            let waits_on_peer: bool = !conns[i].asked || conns[i].has_reply
+            if waits_on_peer && dm_elapsed_ns(conns[i].since_ns, now_ns) > CT_STALL_NS { done = true }
+            if done {
+                ct_drop_conn(mut conns, mut poller, i)
+                continue
+            }
+            // A peer that asked and waits is not watched: its hangup would report readable forever.
+            let want: u8 = if conns[i].has_reply { 3u8 } else if conns[i].asked { 0u8 } else { 1u8 }
+            let watch: u8 = conns[i].watch
+            let _ = dm_sync_pty_watch_token(mut poller, conns[i].raw, std.sys.Token { raw: conns[i].id }, want, mut watch)
+            conns[i].watch = watch
+            i += 1u64
+        }
+        if stop { break }
+        if asks.len() > 0u64 {
+            std.sync.Shared.with_mutex<Vec<CtShared>, ()>(shared, |mut stb: Vec<CtShared>| {
+                for a in asks { stb[0u64].requests.push(a.clone()) }
+            })
+            ct_wake_ui(mux)
+        }
+        let timeout_ns: Option<u64> = if conns.len() > 0u64 { .Some(1_000_000_000u64) } else { .None }
+        if !dm_poll_wait(mut poller, mut events, timeout_ns, mut reported) { dm_sleep_backoff_ms(20u64) }
+    }
+    for c in move conns {
+        let CtConn { fd, .. } = move c
+        std.os.close_quiet(move fd)
+    }
+    let _ = dm_deregister_pty_watch(mut poller, listener.borrow().raw_fd())
+    std.os.close_quiet(move listener)
+    dm_close_poller(mut poller)
+    ct_release_shared(move shared)
+    bt_mux_release_shared(move mux)
+}

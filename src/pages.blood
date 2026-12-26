@@ -1,0 +1,351 @@
+/// Pages over a session: HTML files, web addresses, markdown, text and pictures in the overlay slot.
+namespace bterm
+
+priv const PG_KEYS: [(str, PgKind); 5] = [
+    ("html", .Html), ("url", .Url), ("markdownFile", .Markdown), ("textFile", .Text), ("image", .Image),
+]
+/// Largest file shown, and largest page `session.overlay.page` returns.
+priv const PG_MAX_FILE: u64 = 16_777_216u64
+priv const PG_MAX_READ: u64 = 4_194_304u64
+priv const PG_KEPT_ANSWERS: u64 = 32u64
+/// Holds the cover's place under the page; it ends with its terminal.
+priv const PG_FILLER: str = "exec /bin/cat >/dev/null"
+
+/// Tells the native side which `NSWindow` this one is. The library gives no handle, so a title nobody
+/// else has points it out, and is replaced before anything is drawn.
+priv fn nv_claim(mut win: BtWin) needs { NvSys, ui.WindowHost } {
+    if win.claimed || !win.sh.is_open() { return }
+    let mark: str = "agterm-blood-window-${win.model.win_id}"
+    let _ = win.sh.set_title(mark)
+    win.claimed = NvSys.claim(nv(mark).view_of(), win.model.win_id) == 1u64
+    let _ = win.sh.set_title(win.model.native_title)
+}
+
+priv fn pg_hex(c: ui.terminal.Srgb) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = "#"
+    for b in [c.r, c.g, c.b] {
+        let (hi, lo): (u64, u64) = ((b >> 4u8).to_u64(), (b & 15u8).to_u64())
+        out = "${out}${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+    }
+    out
+}
+
+/// The terminal's colors as variables, and as the look of a page that styles nothing.
+priv fn pg_css(t: ui.terminal.Theme, bg: str) -> str {
+    let vars: str = "--agterm-background:${bg};--agterm-foreground:${pg_hex(t.fg)};"
+    for i in 0u64..16u64 { vars = "${vars}--agterm-color-${i}:${pg_hex(t.ansi[i])};" }
+    std.text.concat(std.text.concat(":root{", vars), "}:where(html){background:var(--agterm-background);color:var(--agterm-foreground);font:14px -apple-system,sans-serif}:where(a){color:var(--agterm-color-12)}")
+}
+
+priv const PG_MD_STYLE: str = "<style>body{max-width:860px;margin:0 auto;padding:24px 32px;line-height:1.55}pre,code{font:12.5px ui-monospace,Menlo,monospace}pre{padding:12px;overflow:auto;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:8px}table{border-collapse:collapse}td,th{border:1px solid color-mix(in srgb,currentColor 25%,transparent);padding:5px 10px}blockquote{margin-left:0;padding-left:14px;border-left:3px solid var(--agterm-color-8);opacity:.85}img{max-width:100%}</style>"
+priv const PG_TEXT_STYLE: str = "<style>body{margin:0;padding:10px 0;font:12.5px ui-monospace,Menlo,monospace}pre{margin:0;font:inherit;counter-reset:n var(--from,0)}i{display:block;font-style:normal;padding:0 14px 0 64px;min-height:1.4em;line-height:1.4;white-space:pre-wrap;overflow-wrap:anywhere;position:relative;counter-increment:n}i::before{content:counter(n);position:absolute;left:0;width:50px;text-align:right;opacity:.4}i.at{background:color-mix(in srgb,var(--agterm-color-3) 28%,transparent)}</style>"
+
+priv fn pg_str(from: buf<u8>, len: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { out.push_byte(from.get(i)) }
+    out.into_str_lossy()
+}
+
+priv fn pg_escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+priv fn pg_text(text: str, tail: u64, mark: u64) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    for l in text.split("\n") { lines.push(l.clone()) }
+    if lines.len() > 0u64 && lines[lines.len() - 1u64].is_empty() { let _ = lines.try_pop() }
+    let from: u64 = if tail > 0u64 && lines.len() > tail { lines.len() - tail } else { 0u64 }
+    let out: std.text.Builder = std.text.Builder.new()
+    out.push_str(PG_TEXT_STYLE)
+    out.push_str("<pre style=\"--from:${from}\">")
+    for i in from..lines.len() {
+        out.push_str(if i + 1u64 == mark { "<i class=at id=at>" } else { "<i>" })
+        out.push_str(pg_escape(lines[i]))
+        out.push_str("</i>")
+    }
+    out.push_str("</pre>")
+    std.text.Builder.finish(move out)
+}
+
+/// Reads the page's source again and shows it.
+priv fn pg_load(p: PgPage) -> str needs { NvSys, std.sys.Fs } {
+    if p.kind == .Url { return if NvSys.page_load(p.view, 2u64, nv(p.source).view_of(), []) == 1u64 { "" } else { "invalid URL: ${p.source}" } }
+    if p.kind == .Image || !p.grant.is_empty() {
+        let grant: str = if p.kind == .Image { p.source.clone() } else { p.grant.clone() }
+        let _ = NvSys.page_load(p.view, 1u64, nv(p.source).view_of(), nv(grant).view_of())
+        return ""
+    }
+    let text: str = try { std.sys.Fs.read_text(p.source)? } catch { _ => return "cannot read ${p.source}" }
+    if text.len() > PG_MAX_FILE { return "${p.source} is over ${PG_MAX_FILE} bytes" }
+    let html: str = match p.kind {
+        .Markdown => std.text.concat(PG_MD_STYLE, md.to_html_with(text, md.Options { flavor: .Gfm })),
+        .Text => pg_text(text, p.tail, p.line),
+        _ => text,
+    }
+    let _ = NvSys.page_load(p.view, 0u64, nv(html).view_of(), [])
+    ""
+}
+
+priv fn pg_loopback(url: str) -> bool {
+    let rest: str = if url.starts_with("https://") { url[8u64..].clone() } else if url.starts_with("http://") { url[7u64..].clone() } else { return false }
+    let end: u64 = rest.len()
+    for i in 0..rest.len() { if end == rest.len() && (rest.byte(i) == 47u8 || rest.byte(i) == 63u8 || rest.byte(i) == 35u8) { end = i } }
+    let host: str = rest[0u64..end].clone()
+    // A name before "@" is a login, not the host.
+    if host.contains("@") { return false }
+    for name in ["127.0.0.1", "localhost", "[::1]"] { if host == name || host.starts_with("${name}:") { return true } }
+    false
+}
+
+priv fn pg_open(
+    mut app: BtApp, at: CaAt, kind: PgKind, source: str, args: std.json.DocNode, percent: u64, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let cmd: str = "session.overlay.open"
+    if ca_str(args, "command") is .Some(_) { return .Fail("${cmd}: a page and a command are mutually exclusive") }
+    for key in ["companion", "asPage", "acceptFiles", "fileDrops", "followFile", "diff"] {
+        if ca_bool(args, key) { return .Fail("${cmd}: ${key} is not supported by agterm-blood") }
+    }
+    let sess: view TrSession = app.wins[at.wi].model.tree.sessions[at.i]
+    if tr_cover_of(sess, .Overlay) is .Some(_) || sess.hud is .Some(_) { return .Fail("overlay already open") }
+    let web: bool = kind == .Html || kind == .Url
+    let grant: str = if kind == .Html { ca_str(args, "cwd") ?? "" } else { "" }
+    let flags: u64 = 0u64
+    for (key, bit) in [("javascript", NV_SCRIPT), ("navigation", NV_NAVIGATION), ("chromeless", NV_CHROMELESS), ("browse", NV_BROWSE), ("persistent", NV_PERSISTENT)] {
+        if !ca_bool(args, key) { continue }
+        if !web { return .Fail("${cmd}: --${key} requires --html or --url") }
+        if (bit == NV_BROWSE || bit == NV_PERSISTENT) && kind != .Url { return .Fail("${cmd}: --${key} requires --url") }
+        flags |= bit
+    }
+    if flags & NV_CHROMELESS != 0u64 && flags & NV_NAVIGATION != 0u64 { return .Fail("${cmd}: --chromeless and --navigation are mutually exclusive") }
+    if kind == .Url {
+        if !(source.starts_with("http://") || source.starts_with("https://")) { return .Fail("${cmd}: --url must be an absolute http or https URL") }
+        if ca_str(args, "cwd") is .Some(_) { return .Fail("${cmd}: --cwd requires --html") }
+        if flags & NV_CHROMELESS != 0u64 && (flags & NV_BROWSE != 0u64 || !pg_loopback(source)) { return .Fail("${cmd}: --chromeless requires a loopback URL without --browse") }
+    } else {
+        if !source.starts_with("/") { return .Fail("${cmd}: the file needs an absolute path") }
+        match NvSys.file_check(nv(source).view_of(), nv(grant).view_of()) {
+            0u64 => {},
+            1u64 => return .Fail("${cmd}: not a file: ${source}"),
+            2u64 => return .Fail("${cmd}: not a directory: ${grant}"),
+            3u64 => return .Fail("${cmd}: --cwd cannot be / or the home directory"),
+            _ => return .Fail("${cmd}: --cwd must contain the file"),
+        }
+    }
+    if kind == .Html { flags |= NV_BRIDGE }
+    nv_claim(mut app.wins[at.wi])
+    if !app.wins[at.wi].claimed { return .Fail("${cmd}: the window cannot show pages") }
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    let session: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    app.wins[at.wi].model.tree.sessions[at.i].overlay_exit = .None
+    if !bt_open_cover(mut app, win_id, at.i, .Overlay, "/", PG_FILLER, false, percent, mux, now_ns) { return .Fail("failed to open the overlay") }
+    let .Some(k) = tr_cover_of(app.wins[at.wi].model.tree.sessions[at.i], .Overlay) else { return .Fail("failed to open the overlay") }
+    let id: str = app.wins[at.wi].model.tree.sessions[at.i].covers[k].id.clone()
+    let number: u64 = app.agent.page_next
+    app.agent.page_next += 1u64
+    let bg: str = ca_str(args, "color") ?? pg_hex(app.wins[at.wi].model.theme.bg)
+    let fg: str = pg_hex(app.wins[at.wi].model.theme.fg)
+    let name: str = if kind == .Url { source.clone() } else { source[(source.rfind("/") ?? 0u64) + 1u64..].clone() }
+    let css: str = pg_css(app.wins[at.wi].model.theme, bg)
+    let host: u64 = app.wins[at.wi].sh.host_handle()
+    if NvSys.page_open(win_id, host, dm_EV_PTY_WAKE.to_u64(), number, flags, nv(name).view_of(), nv(css).view_of(), nv(bg).view_of(), nv(fg).view_of()) != 1u64 {
+        let _ = bt_close_cover(mut app, win_id, at.i, .Overlay, mux, now_ns)
+        return .Fail("${cmd}: the window cannot show pages")
+    }
+    NvSys.page_home(number, nv(session).view_of(), nv(app.wins[at.wi].model.uuid).view_of())
+    app.agent.page_live.push((number, id.clone()))
+    let page: PgPage = PgPage { view: number, kind, source: source.clone(), grant, flags, tail: ca_u64(args, "tail") ?? 0u64, line: ca_u64(args, "line") ?? 0u64 }
+    let bad: str = pg_load(page)
+    if !bad.is_empty() {
+        let _ = bt_close_cover(mut app, win_id, at.i, .Overlay, mux, now_ns)
+        return .Fail(bad)
+    }
+    app.wins[at.wi].model.tree.sessions[at.i].covers[k].page = .Some(move page)
+    ca_follow(mut app, at, args, mux, now_ns)
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { app.wins[wi].model.dirty = true }
+    .Result("{\"id\":\"${session}\",\"pageID\":\"${id}\"}")
+}
+
+/// Remembers how a page ended, for the caller waiting on it.
+priv fn pg_finish(mut app: BtApp, id: str, value: Option<str>) {
+    for (done, _) in app.agent.page_done { if done == id { return } }
+    app.agent.page_done.push((id.clone(), value.clone()))
+    if app.agent.page_done.len() > PG_KEPT_ANSWERS { let _ = app.agent.page_done.try_remove(0u64) }
+}
+
+priv fn pg_outcome(app: BtApp, id: str) -> CaRes {
+    let state: str = ""
+    let said: Option<str> = .None
+    for (_, of) in app.agent.page_live { if of == id { state = "pending" } }
+    for (of, value) in app.agent.page_done {
+        if of != id { continue }
+        state = if value is .Some(_) { "submitted" } else { "dismissed" }
+        said = value.clone()
+    }
+    if state.is_empty() { return .Fail("no such page") }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("pageOutcome")
+    w.begin_object()
+    w.field_str("pageID", id)
+    w.field_str("outcome", state)
+    if said is .Some(value) { w.field_str("value", value) }
+    w.end_object()
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}
+
+priv fn pg_command(
+    mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Fs, std.Log } {
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    let session: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    let .Some(k) = tr_cover_of(app.wins[at.wi].model.tree.sessions[at.i], .Overlay) else { return .Fail("no overlay") }
+    let id: str = app.wins[at.wi].model.tree.sessions[at.i].covers[k].id.clone()
+    let .Some(page) = app.wins[at.wi].model.tree.sessions[at.i].covers[k].page.clone() else { return .Fail("the overlay is not an html page") }
+    match cmd {
+        "session.overlay.submit" => {
+            let .Some(value) = ca_str(args, "value") else { return .Fail("${cmd} requires a value") }
+            if page.kind != .Html { return .Fail("${cmd} answers only an --html page") }
+            pg_finish(mut app, id, .Some(value))
+            let _ = bt_close_cover(mut app, win_id, at.i, .Overlay, mux, now_ns)
+        }
+        "session.overlay.reload" => {
+            app.wins[at.wi].model.tree.sessions[at.i].covers[k].page = .Some(PgPage { state: "loading", error: "", ..page.clone() })
+            if ca_bool(args, "current") { let _ = NvSys.page_do(page.view, 0u64) } else {
+                let bad: str = pg_load(page)
+                if !bad.is_empty() { return .Fail(bad) }
+            }
+        }
+        "session.overlay.navigate" => {
+            let step: str = ca_str(args, "to") ?? ca_str(args, "step") ?? ""
+            let op: u64 = match step { "back" => 1u64, "forward" => 2u64, "browser" => 3u64, "finder" => 4u64, _ => return .Fail("invalid step: ${step}") }
+            if op > 2u64 && app.agent.hidden { return .Fail("${cmd} ${step} does not work under AGTERM_BLOOD_HIDDEN=1") }
+            if NvSys.page_do(page.view, op) != 1u64 { return .Fail("the page cannot go ${step}") }
+        }
+        _ => {
+            if !(page.kind == .Html || page.kind == .Url) { return .Fail("session.overlay.page reads only --html and --url pages") }
+            if page.state == "loading" { return .Fail("page not loaded") }
+            if page.state == "failed" { return .Fail("page failed to load: ${page.error}") }
+            let size: u64 = NvSys.page_read(page.view, if ca_bool(args, "visibleText") { 1u64 } else { 0u64 })
+            if size > PG_MAX_READ { return .Fail("page is ${size} bytes, over the ${PG_MAX_READ}-byte limit; try --text") }
+            let raw: buf<u8> = std.buf.filled<u8>(size, 0u8)
+            {
+                let into: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, size)
+                let _ = NvSys.page_take(mut into)
+            }
+            let text: str = pg_str(raw, size)
+            try {
+                let doc: std.json.Doc = std.json.Doc.parse(text)?
+                if ca_str(doc.root(), "error") is .Some(why) { return .Fail(why) }
+            } catch { _ => return .Fail("the page could not be read") }
+            return .Result(std.text.concat("{\"document\":", std.text.concat(text, "}")))
+        }
+    }
+    .Id(session)
+}
+
+priv fn pg_node(mut w: std.json.Writer, p: PgPage, id: str, hidden: bool) {
+    w.key("htmlOverlays")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str(match p.kind { .Html => "file", .Url => "url", .Markdown => "markdown", .Text => "document", .Image => "image" }, p.source)
+    if !p.grant.is_empty() { w.field_str("cwd", p.grant) }
+    w.field_str("state", p.state)
+    if !p.error.is_empty() { w.field_str("error", p.error) }
+    if !p.url.is_empty() && p.url != "about:blank" { w.field_str("page", p.url) }
+    if !p.title.is_empty() { w.field_str("title", p.title) }
+    w.field_bool("canGoBack", p.back)
+    w.field_bool("canGoForward", p.forward)
+    for (key, bit) in [("navigation", NV_NAVIGATION), ("javascript", NV_SCRIPT), ("chromeless", NV_CHROMELESS), ("persistent", NV_PERSISTENT), ("browse", NV_BROWSE)] {
+        w.field_bool(key, p.flags & bit != 0u64)
+    }
+    w.field_bool("acceptFiles", false)
+    w.field_bool("fileDrops", false)
+    if hidden { w.field_bool("hidden", true) }
+    w.end_object()
+    w.end_array()
+}
+
+/// The window, session and cover of the page a web view shows.
+priv fn pg_find(app: BtApp, number: u64) -> Option<(u64, u64, u64)> {
+    for wi in 0..app.wins.len() {
+        for i in 0..app.wins[wi].model.tree.sessions.len() {
+            for k in 0..app.wins[wi].model.tree.sessions[i].covers.len() {
+                if app.wins[wi].model.tree.sessions[i].covers[k].page is .Some(p) && p.view == number { return .Some((wi, i, k)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Takes in what the web views reported, and runs the commands their pages sent.
+priv fn pg_events(
+    mut app: BtApp, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if app.agent.page_live.is_empty() { return }
+    let room: buf<u8> = std.buf.filled<u8>(65_536u64, 0u8)
+    // A page reporting without end must not hold up the terminals.
+    for _ in 0u64..256u64 {
+        let size: u64 = {
+            let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
+            NvSys.event(mut into)
+        }
+        if size == 0u64 { return }
+        if size > room.len() {
+            room = std.buf.filled<u8>(size, 0u8)
+            continue
+        }
+        let text: str = pg_str(room, size)
+        let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+        let .Ok(doc) = move parsed else { continue }
+        let e: std.json.DocNode = doc.root()
+        let kind: str = ca_str(e, "kind") ?? ""
+        if kind == "request" {
+            let line: str = ca_line(ca_run(mut app, ca_str(e, "line") ?? "", mux, now_ns))
+            NvSys.reply(ca_u64(e, "reply") ?? 0u64, nv(line).view_of())
+            bt_sync_tree(mut app, mux, now_ns)
+            continue
+        }
+        let .Some((wi, i, k)) = pg_find(app, ca_u64(e, "page") ?? 0u64) else { continue }
+        let .Some(p) = app.wins[wi].model.tree.sessions[i].covers[k].page.clone() else { continue }
+        match kind {
+            "close" => { let _ = bt_close_cover(mut app, app.wins[wi].model.win_id, i, .Overlay, mux, now_ns) }
+            "hide" => {
+                app.wins[wi].model.tree.sessions[i].covers[k].hidden = true
+                app.wins[wi].model.dirty = true
+            }
+            "reload" => { let _ = pg_load(p) }
+            "loaded" => app.wins[wi].model.tree.sessions[i].covers[k].page = .Some(PgPage { state: "loaded", error: "", ..p }),
+            "failed" => app.wins[wi].model.tree.sessions[i].covers[k].page = .Some(PgPage { state: "failed", error: ca_str(e, "error") ?? "load failed", ..p }),
+            "state" => app.wins[wi].model.tree.sessions[i].covers[k].page = .Some(PgPage {
+                title: ca_str(e, "title") ?? "", url: ca_str(e, "url") ?? "", back: ca_bool(e, "back"), forward: ca_bool(e, "forward"), ..p,
+            }),
+            _ => {},
+        }
+    }
+}
+
+/// Puts every web view where its cover is, and closes the ones whose cover has gone. A page steps aside
+/// for the app's own dialogs, which are drawn beneath it.
+priv fn pg_place(mut app: BtApp) needs { NvSys } {
+    let k: u64 = 0u64
+    while k < app.agent.page_live.len() {
+        let (number, id): (u64, str) = app.agent.page_live[k].clone()
+        let .Some((wi, i, c)) = pg_find(app, number) else {
+            NvSys.page_close(number)
+            pg_finish(mut app, id, .None)
+            let _ = app.agent.page_live.try_remove(k)
+            continue
+        }
+        k += 1u64
+        let m: view BtWinModel = app.wins[wi].model
+        let pane: PaneId = m.tree.sessions[i].covers[c].pane
+        let shown: bool = bt_pane_on_screen(m, pane) && !m.tree.sessions[i].covers[c].hidden && m.overlay is BtOverlay.None && ak_shown(m) is .None
+        let rect: LyRect = bt_pane_rect_for(m, pane)
+        let .Some(p) = m.tree.sessions[i].covers[c].page.clone() else { continue }
+        if p.shown == shown && p.at == .Some(rect) { continue }
+        let radius: f32 = if m.tree.sessions[i].covers[c].percent > 0u64 { 10.0 } else { 0.0 }
+        NvSys.page_place(number, rect.x, rect.y, rect.w, rect.h, radius, if shown { 1u64 } else { 0u64 }, if shown && !p.shown { 1u64 } else { 0u64 })
+        app.wins[wi].model.tree.sessions[i].covers[c].page = .Some(PgPage { at: .Some(rect), shown, ..p })
+    }
+}

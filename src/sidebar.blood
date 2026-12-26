@@ -1,0 +1,255 @@
+/// The workspace tree at the window's left edge: workspaces, their sessions, companions one level
+/// deeper, status dots and unseen counts.
+namespace bterm
+
+priv const SB_ROW_H_PT: f32 = 26.0
+/// Added under a row that carries an info line.
+priv const SB_INFO_H_PT: f32 = 15.0
+priv const SB_FOOTER_H_PT: f32 = 36.0
+priv const SB_EDGE_PT: f32 = 8.0
+priv const SB_INDENT_PT: f32 = 16.0
+priv const SB_CHEVRON_PT: f32 = 14.0
+priv const SB_ICON_PT: f32 = 16.0
+priv const SB_DOT_PT: f32 = 8.0
+/// Average advance of the 13 pt interface face, for fitting titles before layout.
+priv const SB_CHAR_PT: f32 = 6.9
+
+/// Width the sidebar takes from the window; quick terminals have none.
+priv fn bt_sidebar_w(m: BtWinModel) -> f32 {
+    if m.is_quick || !m.tree.sidebar_visible { return 0.0 }
+    let room: f32 = if std.f32.is_finite(m.win_w) { m.win_w * 0.6 } else { 0.0 }
+    std.f32.min(room, m.tree.sidebar_w)
+}
+
+priv fn sb_row_h(t: TrTree, row: TrRow) -> f32 {
+    match row {
+        .Session { idx, .. } if !t.sessions[idx].info.is_empty() => SB_ROW_H_PT + SB_INFO_H_PT,
+        _ => SB_ROW_H_PT,
+    }
+}
+
+/// The names `session tint` takes, with their dark and light shades.
+priv const SB_TINTS: [(str, u32, u32); 12] = [
+    ("red", 0xFF453A, 0xD70015), ("orange", 0xFF9F0A, 0xC93400), ("yellow", 0xFFD60A, 0xB25000), ("green", 0x30D158, 0x248A3D),
+    ("blue", 0x0A84FF, 0x0040DD), ("purple", 0xBF5AF2, 0x8944AB), ("gray", 0x98989D, 0x6C6C70), ("teal", 0x40C8E0, 0x0071A4),
+    ("pink", 0xFF7EB6, 0xC2417C), ("brown", 0xAC8E68, 0x7F6545), ("indigo", 0x5E5CE6, 0x3634A3), ("mint", 0x66D4CF, 0x0C817B),
+]
+
+priv fn sb_tint(pal: ChPalette, name: str) -> Option<ui.Color> {
+    if name.is_empty() { return .None }
+    for t in SB_TINTS { if t.0 == name { return .Some(ch_tone(pal, t.1, t.2)) } }
+    .Some(ch_hex(name, ch_quiet(pal)))
+}
+
+priv fn sb_status_ink(pal: ChPalette, s: TrStatus) -> ui.Color {
+    match s {
+        .Idle => ui.Color.clear(),
+        .Active => ch_tone(pal, 0x8E8E93, 0x8E8E93),
+        .Completed => ch_tone(pal, 0x34C759, 0x28A745),
+        .Blocked => ch_tone(pal, 0xFF9F0A, 0xD97706),
+    }
+}
+
+priv fn sb_count_text(n: u64) -> str {
+    if n > 99u64 { "99+" } else { "${n}" }
+}
+
+/// The name a session shows: the user's own, else its terminal title, else its folder.
+priv fn sb_session_label(m: BtWinModel, s: TrSession) -> str {
+    let own: str = ch_sanitize_title(s.name)
+    if !own.is_empty() { return own }
+    match tr_tab_index(m.ws, s.tab) {
+        .Some(i) => bt_tab_label(m, m.ws.tabs[i], i),
+        .None => dm_DEFAULT_TITLE.clone(),
+    }
+}
+
+/// One row's right-hand marks: unseen count, then status dot.
+priv fn sb_draw_marks(mut v: ui.View<BtMsg>, pal: ChPalette, b: TrBadge) {
+    if b.unseen > 0u64 {
+        v.row("unseen", ui.Box {
+            w: .Hug, h: .Fixed { pt: 16.0 }, min_w: 16.0, align: .Center, justify: .Center, pad: ui.Insets.xy(5.0, 0.0),
+            style: v.style(ui.Style { corners: .Capsule, bg: .Some(ch_accent(pal, 1.0)) }),
+        }) { mut v =>
+            v.decorative()
+            v.text("n", sb_count_text(b.unseen), ch_text_style(mut v, ch_white(1.0), 11.0, ui.FACE_MEDIUM))
+        }
+    }
+    if !(b.status is .Idle) {
+        ch_dot(mut v, "status", SB_DOT_PT, sb_status_ink(pal, b.status))
+    }
+}
+
+priv fn sb_marks_width(b: TrBadge) -> f32 {
+    (if b.unseen > 0u64 { 10.0 + sb_count_text(b.unseen).len().to_f32() * 7.0 + 6.0 } else { 0.0 })
+        + (if b.status is .Idle { 0.0 } else { SB_DOT_PT + 6.0 })
+}
+
+priv struct SbRowLook {
+    priv depth: f32,
+    priv chevron: Option<BtMsg>,
+    priv folded: bool,
+    priv icon: str,
+    priv bold: bool,
+    priv selected: bool,
+    priv flagged: bool,
+    priv badge: TrBadge,
+    priv msg: BtMsg,
+    /// How a drag hanging over the row would land: 0 not here, 1 above, 2 below, 3 inside.
+    priv drop: u8,
+    priv tint: Option<ui.Color> = .None,
+    priv tint_on: u8 = 0u8,
+    priv info: str = "",
+    priv progress: Option<PaneProgress> = .None,
+}
+
+priv fn sb_draw_row(
+    mut v: ui.View<BtMsg>, pal: ChPalette, row: u64, width: f32, label: str, look: SbRowLook,
+) {
+    let ground: ui.Color = bar_ground(pal, 0.72)
+    let picked: ui.Color = ui.Color.from_rgb(0xF3E7B0, if pal.focused { 1.0 } else { 0.75 })
+    let ink: ui.Color = if look.selected { ui.Color.from_rgb(0x1D1D1F, 1.0) } else if look.bold { ch_ink(pal) } else { ch_quiet(pal) }
+    let fills: ui.Style = if look.drop == 3u8 {
+        ui.Style { bg: .Some(ch_accent(pal, 0.35)) }
+    } else if look.selected {
+        ui.Style { bg: .Some(picked), hover_bg: .Some(picked), pressed_bg: .Some(picked) }
+    } else {
+        press_fills(pal, ground, .Idle)
+    }
+    // The pale highlight of a selected row leaves no contrast for a tint.
+    let shade: ui.Color = if look.tint is .Some(c) && !look.selected { c } else { ink }
+    let icon_ink: ui.Color = if look.tint_on & 1u8 != 0u8 { shade } else { ink }
+    let name_ink: ui.Color = if look.tint_on & 2u8 != 0u8 { shade } else { ink }
+    let left: f32 = 4.0 + look.depth * SB_INDENT_PT
+    let flag_w: f32 = if look.flagged { 16.0 } else { 0.0 }
+    let room: f32 = width - 2.0 * SB_EDGE_PT - left - SB_CHEVRON_PT - SB_ICON_PT - 3.0 * 5.0 - 8.0 - flag_w - sb_marks_width(look.badge)
+    let chars: u64 = (ch_clamp_f32(room, SB_CHAR_PT * 2.0, 2000.0) / SB_CHAR_PT).to_u64()
+    v.stack_ix(row, ui.Box {
+        w: .Fill, h: .Fixed { pt: if look.info.is_empty() { SB_ROW_H_PT } else { SB_ROW_H_PT + SB_INFO_H_PT } },
+        style: v.style(ui.Style { radius: 6.0, clip_children: true, ..fills }),
+    }) { mut v =>
+        v.on_click(look.msg)
+        // The release of a draggable row sends no click of its own.
+        v.on_drag(|ev| {
+            let dy: i64 = std.f32.floor(ev.y - ev.rect.y).to_i64()
+            match ev.kind {
+                .Start => .None,
+                .Move => .Some(BtMsg.SideDrag { row, dy }),
+                .End => .Some(if std.f32.abs(ev.dx) < 4.0 && std.f32.abs(ev.dy) < 4.0 { look.msg } else { BtMsg.SideDrop { row, dy } }),
+                .Cancel => .Some(BtMsg.SideDragEnd),
+            }
+        })
+        v.describe(ch_selection(look.selected), label)
+        v.row("cells", ui.Box {
+            w: .Fill, h: .Fixed { pt: SB_ROW_H_PT }, gap: 5.0, align: .Center,
+            pad: ui.Insets { left, top: 0.0, right: 8.0, bottom: 0.0 },
+        }) { mut v =>
+            if look.chevron is .Some(fold) {
+                v.stack("fold", ui.Box { w: .Fixed { pt: SB_CHEVRON_PT }, h: .Fill }) { mut v =>
+                    v.on_click(fold)
+                    v.describe(0u8, if look.folded { "Expand" } else { "Collapse" })
+                    v.row("mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        ch_symbol(mut v, if look.folded { "chevron.right" } else { "chevron.down" }, 10.0, 9.0, ink, false)
+                    }
+                }
+            } else {
+                v.spacer("fold", .Fixed { pt: SB_CHEVRON_PT }, .Fixed { pt: 1.0 })
+            }
+            ch_symbol(mut v, look.icon, SB_ICON_PT, 12.0, icon_ink, false)
+            v.text_box("label", ch_truncate_utf8(label, chars), .Fill, .Hug, v.style(ui.Style {
+                color: .Some(name_ink), text_trim: .Cap,
+                font: ui.Font.sized(13.0, if look.bold { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }),
+            }))
+            if look.flagged {
+                v.row("flag", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fill, align: .Center }) { mut v =>
+                    v.decorative()
+                    ch_symbol(mut v, "flag.fill", 11.0, 9.0, ch_tone(pal, 0xFF9F0A, 0xD97706), false)
+                }
+            }
+            sb_draw_marks(mut v, pal, look.badge)
+        }
+        if !look.info.is_empty() {
+            let at: f32 = left + SB_CHEVRON_PT + SB_ICON_PT + 10.0
+            v.col("info", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at, top: SB_ROW_H_PT - 3.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                let fit: u64 = (ch_clamp_f32(width - 2.0 * SB_EDGE_PT - at - 8.0, 12.0, 2000.0) / 5.6).to_u64()
+                v.text("t", ch_truncate_utf8(ch_sanitize_title(look.info), fit), ch_text_style(mut v, if look.selected { ink } else { ch_quiet(pal) }, 11.0, ui.FACE_REGULAR))
+            }
+        }
+        if look.progress is .Some(prog) {
+            v.col("prog", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.decorative()
+                draw_progress_bar(mut v, "bar", ui.Color.clear(), progress_color(pal, prog.state), prog, width - 2.0 * SB_EDGE_PT - 12.0)
+            }
+        }
+        if look.drop == 1u8 || look.drop == 2u8 {
+            v.col("drop", ui.Box { w: .Fill, h: .Fill, justify: if look.drop == 1u8 { .Start } else { .End } }) { mut v =>
+                v.decorative()
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: v.style(ui.Style { bg: .Some(ch_accent(pal, 1.0)) }) })
+            }
+        }
+    }
+}
+
+priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
+    let t: view TrTree = m.tree
+    let top: f32 = if m.top_inset > 0.0 { BT_TABBAR_H_PT } else { SB_EDGE_PT }
+    let ground: ui.Color = bar_ground(pal, 0.72)
+    let active: Option<u64> = tr_active_session(t, m.ws)
+    let rows: Vec<TrRow> = tr_rows(t)
+    v.row("bt_sidebar", ui.Box {
+        w: .Fixed { pt: width }, h: .Fill,
+        style: v.style(ui.Style { bg: .Some(filled(pal, ground, FILL_CARD)), clip_children: true }),
+    }) { mut v =>
+        v.col("side_main", ui.Box.fill()) { mut v =>
+            v.spacer("side_top", .Fill, .Fixed { pt: top })
+            v.scroll("side_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SB_EDGE_PT, 0.0) }) { mut v =>
+                for r in 0..rows.len() {
+                    let drop: u8 = match m.side_drop {
+                        .Beside { row, after } if row == r => if after { 2u8 } else { 1u8 },
+                        .Into(row) if row == r => 3u8,
+                        _ => 0u8,
+                    }
+                    match rows[r] {
+                        .Workspace(w) => sb_draw_row(mut v, pal, r, width, ch_sanitize_title(t.workspaces[w].name), SbRowLook {
+                            depth: 0.0, chevron: .Some(BtMsg.SideFoldWorkspace(w)), folded: t.workspaces[w].collapsed,
+                            icon: "square.grid.2x2", bold: true, selected: false, flagged: false,
+                            badge: tr_workspace_badge(t, w), msg: BtMsg.SideFoldWorkspace(w), drop,
+                            tint: sb_tint(pal, t.workspaces[w].tint), tint_on: t.workspaces[w].tint_on,
+                        }),
+                        .Session { idx, companion, has_companions } => {
+                            let raw: u64 = ly_tab_raw(t.sessions[idx].tab)
+                            sb_draw_row(mut v, pal, r, width, sb_session_label(m, t.sessions[idx]), SbRowLook {
+                                depth: if companion { 2.0 } else { 1.0 },
+                                chevron: if has_companions { .Some(BtMsg.SideFoldSession(raw)) } else { .None },
+                                folded: t.sessions[idx].collapsed, icon: "terminal", bold: false,
+                                selected: active == .Some(idx), flagged: t.sessions[idx].flagged,
+                                badge: tr_session_badge(t, idx), msg: BtMsg.SideSession(raw), drop,
+                                tint: sb_tint(pal, t.sessions[idx].tint), tint_on: t.sessions[idx].tint_on, info: t.sessions[idx].info.clone(),
+                                progress: match tr_tab_index(m.ws, t.sessions[idx].tab) { .Some(ti) => tab_progress(m, m.ws.tabs[ti]), .None => .None },
+                            })
+                        }
+                    }
+                }
+            }
+            v.row("side_footer", ui.Box {
+                w: .Fill, h: .Fixed { pt: SB_FOOTER_H_PT }, gap: 2.0, align: .Center, pad: ui.Insets.xy(SB_EDGE_PT, 0.0),
+            }) { mut v =>
+                let ink: ui.Color = bar_ink(pal)
+                ch_bar_button(mut v, "side_new_ws", pal, "square.grid.2x2", "New Workspace", .SideNewWorkspace, 26.0, 13.0, ground, ink)
+                ch_bar_button(mut v, "side_new", pal, "plus", "New Session", .NewTab, 26.0, 13.0, ground, ink)
+                v.spacer("side_gap", .Fill, .Fixed { pt: 1.0 })
+                let flagged: bool = if active is .Some(a) { t.sessions[a].flagged } else { false }
+                ch_bar_button(mut v, "side_flag", pal, if flagged { "flag.fill" } else { "flag" }, "Flag Session",
+                    .SideFlag, 26.0, 12.0, ground, ink)
+                ch_bar_button(mut v, "side_filter", pal, if t.flagged_only { "line.3.horizontal.decrease.circle.fill" } else { "line.3.horizontal.decrease.circle" },
+                    "Show Flagged Only", .SideFlaggedOnly, 26.0, 13.0, ground, ink)
+            }
+        }
+        v.rect("side_edge", ui.Box {
+            w: .Fixed { pt: HAIRLINE_PT }, h: .Fill, style: v.style(ui.Style { bg: .Some(divider_color(pal)) }),
+        })
+        v.decorative()
+    }
+}

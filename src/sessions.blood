@@ -1,0 +1,702 @@
+/// Session operations on the running app: the tree's ids and environment, creating, selecting and
+/// restoring sessions, and the pass that keeps tree, layout, events and saved state in step.
+namespace bterm
+
+priv const AG_EVENT_CAP: u64 = 4_096u64
+priv const AG_SAVE_EVERY_NS: u64 = 1_000_000_000u64
+priv const AG_STATE_NAME: str = "state.json"
+
+/// One entry of the event ring `events.read` pages through. `payload` is a JSON object.
+priv struct AgEvent {
+    priv seq: u64,
+    priv ts: f64,
+    priv kind: str,
+    priv window: str,
+    priv workspace: str,
+    priv session: str,
+    priv payload: str,
+}
+
+priv struct BtAgent {
+    /// Empty for headless and demo runs, which serve no socket and save nothing.
+    priv state_dir: str,
+    priv demo_sidebar: bool,
+    priv run_id: str,
+    priv events: Vec<AgEvent>,
+    priv seq: u64,
+    priv restore: Vec<SsWindow>,
+    priv saved: str,
+    priv checked_ns: u64,
+    priv answers: Vec<AgAnswer>,
+    /// Finished `ask.open` dialogs: id and `ask.result` object.
+    priv asked: Vec<(str, str)>,
+    priv mail: Vec<MsMail>,
+    /// This program, which also runs as the shell holders. Empty when shells end with the app.
+    priv holder: str,
+    /// The holders this app is responsible for.
+    priv kept: Vec<str>,
+    /// `AGTERM_BLOOD_HIDDEN=1`, for tests: no window appears and nothing takes the focus.
+    priv hidden: bool,
+    priv jobs: JbState,
+    /// Web views that exist, each with its page's id, and the last answers of closed pages.
+    /// Closed sessions, oldest first.
+    priv recent: Vec<RcEntry> = Vec.new<RcEntry>(),
+    priv page_next: u64 = 1u64,
+    priv page_live: Vec<(u64, str)> = Vec.new<(u64, str)>(),
+    priv page_done: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>(),
+}
+
+/// A finished picker, kept for `pick.result`. `row` is the item's index; `.None` with `custom` empty
+/// means cancelled.
+priv struct AgAnswer {
+    priv id: str,
+    priv item: str,
+    priv label: str,
+    priv row: Option<u64>,
+    priv custom: str,
+}
+
+priv const AG_ANSWER_CAP: u64 = 32u64
+
+priv fn bt_fresh_id() -> str needs { std.sys.Random } {
+    try { std.Uuid.v4()?.text() } catch { _ => std.Uuid.nil().text() }
+}
+
+priv fn bt_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000u64 }
+}
+
+priv fn bt_agent_new(state_dir: str, demo_sidebar: bool) -> BtAgent needs { std.sys.Random } {
+    BtAgent {
+        state_dir: state_dir.clone(), demo_sidebar, run_id: bt_fresh_id(), events: Vec.new<AgEvent>(), seq: 0u64,
+        restore: Vec.new<SsWindow>(), saved: "", checked_ns: 0u64, answers: Vec.new<AgAnswer>(), asked: Vec.new<(str, str)>(), mail: Vec.new<MsMail>(),
+        holder: "", kept: Vec.new<str>(), hidden: false, jobs: jb_new(),
+    }
+}
+
+/// Reads the saved windows. A file this build cannot read is set aside, never overwritten.
+priv fn bt_agent_load(mut agent: BtAgent) needs { std.sys.Fs, std.Log } {
+    let path: str = "${agent.state_dir}/${AG_STATE_NAME}"
+    let there: bool = try { std.sys.Fs.exists(path)? } catch { _ => true }
+    if !there { return }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let parsed: Result<SsFile, std.json.Bad> = try std.json.decode<SsFile>(text)
+    match move parsed {
+        .Ok(file) if file.version == SS_VERSION => {
+            agent.saved = text
+            let SsFile { windows, recent, .. } = move file
+            agent.restore = move windows
+            for r in move recent { agent.recent.push(RcEntry { saved: move r, live_until_ns: 0u64 }) }
+        }
+        _ => {
+            std.Log.log(.Warn, "agterm", "unreadable state file set aside", [.Str("path", path)])
+            try { std.sys.Fs.rename(path, "${path}.bad")? } catch { _ => {} }
+        }
+    }
+}
+
+priv fn bt_emit(mut app: BtApp, kind: str, window: str, workspace: str, session: str, payload: str) needs { std.sys.Clock } {
+    app.agent.seq += 1u64
+    app.agent.events.push(AgEvent {
+        seq: app.agent.seq, ts: bt_wall_ms().to_f64() / 1000.0f64, kind: kind.clone(), window: window.clone(),
+        workspace: workspace.clone(), session: session.clone(), payload: payload.clone(),
+    })
+    if app.agent.events.len() > AG_EVENT_CAP { let _ = app.agent.events.try_remove(0u64) }
+}
+
+/// An event payload of the fields that have a value.
+priv fn bt_payload(fields: [(str, str)]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    for f in fields { if !f.1.is_empty() { w.field_str(f.0, f.1) } }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn bt_take_restore(mut app: BtApp) -> Option<SsWindow> { app.agent.restore.try_remove(0u64) }
+
+priv fn bt_window_uuid(snap: Option<SsWindow>) -> str needs { std.sys.Random } {
+    if snap is .Some(s) && !s.id.is_empty() { s.id.clone() } else { bt_fresh_id() }
+}
+
+priv fn bt_initial_tree(app: BtApp, is_quick: bool, snap: Option<SsWindow>) -> TrTree needs { std.sys.Random } {
+    if snap is .Some(s) { return ss_restore_tree(s) }
+    let t: TrTree = tr_new()
+    t.sidebar_visible = !is_quick && (!app.agent.state_dir.is_empty() || app.agent.demo_sidebar)
+    let _ = tr_add_workspace(mut t, bt_fresh_id(), "workspace 1", false)
+    t
+}
+
+/// Gives every tab a session and every pane an id. Runs before a shell starts, whose environment
+/// carries both.
+priv fn bt_adopt_tabs(mut m: BtWinModel, place: TrPlace) needs { std.sys.Random } {
+    if m.tree.workspaces.is_empty() { let _ = tr_add_workspace(mut m.tree, bt_fresh_id(), "workspace 1", false) }
+    for ti in 0..m.ws.tabs.len() {
+        let si: u64 = match tr_find_tab(m.tree, m.ws.tabs[ti].id) {
+            .Some(i) => i,
+            .None => tr_adopt(mut m.tree, m.ws.tabs[ti].id, bt_fresh_id(), place),
+        }
+        if m.tree.sessions[si].tab != m.ws.tabs[ti].id { continue }
+        for p in ly_tab_panes(m.ws.tabs[ti]) {
+            let known: bool = false
+            for k in 0..m.tree.sessions[si].panes.len() {
+                if m.tree.sessions[si].panes[k].pane == p {
+                    known = true
+                    if m.tree.sessions[si].panes[k].id.is_empty() { m.tree.sessions[si].panes[k].id = bt_fresh_id() }
+                }
+            }
+            if !known { m.tree.sessions[si].panes.push(TrPane { pane: p, id: bt_fresh_id(), cwd: "" }) }
+        }
+    }
+}
+
+priv fn bt_find_pane_session(m: BtWinModel, pane: PaneId) -> Option<(u64, u64)> {
+    let .Some(loc) = ly_find_pane(m.ws, pane) else { return .None }
+    match tr_find_tab(m.tree, m.ws.tabs[loc.tab_idx].id) {
+        .Some(si) => .Some((si, loc.tab_idx)),
+        .None => .None,
+    }
+}
+
+/// The variables agents find themselves by. Every one is set even when it is empty: a launch from a
+/// shell inside the real agterm inherits that app's values, and `agtermctl` would then drive it.
+priv fn bt_agent_env(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
+    let m: view BtWinModel = app.wins[wi].model
+    let session: str = ""
+    let workspace: str = ""
+    let role: str = "left"
+    if bt_find_pane_session(m, pane) is .Some((si, ti)) {
+        session = m.tree.sessions[si].id.clone()
+        workspace = m.tree.sessions[si].workspace.clone()
+        role = tr_role_name(tr_pane_role(m.ws.tabs[ti], pane))
+        if tr_find_cover(m.tree, pane) is .Some((s, k)) { role = if m.tree.sessions[s].covers[k].kind == .Scratch { "scratch" } else { "" } }
+    }
+    let dir: str = if app.agent.state_dir.is_empty() { "/dev/null" } else { app.agent.state_dir.clone() }
+    [
+        ("AGTERM_ENABLED", "1"),
+        ("AGTERM_STATE_DIR", dir.clone()),
+        ("AGTERM_SOCKET", ct_socket_path(dir)),
+        ("AGTERM_WINDOW_ID", m.uuid.clone()),
+        ("AGTERM_WORKSPACE_ID", workspace),
+        ("AGTERM_SESSION_ID", session),
+        ("AGTERM_PANE", role),
+        ("AGTERM_PANE_ID", tr_pane_id(m.tree, pane)),
+        ("TERM_PROGRAM", "agterm"),
+    ]
+}
+
+/// Rebuilds the saved tabs of a new window. Their shells start when `bt_sync_tree` first shows them.
+priv fn bt_restore_layout(mut app: BtApp, win_id: u64, snap: Option<SsWindow>) -> bool {
+    let .Some(s) = snap else { return false }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    ss_restore_sessions(s, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
+}
+
+/// Starts the shells of the active tab's panes that have none yet.
+priv fn bt_realize_active(
+    mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].model.ws.active >= app.wins[wi].model.ws.tabs.len() { return }
+    let missing: Vec<PaneId> = Vec.new<PaneId>()
+    for p in ly_tab_panes(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active]) {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p) is .None { missing.push(p) }
+    }
+    if missing.is_empty() { return }
+    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+    let rects: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    for p in missing {
+        let rect: LyRect = bounds
+        for r in rects.panes { if r.pane == p { rect = r.rect } }
+        let cwd: str = ""
+        if bt_find_pane_session(app.wins[wi].model, p) is .Some((si, _)) {
+            for tp in app.wins[wi].model.tree.sessions[si].panes { if tp.pane == p { cwd = tp.cwd.clone() } }
+        }
+        if !bt_spawn_pane(mut app, win_id, p, metrics.grid_for(rect.w, rect.h), cwd, "", true, mux, now_ns) {
+            let _ = ly_close_pane(mut app.wins[wi].model.ws, p)
+        }
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+/// Creates a session at `place` and returns its id, or why it could not start.
+priv fn bt_create_session(
+    mut app: BtApp, win_id: u64, place: TrPlace, cwd: str, cmd: str, select: bool, mux: view BtMux, now_ns: u64,
+) -> Result<str, str> needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Err("no such window") }
+    let before: u64 = app.wins[wi].model.ws.active
+    let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return .Err("too many sessions") }
+    bt_adopt_tabs(mut app.wins[wi].model, place)
+    let id: str = if bt_find_pane_session(app.wins[wi].model, pane) is .Some((si, _)) { app.wins[wi].model.tree.sessions[si].id.clone() } else { "" }
+    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    if !bt_spawn_pane(mut app, win_id, pane, metrics.grid_for(bounds.w, bounds.h), cwd, cmd, cmd.is_empty(), mux, now_ns) {
+        let _ = ly_close_pane(mut app.wins[wi].model.ws, pane)
+        let _ = tr_prune(mut app.wins[wi].model.tree, app.wins[wi].model.ws)
+        return .Err("failed to start the session's program")
+    }
+    if !select { let _ = ly_select_tab(mut app.wins[wi].model.ws, before) }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    .Ok(id)
+}
+
+/// Shows the session behind `tab`, or behind the cover in it.
+priv fn bt_show_tab(
+    mut app: BtApp, win_id: u64, tab: TabId, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let front: TabId = match tr_find_tab(app.wins[wi].model.tree, tab) {
+        .Some(si) => tr_front_tab(app.wins[wi].model.tree.sessions[si]),
+        .None => tab,
+    }
+    let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, front) else { return }
+    let _ = ly_select_tab(mut app.wins[wi].model.ws, ti)
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+priv fn bt_step_session(
+    mut app: BtApp, win_id: u64, delta: i64, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let from: u64 = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) ?? 0u64
+    if tr_neighbor(app.wins[wi].model.tree, from, delta) is .Some(to) {
+        let tab: TabId = app.wins[wi].model.tree.sessions[to].tab
+        bt_show_tab(mut app, win_id, tab, mux, now_ns)
+    }
+}
+
+/// Sidebar order across workspaces; `8` is the last session, as Cmd+9 selects.
+priv fn bt_select_nth(
+    mut app: BtApp, win_id: u64, n: u64, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let order: Vec<u64> = Vec.new<u64>()
+    for w in app.wins[wi].model.tree.workspaces { for i in tr_workspace_sessions(app.wins[wi].model.tree, w.id) { order.push(i) } }
+    let at: u64 = if n == 8u64 && order.len() > 0u64 { order.len() - 1u64 } else { n }
+    if at < order.len() {
+        let tab: TabId = app.wins[wi].model.tree.sessions[order[at]].tab
+        bt_show_tab(mut app, win_id, tab, mux, now_ns)
+    }
+}
+
+/// Starts a terminal over session `si`. It comes on screen only when the session is.
+priv fn bt_open_cover(
+    mut app: BtApp, win_id: u64, si: u64, kind: TrCoverKind, cwd: str, cmd: str, hold: bool, percent: u64, mux: view BtMux, now_ns: u64,
+) -> bool needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let before: u64 = app.wins[wi].model.ws.active
+    let on_screen: bool = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) == .Some(si)
+    let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return false }
+    let tab: TabId = app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active].id
+    app.wins[wi].model.tree.sessions[si].covers.push(TrCover { kind, tab, pane, id: bt_fresh_id(), hold, percent, hidden: false })
+    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let ok: bool = bt_spawn_pane(mut app, win_id, pane, metrics.grid_for(bounds.w, bounds.h), cwd, cmd, cmd.is_empty(), mux, now_ns)
+    if !ok {
+        let _ = ly_close_pane(mut app.wins[wi].model.ws, pane)
+        let _ = app.wins[wi].model.tree.sessions[si].covers.try_pop()
+    }
+    if !ok || !on_screen { let _ = ly_select_tab(mut app.wins[wi].model.ws, before) }
+    app.wins[wi].model.dirty = true
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    ok
+}
+
+/// Closes a cover's program and terminal.
+priv fn bt_close_cover(
+    mut app: BtApp, win_id: u64, si: u64, kind: TrCoverKind, mux: view BtMux, now_ns: u64,
+) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let .Some(k) = tr_cover_of(app.wins[wi].model.tree.sessions[si], kind) else { return false }
+    let pane: PaneId = app.wins[wi].model.tree.sessions[si].covers[k].pane
+    bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
+    true
+}
+
+/// Records an overlay's exit status, and says whether the pane closes now or holds its last screen.
+/// The command the app itself was started with holds on failure, so its error can be read.
+priv fn bt_closes_on_exit(mut app: BtApp, win_id: u64, pane: PaneId, mux_id: u64, status: pty.ExitStatus) -> bool {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return true }
+    if tr_find_cover(app.wins[wi].model.tree, pane) is .Some((si, k)) {
+        if app.wins[wi].model.tree.sessions[si].covers[k].kind == .Overlay {
+            app.wins[wi].model.tree.sessions[si].overlay_exit = .Some(dm_exit_status_to_u8(status).to_u64())
+        }
+        return !app.wins[wi].model.tree.sessions[si].covers[k].hold
+    }
+    if bt_find_pane_session(app.wins[wi].model, pane) is .Some((si, _)) && app.wins[wi].model.tree.sessions[si].hold { return false }
+    status.is_success() || mux_id != app.initial_cmd_mux_id
+}
+
+/// Ids of the app's own prompts, which name what the answer applies to and never reach `pick.result`.
+priv const AG_RENAME_SESSION: str = "rename-session:"
+priv const AG_RENAME_WORKSPACE: str = "rename-workspace:"
+
+/// Asks for one line of text in the palette, starting from `text`.
+priv fn bt_ask_text(mut win: BtWin, id: str, prompt: str, text: str) {
+    win.model.pick = .Some(BtPick { id: id.clone(), prompt: prompt.clone(), ids: Vec.new<str>(), labels: Vec.new<str>(), allow_custom: true })
+    win.model.palette_entries.clear()
+    win.model.palette_filtered.clear()
+    win.model.overlay = BtOverlay.Palette { query: text.clone(), selected: 0u64 }
+    win.model.dirty = true
+}
+
+/// Applies the answer to one of the app's own prompts. `false` for a caller's picker.
+priv fn bt_apply_prompt(mut t: TrTree, answer: AgAnswer) -> bool {
+    if answer.id.starts_with(AG_RENAME_SESSION) {
+        if tr_find_session(t, answer.id[AG_RENAME_SESSION.len()..answer.id.len()].clone()) is .Some(i) && !answer.custom.is_empty() {
+            t.sessions[i].name = answer.custom.clone()
+            tr_touch(mut t)
+        }
+        return true
+    }
+    if answer.id.starts_with(AG_RENAME_WORKSPACE) {
+        if tr_find_workspace(t, answer.id[AG_RENAME_WORKSPACE.len()..answer.id.len()].clone()) is .Some(i) && !answer.custom.is_empty() {
+            t.workspaces[i].name = answer.custom.clone()
+            tr_touch(mut t)
+        }
+        return true
+    }
+    false
+}
+
+/// The menu and key actions on sessions and workspaces.
+priv fn bt_exec_session_action(
+    mut app: BtApp, win_id: u64, action: BtAction, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].model.is_quick { return }
+    app.wins[wi].model.dirty = true
+    match action {
+        .NewWorkspace => { bt_handle_side_msg(mut app, win_id, .SideNewWorkspace, mux, now_ns); return }
+        .ToggleFlag => { bt_handle_side_msg(mut app, win_id, .SideFlag, mux, now_ns); return }
+        .ToggleSidebar => {
+            app.wins[wi].model.tree.sidebar_visible = !app.wins[wi].model.tree.sidebar_visible
+            tr_touch(mut app.wins[wi].model.tree)
+            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            return
+        }
+        .RenameWorkspace => {
+            if tr_find_workspace(app.wins[wi].model.tree, app.wins[wi].model.tree.active_workspace) is .Some(w) {
+                let (id, name) = (app.wins[wi].model.tree.workspaces[w].id.clone(), app.wins[wi].model.tree.workspaces[w].name.clone())
+                bt_ask_text(mut app.wins[wi], std.text.concat(AG_RENAME_WORKSPACE, id), "Workspace name", name)
+            }
+            return
+        }
+        _ => {}
+    }
+    let .Some(si) = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) else { return }
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    match action {
+        .RenameSession => {
+            let name: str = app.wins[wi].model.tree.sessions[si].name.clone()
+            bt_ask_text(mut app.wins[wi], std.text.concat(AG_RENAME_SESSION, id), "Session name", name)
+        }
+        .NewCompanion => {
+            let cwd: str = bt_focused_cwd(app, win_id)
+            if bt_create_session(mut app, win_id, TrPlace { workspace: "", parent: id, name: "" }, cwd, "", true, mux, now_ns) is .Err(why) {
+                bt_set_toast(mut app, win_id, why, now_ns)
+            }
+        }
+        .ToggleScratch => {
+            if tr_cover_of(app.wins[wi].model.tree.sessions[si], .Scratch) is .Some(k) {
+                app.wins[wi].model.tree.sessions[si].covers[k].hidden = !app.wins[wi].model.tree.sessions[si].covers[k].hidden
+            } else {
+                let cwd: str = bt_focused_cwd(app, win_id)
+                let _ = bt_open_cover(mut app, win_id, si, .Scratch, cwd, "", false, 0u64, mux, now_ns)
+            }
+        }
+        .NextAttention => {
+            if tr_next_attention(app.wins[wi].model.tree, .Some(si)) is .Some(to) {
+                let tab: TabId = app.wins[wi].model.tree.sessions[to].tab
+                bt_show_tab(mut app, win_id, tab, mux, now_ns)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Answers the window's open picker from its row, or from the typed text when no row matches.
+/// `false` when the palette shows the app's own commands.
+priv fn bt_answer_pick(mut app: BtApp, win_id: u64, row: u64) -> bool {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let query: str = match app.wins[wi].model.overlay { .Palette { query, .. } => query.clone(), _ => "" }
+    let hit: Option<u64> = if row < app.wins[wi].model.palette_filtered.len() { .Some(app.wins[wi].model.palette_filtered[row]) } else { .None }
+    let answer: AgAnswer = match app.wins[wi].model.pick {
+        .None => return false,
+        .Some(p) => match hit {
+            .Some(i) => AgAnswer { id: p.id.clone(), item: p.ids[i].clone(), label: p.labels[i].clone(), row: hit, custom: "" },
+            .None => {
+                if !p.allow_custom || query.is_empty() { return true }
+                AgAnswer { id: p.id.clone(), item: "", label: "", row: .None, custom: query }
+            }
+        },
+    }
+    bt_finish_pick(mut app, wi, move answer)
+    true
+}
+
+priv fn bt_finish_pick(mut app: BtApp, wi: u64, move answer: AgAnswer) {
+    if !bt_apply_prompt(mut app.wins[wi].model.tree, answer) {
+        app.agent.answers.push(move answer)
+        if app.agent.answers.len() > AG_ANSWER_CAP { let _ = app.agent.answers.try_remove(0u64) }
+    }
+    app.wins[wi].model.pick = .None
+    app.wins[wi].model.overlay = BtOverlay.None
+    app.wins[wi].model.dirty = true
+}
+
+/// Counts a notification against the pane's session, unless the user is looking at it.
+priv fn bt_note_unseen(mut win: BtWin, pane: PaneId) {
+    if bt_find_pane_session(win.model, pane) is .Some((si, ti)) {
+        if (win.model.is_focused && ti == win.model.ws.active) || tr_snoozed(win.model.tree, si) { return }
+        win.model.tree.sessions[si].unseen = win.model.tree.sessions[si].unseen.saturating_add(1u64)
+        win.model.dirty = true
+    }
+}
+
+priv fn bt_handle_side_msg(
+    mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Random } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    app.wins[wi].model.dirty = true
+    if bt_open_row_menu(mut app.wins[wi], msg) { return }
+    match msg {
+        .SideSession(raw) => bt_show_tab(mut app, win_id, TabId { raw }, mux, now_ns),
+        .SideFoldWorkspace(w) => {
+            if w < app.wins[wi].model.tree.workspaces.len() {
+                app.wins[wi].model.tree.workspaces[w].collapsed = !app.wins[wi].model.tree.workspaces[w].collapsed
+                tr_touch(mut app.wins[wi].model.tree)
+            }
+        }
+        .SideFoldSession(raw) => {
+            if tr_find_tab(app.wins[wi].model.tree, TabId { raw }) is .Some(i) {
+                app.wins[wi].model.tree.sessions[i].collapsed = !app.wins[wi].model.tree.sessions[i].collapsed
+                tr_touch(mut app.wins[wi].model.tree)
+            }
+        }
+        .SideNewWorkspace => {
+            let id: str = bt_fresh_id()
+            let n: u64 = app.wins[wi].model.tree.workspaces.len() + 1u64
+            let _ = tr_add_workspace(mut app.wins[wi].model.tree, id, "workspace ${n}", false)
+            app.wins[wi].model.tree.active_workspace = id
+        }
+        .SideFlag => {
+            if tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) is .Some(i) {
+                app.wins[wi].model.tree.sessions[i].flagged = !app.wins[wi].model.tree.sessions[i].flagged
+                tr_touch(mut app.wins[wi].model.tree)
+            }
+        }
+        .SideFlaggedOnly => {
+            app.wins[wi].model.tree.flagged_only = !app.wins[wi].model.tree.flagged_only
+            tr_touch(mut app.wins[wi].model.tree)
+        }
+        _ => {}
+    }
+}
+
+/// Closes the covers of sessions whose panes are gone, returns to the session a cover closed over,
+/// and keeps the front tab of the active session on screen.
+priv fn bt_settle_covers(
+    mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let orphans: Vec<PaneId> = Vec.new<PaneId>()
+    let back: Option<TabId> = .None
+    for s in app.wins[wi].model.tree.sessions {
+        let gone: bool = tr_tab_index(app.wins[wi].model.ws, s.tab) is .None
+        for c in s.covers {
+            let open: bool = tr_tab_index(app.wins[wi].model.ws, c.tab) is .Some(_)
+            if gone && open { orphans.push(c.pane) }
+            if !gone && !open && s.id == app.wins[wi].model.tree.seen_active { back = .Some(s.tab) }
+        }
+    }
+    for p in orphans { bt_close_pane_force(mut app, win_id, p, mux, now_ns) }
+    let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if back is .Some(_) {
+        let k: u64 = tr_find_session(app.wins[at].model.tree, app.wins[at].model.tree.seen_active) ?? 0u64
+        let c: u64 = 0u64
+        while c < app.wins[at].model.tree.sessions[k].covers.len() {
+            if tr_tab_index(app.wins[at].model.ws, app.wins[at].model.tree.sessions[k].covers[c].tab) is .None {
+                let _ = app.wins[at].model.tree.sessions[k].covers.try_remove(c)
+            } else {
+                c += 1u64
+            }
+        }
+    }
+    let active: u64 = app.wins[at].model.ws.active
+    if active >= app.wins[at].model.ws.tabs.len() { return }
+    let shown: TabId = app.wins[at].model.ws.tabs[active].id
+    let want: TabId = back ?? shown
+    if tr_find_tab(app.wins[at].model.tree, want) is .Some(si) {
+        if tr_front_tab(app.wins[at].model.tree.sessions[si]) != shown { bt_show_tab(mut app, win_id, want, mux, now_ns) }
+    }
+    for si in 0..app.wins[at].model.tree.sessions.len() {
+        let over: bool = match app.wins[at].model.tree.sessions[si].hud { .Some(h) => h.until_ns > 0u64 && now_ns >= h.until_ns, .None => false }
+        if over {
+            app.wins[at].model.tree.sessions[si].hud = .None
+            app.wins[at].model.dirty = true
+        }
+    }
+    if !(app.wins[at].model.overlay is BtOverlay.Palette { .. }) {
+        let id: str = match app.wins[at].model.pick { .Some(p) => p.id.clone(), .None => "" }
+        if !id.is_empty() {
+            let other: bool = !(app.wins[at].model.overlay is BtOverlay.None)
+            let kept: BtOverlay = std.mem.replace(mut app.wins[at].model.overlay, BtOverlay.None)
+            bt_finish_pick(mut app, at, AgAnswer { id, item: "", label: "", row: .None, custom: "" })
+            if other { app.wins[at].model.overlay = move kept }
+        }
+    }
+}
+
+/// Forgets sessions whose tab is gone and reports them.
+priv fn bt_drop_closed(mut app: BtApp, wi: u64) needs { std.sys.Clock } {
+    let win: str = app.wins[wi].model.uuid.clone()
+    let closed: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
+    for s in app.wins[wi].model.tree.sessions {
+        if tr_tab_index(app.wins[wi].model.ws, s.tab) is .None {
+            closed.push((s.id.clone(), s.workspace.clone(), s.label.clone()))
+            if s.ask is .Some(a) { bt_ask_keep(mut app.agent, a.id, ak_plain("cancelled")) }
+        }
+    }
+    let _ = tr_prune(mut app.wins[wi].model.tree, app.wins[wi].model.ws)
+    for c in closed {
+        app.wins[wi].model.dirty = true
+        bt_emit(mut app, "session.closed", win, c.1, c.0, bt_payload([("name", c.2)]))
+    }
+}
+
+/// Brings the tree in step with the layout after anything that could have moved it, reports what
+/// changed as events, and starts the shells of a session shown for the first time.
+priv fn bt_sync_tree(
+    mut app: BtApp, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let ids: Vec<u64> = Vec.new<u64>()
+    for w in app.wins { ids.push(w.model.win_id) }
+    bt_ask_expire(mut app, now_ns)
+    bt_notes_expire(mut app, now_ns)
+    for win_id in ids {
+        bt_settle_covers(mut app, win_id, mux, now_ns)
+        bt_realize_active(mut app, win_id, mux, now_ns)
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
+        let win: str = app.wins[wi].model.uuid.clone()
+        bt_drop_closed(mut app, wi)
+        bt_adopt_tabs(mut app.wins[wi].model, tr_place_default())
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() {
+                let pane: PaneId = app.wins[wi].model.tree.sessions[si].panes[k].pane
+                if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) {
+                    if !app.wins[wi].model.panes[pi].cwd.is_empty() {
+                        app.wins[wi].model.tree.sessions[si].panes[k].cwd = app.wins[wi].model.panes[pi].cwd.clone()
+                    }
+                }
+            }
+            let label: str = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[si])
+            app.wins[wi].model.tree.sessions[si].label = label
+            if !app.wins[wi].model.tree.sessions[si].announced {
+                app.wins[wi].model.tree.sessions[si].announced = true
+                let (id, place, parent) = {
+                    let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+                    (s.id.clone(), s.workspace.clone(), s.parent.clone())
+                }
+                let name: str = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[si])
+                bt_emit(mut app, "session.created", win, place, id, bt_payload([("name", name), ("parent", parent)]))
+            }
+        }
+        if tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) is .Some(a) {
+            let id: str = app.wins[wi].model.tree.sessions[a].id.clone()
+            if app.wins[wi].model.is_focused { app.wins[wi].model.tree.sessions[a].unseen = 0u64 }
+            // Showing a snoozed session ends its snooze.
+            if id != app.wins[wi].model.tree.seen_active && tr_snoozed(app.wins[wi].model.tree, a) { sn_wake(mut app.wins[wi].model.tree, a) }
+            if id != app.wins[wi].model.tree.seen_active {
+                let place: str = app.wins[wi].model.tree.sessions[a].workspace.clone()
+                let previous: str = app.wins[wi].model.tree.seen_active.clone()
+                let name: str = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[a])
+                app.wins[wi].model.tree.seen_active = id.clone()
+                app.wins[wi].model.side_reveal = true
+                app.wins[wi].model.tree.active_workspace = place.clone()
+                app.wins[wi].model.tree.sessions[a].selected_ms = bt_wall_ms()
+                if app.wins[wi].model.tree.sessions[a].status_auto_reset {
+                    app.wins[wi].model.tree.sessions[a].status = .Idle
+                    app.wins[wi].model.tree.sessions[a].status_auto_reset = false
+                }
+                app.wins[wi].model.dirty = true
+                bt_emit(mut app, "session.selected", win, place, id, bt_payload([("name", name), ("previous", previous)]))
+            }
+        }
+        if app.wins[wi].model.tree.rev != app.wins[wi].model.tree.seen_rev {
+            app.wins[wi].model.tree.seen_rev = app.wins[wi].model.tree.rev
+            app.wins[wi].model.dirty = true
+            bt_emit(mut app, "tree.changed", win, "", "", "{}")
+        }
+        for si in 0..app.wins[wi].model.tree.sessions.len() { bt_note_panes(mut app, wi, si, win) }
+    }
+    bt_run_hooks(mut app, now_ns)
+}
+
+/// Reports a split or a scratch terminal that appeared or went out of sight.
+priv fn bt_note_panes(mut app: BtApp, wi: u64, si: u64, win: str) needs { std.sys.Clock } {
+    let split: bool = false
+    let scratch: bool = false
+    let was: u8 = app.wins[wi].model.tree.sessions[si].seen_panes
+    let (id, place): (str, str) = (app.wins[wi].model.tree.sessions[si].id.clone(), app.wins[wi].model.tree.sessions[si].workspace.clone())
+    if tr_tab_index(app.wins[wi].model.ws, app.wins[wi].model.tree.sessions[si].tab) is .Some(ti) {
+        split = ly_pane_count(app.wins[wi].model.ws.tabs[ti]) > 1u64 && !tr_split_hidden(app.wins[wi].model.tree.sessions[si], app.wins[wi].model.ws.tabs[ti])
+    }
+    for c in app.wins[wi].model.tree.sessions[si].covers { if c.kind == .Scratch && !c.hidden { scratch = true } }
+    let now: u8 = (if split { 1u8 } else { 0u8 }) + (if scratch { 2u8 } else { 0u8 })
+    if now == was { return }
+    app.wins[wi].model.tree.sessions[si].seen_panes = now
+    if was == 255u8 { return }
+    let name: str = app.wins[wi].model.tree.sessions[si].label.clone()
+    if split != ((was & 1u8) != 0u8) { bt_emit(mut app, "pane.split", win, place, id, bt_payload([("name", name.clone()), ("status", if split { "shown" } else { "hidden" })])) }
+    if scratch != ((was & 2u8) != 0u8) { bt_emit(mut app, "pane.scratch", win, place, id, bt_payload([("name", name), ("status", if scratch { "shown" } else { "hidden" })])) }
+}
+
+/// Writes the windows' state when it differs from the file. A run whose last window just closed keeps
+/// what it saved before, so closing the window and quitting restore the same thing.
+priv fn bt_save_state(mut app: BtApp, now_ns: u64, force: bool) needs { std.sys.Fs, std.Log } {
+    if app.agent.state_dir.is_empty() || (!force && dm_elapsed_ns(app.agent.checked_ns, now_ns) < AG_SAVE_EVERY_NS) { return }
+    app.agent.checked_ns = now_ns
+    let windows: Vec<SsWindow> = Vec.new<SsWindow>()
+    for w in app.wins {
+        if !w.model.is_quick { windows.push(ss_capture(w.model.uuid, w.model.tree, w.model.ws)) }
+    }
+    if windows.is_empty() { return }
+    let text: str = std.json.encode<SsFile>(SsFile { version: SS_VERSION, windows: move windows, recent: rc_saved(app.agent) })
+    if text == app.agent.saved { return }
+    let done: bool = try {
+        std.sys.Fs.write_atomic("${app.agent.state_dir}/${AG_STATE_NAME}", std.bytes.of_str(text))?
+        true
+    } catch {
+        err => {
+            dm_report_io("cannot save state", err)
+            false
+        }
+    }
+    if done { app.agent.saved = text }
+}
+
+/// Sample workspaces for `--demo --headless-mode sidebar`.
+priv fn bt_demo_tree(
+    mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    app.wins[wi].model.tree.workspaces[0u64].name = "misc"
+    app.wins[wi].model.tree.sessions[0u64].name = "Counting lines"
+    app.wins[wi].model.tree.sessions[0u64].flagged = true
+    let ws: str = bt_fresh_id()
+    let _ = tr_add_workspace(mut app.wins[wi].model.tree, ws, "OpsAlly", false)
+    let parent: str = ""
+    for name in ["Constructor", "SupervisorTmux", "StandTmux", "user@example:~/work/some/very/long/path", "Notes"] {
+        let place: TrPlace = TrPlace { workspace: ws.clone(), parent: if name == "Notes" { "" } else { parent.clone() }, name: name.clone() }
+        if bt_create_session(mut app, win_id, place, "", "", false, mux, now_ns) is .Ok(id) && parent.is_empty() { parent = id }
+    }
+    let t: view TrTree = app.wins[wi].model.tree
+    if t.sessions.len() < 6u64 { return }
+    app.wins[wi].model.tree.sessions[2u64].status = .Active
+    app.wins[wi].model.tree.sessions[3u64].status = .Completed
+    app.wins[wi].model.tree.sessions[4u64].status = .Blocked
+    app.wins[wi].model.tree.sessions[5u64].unseen = 1u64
+}

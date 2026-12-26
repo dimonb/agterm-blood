@@ -1,0 +1,277 @@
+/// The sidebar's right-click menu and drag. Both end in control requests, so a gesture and its
+/// command cannot drift apart.
+namespace bterm
+
+priv const MN_ROW_H_PT: f32 = 26.0
+priv const MN_WIDTH_PT: f32 = 236.0
+
+/// What a menu row does. `label` empty draws a rule.
+priv struct MnItem {
+    priv label: str,
+    priv act: MnAct,
+}
+
+priv enum MnAct {
+    /// A whole control request.
+    Run(str),
+    Rename,
+    /// Asks first when something runs.
+    Close,
+    CopyName,
+    Nothing,
+}
+
+priv fn mn_request(cmd: str, target: str, args: [(str, str)]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", cmd)
+    if !target.is_empty() { w.field_str("target", target) }
+    w.key("args")
+    w.begin_object()
+    for a in args { w.field_str(a.0, a.1) }
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn mn_run(label: str, cmd: str, target: str, args: [(str, str)]) -> MnItem {
+    MnItem { label: label.clone(), act: .Run(mn_request(cmd, target, args)) }
+}
+
+priv fn mn_rule() -> MnItem { MnItem { label: "", act: .Nothing } }
+
+/// agterm's own menu, minus what this app has no command for.
+priv fn mn_items(m: BtWinModel, workspace: bool, id: str) -> Vec<MnItem> {
+    let t: view TrTree = m.tree
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    if workspace {
+        let .Some(w) = tr_find_workspace(t, id) else { return out }
+        out.push(MnItem { label: "Rename", act: .Rename })
+        out.push(MnItem { label: "Copy Name", act: .CopyName })
+        out.push(mn_run("New Session", "session.new", "", [("workspace", id.clone())]))
+        out.push(if t.workspaces[w].collapsed { mn_run("Expand Workspace", "workspace.expand", id, []) } else { mn_run("Collapse Workspace", "workspace.collapse", id, []) })
+        out.push(mn_rule())
+        let marks: u64 = 0u64
+        for o in t.workspaces { if o.focused { marks += 1u64 } }
+        let on: bool = t.workspaces[w].focused
+        out.push(mn_run(if on && t.focus_filter && marks == 1u64 { "Unfocus" } else { "Focus" }, "workspace.focus", id, [("mode", "toggle")]))
+        out.push(mn_run(if on { "Remove from Focus" } else { "Add to Focus" }, "workspace.focus", id, [("mode", if on { "off" } else { "add" })]))
+        out.push(mn_rule())
+        out.push(mn_run("Flag or Unflag All Sessions", "workspace.flag", id, [("mode", "toggle")]))
+        if t.workspaces.len() > 1u64 {
+            out.push(mn_rule())
+            out.push(MnItem { label: "Delete Workspace", act: .Close })
+        }
+        return out
+    }
+    let .Some(i) = tr_find_session(t, id) else { return out }
+    let s: view TrSession = t.sessions[i]
+    out.push(if s.status is .Idle { mn_run("Mark for Attention", "session.status", id, [("status", "completed")]) } else { mn_run("Clear Status", "session.status", id, [("status", "idle")]) })
+    out.push(mn_rule())
+    out.push(MnItem { label: "Rename", act: .Rename })
+    out.push(MnItem { label: "Copy Name", act: .CopyName })
+    out.push(mn_run("Duplicate Session", "session.duplicate", id, []))
+    out.push(mn_rule())
+    out.push(mn_run("New Companion", "session.companion.new", id, []))
+    if s.parent.is_empty() { out.push(mn_run("Convert to Companion", "session.companion.convert", id, [])) }
+    else { out.push(mn_run("Make Top-Level", "session.companion.promote", id, [])) }
+    out.push(mn_rule())
+    let cmd: str = if s.parent.is_empty() { "session.move" } else { "session.companion.promote" }
+    for w in t.workspaces {
+        if w.id != s.workspace && out.len() < 16u64 { out.push(mn_run("Move to ${ch_truncate_utf8(ch_sanitize_title(w.name), 20u64)}", cmd, id, [("workspace", w.id.clone())])) }
+    }
+    out.push(mn_run(if s.flagged { "Unflag" } else { "Flag" }, "session.flag", id, [("mode", "toggle")]))
+    if s.snooze_ms > 0u64 { out.push(mn_run("Unsnooze", "session.unsnooze", id, [])) }
+    out.push(mn_run("Reveal in Finder", "session.reveal", id, []))
+    out.push(mn_rule())
+    out.push(MnItem { label: "Close Session", act: .Close })
+    out
+}
+
+/// The next item below or above `from` that does something.
+priv fn mn_step(items: [MnItem], from: Option<u64>, back: bool) -> Option<u64> {
+    let n: u64 = items.len()
+    if n == 0u64 { return .None }
+    let i: u64 = from ?? (if back { 0u64 } else { n - 1u64 })
+    for _ in 0..n {
+        i = if back { (i + n - 1u64) % n } else { (i + 1u64) % n }
+        if !items[i].label.is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bt_draw_menu(m: BtWinModel, pal: ChPalette, workspace: bool, id: str, x: f32, y: f32, picked: Option<u64>, mut v: ui.View<BtMsg>) {
+    let items: Vec<MnItem> = mn_items(m, workspace, id)
+    let h: f32 = 12.0
+    for it in items { h += if it.label.is_empty() { 9.0 } else { MN_ROW_H_PT } }
+    let left: f32 = std.f32.max(4.0, std.f32.min(x, m.win_w - MN_WIDTH_PT - 8.0))
+    let top: f32 = std.f32.max(4.0, std.f32.min(y, m.win_h - h - 8.0))
+    v.stack("bt_menu", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("panel", ui.Box {
+                w: .Fixed { pt: MN_WIDTH_PT }, h: .Fixed { pt: h }, pad: ui.Insets.all(6.0),
+                style: v.style(ui.Style { radius: 10.0, bg: .Some(ch_panel(pal)), border: .Some(ch_line(pal, 0.16)), border_w: 1.0 }),
+            }) { mut v =>
+                for i in 0..items.len() {
+                    if items[i].label.is_empty() {
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: 9.0 }, align: .Center }) { mut v => ch_hairline_h(mut v, "rule", pal, 0.12) }
+                        continue
+                    }
+                    let on: bool = picked == .Some(i)
+                    let blue: ui.Color = ch_accent(pal, 1.0)
+                    v.row_ix(i, ui.Box {
+                        h: .Fixed { pt: MN_ROW_H_PT }, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+                        style: v.style(ui.Style { radius: 6.0, bg: if on { .Some(blue) } else { .None }, hover_bg: .Some(blue) }),
+                    }) { mut v =>
+                        v.on_click(.MenuPick(i))
+                        v.describe(0u8, items[i].label)
+                        v.text("label", items[i].label, ch_text_style(mut v, if on { ch_white(1.0) } else { ch_ink(pal) }, 13.0, ui.FACE_REGULAR))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Opens the menu of the row a right click hit. The click goes through the scene as a left one, whose
+/// message then names the row.
+priv fn bt_open_row_menu(mut win: BtWin, msg: BtMsg) -> bool {
+    let .Some(at) = win.menu_at else { return false }
+    let (workspace, id): (bool, str) = match msg {
+        .SideFoldWorkspace(w) if w < win.model.tree.workspaces.len() => (true, win.model.tree.workspaces[w].id.clone()),
+        .SideSession(raw) | .SideFoldSession(raw) => match tr_find_tab(win.model.tree, TabId { raw }) {
+            .Some(i) => (false, win.model.tree.sessions[i].id.clone()),
+            .None => return true,
+        },
+        _ => return true,
+    }
+    win.model.overlay = BtOverlay.Menu { workspace, id, x: at.0, y: at.1, picked: .None }
+    true
+}
+
+priv fn bt_menu_pick(
+    mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let (workspace, id): (bool, str) = match app.wins[wi].model.overlay { .Menu { workspace, id, .. } => (workspace, id.clone()), _ => return }
+    let items: Vec<MnItem> = mn_items(app.wins[wi].model, workspace, id)
+    app.wins[wi].model.overlay = BtOverlay.None
+    app.wins[wi].model.dirty = true
+    if i >= items.len() { return }
+    let name: str = if workspace {
+        match tr_find_workspace(app.wins[wi].model.tree, id) { .Some(w) => app.wins[wi].model.tree.workspaces[w].name.clone(), .None => "" }
+    } else {
+        match tr_find_session(app.wins[wi].model.tree, id) { .Some(s) => sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[s]), .None => "" }
+    }
+    match items[i].act {
+        .Run(line) => bt_run_request(mut app, win_id, line, mux, now_ns),
+        .Rename => bt_ask_text(mut app.wins[wi], std.text.concat(if workspace { AG_RENAME_WORKSPACE } else { AG_RENAME_SESSION }, id), if workspace { "Workspace name" } else { "Session name" }, name),
+        .Close => bt_menu_close(mut app, win_id, workspace, id, name, mux, now_ns),
+        .CopyName => { let _ = app.wins[wi].sh.clipboard_write(name) }
+        .Nothing => {}
+    }
+}
+
+priv fn bt_menu_close(
+    mut app: BtApp, win_id: u64, workspace: bool, id: str, name: str, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !workspace {
+        let .Some(i) = tr_find_session(app.wins[wi].model.tree, id) else { return }
+        if tr_tab_index(app.wins[wi].model.ws, app.wins[wi].model.tree.sessions[i].tab) is .Some(ti) { bt_request_close_tab(mut app, win_id, ti, mux, now_ns) }
+        return
+    }
+    let running: u64 = 0u64
+    for i in tr_workspace_sessions(app.wins[wi].model.tree, id) {
+        if tr_tab_index(app.wins[wi].model.ws, app.wins[wi].model.tree.sessions[i].tab) is .Some(ti) { running += bt_count_running_in_tab(app.wins[wi].model, ti) }
+    }
+    let .Some(w) = tr_find_workspace(app.wins[wi].model.tree, id) else { return }
+    if app.cfg.confirm_close && running > 0u64 {
+        app.wins[wi].model.overlay = BtOverlay.Confirm { kind: .DeleteWorkspace(w), running_count: running, title: name.clone() }
+    } else {
+        bt_run_request(mut app, win_id, mn_request("workspace.delete", id, []), mux, now_ns)
+    }
+}
+
+/// Runs a control request for the user, who reads its refusal in a toast.
+priv fn bt_run_request(
+    mut app: BtApp, win_id: u64, line: str, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    match ca_run(mut app, line, mux, now_ns) {
+        .Fail(why) | .FailWith(why, _) => bt_set_toast(mut app, win_id, why, now_ns),
+        _ => {}
+    }
+}
+
+/// Where a drag of `row` would land.
+@derive(Eq, Show)
+priv enum MnDrop {
+    Nowhere,
+    /// Beside the session shown in that row.
+    Beside { row: u64, after: bool },
+    /// Under the session, or into the workspace, shown in that row.
+    Into(u64),
+}
+
+/// `dy` is the pointer's distance below the dragged row's top edge.
+priv fn mn_drop(t: TrTree, rows: [TrRow], row: u64, dy: i64) -> MnDrop {
+    if row >= rows.len() { return .Nowhere }
+    let y: f32 = dy.to_f32()
+    for r in 0u64..row { y += sb_row_h(t, rows[r]) }
+    if y < 0.0 { return .Nowhere }
+    let to: u64 = 0u64
+    while to < rows.len() && y >= sb_row_h(t, rows[to]) {
+        y -= sb_row_h(t, rows[to])
+        to += 1u64
+    }
+    if to >= rows.len() || to == row { return .Nowhere }
+    let part: i64 = std.f32.floor(y * 4.0 / sb_row_h(t, rows[to])).to_i64()
+    match rows[row] {
+        .Workspace(_) => match rows[to] { .Workspace(_) => .Beside { row: to, after: to > row }, _ => .Nowhere },
+        .Session { idx, .. } => match rows[to] {
+            .Workspace(w) => if t.workspaces[w].id == t.sessions[idx].workspace && t.sessions[idx].parent.is_empty() { .Nowhere } else { .Into(to) },
+            .Session { idx: other, .. } => {
+                let nested: bool = !t.sessions[other].parent.is_empty()
+                if part == 0i64 { .Beside { row: to, after: false } }
+                else if part == 3i64 { .Beside { row: to, after: true } }
+                else if nested { .Beside { row: to, after: true } }
+                else { .Into(to) }
+            }
+        },
+    }
+}
+
+/// The control requests a drop makes, in order.
+priv fn mn_drop_requests(t: TrTree, rows: [TrRow], row: u64, drop: MnDrop) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match rows[row] {
+        .Workspace(w) => if drop is .Beside { row: to, .. } && rows[to] is .Workspace(other) {
+            for _ in 0..(if other > w { other - w } else { w - other }) {
+                out.push(mn_request("workspace.move", t.workspaces[w].id, [("to", if other > w { "down" } else { "up" })]))
+            }
+        },
+        .Session { idx, .. } => {
+            let s: view TrSession = t.sessions[idx]
+            let cmd: str = if s.parent.is_empty() { "session.move" } else { "session.companion.promote" }
+            match drop {
+                .Nowhere => {}
+                .Into(to) => match rows[to] {
+                    .Workspace(w) => out.push(mn_request(cmd, s.id, [("workspace", t.workspaces[w].id.clone())])),
+                    .Session { idx: up, .. } => out.push(mn_request("session.companion.move", s.id, [("parent", t.sessions[up].id.clone())])),
+                },
+                .Beside { row: to, after } => if rows[to] is .Session { idx: near, .. } {
+                    let n: view TrSession = t.sessions[near]
+                    let key: str = if after { "after" } else { "before" }
+                    if n.parent.is_empty() {
+                        out.push(mn_request(cmd, s.id, [(key, n.id.clone())]))
+                    } else {
+                        if s.parent != n.parent { out.push(mn_request("session.companion.move", s.id, [("parent", n.parent.clone())])) }
+                        out.push(mn_request("session.move", s.id, [(key, n.id.clone())]))
+                    }
+                },
+            }
+        }
+    }
+    out
+}

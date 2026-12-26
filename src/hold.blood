@@ -1,0 +1,549 @@
+/// The shell holder: one small process per pane that owns the pane's shell and screen, so both outlive
+/// the window. It is this same binary, started as `agterm-blood __hold`.
+///
+/// The window talks to it over a unix socket in frames: a kind byte, a little-endian `u32` length, a
+/// payload. The program starts on the first hello, so its first output always has a window to go to.
+/// While no window is attached, the holder's own terminal answers the program's queries.
+///
+/// Several windows can show one pane, here and over ssh. All get the output; the size follows the one
+/// that typed last, the leader.
+namespace bterm
+
+/// Holders outlive app updates: a later app must still speak version 1, and both sides skip unknown kinds.
+priv const HD_VERSION: u8 = 1u8
+priv const HD_HELLO: u8 = 1u8
+priv const HD_INPUT: u8 = 2u8
+priv const HD_SIZE: u8 = 3u8
+priv const HD_KILL: u8 = 4u8
+priv const HD_OUTPUT: u8 = 17u8
+priv const HD_SECRET: u8 = 18u8
+priv const HD_EXIT: u8 = 19u8
+
+priv const HD_HEAD: u64 = 5u64
+priv const HD_MAX_FRAME: u64 = 1_048_576u64
+priv const HD_CHUNK: u64 = 65_536u64
+/// Unsent bytes at which one side stops producing until the other catches up.
+priv const HD_BACKLOG: u64 = 1_048_576u64
+priv const HD_FIRST_HELLO_NS: u64 = 10_000_000_000u64
+priv const HD_LAST_WORDS_NS: u64 = 2_000_000_000u64
+/// How long after traffic the password-prompt state is looked at again; an idle holder never wakes.
+priv const HD_SETTLE_NS: u64 = 100_000_000u64
+priv const HD_PTY_TOKEN: u64 = 3u64
+
+priv struct HdWire {
+    priv fd: std.os.Fd,
+    priv raw: i32,
+    priv rx: std.bytes.Bytes,
+    priv rx_off: u64,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv gone: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv struct HdFrame {
+    priv kind: u8,
+    priv start: u64,
+    priv end: u64,
+}
+
+priv fn hd_wire(move fd: std.os.Fd) -> HdWire {
+    let raw: i32 = fd.borrow().raw_fd()
+    HdWire { fd: move fd, raw, rx: std.bytes.Bytes.new(), rx_off: 0u64, tx: std.bytes.Bytes.new(), tx_off: 0u64, gone: false }
+}
+
+priv fn hd_put(mut tx: std.bytes.Bytes, kind: u8, payload: [u8]) {
+    tx.push_byte(kind)
+    tx.push_u32_le(payload.len().to_u32())
+    tx.push_bytes(payload)
+}
+
+/// The next frame, once all of it is here. A length no peer of ours sends comes back as kind `0`.
+priv fn hd_frame(rx: [u8], off: u64) -> Option<HdFrame> {
+    if rx.len() < off + HD_HEAD { return .None }
+    let len: u64 = rx[off + 1u64].to_u64() | (rx[off + 2u64].to_u64() << 8u64)
+        | (rx[off + 3u64].to_u64() << 16u64) | (rx[off + 4u64].to_u64() << 24u64)
+    let start: u64 = off + HD_HEAD
+    if len > HD_MAX_FRAME { return .Some(HdFrame { kind: 0u8, start, end: start }) }
+    if rx.len() - start < len { return .None }
+    .Some(HdFrame { kind: rx[off], start, end: start + len })
+}
+
+priv fn hd_take(mut w: HdWire, upto: u64) {
+    w.rx_off = upto
+    if upto >= w.rx.len() {
+        w.rx.clear()
+        w.rx_off = 0u64
+    } else if upto > HD_CHUNK * 4u64 {
+        let rem: u64 = w.rx.len() - upto
+        w.rx.copy_within(0u64, upto, rem)
+        w.rx.truncate(rem)
+        w.rx_off = 0u64
+    }
+}
+
+/// Reads once. `true` when something came.
+priv fn hd_recv(mut w: HdWire) -> bool needs { std.os.Libc } {
+    if w.gone { return false }
+    let got: Result<u64, std.os.Errno> = try w.rx.read_from_fd_upto(w.fd, HD_CHUNK)
+    match got {
+        .Ok(n) => {
+            if n == 0u64 { w.gone = true }
+            n > 0u64
+        }
+        .Err(e) => {
+            if e.code != std.os.EAGAIN { w.gone = true }
+            false
+        }
+    }
+}
+
+/// Plain `write`: the program ignores `SIGPIPE`, so a closed peer is an error like any other.
+priv fn hd_flush(mut w: HdWire) needs { std.os.Libc } {
+    while !w.gone && w.tx_off < w.tx.len() {
+        let sent: Result<i64, std.os.Errno> = try std.os.Libc.write(w.raw, w.tx.view_of()[w.tx_off..w.tx.len()])
+        match sent {
+            .Ok(n) => {
+                if n <= 0i64 { return }
+                w.tx_off += n.to_u64()
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code != std.os.EAGAIN { w.gone = true }
+                return
+            }
+        }
+    }
+    if w.tx.cap() > HD_BACKLOG { w.tx = std.bytes.Bytes.new() } else { w.tx.clear() }
+    w.tx_off = 0u64
+}
+
+priv fn hd_backlog(w: HdWire) -> u64 { w.tx.len() - w.tx_off }
+
+priv fn hd_u16(p: [u8], at: u64) -> u64 { p[at].to_u64() | (p[at + 1u64].to_u64() << 8u64) }
+
+priv fn hd_size_payload(size: vt.GridSize, pixels: Option<vt.PixelSize>) -> std.bytes.Bytes {
+    let (w, h): (u64, u64) = if pixels is .Some(p) { (p.width.to_u64(), p.height.to_u64()) } else { (0u64, 0u64) }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9u64)
+    b.push_byte(HD_VERSION)
+    for v in [size.rows, size.cols, w, h] { b.push_u16_le(std.num.min(v, 65_535u64).to_u16()) }
+    b
+}
+
+priv fn hd_parse_size(p: [u8]) -> Option<(vt.GridSize, Option<vt.PixelSize>)> {
+    if p.len() < 9u64 { return .None }
+    let (rows, cols) = (hd_u16(p, 1u64), hd_u16(p, 3u64))
+    let (w, h) = (hd_u16(p, 5u64), hd_u16(p, 7u64))
+    if rows == 0u64 || cols == 0u64 { return .None }
+    let px: Option<vt.PixelSize> = if w == 0u64 || h == 0u64 { .None } else { .Some(vt.PixelSize { width: w.to_u32(), height: h.to_u32() }) }
+    .Some((vt.GridSize { rows, cols }, px))
+}
+
+/// The input modes `vt.format_terminal_vt` leaves out.
+priv fn hd_modes_vt(t: vt.Terminal) -> str {
+    let m: vt.Modes = t.modes()
+    let out: str = ""
+    if m.app_cursor { out.push("\x1b[?1h") }
+    if m.app_keypad { out.push("\x1b=") }
+    if m.insert_mode { out.push("\x1b[4h") }
+    if m.newline_mode { out.push("\x1b[20h") }
+    if m.focus_events { out.push("\x1b[?1004h") }
+    if m.bracketed_paste { out.push("\x1b[?2004h") }
+    if !m.alt_scroll { out.push("\x1b[?1007l") }
+    if !m.grapheme_cluster { out.push("\x1b[?2027l") }
+    if m.color_scheme_reports { out.push("\x1b[?2031h") }
+    if m.in_band_resize { out.push("\x1b[?2048h") }
+    if m.reverse_video { out.push("\x1b[?5h") }
+    for bit in [9u64, 1000u64, 1002u64, 1003u64] { if m.has_mouse_tracking_bit(bit) { out.push("\x1b[?${bit}h") } }
+    for bit in [1005u64, 1006u64, 1015u64, 1016u64] { if m.has_mouse_encoding_bit(bit) { out.push("\x1b[?${bit}h") } }
+    match m.modify_other_keys {
+        .Off => {}
+        .Other => out.push("\x1b[>4;1m"),
+        .All => out.push("\x1b[>4;2m"),
+    }
+    let kitty: u8 = t.kitty_flags().bits()
+    if kitty != 0u8 { out.push("\x1b[=${kitty};1u") }
+    out
+}
+
+/// The pane's screen as the holder knows it.
+priv struct HdScreen {
+    priv term: vt.Terminal,
+    priv rows: u64,
+    /// The ordinary screen as it was when a full-screen program covered it: the formatter writes only
+    /// the screen on show.
+    priv under: str,
+}
+
+/// Where a full-screen program takes the alternate screen in `data`, if it does.
+priv fn hd_alt_entry(data: [u8]) -> Option<u64> {
+    for i in 0u64..data.len() {
+        if data[i] != 0x1Bu8 { continue }
+        let rest: [u8] = data[i..data.len()]
+        for seq in ["\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"] {
+            let s: [u8] = std.bytes.of_str(seq)
+            if rest.len() >= s.len() && std.bytes.eq(rest[0u64..s.len()], s) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Takes the program's output and returns what its queries should be answered with.
+priv fn hd_screen_feed(mut s: HdScreen, data: [u8]) -> std.bytes.Bytes {
+    let from: u64 = 0u64
+    if !s.term.is_alt_screen() {
+        s.under = ""
+        if hd_alt_entry(data) is .Some(at) {
+            s.term.feed(data[0u64..at])
+            s.under = vt.format_terminal_vt(s.term, s.rows)
+            from = at
+        }
+    }
+    s.term.feed(data[from..data.len()])
+    let events: Vec<vt.Event> = Vec.new<vt.Event>()
+    s.term.drain_events(mut events)
+    let replies: std.bytes.Bytes = std.bytes.Bytes.new()
+    for e in move events { if move e is .Reply(b) { replies.push_bytes(b.view_of()) } }
+    replies
+}
+
+/// What a fresh terminal of the same size must be fed to look like this one.
+priv fn hd_replay(s: HdScreen) -> str {
+    let out: str = ""
+    if s.term.is_alt_screen() {
+        out.push(s.under)
+        out.push("\x1b[0m\x1b[?1049h\x1b[H")
+    }
+    out.push(vt.format_terminal_vt(s.term, s.rows))
+    out.push(hd_modes_vt(s.term))
+    let (title, cwd) = (s.term.title(), s.term.cwd())
+    if !title.is_empty() { out.push("\x1b]2;${title}\x1b\\") }
+    if !cwd.is_empty() { out.push("\x1b]7;${cwd}\x1b\\") }
+    out
+}
+
+priv struct HdPeer {
+    priv id: u64,
+    priv wire: HdWire,
+    priv watch: u8,
+    /// Set by its hello.
+    priv size: Option<(vt.GridSize, Option<vt.PixelSize>)>,
+}
+
+priv fn hd_drop_peer(mut peers: Vec<HdPeer>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.os.Libc } {
+    if peers.try_remove(i) is .Some(p) {
+        let HdPeer { wire, watch, .. } = move p
+        let HdWire { fd, raw, .. } = move wire
+        if watch != 0u8 { let _ = dm_deregister_pty_watch(mut poller, raw) }
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn hd_owner(peers: Vec<HdPeer>, owner: u64) -> Option<u64> {
+    for i in 0u64..peers.len() { if peers[i].id == owner { return .Some(i) } }
+    .None
+}
+
+/// Whether this input is a terminal answering the program, or reporting focus or the mouse, rather than
+/// someone typing. Every attached window answers, so only the leader's answers may pass.
+priv fn hd_is_reply(data: [u8]) -> bool {
+    if data.len() < 3u64 || data[0u64] != 0x1Bu8 { return false }
+    if data[1u64] == 0x50u8 || data[1u64] == 0x5Du8 || data[1u64] == 0x5Fu8 { return true }
+    if data[1u64] != 0x5Bu8 { return false }
+    if data[2u64] == 0x3Fu8 || data[2u64] == 0x3Eu8 || data[2u64] == 0x3Cu8 || data[2u64] == 0x4Du8 { return true }
+    let last: u8 = data[data.len() - 1u64]
+    // c, R, n, t, I, O
+    last == 0x63u8 || last == 0x52u8 || last == 0x6Eu8 || last == 0x74u8 || last == 0x49u8 || last == 0x4Fu8
+}
+
+/// Makes peer `i` the leader. One that was already watching has a screen laid out for another size, so
+/// it gets the whole screen again.
+priv fn hd_lead(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: Vec<ui.terminal.LocalSession>, mut owner: u64, repaint: bool)
+    needs { pty.PtySys, std.os.Libc }
+{
+    owner = peers[i].id
+    let .Some((size, px)) = peers[i].size else { return }
+    let same: bool = screen.term.rows() == size.rows && screen.term.cols() == size.cols
+    screen.term.resize_with_pixels(size, px)
+    if held.len() > 0u64 { try { held[0u64].resize(size, px)? } catch { _ => {} } }
+    if repaint && !same {
+        hd_send_output(mut peers[i].wire, std.bytes.of_str("\x1b[?1049l\x1b[0m\x1b[H\x1b[2J\x1b[3J${hd_replay(screen)}"))
+    }
+}
+
+/// Queues output for every window that said hello. A follower that stopped reading is let go rather
+/// than waited for.
+priv fn hd_cast(mut peers: Vec<HdPeer>, owner: u64, data: [u8]) {
+    for k in 0..peers.len() {
+        if peers[k].size is .None { continue }
+        if peers[k].id != owner && hd_backlog(peers[k].wire) > HD_BACKLOG * 8u64 {
+            peers[k].wire.gone = true
+            continue
+        }
+        hd_send_output(mut peers[k].wire, data)
+    }
+}
+
+/// The same frame for every window that said hello.
+priv fn hd_tell(mut peers: Vec<HdPeer>, kind: u8, payload: [u8]) {
+    for k in 0..peers.len() { if peers[k].size is .Some(_) { hd_put(mut peers[k].wire.tx, kind, payload) } }
+}
+
+priv fn hd_accept(listener: std.os.Fd, mut peers: Vec<HdPeer>, mut next: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    loop {
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+        match move got {
+            .Ok(fd) => {
+                let ready: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+                if !ready || peers.len() >= 16u64 {
+                    std.os.close_quiet(move fd)
+                    continue
+                }
+                peers.push(HdPeer { id: next, wire: hd_wire(move fd), watch: 0u8, size: .None })
+                next += 1u64
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn hd_send_output(mut w: HdWire, data: [u8]) {
+    let at: u64 = 0u64
+    while at < data.len() {
+        let end: u64 = std.num.min(at + HD_CHUNK, data.len())
+        hd_put(mut w.tx, HD_OUTPUT, data[at..end])
+        at = end
+    }
+}
+
+priv fn hd_exit_payload(st: pty.ExitStatus) -> std.bytes.Bytes {
+    let (kind, value): (u8, u32) = match st { .Exited(c) => (0u8, c), .Signaled(s) => (1u8, s), .Unknown => (2u8, 0u32) }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    b.push_byte(kind)
+    b.push_u32_le(value)
+    b
+}
+
+priv fn hd_parse_exit(p: [u8]) -> pty.ExitStatus {
+    if p.len() < 5u64 { return .Unknown }
+    let v: u32 = (hd_u16(p, 1u64) | (hd_u16(p, 3u64) << 16u64)).to_u32()
+    match p[0u64] { 0u8 => .Exited(v), 1u8 => .Signaled(v), _ => .Unknown }
+}
+
+/// `__hold SOCKET SCROLLBACK CWD PROGRAM [ARG...]`: holds the program until it ends or is killed.
+priv fn hd_main(words: [str]) -> u8
+    needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll }
+{
+    if words.len() < 4u64 { return 2u8 }
+    let path: str = words[0u64].clone()
+    let scrollback: u64 = try { std.num.parse_u64(words[1u64])? } catch { _ => 10_000u64 }
+    // The app starts a holder only after it failed to connect, so whatever is at the path is a leftover.
+    let live: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+    if move live is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        return 0u8
+    }
+    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(path, 8i32, 0o600u32)
+    let listener: std.os.Fd = match move bound { .Ok(l) => move l, .Err(_) => return 1u8 }
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { _ => {} }
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match move opened {
+        .Ok(p) => move p,
+        .Err(_) => {
+            std.os.close_quiet(move listener)
+            return 1u8
+        }
+    }
+    let rc: u8 = hd_serve(listener, mut poller, words, scrollback)
+    // Unlinked before the listener closes: a window that finds no socket starts a new holder.
+    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    let _ = dm_deregister_pty_watch(mut poller, listener.borrow().raw_fd())
+    std.os.close_quiet(move listener)
+    dm_close_poller(mut poller)
+    rc
+}
+
+priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], scrollback: u64) -> u8
+    needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll }
+{
+    let watch: u8 = 0u8
+    let _ = dm_sync_pty_watch_token(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: CT_LISTENER_TOKEN }, 1u8, mut watch)
+    let peers: Vec<HdPeer> = Vec.new<HdPeer>()
+    let next: u64 = CT_CONN_TOKEN_BASE
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let reported: bool = false
+    let born: u64 = std.sys.Clock.now()
+    // One element once the program runs.
+    let held: Vec<ui.terminal.LocalSession> = Vec.new<ui.terminal.LocalSession>()
+    let pty_watch: u8 = 0u8
+    let screen: HdScreen = HdScreen {
+        term: vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 24u64, cols: 80u64 }, scrollback: .Lines(scrollback) }),
+        rows: scrollback, under: "",
+    }
+    let owner: u64 = 0u64
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HD_CHUNK)
+    let secret: bool = false
+    let settle_ns: u64 = 0u64
+    let eof: bool = false
+    let rc: u8 = 0u8
+    loop {
+        let now_ns: u64 = std.sys.Clock.now()
+        hd_accept(listener, mut peers, mut next)
+        let kill: bool = false
+        let i: u64 = 0u64
+        while i < peers.len() {
+            let more: bool = true
+            while more && !kill {
+                let input_full: bool = if held.len() > 0u64 { held[0u64].pending_tx_len() > HD_BACKLOG } else { false }
+                if input_full { break }
+                match hd_frame(peers[i].wire.rx.view_of(), peers[i].wire.rx_off) {
+                    .None => { more = hd_recv(mut peers[i].wire) }
+                    .Some(f) => {
+                        let mine: bool = peers[i].id == owner
+                        match f.kind {
+                            0u8 => {
+                                peers[i].wire.gone = true
+                                more = false
+                            }
+                            HD_KILL => { kill = true }
+                            HD_INPUT => if held.len() > 0u64 && !eof && (mine || !hd_is_reply(peers[i].wire.rx.view_of()[f.start..f.end])) {
+                                if !mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, true) }
+                                try { let _ = held[0u64].send(peers[i].wire.rx.view_of()[f.start..f.end])? } catch { _ => {} }
+                                settle_ns = now_ns
+                            },
+                            HD_HELLO | HD_SIZE => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
+                                peers[i].size = .Some((size, px))
+                                if f.kind == HD_SIZE {
+                                    if mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, false) }
+                                } else {
+                                    let running: bool = held.len() > 0u64
+                                    hd_lead(mut peers, i, mut screen, mut held, mut owner, false)
+                                    if !running {
+                                        let started: Option<ui.terminal.LocalSession> = try {
+                                            .Some(ui.terminal.LocalSession.spawn_with_env(words[3u64], words[4u64..words.len()], words[2u64], size, [])?)
+                                        } catch { _ => .None }
+                                        match move started {
+                                            .Some(l) => held.push(move l),
+                                            .None => {
+                                                hd_put(mut peers[i].wire.tx, HD_EXIT, hd_exit_payload(.Exited(127u32)).view_of())
+                                                hd_flush(mut peers[i].wire)
+                                                rc = 1u8
+                                                kill = true
+                                            }
+                                        }
+                                    } else {
+                                        hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen)))
+                                        if secret { hd_put(mut peers[i].wire.tx, HD_SECRET, [1u8]) }
+                                    }
+                                }
+                            },
+                            _ => {}
+                        }
+                        hd_take(mut peers[i].wire, f.end)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if kill { break }
+        let to: Option<u64> = hd_owner(peers, owner)
+        let blocked: bool = if to is .Some(o) { hd_backlog(peers[o].wire) > HD_BACKLOG } else { false }
+        let again: bool = false
+        if held.len() > 0u64 {
+            if held[0u64].has_pending_tx() { let _ = dm_flush_local_tx_status(mut held[0u64]) }
+            if !eof && !blocked {
+                chunk.clear()
+                let status: ui.terminal.PollRead = try { held[0u64].poll_read(mut chunk)? } catch { _ => .Eof }
+                match status {
+                    .Ready(_) => {
+                        again = true
+                        settle_ns = now_ns
+                        let replies: std.bytes.Bytes = hd_screen_feed(mut screen, chunk.view_of())
+                        match to {
+                            .Some(_) => hd_cast(mut peers, owner, chunk.view_of()),
+                            .None => if replies.len() > 0u64 {
+                                try { let _ = held[0u64].send(replies.view_of())? } catch { _ => {} }
+                            },
+                        }
+                    }
+                    .Pending => {}
+                    .Eof => { eof = true }
+                }
+            }
+            if settle_ns != 0u64 && !again && dm_elapsed_ns(settle_ns, now_ns) >= HD_SETTLE_NS {
+                settle_ns = 0u64
+                let asks: bool = held[0u64].line_mode().is_password_prompt()
+                if asks != secret {
+                    secret = asks
+                    hd_tell(mut peers, HD_SECRET, [if asks { 1u8 } else { 0u8 }])
+                }
+            }
+            if eof {
+                if held[0u64].try_wait() is .Some(st) {
+                    hd_tell(mut peers, HD_EXIT, hd_exit_payload(st).view_of())
+                    break
+                }
+            }
+        } else if dm_elapsed_ns(born, now_ns) > HD_FIRST_HELLO_NS {
+            break
+        }
+        let k: u64 = 0u64
+        while k < peers.len() {
+            hd_flush(mut peers[k].wire)
+            if peers[k].wire.gone {
+                let led: bool = peers[k].id == owner
+                hd_drop_peer(mut peers, mut poller, k)
+                if led {
+                    owner = 0u64
+                    // Whoever still watches takes over.
+                    for j in 0..peers.len() { if owner == 0u64 && peers[j].size is .Some(_) { hd_lead(mut peers, j, mut screen, mut held, mut owner, true) } }
+                    k = 0u64
+                }
+                continue
+            }
+            let w: u8 = peers[k].watch
+            let full: bool = if held.len() > 0u64 { held[0u64].pending_tx_len() > HD_BACKLOG } else { false }
+            let sends: bool = hd_backlog(peers[k].wire) > 0u64
+            let want: u8 = if full { if sends { 3u8 } else { 0u8 } } else if sends { 2u8 } else { 1u8 }
+            let _ = dm_sync_pty_watch_token(mut poller, peers[k].wire.raw, std.sys.Token { raw: peers[k].id }, want, mut w)
+            peers[k].watch = w
+            k += 1u64
+        }
+        if again { continue }
+        if held.len() > 0u64 {
+            if held[0u64].wait_handle().as_raw_fd() is .Some(fd) {
+                let sends: bool = held[0u64].has_pending_tx()
+                let want: u8 = if eof { 0u8 } else if blocked { if sends { 3u8 } else { 0u8 } } else if sends { 2u8 } else { 1u8 }
+                let _ = dm_sync_pty_watch_token(mut poller, fd, std.sys.Token { raw: HD_PTY_TOKEN }, want, mut pty_watch)
+            }
+        }
+        let timeout: Option<u64> = if eof { .Some(dm_EXIT_REAP_POLL_NS) }
+            else if settle_ns != 0u64 { .Some(HD_SETTLE_NS) }
+            else if held.len() == 0u64 { .Some(1_000_000_000u64) }
+            else { .None }
+        if !dm_poll_wait(mut poller, mut events, timeout, mut reported) { dm_sleep_backoff_ms(20u64) }
+    }
+    // The window gets the last output and the exit status before the socket closes.
+    let last: u64 = std.sys.Clock.now()
+    loop {
+        let left: bool = false
+        for k in 0..peers.len() {
+            hd_flush(mut peers[k].wire)
+            if !peers[k].wire.gone && hd_backlog(peers[k].wire) > 0u64 { left = true }
+        }
+        if !left || dm_elapsed_ns(last, std.sys.Clock.now()) > HD_LAST_WORDS_NS { break }
+        dm_sleep_backoff_ms(2u64)
+    }
+    for p in move peers {
+        let HdPeer { wire, watch: watched, .. } = move p
+        let HdWire { fd, raw, .. } = move wire
+        if watched != 0u8 { let _ = dm_deregister_pty_watch(mut poller, raw) }
+        std.os.close_quiet(move fd)
+    }
+    for l in move held {
+        if pty_watch != 0u8 { if l.wait_handle().as_raw_fd() is .Some(fd) { let _ = dm_deregister_pty_watch(mut poller, fd) } }
+        let _ = ui.terminal.LocalSession.kill_and_close(move l)
+    }
+    rc
+}

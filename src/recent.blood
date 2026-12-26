@@ -1,0 +1,136 @@
+/// Closed sessions: the list behind `recent.*`, and `session.undo` while their shells still run.
+namespace bterm
+
+priv const RC_KEPT: u64 = 20u64
+/// How long a closed session's shells wait for the close to be undone.
+priv const RC_GRACE_NS: u64 = 15_000_000_000u64
+
+priv struct RcEntry {
+    priv saved: SsRecent,
+    /// Its shells still run until then.
+    priv live_until_ns: u64,
+}
+
+/// Notes the session at `si` and its companions before they close.
+priv fn rc_capture(mut app: BtApp, wi: u64, si: u64, now_ns: u64) {
+    if app.agent.state_dir.is_empty() || app.wins[wi].model.is_quick { return }
+    let entry: RcEntry = {
+        let m: view BtWinModel = app.wins[wi].model
+        let end: u64 = if m.tree.sessions[si].parent.is_empty() { tr_family_end(m.tree, si) } else { si + 1u64 }
+        let sessions: Vec<SsSession> = Vec.new<SsSession>()
+        for k in si..end {
+            if tr_tab_index(m.ws, m.tree.sessions[k].tab) is .Some(ti) { sessions.push(ss_session(m.tree.sessions[k], m.ws.tabs[ti])) }
+        }
+        let place: str = match tr_find_workspace(m.tree, m.tree.sessions[si].workspace) { .Some(w) => m.tree.workspaces[w].name.clone(), .None => "" }
+        RcEntry {
+            saved: SsRecent {
+                id: m.tree.sessions[si].id.clone(), title: sb_session_label(m, m.tree.sessions[si]), workspace_name: place,
+                closed_ms: 0u64, sessions: move sessions,
+            },
+            live_until_ns: now_ns + RC_GRACE_NS,
+        }
+    }
+    if entry.saved.sessions.is_empty() { return }
+    rc_forget(mut app.agent, entry.saved.id.clone())
+    app.agent.recent.push(move entry)
+    if app.agent.recent.len() > RC_KEPT { let _ = app.agent.recent.try_remove(0u64) }
+}
+
+priv fn rc_forget(mut agent: BtAgent, id: str) {
+    let k: u64 = 0u64
+    while k < agent.recent.len() { if agent.recent[k].saved.id == id { let _ = agent.recent.try_remove(k) } else { k += 1u64 } }
+}
+
+priv fn rc_saved(agent: BtAgent) -> Vec<SsRecent> {
+    let out: Vec<SsRecent> = Vec.new<SsRecent>()
+    for r in agent.recent { out.push(r.saved.clone()) }
+    out
+}
+
+priv fn rc_write(mut w: std.json.Writer, r: SsRecent) {
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("kind", "session")
+    w.field_str("title", r.title)
+    if !r.workspace_name.is_empty() { w.field_str("subtitle", r.workspace_name) }
+    w.field_f64("closedAt", r.closed_ms.to_f64() / 1000.0f64)
+    w.field_str("workspaceID", r.sessions[0u64].workspace)
+    let ids: Vec<str> = Vec.new<str>()
+    for s in r.sessions { ids.push(s.id.clone()) }
+    ms_write_strings(mut w, "sessionIDs", ids.view_of())
+    w.end_object()
+}
+
+priv fn rc_command(
+    mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let w: std.json.Writer = std.json.Writer.new()
+    match cmd {
+        "recent.clear" => {
+            app.agent.recent.clear()
+            return .Done
+        }
+        "recent.list" => {
+            w.begin_object()
+            w.key("recent")
+            w.begin_array()
+            for k in 0..app.agent.recent.len() { rc_write(mut w, app.agent.recent[app.agent.recent.len() - 1u64 - k].saved) }
+            w.end_array()
+            w.end_object()
+            return .Result(std.json.Writer.finish(move w))
+        }
+        _ => {},
+    }
+    let undo: bool = cmd == "session.undo"
+    if undo && target is .None { return .Fail("session.undo requires a target") }
+    let hits: Vec<u64> = Vec.new<u64>()
+    for k in 0..app.agent.recent.len() { if target is .Some(id) && app.agent.recent[k].saved.id.starts_with(id) { hits.push(k) } }
+    if target is .None && app.agent.recent.len() > 0u64 { hits.push(app.agent.recent.len() - 1u64) }
+    if hits.len() > 1u64 { return .Fail("ambiguous recent item: ${target ?? ""}") }
+    if hits.is_empty() {
+        return .Fail(if undo { "the close is no longer undoable" } else if target is .Some(id) { "no such recent item: ${id}" } else { "no recently closed items" })
+    }
+    let k: u64 = hits[0u64]
+    if undo && app.agent.recent[k].live_until_ns <= now_ns { return .Fail("the close is no longer undoable") }
+    let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+    let saved: SsRecent = app.agent.recent[k].saved.clone()
+    for s in saved.sessions {
+        for o in app.wins { if tr_find_session(o.model.tree, s.id) is .Some(_) { return .Fail("the session is already open") } }
+    }
+    let up: str = saved.sessions[0u64].parent.clone()
+    if !up.is_empty() && tr_find_session(app.wins[wi].model.tree, up) is .None {
+        // A lone companion comes back under its parent, which has to be there first.
+        let there: bool = false
+        for r in app.agent.recent { if r.saved.id == up { there = true } }
+        if !there { return .Fail("parent session is not open or in Recent Closed") }
+        match rc_command(mut app, "recent.open", .Some(up), args, mux, now_ns) { .Fail(e) => return .Fail(e), _ => {} }
+    }
+    let place: str = saved.sessions[0u64].workspace.clone()
+    if tr_find_workspace(app.wins[wi].model.tree, place) is .None { let _ = tr_add_workspace(mut app.wins[wi].model.tree, place, saved.workspace_name, false) }
+    let ids: Vec<str> = Vec.new<str>()
+    let tab: Option<TabId> = .None
+    for s in saved.sessions {
+        if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { return .Fail("too many sessions") }
+        let _ = ss_put_back(s, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
+        if tab is .None { tab = .Some(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.tabs.len() - 1u64].id) }
+        ids.push(s.id.clone())
+    }
+    rc_forget(mut app.agent, saved.id.clone())
+    tr_touch(mut app.wins[wi].model.tree)
+    if tab is .Some(t) {
+        bt_show_tab(mut app, win_id, t, mux, now_ns)
+        bt_realize_active(mut app, win_id, mux, now_ns)
+    }
+    if undo { return .Id(saved.id.clone()) }
+    w.begin_object()
+    w.key("recentOpen")
+    w.begin_object()
+    w.key("item")
+    rc_write(mut w, saved)
+    w.field_str("window", app.wins[wi].model.uuid)
+    w.field_bool("complete", true)
+    w.end_object()
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}

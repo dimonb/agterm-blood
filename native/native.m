@@ -1,0 +1,577 @@
+// The parts of AppKit that Blood's window library has no call for: web pages over a session, and window
+// placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
+#import <AppKit/AppKit.h>
+#import <WebKit/WebKit.h>
+#include <signal.h>
+
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+
+static const CGFloat kStripHeight = 28;
+static NSMutableArray<NSData *> *g_events;
+static NSMapTable<NSNumber *, NSWindow *> *g_windows;
+static NSMutableDictionary<NSNumber *, id> *g_pages;
+static NSMutableDictionary<NSNumber *, void (^)(id, NSString *)> *g_replies;
+static uint64_t g_next_reply = 1;
+
+static NSString *str(const uint8_t *p, size_t n) {
+    if (!p || n == 0) return @"";
+    return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static size_t copy_out(NSData *data, uint8_t *out, size_t cap) {
+    if (data.length <= cap) memcpy(out, data.bytes, data.length);
+    return data.length;
+}
+
+static NSString *css_color(NSString *hex) {
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"^#[0-9a-fA-F]{6}$" options:0 error:nil];
+    return [re numberOfMatchesInString:hex options:0 range:NSMakeRange(0, hex.length)] == 1 ? hex : nil;
+}
+
+static NSColor *ns_color(NSString *hex, NSColor *fallback) {
+    if (!css_color(hex)) return fallback;
+    unsigned v = 0;
+    [[NSScanner scannerWithString:[hex substringFromIndex:1]] scanHexInt:&v];
+    return [NSColor colorWithSRGBRed:((v >> 16) & 255) / 255.0 green:((v >> 8) & 255) / 255.0 blue:(v & 255) / 255.0 alpha:1];
+}
+
+// MARK: - leaving
+
+static volatile sig_atomic_t g_term;
+static void on_term(int sig) { (void)sig; g_term = 1; }
+
+/// Turns SIGTERM and SIGHUP into a normal exit, which saves the tree. A handler, unlike an ignored
+/// signal, is not passed on to the shells.
+void agb_watch_term(void) {
+    struct sigaction a = { .sa_handler = on_term };
+    sigaction(SIGTERM, &a, NULL);
+    sigaction(SIGHUP, &a, NULL);
+}
+uint64_t agb_term_asked(void) { return g_term != 0; }
+
+// MARK: - pages
+
+typedef NS_OPTIONS(uint64_t, AgbFlags) {
+    AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
+};
+
+/// Runs in a world of its own, so tagged buttons work with the page's JavaScript off.
+static NSString *const kTagScript = @"(()=>{"
+    "const send=(el,extra)=>{let args={};try{args=JSON.parse(el.getAttribute('data-agterm-args')||'{}')}catch(e){return}"
+    "for(const k of Object.keys(extra)){if(k in args)return;args[k]=extra[k]}"
+    "const m={cmd:el.getAttribute('data-agterm'),args};const t=el.getAttribute('data-agterm-target');if(t)m.target=t;"
+    "const into=el.getAttribute('data-agterm-into');const show=s=>{if(!into)return;const o=document.querySelector(into);if(o)o.textContent=s};"
+    "webkit.messageHandlers.agterm.postMessage(m).then(r=>show(JSON.stringify(r,null,2)),e=>show(String(e.message||e)))};"
+    "addEventListener('click',e=>{if(!e.isTrusted)return;const b=e.target.closest&&e.target.closest('[data-agterm]');"
+    "if(!b||b.tagName==='FORM')return;e.preventDefault();send(b,{})},true);"
+    "addEventListener('submit',e=>{const f=e.target;if(!f.hasAttribute('data-agterm'))return;e.preventDefault();const x={};"
+    "for(const i of f.elements){if(!i.name||i.disabled)continue;if(i.type==='radio'&&!i.checked)continue;if(i.name in x)return;"
+    "x[i.name]=i.type==='checkbox'?i.checked:i.type==='number'?i.valueAsNumber:i.value}send(f,x)},true)})()";
+
+static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',{value:Object.freeze({"
+    "request:(cmd,o={})=>webkit.messageHandlers.agterm.postMessage({cmd,target:o.target,args:o.args||{}})})})";
+
+@interface AgbWebView : WKWebView
+@property(nonatomic, weak) NSView *shell;
+@end
+
+@implementation AgbWebView
+// The app's own shortcuts keep working while the page has the keyboard; editing ones stay with the page.
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    if ((mods & NSEventModifierFlagCommand) && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
+        if (![self.window.firstResponder isKindOfClass:NSView.class] ||
+            ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
+        if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
+        if (![self.shell performKeyEquivalent:event]) [self.shell keyDown:event];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+@interface AgbPage : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply>
+@property uint64_t ident, host, wake;
+@property AgbFlags flags;
+@property(strong) NSView *box, *strip;
+@property(strong) NSTextField *label;
+@property(strong) AgbWebView *web;
+@property(strong) NSURL *home, *grant;
+@property(copy) NSString *name, *session, *window;
+@property BOOL asked;
+@end
+
+static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
+    NSMutableDictionary *e = [@{ @"page" : @(page.ident), @"kind" : kind } mutableCopy];
+    [e addEntriesFromDictionary:more ?: @{}];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:e options:0 error:nil];
+    if (!data) return;
+    [g_events addObject:data];
+    blood_ui_post_event(page.host, page.wake, 0, 0, 0);
+}
+
+@implementation AgbPage
+- (void)report {
+    NSString *title = self.web.title ?: @"", *at = self.web.URL.absoluteString ?: @"";
+    self.label.stringValue = title.length ? title : (self.web.URL.host ?: self.name);
+    emit(self, @"state", @{ @"title" : title, @"url" : at, @"loading" : @(self.web.isLoading),
+                            @"back" : @(self.web.canGoBack), @"forward" : @(self.web.canGoForward) });
+}
+- (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x { [self report]; }
+
+- (BOOL)allows:(NSURL *)url {
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqual:@"about"]) return YES;
+    if (url.isFileURL) {
+        if (!self.grant) return NO;
+        NSString *root = self.grant.URLByResolvingSymlinksInPath.path, *path = url.URLByResolvingSymlinksInPath.path;
+        return [path isEqual:root] || [path hasPrefix:[root stringByAppendingString:@"/"]];
+    }
+    if (![scheme isEqual:@"http"] && ![scheme isEqual:@"https"]) return NO;
+    if (!self.home || self.home.isFileURL) return NO;
+    if (self.flags & AgbBrowse) return YES;
+    return [scheme isEqual:self.home.scheme.lowercaseString] && [url.host.lowercaseString isEqual:self.home.host.lowercaseString] &&
+           (url.port ?: @0).intValue == (self.home.port ?: @0).intValue;
+}
+
+- (void)offer:(NSURL *)url {
+    NSString *scheme = url.scheme.lowercaseString;
+    if (self.asked || !([scheme isEqual:@"http"] || [scheme isEqual:@"https"]) || !self.box.window.isVisible) return;
+    self.asked = YES;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Open this link in the browser?";
+    alert.informativeText = [NSString stringWithFormat:@"%@://%@", scheme, url.host ?: @""];
+    [alert addButtonWithTitle:@"Open"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:self.box.window completionHandler:^(NSModalResponse r) {
+        self.asked = NO;
+        if (r == NSAlertFirstButtonReturn) [NSWorkspace.sharedWorkspace openURL:url];
+    }];
+}
+
+- (void)webView:(WKWebView *)w decidePolicyForNavigationAction:(WKNavigationAction *)a
+    preferences:(WKWebpagePreferences *)p decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))done {
+    p.allowsContentJavaScript = (self.flags & AgbScript) != 0;
+    BOOL frame = a.targetFrame && !a.targetFrame.isMainFrame;
+    // A frame may show what an image could: any web page, but only files inside the grant.
+    BOOL ok = a.targetFrame && ([self allows:a.request.URL] || (frame && !a.request.URL.isFileURL));
+    if (!ok && a.navigationType == WKNavigationTypeLinkActivated) [self offer:a.request.URL];
+    done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
+}
+- (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r
+    decisionHandler:(void (^)(WKNavigationResponsePolicy))done {
+    done(r.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
+}
+- (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { emit(self, @"loaded", nil); [self report]; }
+- (void)failed:(NSError *)e {
+    if (e.code == NSURLErrorCancelled || e.code == 102) return;
+    self.label.stringValue = [NSString stringWithFormat:@"%@: %@", self.name, e.localizedDescription];
+    emit(self, @"failed", @{ @"error" : e.localizedDescription ?: @"load failed" });
+}
+- (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
+- (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)w { emit(self, @"failed", @{ @"error" : @"the page's process ended" }); }
+- (void)webViewDidClose:(WKWebView *)w { emit(self, @"close", nil); }
+- (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c
+    forNavigationAction:(WKNavigationAction *)a windowFeatures:(WKWindowFeatures *)f {
+    if (a.navigationType == WKNavigationTypeLinkActivated) [self offer:a.request.URL];
+    return nil;
+}
+- (void)webView:(WKWebView *)w runOpenPanelWithParameters:(WKOpenPanelParameters *)p initiatedByFrame:(WKFrameInfo *)f
+    completionHandler:(void (^)(NSArray<NSURL *> *))done { done(nil); }
+- (void)webView:(WKWebView *)w requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)o initiatedByFrame:(WKFrameInfo *)f
+    type:(WKMediaCaptureType)t decisionHandler:(void (^)(WKPermissionDecision))done { done(WKPermissionDecisionDeny); }
+
+- (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)m
+    replyHandler:(void (^)(id, NSString *))reply {
+    if (!m.frameInfo.isMainFrame || ![m.body isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:m.body]) {
+        return reply(nil, @"invalid request");
+    }
+    NSMutableDictionary *req = [m.body mutableCopy];
+    NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
+    if ([@[ @"session.overlay.page", @"window.input", @"job.done" ] containsObject:cmd]) {
+        return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
+    }
+    if (![req[@"target"] isKindOfClass:NSString.class]) {
+        [req removeObjectForKey:@"target"];
+        if ([cmd hasPrefix:@"session."]) req[@"target"] = self.session;
+        if ([cmd hasPrefix:@"window."]) req[@"target"] = self.window;
+    }
+    NSString *line = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+    uint64_t rid = g_next_reply++;
+    g_replies[@(rid)] = reply;
+    emit(self, @"request", @{ @"reply" : @(rid), @"line" : line });
+}
+
+- (void)closeTapped { emit(self, @"close", nil); }
+- (void)hideTapped { emit(self, @"hide", nil); }
+- (void)backTapped { [self.web goBack]; }
+- (void)forwardTapped { [self.web goForward]; }
+- (void)reloadTapped { emit(self, @"reload", nil); }
+@end
+
+static NSButton *strip_button(AgbPage *p, NSString *symbol, NSString *tip, SEL action) {
+    NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip] target:p action:action];
+    b.bordered = NO;
+    b.toolTip = tip;
+    b.refusesFirstResponder = YES;
+    [b.widthAnchor constraintEqualToConstant:22].active = YES;
+    return b;
+}
+
+/// The view that takes the terminal's keys, which the keyboard returns to when a page goes.
+static NSView *shell_view(NSWindow *w) {
+    for (NSView *v in w.contentView.subviews) if (v.acceptsFirstResponder && !v.isHidden) return v;
+    return w.contentView;
+}
+
+uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
+    if (!g_windows) {
+        g_windows = [NSMapTable strongToWeakObjectsMapTable];
+        g_pages = [NSMutableDictionary new];
+        g_replies = [NSMutableDictionary new];
+        g_events = [NSMutableArray new];
+    }
+    NSString *want = str(title, title_len);
+    for (NSWindow *w in NSApp.windows) {
+        if (![w.title isEqualToString:want]) continue;
+        [g_windows setObject:w forKey:@(win)];
+        return 1;
+    }
+    return 0;
+}
+
+uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t ident, uint64_t flags,
+                       const uint8_t *name, size_t name_len, const uint8_t *css, size_t css_len,
+                       const uint8_t *bg, size_t bg_len, const uint8_t *fg, size_t fg_len) {
+    NSWindow *window = [g_windows objectForKey:@(win)];
+    if (!window) return 0;
+    @autoreleasepool {
+        AgbPage *p = [AgbPage new];
+        p.ident = ident; p.host = host; p.wake = wake; p.flags = flags; p.name = str(name, name_len);
+        WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
+        cfg.websiteDataStore = (flags & AgbPersistent) ? WKWebsiteDataStore.defaultDataStore : WKWebsiteDataStore.nonPersistentDataStore;
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+        // A file that names no encoding is UTF-8, as it is when shown without a folder grant.
+        @try { [cfg.preferences setValue:@"UTF-8" forKey:@"defaultTextEncodingName"]; } @catch (NSException *e) { }
+        WKUserContentController *ucc = cfg.userContentController;
+        NSData *quoted = [NSJSONSerialization dataWithJSONObject:@[ str(css, css_len) ] options:0 error:nil];
+        NSString *style = [NSString stringWithFormat:@"{const s=document.createElement('style');s.textContent=%@[0];"
+            "(document.head||document.documentElement).prepend(s)}", [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding]];
+        WKContentWorld *own = [WKContentWorld worldWithName:@"agterm"];
+        [ucc addUserScript:[[WKUserScript alloc] initWithSource:style injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+        if (flags & AgbBridge) {
+            [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
+            [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTagScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+            if (flags & AgbScript) {
+                [ucc addScriptMessageHandlerWithReply:p contentWorld:WKContentWorld.pageWorld name:@"agterm"];
+                [ucc addUserScript:[[WKUserScript alloc] initWithSource:kRequestScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
+            }
+        }
+        NSColor *ground = ns_color(str(bg, bg_len), NSColor.windowBackgroundColor), *ink = ns_color(str(fg, fg_len), NSColor.labelColor);
+        p.box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 640, 480)];
+        p.box.wantsLayer = YES;
+        p.box.layer.backgroundColor = ground.CGColor;
+        p.box.layer.masksToBounds = YES;
+        p.box.hidden = YES;
+        p.web = [[AgbWebView alloc] initWithFrame:p.box.bounds configuration:cfg];
+        p.web.shell = shell_view(window);
+        p.web.navigationDelegate = p;
+        p.web.UIDelegate = p;
+        p.web.underPageBackgroundColor = ground;
+        [p.box addSubview:p.web];
+        if (!(flags & AgbChromeless)) {
+            p.label = [NSTextField labelWithString:p.name];
+            p.label.textColor = ink;
+            p.label.font = [NSFont systemFontOfSize:12];
+            p.label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+            [p.label setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [p.label setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+            NSMutableArray *views = [NSMutableArray new];
+            if (flags & AgbNavigation) {
+                [views addObject:strip_button(p, @"chevron.left", @"Back", @selector(backTapped))];
+                [views addObject:strip_button(p, @"chevron.right", @"Forward", @selector(forwardTapped))];
+                [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
+            }
+            [views addObject:p.label];
+            [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
+            [views addObject:strip_button(p, @"xmark", @"Close", @selector(closeTapped))];
+            NSStackView *row = [NSStackView stackViewWithViews:views];
+            row.translatesAutoresizingMaskIntoConstraints = YES;
+            row.edgeInsets = NSEdgeInsetsMake(0, 10, 0, 8);
+            row.appearance = [NSAppearance appearanceNamed:window.effectiveAppearance.name];
+            p.strip = row;
+            [p.box addSubview:row];
+        }
+        [p.web addObserver:p forKeyPath:@"title" options:0 context:NULL];
+        [p.web addObserver:p forKeyPath:@"URL" options:0 context:NULL];
+        [window.contentView addSubview:p.box positioned:NSWindowAbove relativeTo:nil];
+        g_pages[@(ident)] = p;
+    }
+    return 1;
+}
+
+/// The session and window a page's commands act on when it names none.
+void agb_page_home(uint64_t ident, const uint8_t *session, size_t session_len, const uint8_t *window, size_t window_len) {
+    AgbPage *p = g_pages[@(ident)];
+    p.session = str(session, session_len);
+    p.window = str(window, window_len);
+}
+
+/// 0 fine, 1 not a regular file, 2 `dir` is not a folder, 3 `dir` is / or the home folder, 4 `file` is outside `dir`.
+uint64_t agb_file_check(const uint8_t *file, size_t file_len, const uint8_t *dir, size_t dir_len) {
+    NSString *f = [NSURL fileURLWithPath:str(file, file_len)].URLByResolvingSymlinksInPath.path;
+    if (![[NSFileManager.defaultManager attributesOfItemAtPath:f error:nil].fileType isEqual:NSFileTypeRegular]) return 1;
+    if (dir_len == 0) return 0;
+    NSString *d = [NSURL fileURLWithPath:str(dir, dir_len)].URLByResolvingSymlinksInPath.path;
+    BOOL folder = NO;
+    if (![NSFileManager.defaultManager fileExistsAtPath:d isDirectory:&folder] || !folder) return 2;
+    if ([d isEqual:@"/"] || [d isEqual:NSHomeDirectory().stringByResolvingSymlinksInPath]) return 3;
+    return [f hasPrefix:[d stringByAppendingString:@"/"]] ? 0 : 4;
+}
+
+/// `kind`: 0 the text itself, 1 a file read from inside `grant`, 2 a web address.
+uint64_t agb_page_load(uint64_t ident, uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *grant, size_t grant_len) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p) return 0;
+    NSString *text = str(source, source_len);
+    if (kind == 0) {
+        [p.web loadHTMLString:text baseURL:nil];
+    } else if (kind == 1) {
+        p.home = [NSURL fileURLWithPath:text];
+        p.grant = [NSURL fileURLWithPath:str(grant, grant_len) isDirectory:![str(grant, grant_len) isEqual:text]];
+        [p.web loadFileURL:p.home allowingReadAccessToURL:p.grant];
+    } else {
+        p.home = [NSURL URLWithString:text];
+        if (!p.home) return 0;
+        [p.web loadRequest:[NSURLRequest requestWithURL:p.home]];
+    }
+    return 1;
+}
+
+/// Points from the top left of the window's content. Moves the keyboard with the page when `focus` is set.
+void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, uint64_t shown, uint64_t focus) {
+    AgbPage *p = g_pages[@(ident)];
+    NSView *root = p.box.superview;
+    if (!root) return;
+    CGFloat top = root.isFlipped ? y : root.bounds.size.height - y - h;
+    p.box.frame = NSMakeRect(x, top, w, h);
+    p.box.layer.cornerRadius = radius;
+    CGFloat bar = p.strip ? kStripHeight : 0;
+    p.web.frame = NSMakeRect(0, 0, w, MAX(0, h - bar));
+    p.strip.frame = NSMakeRect(0, h - bar, w, bar);
+    BOOL had = [root.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)root.window.firstResponder isDescendantOf:p.box];
+    p.box.hidden = !shown;
+    if (!shown && had) [root.window makeFirstResponder:p.web.shell];
+    if (shown && focus && !had) [root.window makeFirstResponder:p.web];
+}
+
+/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder.
+uint64_t agb_page_do(uint64_t ident, uint64_t op) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p) return 0;
+    switch (op) {
+        case 0: [p.web reload]; return 1;
+        case 1: return [p.web goBack] != nil;
+        case 2: return [p.web goForward] != nil;
+        case 3: return [NSWorkspace.sharedWorkspace openURL:p.web.URL ?: p.home];
+        case 4: {
+            NSURL *u = p.web.URL.isFileURL ? p.web.URL : p.home;
+            if (!u.isFileURL) return 0;
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ u ]];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void agb_page_close(uint64_t ident) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p) return;
+    NSWindow *w = p.box.window;
+    BOOL had = [w.firstResponder isKindOfClass:NSView.class] && [(NSView *)w.firstResponder isDescendantOf:p.box];
+    [p.web removeObserver:p forKeyPath:@"title"];
+    [p.web removeObserver:p forKeyPath:@"URL"];
+    p.web.navigationDelegate = nil;
+    p.web.UIDelegate = nil;
+    [p.web stopLoading];
+    [p.web.configuration.userContentController removeAllScriptMessageHandlers];
+    [p.web.configuration.userContentController removeAllUserScripts];
+    if (had) [w makeFirstResponder:p.web.shell];
+    [p.box removeFromSuperview];
+    [g_pages removeObjectForKey:@(ident)];
+}
+
+void agb_reply(uint64_t rid, const uint8_t *line, size_t line_len) {
+    void (^reply)(id, NSString *) = g_replies[@(rid)];
+    if (!reply) return;
+    [g_replies removeObjectForKey:@(rid)];
+    NSDictionary *r = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:line_len] options:0 error:nil];
+    if (![r isKindOfClass:NSDictionary.class]) return reply(nil, @"invalid reply");
+    if (![r[@"ok"] boolValue]) return reply(nil, r[@"error"] ?: @"refused");
+    reply(r[@"result"] ?: @{}, nil);
+}
+
+/// Copies the oldest event out. Returns its size, 0 when there is none; one larger than `out` stays queued.
+size_t agb_event(uint8_t *out, size_t cap) {
+    NSData *e = g_events.firstObject;
+    if (!e) return 0;
+    size_t n = copy_out(e, out, cap);
+    if (n <= cap) [g_events removeObjectAtIndex:0];
+    return n;
+}
+
+static BOOL spin(BOOL *done, NSTimeInterval seconds) {
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (!*done && end.timeIntervalSinceNow > 0) {
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    return *done;
+}
+
+static NSData *g_read;
+
+/// Reads the main frame as it is now, `{page,title,html|text}` or `{error}`, and returns its size.
+size_t agb_page_read(uint64_t ident, uint64_t visible) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p) return 0;
+    __block BOOL done = NO;
+    __block id got = nil;
+    NSString *js = [NSString stringWithFormat:@"return {page:location.href,title:document.title,%@}",
+        visible ? @"text:document.body?document.body.innerText:''" : @"html:document.documentElement.outerHTML"];
+    [p.web callAsyncJavaScript:js arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"]
+        completionHandler:^(id r, NSError *e) { got = r; done = YES; }];
+    if (!spin(&done, 5)) got = @{ @"error" : @"the page did not answer after 5 seconds" };
+    if (![got isKindOfClass:NSDictionary.class]) got = @{ @"error" : @"the page could not be read" };
+    g_read = [NSJSONSerialization dataWithJSONObject:got options:0 error:nil];
+    return g_read.length;
+}
+
+size_t agb_page_take(uint8_t *out, size_t cap) {
+    size_t n = copy_out(g_read ?: [NSData data], out, cap);
+    g_read = nil;
+    return n;
+}
+
+uint64_t agb_page_snapshot(uint64_t ident, const uint8_t *path, size_t path_len) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p) return 0;
+    __block BOOL done = NO, ok = NO;
+    NSString *to = str(path, path_len);
+    [p.web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *image, NSError *e) {
+        if (image) {
+            // WebKit draws out of process, so the strip is captured apart and the page laid under it.
+            NSImage *whole = [[NSImage alloc] initWithSize:p.box.bounds.size];
+            [whole lockFocus];
+            [image drawInRect:p.web.frame];
+            if (p.strip) {
+                NSBitmapImageRep *bar = [p.strip bitmapImageRepForCachingDisplayInRect:p.strip.bounds];
+                [p.strip cacheDisplayInRect:p.strip.bounds toBitmapImageRep:bar];
+                [[NSColor colorWithCGColor:p.box.layer.backgroundColor] setFill];
+                NSRectFill(p.strip.frame);
+                [bar drawInRect:p.strip.frame fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:NO hints:nil];
+            }
+            [whole unlockFocus];
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:whole.TIFFRepresentation];
+            ok = [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:to atomically:YES];
+        }
+        done = YES;
+    }];
+    return spin(&done, 5) && ok;
+}
+
+// MARK: - windows
+
+/// x, y from the display's top left, width, height, display, zoomed, full screen, minimized.
+uint64_t agb_window_state(uint64_t win, int64_t *out, size_t cap) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w || cap < 8) return 0;
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    NSScreen *s = w.screen ?: screens.firstObject;
+    NSRect f = w.frame, d = s.frame;
+    out[0] = llround(f.origin.x - d.origin.x);
+    out[1] = llround(NSMaxY(d) - NSMaxY(f));
+    out[2] = llround(f.size.width);
+    out[3] = llround(f.size.height);
+    out[4] = s ? (int64_t)[screens indexOfObject:s] : 0;
+    out[5] = w.isZoomed;
+    out[6] = (w.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    out[7] = w.isMiniaturized;
+    return 1;
+}
+
+/// `display` below 0 keeps the window's own. 0 no such window, 1 done, 2 no such display.
+uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return 0;
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (display >= (int64_t)screens.count) return 2;
+    NSScreen *s = display >= 0 ? screens[display] : (w.screen ?: screens.firstObject);
+    if (!s) return 2;
+    NSRect v = s.visibleFrame, f = w.frame;
+    const CGFloat strip = 80;
+    CGFloat left = MIN(MAX(s.frame.origin.x + x, NSMinX(v) - f.size.width + strip), NSMaxX(v) - strip);
+    CGFloat top = MIN(MAX(NSMaxY(s.frame) - y, NSMinY(v) + strip), NSMaxY(v));
+    [w setFrameTopLeftPoint:NSMakePoint(left, top)];
+    return 1;
+}
+
+/// `op`: 0 zoom, 1 full screen, 2 minimize, 3 restore, 4 raise.
+uint64_t agb_window_do(uint64_t win, uint64_t op) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return 0;
+    switch (op) {
+        case 0: [w zoom:nil]; break;
+        case 1: [w toggleFullScreen:nil]; break;
+        case 2: [w miniaturize:nil]; break;
+        case 3: [w deminiaturize:nil]; break;
+        case 4: [w makeKeyAndOrderFront:nil]; break;
+        default: return 0;
+    }
+    return 1;
+}
+
+// The terminal end of `agterm-blood __attach`, which shows a kept shell in the terminal it runs in.
+
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+
+static struct termios g_tty_before;
+static bool g_tty_raw;
+
+static void agb_winch(int sig) { (void)sig; }
+
+/// Turns raw input on (1) or puts the terminal back (0). 0 when stdin is no terminal.
+uint64_t agb_tty_raw(uint64_t on) {
+    if (!on) {
+        if (g_tty_raw) tcsetattr(0, TCSADRAIN, &g_tty_before);
+        g_tty_raw = false;
+        return 1;
+    }
+    if (tcgetattr(0, &g_tty_before) != 0) return 0;
+    struct termios raw = g_tty_before;
+    cfmakeraw(&raw);
+    if (tcsetattr(0, TCSADRAIN, &raw) != 0) return 0;
+    g_tty_raw = true;
+    // No SA_RESTART: a resize has to end the wait below.
+    struct sigaction sa = {.sa_handler = agb_winch};
+    sigaction(SIGWINCH, &sa, NULL);
+    return 1;
+}
+
+/// Columns in the low 16 bits, then rows, then width and height in pixels. 0 when unknown.
+uint64_t agb_tty_size(void) {
+    struct winsize w;
+    if (ioctl(0, TIOCGWINSZ, &w) != 0) return 0;
+    return (uint64_t)w.ws_col | (uint64_t)w.ws_row << 16 | (uint64_t)w.ws_xpixel << 32 | (uint64_t)w.ws_ypixel << 48;
+}
+
+/// Waits for stdin or `fd`. Bits: 1 stdin has input or ended, 2 `fd` has input or ended, 4 `fd` takes output.
+uint64_t agb_wait_two(int32_t fd, uint64_t want_write, int32_t ms) {
+    struct pollfd p[2] = {{.fd = 0, .events = POLLIN}, {.fd = fd, .events = POLLIN | (want_write ? POLLOUT : 0)}};
+    if (poll(p, 2, ms) <= 0) return 0;
+    const short in = POLLIN | POLLHUP | POLLERR | POLLNVAL;
+    return (p[0].revents & in ? 1 : 0) | (p[1].revents & in ? 2 : 0) | (p[1].revents & POLLOUT ? 4 : 0);
+}

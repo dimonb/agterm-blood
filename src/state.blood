@@ -1,0 +1,207 @@
+/// The saved window: its tree, and each session's splits with their working directories.
+///
+/// Restoring rebuilds tabs without shells; the app starts a tab's shells when it is first shown.
+namespace bterm
+
+priv const SS_VERSION: u64 = 1u64
+
+@derive(std.Json)
+priv struct SsNode {
+    /// A pane's id, empty for a split.
+    priv pane: str,
+    priv cwd: str,
+    priv vertical: bool,
+    priv ratio: f64,
+    priv first: u64,
+    priv second: u64,
+    priv far: str = "",
+}
+
+@derive(std.Json)
+priv struct SsSession {
+    priv id: str,
+    priv workspace: str,
+    priv parent: str,
+    priv name: str,
+    priv context: str,
+    priv flagged: bool,
+    priv collapsed: bool,
+    priv focused: str,
+    priv root: u64,
+    priv nodes: Vec<SsNode>,
+    priv split_hidden: bool = false,
+    priv tint: str = "",
+    priv tint_on: u8 = 1u8,
+    priv snooze_ms: u64 = 0u64,
+    priv snooze_wake: str = "",
+    priv host: str = "",
+    priv far: str = "",
+    priv far_name: str = "",
+}
+
+@derive(std.Json)
+priv struct SsWorkspace {
+    priv id: str,
+    priv name: str,
+    priv collapsed: bool,
+    priv focused: bool = false,
+    priv tint: str = "",
+    priv tint_on: u8 = 1u8,
+}
+
+@derive(std.Json)
+priv struct SsWindow {
+    priv id: str,
+    priv sidebar_visible: bool,
+    priv sidebar_w: f64,
+    priv flagged_only: bool,
+    priv focus_filter: bool = false,
+    priv title: str = "",
+    priv active_workspace: str,
+    priv selected: str,
+    priv workspaces: Vec<SsWorkspace>,
+    priv sessions: Vec<SsSession>,
+}
+
+@derive(std.Json)
+priv struct SsFile {
+    priv version: u64,
+    priv windows: Vec<SsWindow>,
+    priv recent: Vec<SsRecent> = Vec.new<SsRecent>(),
+}
+
+/// A closed session with its companions, oldest first in the file.
+@derive(std.Json)
+priv struct SsRecent {
+    priv id: str,
+    priv title: str,
+    priv workspace_name: str,
+    priv closed_ms: u64,
+    priv sessions: Vec<SsSession>,
+}
+
+priv fn ss_find_pane(s: TrSession, pane: PaneId) -> (str, str, str) {
+    for p in s.panes { if p.pane == pane { return (p.id.clone(), p.cwd.clone(), p.far.clone()) } }
+    ("", "", "")
+}
+
+priv fn ss_session(s: TrSession, tab: LyTab) -> SsSession {
+    let nodes: Vec<SsNode> = Vec.new<SsNode>()
+    for n in tab.nodes {
+        match n {
+            .Leaf { pane } => {
+                let (pid, cwd, far) = ss_find_pane(s, pane)
+                nodes.push(SsNode { pane: pid, cwd, vertical: false, ratio: 0.5f64, first: 0u64, second: 0u64, far })
+            }
+            .Split { dir, ratio, first, second, .. } => nodes.push(SsNode {
+                pane: "", cwd: "", vertical: dir is .Vertical, ratio: ratio.to_f64(), first, second,
+            }),
+        }
+    }
+    let (host, far, far_name): (str, str, str) = if s.far is .Some(f) { (f.host.clone(), f.session.clone(), f.name.clone()) } else { ("", "", "") }
+    SsSession {
+        id: s.id.clone(), workspace: s.workspace.clone(), parent: s.parent.clone(), name: s.name.clone(),
+        context: s.context.clone(), flagged: s.flagged, collapsed: s.collapsed,
+        focused: ss_find_pane(s, tab.focused).0, root: tab.root, nodes: move nodes, split_hidden: tr_split_hidden(s, tab),
+        tint: s.tint.clone(), tint_on: s.tint_on, snooze_ms: s.snooze_ms, snooze_wake: s.snooze_wake.clone(),
+        host, far, far_name,
+    }
+}
+
+priv fn ss_capture(id: str, t: TrTree, ws: LyWorkspace) -> SsWindow {
+    let sessions: Vec<SsSession> = Vec.new<SsSession>()
+    for s in t.sessions {
+        let .Some(ti) = tr_tab_index(ws, s.tab) else { continue }
+        sessions.push(ss_session(s, ws.tabs[ti]))
+    }
+    let workspaces: Vec<SsWorkspace> = Vec.new<SsWorkspace>()
+    for w in t.workspaces { workspaces.push(SsWorkspace { id: w.id.clone(), name: w.name.clone(), collapsed: w.collapsed, focused: w.focused, tint: w.tint.clone(), tint_on: w.tint_on }) }
+    SsWindow {
+        id: id.clone(), sidebar_visible: t.sidebar_visible, sidebar_w: t.sidebar_w.to_f64(), flagged_only: t.flagged_only, focus_filter: t.focus_filter, title: t.title.clone(),
+        active_workspace: t.active_workspace.clone(),
+        selected: if tr_active_session(t, ws) is .Some(i) { t.sessions[i].id.clone() } else { "" },
+        workspaces: move workspaces, sessions: move sessions,
+    }
+}
+
+/// Copies the node at `at` and everything under it into `out`, giving panes fresh layout ids. A node
+/// the file got wrong becomes a plain pane rather than a trap; `depth` bounds a cycle.
+priv fn ss_build_node(
+    s: SsSession, at: u64, depth: u64, mut ws: LyWorkspace, mut out: Vec<LyNode>, mut panes: Vec<TrPane>,
+) -> u64 {
+    if at < s.nodes.len() && s.nodes[at].pane.is_empty() && depth < 8u64 && panes.len() < LY_MAX_PANES_PER_TAB / 2u64 {
+        let first: u64 = ss_build_node(s, s.nodes[at].first, depth + 1u64, mut ws, mut out, mut panes)
+        let second: u64 = ss_build_node(s, s.nodes[at].second, depth + 1u64, mut ws, mut out, mut panes)
+        out.push(LyNode.Split {
+            id: ly_alloc_split(mut ws), dir: if s.nodes[at].vertical { .Vertical } else { .Horizontal },
+            ratio: ly_clamp_ratio(s.nodes[at].ratio.to_f32()), first, second,
+        })
+        return out.len() - 1u64
+    }
+    let pane: PaneId = ly_alloc_pane(mut ws)
+    let (id, cwd, far) = if at < s.nodes.len() { (s.nodes[at].pane.clone(), s.nodes[at].cwd.clone(), s.nodes[at].far.clone()) } else { ("", "", "") }
+    panes.push(TrPane { pane, id, cwd, far })
+    out.push(LyNode.Leaf { pane })
+    out.len() - 1u64
+}
+
+priv fn ss_restore_tree(snap: SsWindow) -> TrTree {
+    let t: TrTree = tr_new()
+    t.sidebar_visible = snap.sidebar_visible
+    t.sidebar_w = ch_clamp_f32(snap.sidebar_w.to_f32(), TR_SIDEBAR_MIN_PT, TR_SIDEBAR_MAX_PT)
+    t.flagged_only = snap.flagged_only
+    for w in snap.workspaces {
+        let i: u64 = tr_add_workspace(mut t, w.id, w.name, w.collapsed)
+        t.workspaces[i].focused = w.focused
+        t.workspaces[i].tint = w.tint.clone()
+        t.workspaces[i].tint_on = w.tint_on
+    }
+    tr_set_filter(mut t, snap.focus_filter)
+    t.title = snap.title.clone()
+    if tr_find_workspace(t, snap.active_workspace) is .Some(_) { t.active_workspace = snap.active_workspace.clone() }
+    t
+}
+
+/// Adds a saved session and its tab, whose shells start when it is first shown. Returns its index.
+priv fn ss_put_back(s: SsSession, mut t: TrTree, mut ws: LyWorkspace) -> u64 {
+    let nodes: Vec<LyNode> = Vec.new<LyNode>()
+    let panes: Vec<TrPane> = Vec.new<TrPane>()
+    let root: u64 = ss_build_node(s, s.root, 0u64, mut ws, mut nodes, mut panes)
+    let focused: PaneId = panes[0u64].pane
+    for p in panes { if p.id == s.focused && !p.id.is_empty() { focused = p.pane } }
+    let tab: TabId = ly_alloc_tab(mut ws)
+    ws.tabs.push(LyTab {
+        id: tab, root, nodes: move nodes, focused, zoomed: if s.split_hidden && panes.len() > 1u64 { .Some(panes[0u64].pane) } else { .None }, title: .None, unread: false, mru_seq: ly_alloc_seq(mut ws),
+    })
+    let i: u64 = tr_adopt(mut t, tab, s.id, TrPlace { workspace: s.workspace.clone(), parent: s.parent.clone(), name: s.name.clone() })
+    t.sessions[i].context = s.context.clone()
+    t.sessions[i].flagged = s.flagged
+    t.sessions[i].collapsed = s.collapsed
+    t.sessions[i].split_hidden = s.split_hidden
+    if !s.host.is_empty() {
+        let known: Vec<str> = Vec.new<str>()
+        for p in panes { known.push(p.far.clone()) }
+        t.sessions[i].far = .Some(TrFar { host: s.host.clone(), session: s.far.clone(), name: s.far_name.clone(), known: move known })
+    }
+    t.sessions[i].panes = move panes
+    t.sessions[i].tint = s.tint.clone()
+    t.sessions[i].tint_on = s.tint_on
+    t.sessions[i].snooze_ms = s.snooze_ms
+    t.sessions[i].snooze_wake = s.snooze_wake.clone()
+    i
+}
+
+/// Fills `t` and `ws` with the saved sessions. `false`, and nothing changed, when there are none.
+priv fn ss_restore_sessions(snap: SsWindow, mut t: TrTree, mut ws: LyWorkspace) -> bool {
+    if snap.sessions.is_empty() || t.workspaces.is_empty() { return false }
+    ws.tabs.clear()
+    let active: u64 = 0u64
+    for s in snap.sessions {
+        if ws.tabs.len() >= LY_MAX_TABS { break }
+        if s.id == snap.selected { active = ws.tabs.len() }
+        let i: u64 = ss_put_back(s, mut t, mut ws)
+        t.sessions[i].announced = true
+    }
+    ws.active = active
+    true
+}

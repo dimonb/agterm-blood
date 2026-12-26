@@ -99,6 +99,8 @@ priv enum BtSettingsTab {
 priv enum BtConfirmKind {
     ClosePane(u64),
     CloseTab(u64),
+    /// By position in the tree, which cannot change under a modal question.
+    DeleteWorkspace(u64),
     CloseWindow,
     QuitApp,
     ImportGhostty,
@@ -111,6 +113,8 @@ priv enum BtOverlay {
     Palette { query: str, selected: u64 },
     Settings { tab: BtSettingsTab },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str },
+    /// The right-click menu of the workspace or session `id`.
+    Menu { workspace: bool, id: str, x: f32, y: f32, picked: Option<u64> },
 }
 
 @derive(Copy, Eq, Show)
@@ -148,6 +152,22 @@ priv enum BtMsg {
     PalettePick(u64),
     ConfirmAccept,
     ConfirmCancel,
+    AskButton(u64),
+    AskRow(u64),
+    /// A click beside the dialog, which only keeps it from the terminal.
+    AskIdle,
+    MenuPick(u64),
+    /// A sidebar row held over another place, in points from its own top.
+    SideDrag { row: u64, dy: i64 },
+    SideDrop { row: u64, dy: i64 },
+    SideDragEnd,
+    /// Sessions travel by raw `TabId`, so a row stays right when the tree reorders under it.
+    SideSession(u64),
+    SideFoldWorkspace(u64),
+    SideFoldSession(u64),
+    SideNewWorkspace,
+    SideFlag,
+    SideFlaggedOnly,
 }
 
 /// Active `OSC 9;4` progress bar state retained per pane.
@@ -170,7 +190,17 @@ priv struct BtPaneEntry {
     notif_buf: Vec<DmNotifPending>,
     a11y_tracker: DmA11yTracker,
     priv progress: Option<PaneProgress> = .None,
+    /// When a bar set by `session.progress` clears itself; 0 for a program's own.
+    priv progress_until_ns: u64 = 0u64,
     priv pointer_cursor: Option<ui.PointerCursor> = .None,
+}
+
+priv struct BtPick {
+    priv id: str,
+    priv prompt: str,
+    priv ids: Vec<str>,
+    priv labels: Vec<str>,
+    priv allow_custom: bool,
 }
 
 priv struct BtWinModel {
@@ -199,6 +229,14 @@ priv struct BtWinModel {
     native_title: str,
     dirty: bool,
     pending_msgs: Vec<BtMsg>,
+    /// The window's own id on the control socket.
+    uuid: str = "",
+    tree: TrTree,
+    /// The caller's `pick.open` list, while the palette shows it instead of the app's commands.
+    pick: Option<BtPick> = .None,
+    side_drop: MnDrop = .Nowhere,
+    /// The selection moved, and its row may be scrolled out of sight.
+    side_reveal: bool = false,
 }
 
 /// Compact theme snapshot carried across chrome draw helpers.
@@ -225,7 +263,7 @@ priv fn bt_find_pane_idx(panes: [BtPaneEntry], id: PaneId) -> Option<u64> {
 priv fn bt_chrome_bar_height(m: BtWinModel) -> f32 {
     if m.is_quick {
         if m.ws.tabs.len() > 1u64 { CH_QUICK_TABBAR_H_PT } else { 0.0 }
-    } else if m.top_inset > 0.0 || m.ws.tabs.len() > 1u64 {
+    } else if m.top_inset > 0.0 || (m.ws.tabs.len() > 1u64 && bt_has_tab_strip(m)) {
         BT_TABBAR_H_PT
     } else {
         0.0
@@ -862,12 +900,17 @@ priv fn width_known(m: BtWinModel) -> bool {
     std.f32.is_finite(m.win_w) && m.win_w > 0.0
 }
 
+/// Width of everything right of the sidebar.
+priv fn main_width(m: BtWinModel) -> f32 {
+    m.win_w - bt_sidebar_w(m)
+}
+
 priv fn bar_metrics(m: BtWinModel) -> BarMetrics {
     let pill_height: f32 = if m.is_quick { 28.0 } else { 32.0 }
-    let compact = width_known(m) && m.win_w < BAR_COMPACT_WIDTH_PT
+    let compact = width_known(m) && main_width(m) < BAR_COMPACT_WIDTH_PT
     let buttons: f32 = if compact { 1.0 } else { 3.0 }
     BarMetrics {
-        left_padding: if m.top_inset > 0.0 && !m.is_quick { TRAFFIC_LIGHT_PADDING_PT } else { CH_BAR_PAD_PT },
+        left_padding: if m.top_inset > 0.0 && !m.is_quick && bt_sidebar_w(m) <= 0.0 { TRAFFIC_LIGHT_PADDING_PT } else { CH_BAR_PAD_PT },
         pill_height,
         actions_width: pill_height * buttons,
         compact,
@@ -897,12 +940,14 @@ priv fn ch_draw_bar_actions(mut v: ui.View<BtMsg>, pal: ChPalette, bar: BarMetri
 /// Single-tab title, set exactly where the first tab puts its label. Opening a second tab draws the
 /// tab around the text without moving it.
 priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui.View<BtMsg>) {
-    let raw_label: str = if m.ws.tabs.len() == 1u64 {
+    let raw_label: str = if tr_active_session(m.tree, m.ws) is .Some(i) {
+        sb_session_label(m, m.tree.sessions[i])
+    } else if m.ws.tabs.len() == 1u64 {
         bt_tab_label(m, m.ws.tabs[0u64], 0u64)
     } else {
         dm_DEFAULT_TITLE.clone()
     }
-    let room = m.win_w - bar.left_padding - TAB_LABEL_LEADING_PT - BAR_GAP_PT - bar.actions_width - CH_BAR_PAD_PT
+    let room = main_width(m) - bar.left_padding - TAB_LABEL_LEADING_PT - BAR_GAP_PT - bar.actions_width - CH_BAR_PAD_PT
     let shown: str = if !width_known(m) {
         raw_label
     } else if room >= dm_TITLE_CHAR_EST_PT * 4.0 {
@@ -939,7 +984,7 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
             pad: ui.Insets { left: bar.left_padding, top: 0.0, right: CH_BAR_PAD_PT, bottom: 0.0 },
             style: v.style(ui.Style { clip_children: true }),
         }) { mut v =>
-            if tab_count <= 1u64 {
+            if tab_count <= 1u64 || !bt_has_tab_strip(m) {
                 draw_bar_title(m, pal, bar, mut v)
             } else {
                 bt_draw_tab_strip(m, pal, bar, mut v)
@@ -957,7 +1002,7 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
             v.decorative()
             if tab_count == 1 {
                 if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
-                    draw_progress_bar(mut v, "bt_bar_prog", ui.Color.clear(), progress_color(pal, prog.state), prog, m.win_w)
+                    draw_progress_bar(mut v, "bt_bar_prog", ui.Color.clear(), progress_color(pal, prog.state), prog, main_width(m))
                 }
             }
             // Split dividers need an edge to land on; a single pane flows into the bar.
@@ -1107,7 +1152,7 @@ priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v:
     let known_width = width_known(m)
     let strip_width = std.f32.max(
         0.0,
-        m.win_w - bar.left_padding - CH_BAR_PAD_PT - BAR_GAP_PT - bar.actions_width,
+        main_width(m) - bar.left_padding - CH_BAR_PAD_PT - BAR_GAP_PT - bar.actions_width,
     )
     let window = if known_width {
         tab_strip_window(tab_count, m.ws.active, strip_width)
@@ -1287,7 +1332,50 @@ priv fn bt_draw_split_node(
     }
 }
 
+/// Where a floating overlay sits inside a workspace of `w` by `h` points.
+priv fn bt_float_rect(m: BtWinModel, w: f32, h: f32) -> Option<LyRect> {
+    let .Some((_, percent)) = tr_floating(m.tree, m.ws) else { return .None }
+    let share: f32 = percent.to_f32() / 100.0
+    let fw: f32 = std.f32.max(1.0, std.f32.floor(std.f32.min(w * share, w - 2.0)))
+    let fh: f32 = std.f32.max(1.0, std.f32.floor(std.f32.min(h * share, h - 2.0)))
+    .Some(LyRect { x: std.f32.floor((w - fw) / 2.0), y: std.f32.floor((h - fh) / 2.0), w: fw, h: fh })
+}
+
 priv fn bt_draw_workspace(
+    m: BtWinModel,
+    pal: ChPalette,
+    avail_w: f32,
+    avail_h: f32,
+    mut v: ui.View<BtMsg>,
+) {
+    let .Some(at) = bt_float_rect(m, avail_w, avail_h) else {
+        bt_draw_active_tab(m, pal, avail_w, avail_h, mut v)
+        return
+    }
+    v.stack("bt_under", ui.Box.fill()) { mut v =>
+        if tr_active_session(m.tree, m.ws) is .Some(si) {
+            if tr_tab_index(m.ws, tr_under_tab(m.tree.sessions[si])) is .Some(ti) {
+                bt_draw_split_node(m, pal, m.ws.tabs[ti].nodes.view_of(), m.ws.tabs[ti].root, "missing_under", avail_w, avail_h, 0u64, mut v)
+            }
+        }
+    }
+    // The frame is a ground showing one point around the terminal, which paints over a border of its own.
+    v.col("bt_float_at", ui.Box { h: .Fill, pad: ui.Insets { left: at.x - 1.0, top: at.y - 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("bt_float", ui.Box {
+            w: .Fixed { pt: at.w + 2.0 }, h: .Fixed { pt: at.h + 2.0 }, pad: ui.Insets.all(1.0),
+            style: v.style(ui.Style {
+                bg: .Some(ch_tone(pal, 0x5A5C66, 0xA9AAB2)),
+                shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.45,
+            }),
+        }) { mut v =>
+            v.stack("face", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ch_bg(pal, 1.0)), clip_children: true }) }) { mut v =>
+                bt_draw_active_tab(m, pal, at.w, at.h, mut v)
+            }
+        }
+    }
+}
+
+priv fn bt_draw_active_tab(
     m: BtWinModel,
     pal: ChPalette,
     avail_w: f32,
@@ -1444,6 +1532,14 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .NewWindow => "macwindow.badge.plus",
         .ToggleQuickTerminal => "terminal",
         .QuitApp => "power",
+        .NewWorkspace => "square.grid.2x2",
+        .NewCompanion => "plus.rectangle.on.rectangle",
+        .RenameSession => "pencil",
+        .RenameWorkspace => "pencil",
+        .ToggleScratch => "terminal",
+        .ToggleSidebar => "sidebar.left",
+        .ToggleFlag => "flag",
+        .NextAttention => "bell",
         .OpenSettings => "gearshape",
         .ReloadConfig => "arrow.clockwise",
         .Copy => "doc.on.doc",
@@ -1451,7 +1547,7 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .OpenFind => "magnifyingglass",
         .ClearScrollback => "trash",
         .FontIncrease | .FontDecrease | .FontReset => "textformat.size",
-        .Unbound | .OpenPalette | .SendText(_) => "command",
+        .Unbound | .OpenPalette | .SendText(_) | .Request(_) | .Command(_) => "command",
     }
 }
 
@@ -1605,8 +1701,12 @@ priv fn ch_palette_row(
             }
             draw_theme_inks(mut v, theme)
         } else {
-            ch_symbol(mut v, ch_command_symbol(entry.action), 20.0, 14.0, if selected { ch_ink(pal) } else { ch_quiet(pal) })
+            if m.pick is .None { ch_symbol(mut v, ch_command_symbol(entry.action), 20.0, 14.0, if selected { ch_ink(pal) } else { ch_quiet(pal) }) }
             v.text_box("title", entry.title, .Fill, .Hug, title_style)
+            if m.pick is .Some(_) {
+                v.text("sub", entry.shortcut, ch_text_style(mut v, category_ink, 12.0, ui.FACE_REGULAR))
+                return
+            }
             if names_category {
                 v.text("cat", entry.category, ch_text_style(mut v, category_ink, 12.0, ui.FACE_REGULAR))
             }
@@ -1622,7 +1722,14 @@ priv fn ch_palette_row(
     }
 }
 
-priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32) {
+priv fn bt_palette_prompt(m: BtWinModel) -> str {
+    match m.pick {
+        .Some(p) => if p.prompt.is_empty() { "Search" } else { p.prompt.clone() },
+        .None => "Search commands and themes",
+    }
+}
+
+priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, prompt: str, card_w: f32) {
     v.row("search", ui.Box {
         h: .Fixed { pt: PALETTE_SEARCH_HEIGHT_PT }, align: .Center, gap: 10.0, pad: ui.Insets.xy(22.0, 0.0),
     }) { mut v =>
@@ -1637,7 +1744,7 @@ priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, car
             if query.is_empty() {
                 v.rect("caret", caret)
                 v.decorative()
-                v.text("placeholder", "Search commands and themes",
+                v.text("placeholder", prompt,
                     ch_text_style(mut v, ch_muted(pal), 20.0, ui.FACE_REGULAR))
             } else {
                 let cells = (std.f32.max(11.5, card_w - 80.0) / 11.5).to_u64()
@@ -1680,7 +1787,7 @@ priv fn bt_draw_palette(
     let room = std.f32.max(PALETTE_ROW_HEIGHT_PT, card_max_h - PALETTE_CHROME_HEIGHT_PT - 2.0 * PALETTE_LIST_PADDING_PT)
     let entries: [BtPaletteEntry] = m.palette_entries.view_of()
     let filtered: [u64] = m.palette_filtered.view_of()
-    let grouping: PaletteGrouping = if query.is_empty() { .Grouped } else { .Flat }
+    let grouping: PaletteGrouping = if query.is_empty() && m.pick is .None { .Grouped } else { .Flat }
     let rows = palette_window(entries, filtered, shown_count, selected, grouping, room)
     let overflows = rows.end - rows.start < shown_count
     let list_h: f32 = if shown_count == 0u64 {
@@ -1698,7 +1805,7 @@ priv fn bt_draw_palette(
                 v.col("card", ui.Box { style: ch_sheet_style(mut v, pal) }) { mut v =>
                     v.describe_dialog()
                     v.describe(0u8, "Command Palette, ${ch_fmt_palette_count(shown_count, total_hits)}")
-                    ch_palette_search(mut v, pal, query, card_w)
+                    ch_palette_search(mut v, pal, query, bt_palette_prompt(m), card_w)
                     v.col("search_line", ui.Box { pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
                         ch_hairline_h(mut v, "line", pal, 0.13)
                     }
@@ -2592,7 +2699,7 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
             let preview = ch_truncate_utf8(clean, 96u64)
             "A terminal program wants to copy this text to your clipboard: “${preview}”"
         }
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp => {
+        .ClosePane(_) | .CloseTab(_) | .DeleteWorkspace(_) | .CloseWindow | .QuitApp => {
             let name = ch_truncate_utf8(clean, CH_TAB_LABEL_CHARS)
             let location = if name.is_empty() { "" } else { " in “${name}”" }
             if running_count == 1 { return "This will end the running session${location}." }
@@ -2642,14 +2749,16 @@ priv fn bt_draw_confirm(
     let heading: str = match kind {
         .ClosePane(_) => "Close pane?",
         .CloseTab(_) => "Close tab?",
+        .DeleteWorkspace(_) => "Delete workspace?",
         .CloseWindow => "Close window?",
-        .QuitApp => "Quit Blood Terminal?",
+        .QuitApp => "Quit agterm-blood?",
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
     }
     let (action, role): (str, ConfirmRole) = match kind {
         .QuitApp => ("Quit", .Destroy),
         .ClosePane(_) | .CloseTab(_) | .CloseWindow => ("Close", .Destroy),
+        .DeleteWorkspace(_) => ("Delete", .Destroy),
         .ImportGhostty => ("Replace", .Proceed),
         .ClipboardWrite => ("Allow", .Proceed),
     }
@@ -2691,6 +2800,155 @@ priv fn bt_draw_confirm(
 
 /// Renders the complete window tree: root background, chrome bar, split panes, bell flash,
 /// non-blocking toast/config pills, and any active modal overlay.
+/// A window with a session tree lists its sessions in the sidebar, never as tabs, so a hidden sidebar
+/// brings no second list with other contents.
+priv fn bt_has_tab_strip(m: BtWinModel) -> bool { m.is_quick || m.tree.sessions.is_empty() }
+
+priv fn ch_hex(text: str, fallback: ui.Color) -> ui.Color {
+    if text.len() != 7u64 || text.byte(0u64) != 35u8 { return fallback }
+    let n: u32 = 0u32
+    for i in 1u64..7u64 {
+        let .Some(d) = ch_hex_digit(text.byte(i)) else { return fallback }
+        n = n * 16u32 + d
+    }
+    ui.Color.from_rgb(n, 1.0)
+}
+
+priv fn ch_hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    let low: u8 = std.text.ascii_lower(b)
+    if low >= 97u8 && low <= 102u8 { .Some((low - 87u8).to_u32()) } else { .None }
+}
+
+/// Breaks at spaces so no line passes `width` bytes unless one word does.
+priv fn ch_wrap(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for line in text.split("\n") {
+        let row: str = ""
+        for word in line.split(" ") {
+            if !row.is_empty() && row.len() + word.len() >= width {
+                out.push(row)
+                row = ""
+            }
+            row = if row.is_empty() { word.clone() } else { "${row} ${word}" }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return }
+    let .Some(hud) = m.tree.sessions[si].hud else { return }
+    let ends: [ui.Align; 3] = [.Start, .Center, .End]
+    let rows: [ui.Justify; 3] = [.Start, .Center, .End]
+    let ink: ui.Color = ch_hex(hud.ink, ch_tone(pal, 0xF2F2F5, 0x1C1D22))
+    let quiet: ui.Color = if hud.ink.is_empty() { ch_quiet(pal) } else { ink }
+    v.col("bt_hud", ui.Box { h: .Fill, align: ends[hud.position % 3u64], justify: rows[hud.position / 3u64], pad: ui.Insets.all(28.0) }) { mut v =>
+        v.decorative()
+        let chip: ui.Style = chip_style(pal)
+        v.col("panel", ui.Box {
+            w: .Hug, h: .Hug, gap: 3.0, pad: ui.Insets.xy(18.0, 12.0),
+            style: v.style(ui.Style { radius: 12.0, bg: .Some(ch_hex(hud.background, ch_tone(pal, 0x2A2B33, 0xF4F4F7))), ..chip }),
+        }) { mut v =>
+            v.decorative()
+            let lead: str = if hud.spinner.is_empty() || hud.spinner == "none" { "" } else { "● " }
+            let i: u64 = 0u64
+            for line in ch_wrap(std.text.concat(lead, hud.message), 72u64) {
+                v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", line, ch_text_style(mut v, ink, 14.0, ui.FACE_MEDIUM)) }
+                i += 1u64
+            }
+            if !hud.detail.is_empty() {
+                for line in ch_wrap(hud.detail, 80u64) {
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", line, ch_text_style(mut v, quiet, 12.0, ui.FACE_REGULAR)) }
+                    i += 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn bt_draw_ask(m: BtWinModel, pal: ChPalette, avail_w: f32, avail_h: f32, mut v: ui.View<BtMsg>) {
+    let .Some(si) = ak_shown(m) else { return }
+    let .Some(a) = m.tree.sessions[si].ask else { return }
+    let card_w: f32 = if a.width > 0u64 { std.f32.max(240.0, avail_w * a.width.to_f32() / 100.0) } else { ch_clamp_dim(avail_w, 460.0) }
+    let field: ui.Style = ui.Style { radius: 8.0, bg: .Some(filled(pal, ch_panel(pal), FILL_ON)) }
+    v.stack("bt_ask", ch_scrim_box(mut v, pal, FillStep { dark: 0.28, light: 0.14 })) { mut v =>
+        ch_backdrop(mut v, .AskIdle)
+        v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("shadow", ch_shadow_box(mut v, pal, card_w, .Hug)) { mut v =>
+                v.col("card", ui.Box { style: ch_sheet_style(mut v, pal) }) { mut v =>
+                    v.describe_dialog()
+                    v.describe(0u8, a.title)
+                    v.scroll("body", ui.Box {
+                        gap: 8.0, max_h: std.f32.max(54.0, avail_h - 120.0),
+                        pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 0.0 },
+                    }) { mut v =>
+                        v.text_box("title", a.title, .Fill, .Hug, v.style(ui.Style {
+                            color: .Some(ch_ink(pal)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+                        }))
+                        if !a.message.is_empty() {
+                            v.text_box("message", a.message, .Fill, .Hug, v.style(ui.Style {
+                                color: .Some(ch_quiet(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+                            }))
+                        }
+                        if !(a.input is .None) { ch_ask_field(mut v, pal, "field", a.text, a.placeholder, true, field) }
+                        for i in 0..a.choices.len() {
+                            let c: view AkChoice = a.choices[i]
+                            ch_ask_row(mut v, pal, i, ch_ask_mark(a.multiple, c.checked), c.label, c.subtitle, a.cursor == i)
+                        }
+                        if a.other is .Some(hint) {
+                            let n: u64 = a.choices.len()
+                            let shown: str = if a.text.is_empty() && a.cursor != n { hint.clone() } else if a.cursor == n { "${a.text}▏" } else { a.text.clone() }
+                            ch_ask_row(mut v, pal, n, ch_ask_mark(a.multiple, a.other_on), shown, "", a.cursor == n)
+                        }
+                    }
+                    let justify: [ui.Justify; 3] = [.Start, .Center, .End]
+                    v.row("actions", ui.Box {
+                        h: .Fixed { pt: 58.0 }, gap: 8.0, justify: justify[a.align],
+                        pad: ui.Insets { left: 14.0, top: 16.0, right: 14.0, bottom: 10.0 },
+                    }) { mut v =>
+                        for i in 0..a.buttons.len() {
+                            let b: view AkButton = a.buttons[i]
+                            let on: bool = a.focus == .Some(i)
+                            let role: ConfirmRole = if b.id == a.destructive { .Destroy } else if on { .Proceed } else { .Cancel }
+                            let mark: str = if on && b.id == a.destructive { "› " } else { "" }
+                            let text: str = if b.hotkey.is_empty() { "${mark}${b.label}" } else { "${mark}${b.label} (${b.hotkey})" }
+                            let wide: f32 = std.f32.max(84.0, text.char_count().to_f32() * 8.0 + 32.0)
+                            v.button_box("b${i}", text, .Fixed { pt: wide }, .Fill, ch_confirm_button(mut v, pal, role), .AskButton(i))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ch_ask_mark(multiple: bool, on: bool) -> str {
+    if multiple { if on { "☑" } else { "☐" } } else if on { "◉" } else { "○" }
+}
+
+priv fn ch_ask_field(mut v: ui.View<BtMsg>, pal: ChPalette, key: str, text: str, hint: str, caret: bool, style: ui.Style) {
+    let shown: str = if caret { "${text}▏" } else { text.clone() }
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets.xy(12.0, 9.0), style: v.style(style) }) { mut v =>
+        v.text_box("text", if text.is_empty() && !hint.is_empty() { hint } else { shown }, .Fill, .Hug, v.style(ui.Style {
+            color: .Some(if text.is_empty() { ch_muted(pal) } else { ch_ink(pal) }), font: ui.Font.sized(13.0, ui.FACE_MONO),
+        }))
+    }
+}
+
+priv fn ch_ask_row(mut v: ui.View<BtMsg>, pal: ChPalette, i: u64, mark: str, label: str, sub: str, current: bool) {
+    let bg: Option<ui.Color> = if current { .Some(filled(pal, ch_panel(pal), FILL_ON)) } else { .None }
+    v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(8.0, 5.0), style: v.style(ui.Style { radius: 7.0, bg, hover_bg: .Some(filled(pal, ch_panel(pal), FILL_ON_HOVER)) }) }) { mut v =>
+        v.on_click(.AskRow(i))
+        v.text("mark", mark, ch_text_style(mut v, ch_ink(pal), 14.0, ui.FACE_REGULAR))
+        v.col("text", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("label", label, .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR))
+            if !sub.is_empty() { v.text_box("sub", sub, .Fill, .Hug, ch_text_style(mut v, ch_quiet(pal), 12.0, ui.FACE_REGULAR)) }
+        }
+    }
+}
+
 priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
     let pal: ChPalette = ChPalette {
         bg: m.theme.bg,
@@ -2699,31 +2957,37 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
         translucent: bt_effective_bg_alpha(m.cfg) < 1.0,
     }
     let bar_h: f32 = bt_chrome_bar_height(m)
-    let avail_w: f32 = if std.f32.is_finite(m.win_w) && m.win_w > 0.0 { m.win_w } else { 0.0 }
+    let side_w: f32 = bt_sidebar_w(m)
+    let avail_w: f32 = if width_known(m) { main_width(m) } else { 0.0 }
     let avail_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > bar_h { m.win_h - bar_h } else { 0.0 }
     // Translucent regions paint their own ground. Filling the root too would double its opacity.
     let root_background: Option<ui.Color> = if pal.translucent { .None } else { .Some(ch_bg(pal, 1.0)) }
     v.stack("bt_root", ui.Box { style: v.style(ui.Style { bg: root_background, clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
-        v.col("bt_main", ui.Box.fill()) { mut v =>
-            if bar_h > 0.0 {
-                bt_draw_tab_bar(m, pal, bar_h, mut v)
-            }
-            v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
-                bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
-                if bar_h <= 0.0 && m.ws.tabs.len() == 1 {
-                    if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
-                        draw_progress_bar(mut v, "bt_top_prog", ui.Color.clear(), progress_color(pal, prog.state), prog, avail_w)
-                    }
+        v.row("bt_columns", ui.Box.fill()) { mut v =>
+            if side_w > 0.0 { bt_draw_sidebar(m, pal, side_w, mut v) }
+            v.col("bt_main", ui.Box.fill()) { mut v =>
+                if bar_h > 0.0 {
+                    bt_draw_tab_bar(m, pal, bar_h, mut v)
                 }
-                if m.bell_flash {
-                    // A flat veil dims or lifts the whole workspace and leaves the text readable.
-                    v.rect("bt_bell_flash", ui.Box {
-                        h: .Fill,
-                        style: v.style(ui.Style {
-                            bg: .Some(if pal.is_dark { ch_white(0.015) } else { shade(0.10) }),
-                        }),
-                    })
-                    v.decorative()
+                v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
+                    bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
+                    bt_draw_hud(m, pal, mut v)
+                    bt_draw_ask(m, pal, avail_w, avail_h, mut v)
+                    if bar_h <= 0.0 && m.ws.tabs.len() == 1 {
+                        if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
+                            draw_progress_bar(mut v, "bt_top_prog", ui.Color.clear(), progress_color(pal, prog.state), prog, avail_w)
+                        }
+                    }
+                    if m.bell_flash {
+                        // A flat veil dims or lifts the whole workspace and leaves the text readable.
+                        v.rect("bt_bell_flash", ui.Box {
+                            h: .Fill,
+                            style: v.style(ui.Style {
+                                bg: .Some(if pal.is_dark { ch_white(0.015) } else { shade(0.10) }),
+                            }),
+                        })
+                        v.decorative()
+                    }
                 }
             }
         }
@@ -2732,6 +2996,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             .None => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
             .Settings { tab } => bt_draw_settings(m, pal, tab, mut v),
+            .Menu { workspace, id, x, y, picked } => bt_draw_menu(m, pal, workspace, id, x, y, picked, mut v),
             .Confirm { kind, running_count, title } => {
                 bt_draw_confirm(m, pal, kind, running_count, title, mut v)
             }

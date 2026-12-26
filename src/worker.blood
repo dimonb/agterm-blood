@@ -598,7 +598,7 @@ priv fn dm_dispatch_threaded_ui_actions(
                 dm_open_link(target, allow_local_reveal)
             }
             .OscExt(ext) => {
-                dm_handle_osc_ext(ext, mut notif_buf)
+                let _ = dm_handle_osc_ext(ext, mut notif_buf)
             }
             .TitleChanged(raw_title) => {
                 let next_title: str = dm_sanitize_title(raw_title)
@@ -1135,7 +1135,7 @@ priv const bt_MUX_COALESCE_MAX_BYTES: u64 = 262_144u64
 priv const bt_MUX_SHORT_POLL_NS: u64 = 10_000_000u64
 
 priv enum BtMuxCmd {
-    Add { mux_id: u64, local: ui.terminal.LocalSession },
+    Add { mux_id: u64, local: PaneIo },
     Remove { mux_id: u64 },
     Send { mux_id: u64, bytes: std.bytes.Bytes },
     Resize { mux_id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize> },
@@ -1161,7 +1161,7 @@ priv struct BtMuxShared {
 
 priv struct BtMuxSlot {
     mux_id: u64,
-    local: ui.terminal.LocalSession,
+    local: PaneIo,
     tx_buf: std.bytes.Bytes,
     tx_off: u64,
     fd: i32,
@@ -1210,7 +1210,7 @@ priv fn bt_mux_release_shared(
             for cmd in move cmds {
                 match move cmd {
                     .Add { local, .. } => {
-                        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+                        io_release(move local)
                     }
                     .Remove { .. } | .Send { .. } | .Resize { .. } => {}
                 }
@@ -1340,7 +1340,7 @@ priv fn bt_mux_remove_slot(
                 if fd >= 0i32 && reg_state != 0u8 {
                     let _ = dm_deregister_pty_watch(mut poller, fd)
                 }
-                let _ = ui.terminal.LocalSession.kill_and_close(move local)
+                io_release(move local)
             }
             .None => {}
         }
@@ -1371,21 +1371,21 @@ priv fn bt_mux_queue_tx_bytes(
 }
 
 priv fn bt_mux_flush_tx_parts(
-    mut local: ui.terminal.LocalSession,
+    mut local: PaneIo,
     mut tx_buf: std.bytes.Bytes,
     mut tx_off: u64,
 ) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if local.has_pending_tx() {
-        let (_, flush_err) = dm_flush_local_tx_status(mut local)
+    if io_has_pending_tx(local) {
+        let flush_err: bool = io_flush(mut local)
         if flush_err {
-            local.clear_tx()
+            io_clear_tx(mut local)
             dm_shrink_tx_out(mut tx_buf, mut tx_off)
             return
         }
     }
     while tx_off < tx_buf.len() {
         let pending: u64 = tx_buf.len() - tx_off
-        let used_now: u64 = local.pending_tx_len()
+        let used_now: u64 = io_pending_tx_len(local)
         let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES {
             ui.terminal.TX_QUEUE_CAP_BYTES - used_now
         } else {
@@ -1399,13 +1399,13 @@ priv fn bt_mux_flush_tx_parts(
         let off: u64 = tx_off
         let sent_ok: bool = {
             let sl: [u8] = tx_buf.view_of()[off..(off + take_now)]
-            dm_try_send_tx_slice(mut local, sl, mut hard_err)
+            io_try_send(mut local, sl, mut hard_err)
         }
         if sent_ok {
             dm_tx_out_consume(mut tx_buf, mut tx_off, take_now)
         } else {
             if hard_err {
-                local.clear_tx()
+                io_clear_tx(mut local)
                 dm_shrink_tx_out(mut tx_buf, mut tx_off)
             }
             break
@@ -1431,17 +1431,17 @@ priv fn bt_mux_send_tx_slot(
         bt_mux_flush_tx_slot(mut slot)
         return
     }
-    if slot.local.has_pending_tx() {
-        let (_, flush_err) = dm_flush_local_tx_status(mut slot.local)
+    if io_has_pending_tx(slot.local) {
+        let flush_err: bool = io_flush(mut slot.local)
         if flush_err {
-            slot.local.clear_tx()
+            io_clear_tx(mut slot.local)
             return
         }
     }
     let sent: u64 = 0u64
     while sent < data.len {
         let rem: u64 = data.len - sent
-        let used_now: u64 = slot.local.pending_tx_len()
+        let used_now: u64 = io_pending_tx_len(slot.local)
         let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES {
             ui.terminal.TX_QUEUE_CAP_BYTES - used_now
         } else {
@@ -1452,11 +1452,11 @@ priv fn bt_mux_send_tx_slot(
             break
         }
         let hard_err: bool = false
-        let sent_ok: bool = dm_try_send_tx_slice(mut slot.local, data[sent..(sent + take_now)], mut hard_err)
+        let sent_ok: bool = io_try_send(mut slot.local, data[sent..(sent + take_now)], mut hard_err)
         if sent_ok {
             sent += take_now
         } else if hard_err {
-            slot.local.clear_tx()
+            io_clear_tx(mut slot.local)
             return
         } else {
             break
@@ -1584,10 +1584,7 @@ priv fn bt_mux_worker_main(
             match move cmd {
                 .Add { mux_id, local } => {
                     bt_mux_remove_slot(mut slots, mut poller, mux_id)
-                    let pty_fd: i32 = match local.wait_handle().as_raw_fd() {
-                        .Some(fd) => fd,
-                        .None => -1i32,
-                    }
+                    let pty_fd: i32 = io_raw_fd(local)
                     slots.push(BtMuxSlot {
                         mux_id,
                         local: move local,
@@ -1617,7 +1614,7 @@ priv fn bt_mux_worker_main(
                     if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
                         if !slots[idx].draining {
                             try {
-                                slots[idx].local.resize(size, pixels)?
+                                io_resize(mut slots[idx].local, size, pixels)?
                             } catch {
                                 err => dm_report_io("PTY resize failed", err)
                             }
@@ -1635,7 +1632,7 @@ priv fn bt_mux_worker_main(
             let slot_id: u64 = slots[i].mux_id
             let removed: bool = false
             if !slots[i].draining {
-                if slots[i].tx_off < slots[i].tx_buf.len() || slots[i].local.has_pending_tx() {
+                if slots[i].tx_off < slots[i].tx_buf.len() || io_has_pending_tx(slots[i].local) {
                     bt_mux_flush_tx_slot(mut slots[i])
                 }
                 let cur_queued: u64 = bt_mux_get_queued(queued_snap, slot_id)
@@ -1645,7 +1642,7 @@ priv fn bt_mux_worker_main(
                     let saw_more: bool = false
                     while reads < dm_POSIX_RETRY_READS && rx_buf.len() < bt_MUX_READ_CAP && cur_queued < bt_MUX_MAX_RX_PER_PANE {
                         let status: ui.terminal.PollRead = try {
-                            slots[i].local.poll_read(mut rx_buf)?
+                            io_poll_read(mut slots[i].local, mut rx_buf)?
                         } catch {
                             err => {
                                 dm_report_io("PTY read failed", err)
@@ -1696,7 +1693,7 @@ priv fn bt_mux_worker_main(
                     let last_pw_ns: u64 = slots[i].last_pw_check_ns
                     if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= dm_LINE_MODE_CHECK_INTERVAL_NS {
                         slots[i].last_pw_check_ns = now_ns
-                        let pw: bool = slots[i].local.line_mode().is_password_prompt()
+                        let pw: bool = io_asks_password(slots[i].local)
                         if pw != slots[i].last_pw {
                             slots[i].last_pw = pw
                             out_events.push(BtMuxEvent.Password { mux_id: slot_id, enabled: pw })
@@ -1705,7 +1702,7 @@ priv fn bt_mux_worker_main(
                 }
             }
             if slots[i].draining {
-                match slots[i].local.try_wait() {
+                match io_try_wait(mut slots[i].local) {
                     .Some(st) => {
                         let status: str = dm_format_exit_status(st)
                         out_events.push(BtMuxEvent.Exited { mux_id: slot_id, exit_status: st, status: move status })
@@ -1715,7 +1712,7 @@ priv fn bt_mux_worker_main(
                                 if fd >= 0i32 && reg_state != 0u8 {
                                     let _ = dm_deregister_pty_watch(mut poller, fd)
                                 }
-                                let _ = ui.terminal.LocalSession.close(move local)
+                                io_release(move local)
                             }
                             .None => {}
                         }
@@ -1782,7 +1779,7 @@ priv fn bt_mux_worker_main(
                 0u8
             } else {
                 let read_paused: bool = bt_mux_get_queued(queued_snap, slot_id) >= bt_MUX_MAX_RX_PER_PANE
-                let has_tx: bool = slots[wi].local.has_pending_tx() || slots[wi].tx_off < slots[wi].tx_buf.len()
+                let has_tx: bool = io_has_pending_tx(slots[wi].local) || slots[wi].tx_off < slots[wi].tx_buf.len()
                 if read_paused {
                     if has_tx { 3u8 } else { 0u8 }
                 } else if has_tx {
@@ -1832,7 +1829,7 @@ priv fn bt_mux_worker_main(
         if fd >= 0i32 && reg_state != 0u8 {
             let _ = dm_deregister_pty_watch(mut poller, fd)
         }
-        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+        io_release(move local)
     }
     dm_close_poller(mut poller)
     bt_mux_release_shared(move shared)

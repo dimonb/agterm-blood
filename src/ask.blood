@@ -1,0 +1,380 @@
+/// A question dialog a caller opens over a session: buttons, and optionally a text field or a list.
+/// It belongs to its session, so it shows and takes keys only while that session is on screen.
+namespace bterm
+
+@derive(Copy, Eq, Show)
+priv enum AkInput { None, Line, Multiline }
+
+priv struct AkButton {
+    priv id: str,
+    priv label: str,
+    /// A lowercase letter, empty without one.
+    priv hotkey: str,
+}
+
+priv struct AkChoice {
+    priv id: str,
+    priv label: str,
+    priv subtitle: str,
+    priv checked: bool,
+}
+
+priv struct AkAsk {
+    priv id: str,
+    priv title: str,
+    priv message: str,
+    priv buttons: Vec<AkButton>,
+    /// The highlighted button, which Return presses.
+    priv focus: Option<u64>,
+    priv destructive: str,
+    /// The button that ends the dialog like Esc.
+    priv cancel: str,
+    /// 0 left, 1 center, 2 right.
+    priv align: u64,
+    /// Percent of the session's width; 0 sizes it by content.
+    priv width: u64,
+    priv input: AkInput,
+    priv placeholder: str,
+    /// The field's text, or the free-form row's.
+    priv text: str,
+    priv choices: Vec<AkChoice>,
+    priv multiple: bool,
+    /// The free-form row's placeholder; the row comes after `choices`.
+    priv other: Option<str>,
+    priv other_on: bool,
+    /// What the free-form row took a radio list's mark from.
+    priv before: Option<u64>,
+    priv cursor: u64,
+    /// When it cancels itself; 0 never.
+    priv until_ns: u64,
+}
+
+priv const AK_MAX_TEXT: u64 = 65_536u64
+
+/// What a key did: nothing visible, a change to redraw, a button press, or Esc.
+@derive(Copy, Eq, Show)
+priv enum AkDid { Nothing, Changed, Press(u64), Escape }
+
+priv fn ak_on_other(a: AkAsk) -> bool { a.other is .Some(_) && a.cursor == a.choices.len() }
+
+priv fn ak_takes_text(a: AkAsk) -> bool { !(a.input is .None) || ak_on_other(a) }
+
+priv fn ak_mark_other(mut a: AkAsk, on: bool) {
+    if a.other_on == on { return }
+    a.other_on = on
+    if a.multiple { return }
+    if on {
+        a.before = .None
+        for i in 0..a.choices.len() {
+            if a.choices[i].checked { a.before = .Some(i) }
+            a.choices[i].checked = false
+        }
+    } else if a.choices.len() > 0u64 {
+        a.choices[a.before ?? 0u64].checked = true
+    }
+}
+
+priv fn ak_toggle(mut a: AkAsk, row: u64) {
+    if row > a.choices.len() || (row == a.choices.len() && a.other is .None) { return }
+    a.cursor = row
+    if row == a.choices.len() {
+        if !a.text.trim().is_empty() { ak_mark_other(mut a, !(a.multiple && a.other_on)) }
+        return
+    }
+    if a.multiple {
+        a.choices[row].checked = !a.choices[row].checked
+        return
+    }
+    a.other_on = false
+    for i in 0..a.choices.len() { a.choices[i].checked = i == row }
+}
+
+priv fn ak_set_text(mut a: AkAsk, text: str) {
+    if text.len() > AK_MAX_TEXT { return }
+    a.text = text.clone()
+    if a.other is .Some(_) { ak_mark_other(mut a, !a.text.trim().is_empty()) }
+}
+
+/// Typed or pasted text. A letter is a hotkey only while no text field takes it.
+priv fn ak_type(mut a: AkAsk, text: str) -> AkDid {
+    if ak_takes_text(a) {
+        let clean: str = if a.input is .Multiline { text.clone() } else { std.text.replace(std.text.replace(text, "\r", ""), "\n", " ") }
+        ak_set_text(mut a, std.text.concat(a.text, clean))
+        return .Changed
+    }
+    for i in 0..a.buttons.len() { if !a.buttons[i].hotkey.is_empty() && a.buttons[i].hotkey == tr_lower(text) { return .Press(i) } }
+    .Nothing
+}
+
+priv fn ak_step_button(mut a: AkAsk, back: bool) {
+    let n: u64 = a.buttons.len()
+    a.focus = .Some(match a.focus {
+        .None => if back { n - 1u64 } else { 0u64 },
+        .Some(i) => if back { (i + n - 1u64) % n } else { (i + 1u64) % n },
+    })
+}
+
+priv fn ak_key(mut a: AkAsk, key: i32, shift: bool, command: bool) -> AkDid {
+    let rows: u64 = a.choices.len() + (if a.other is .Some(_) { 1u64 } else { 0u64 })
+    match key {
+        ui.engine.HOST_KEY_ESCAPE => return .Escape,
+        ui.engine.HOST_KEY_ENTER => {
+            if a.input is .Multiline && !command {
+                ak_set_text(mut a, std.text.concat(a.text, "\n"))
+                return .Changed
+            }
+            return match a.focus { .Some(i) => .Press(i), .None => .Nothing }
+        }
+        ui.engine.HOST_KEY_TAB => ak_step_button(mut a, shift),
+        ui.engine.HOST_KEY_LEFT => ak_step_button(mut a, true),
+        ui.engine.HOST_KEY_RIGHT => ak_step_button(mut a, false),
+        ui.engine.HOST_KEY_UP => if a.cursor > 0u64 { a.cursor -= 1u64 },
+        ui.engine.HOST_KEY_DOWN => if a.cursor + 1u64 < rows { a.cursor += 1u64 },
+        ui.engine.HOST_KEY_BACKSPACE => if ak_takes_text(a) { ak_set_text(mut a, bt_pop_utf8_scalar(a.text)) },
+        ui.engine.HOST_KEY_SPACE => if ak_takes_text(a) { let _ = ak_type(mut a, " ") } else { ak_toggle(mut a, a.cursor) },
+        _ => return .Nothing,
+    }
+    .Changed
+}
+
+/// The `result` object of `ask.result` for a pressed button; `.None` presses Esc.
+priv fn ak_answer(a: AkAsk, button: Option<u64>) -> str {
+    let .Some(i) = button else { return ak_plain("escaped") }
+    if a.buttons[i].id == a.cancel { return ak_plain("escaped") }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("ask")
+    w.begin_object()
+    w.field_str("result", "answered")
+    w.field_str("id", a.buttons[i].id)
+    w.field_str("label", a.buttons[i].label)
+    w.field_u64("index", i)
+    if !(a.input is .None) || a.other_on { w.field_str("text", a.text) }
+    if a.choices.len() > 0u64 {
+        w.key("selected")
+        w.begin_array()
+        for c in a.choices { if c.checked { w.str(c.id) } }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn ak_plain(outcome: str) -> str { "{\"ask\":{\"result\":\"${outcome}\"}}" }
+
+/// The session whose ask is on screen.
+priv fn ak_shown(m: BtWinModel) -> Option<u64> {
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return .None }
+    if m.tree.sessions[si].ask is .Some(_) { .Some(si) } else { .None }
+}
+
+/// Whether a dialog, not the terminal, takes this window's input.
+priv fn bt_modal(m: BtWinModel) -> bool { !(m.overlay is BtOverlay.None) || ak_shown(m) is .Some(_) }
+
+priv fn ak_controls(s: str, newline: bool) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if (b < 32u8 && !(newline && b == 10u8)) || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Reads and checks a caller's dialog, with agterm's limits and error texts.
+priv fn ak_parse(cmd: str, args: std.json.DocNode, id: str, now_ns: u64) -> Result<AkAsk, str> {
+    let title: str = ca_str(args, "title") ?? ""
+    if title.trim().is_empty() { return .Err("${cmd} requires a title") }
+    let field: Option<str> = ca_str(args, "input")
+    let list: Option<std.json.DocNode> = args.get("choices")
+    if field is .Some(_) && list is .Some(_) { return .Err("input and choices are exclusive") }
+    if field is .None { for k in ["value", "placeholder"] { if args.get(k) is .Some(_) { return .Err("${k} requires input") } } }
+    if list is .None { for k in ["checked", "multiple", "other"] { if args.get(k) is .Some(_) { return .Err("${k} requires choices") } } }
+    let input: AkInput = match field { .None => .None, .Some("line") => .Line, .Some("multiline") => .Multiline, .Some(_) => return .Err("unknown input") }
+    let text: str = ca_str(args, "value") ?? ""
+    if text.len() > AK_MAX_TEXT { return .Err("ask text too long (max ${AK_MAX_TEXT} bytes)") }
+    if ak_controls(text, input is .Multiline) || ak_controls(ca_str(args, "placeholder") ?? "", false) { return .Err("ask text must not contain control characters") }
+    let multiple: bool = ca_bool(args, "multiple")
+    let checked: Vec<str> = ca_strings(args, "checked")
+    let choices: Vec<AkChoice> = Vec.new<AkChoice>()
+    let cursor: u64 = 0u64
+    if list is .Some(items) {
+        if items.len() == 0u64 || items.len() > 50u64 { return .Err("ask choices must be 1 to 50") }
+        for i in 0..items.len() {
+            let .Some(c) = items.at(i) else { continue }
+            let (cid, label, sub) = (ca_str(c, "id") ?? "", ca_str(c, "label") ?? "", ca_str(c, "subtitle") ?? "")
+            if label.is_empty() { return .Err("ask choice label must not be empty") }
+            for o in choices { if o.id == cid { return .Err("ask choice ids must be unique") } }
+            if ak_controls(label, false) || ak_controls(sub, true) { return .Err("ask text must not contain control characters") }
+            let on: bool = checked.contains(cid)
+            if on && cursor == 0u64 { cursor = i }
+            choices.push(AkChoice { id: cid, label, subtitle: sub, checked: on })
+        }
+        for want in checked {
+            let known: bool = false
+            for c in choices { if c.id == want { known = true } }
+            if !known { return .Err("unknown checked choice: ${want}") }
+        }
+        if !multiple && checked.len() > 1u64 { return .Err("radio choices accept one checked id") }
+        if !multiple && checked.is_empty() { choices[0u64].checked = true }
+    }
+    let other: Option<str> = ca_str(args, "other")
+    if other is .Some(o) && o.trim().is_empty() { return .Err("ask other placeholder must not be blank") }
+    let form: bool = field is .Some(_) || choices.len() > 0u64
+    let buttons: Vec<AkButton> = Vec.new<AkButton>()
+    let (default_id, cancel) = (ca_str(args, "defaultButton") ?? "", ca_str(args, "cancelButton") ?? "")
+    match args.get("buttons") {
+        .None => {
+            if !form { return .Err("${cmd} requires buttons") }
+            buttons.push(AkButton { id: "ok", label: "OK", hotkey: "" })
+            buttons.push(AkButton { id: "cancel", label: "Cancel", hotkey: "" })
+            if default_id.is_empty() { default_id = "ok" }
+            if cancel.is_empty() { cancel = "cancel" }
+        }
+        .Some(items) => {
+            if items.len() == 0u64 { return .Err("${cmd} requires at least one button") }
+            if items.len() > 6u64 { return .Err("too many buttons (max 6)") }
+            for i in 0..items.len() {
+                let .Some(b) = items.at(i) else { continue }
+                let (bid, label, key) = (ca_str(b, "id") ?? "", ca_str(b, "label") ?? "", tr_lower(ca_str(b, "hotkey") ?? ""))
+                if label.is_empty() { return .Err("ask button label must not be empty") }
+                if ak_controls(label, false) { return .Err("ask text must not contain control characters") }
+                if !key.is_empty() && (key.len() != 1u64 || key.byte(0u64) < 97u8 || key.byte(0u64) > 122u8) { return .Err("ask button hotkey must be one ASCII letter") }
+                if !key.is_empty() && !(input is .None) { return .Err("ask input does not take hotkeys") }
+                for o in buttons {
+                    if o.id == bid { return .Err("ask button ids must be unique") }
+                    if !key.is_empty() && o.hotkey == key { return .Err("ask button hotkeys must be unique") }
+                }
+                buttons.push(AkButton { id: bid, label, hotkey: key })
+            }
+        }
+    }
+    let message: str = ca_str(args, "message") ?? ""
+    if ak_controls(title, false) || ak_controls(message, true) { return .Err("ask text must not contain control characters") }
+    if message.split("\n").len() > 8u64 { return .Err("ask message must be at most 8 lines") }
+    let destructive: str = ca_str(args, "destructiveButton") ?? ""
+    let focus: Option<u64> = .None
+    for (role, want) in [("default", default_id.clone()), ("destructive", destructive.clone()), ("cancel", cancel.clone())] {
+        if want.is_empty() { continue }
+        let known: bool = false
+        for i in 0..buttons.len() {
+            if buttons[i].id == want {
+                known = true
+                if role == "default" { focus = .Some(i) }
+            }
+        }
+        if !known { return .Err("unknown ${role} button: ${want}") }
+    }
+    if !destructive.is_empty() && destructive == default_id { return .Err("default button must not be destructive") }
+    let align: u64 = match ca_str(args, "align") ?? "right" { "left" => 0u64, "center" => 1u64, "right" => 2u64, _ => return .Err("unknown align") }
+    match ca_str(args, "style") ?? "terminal" { "terminal" | "gui" => {}, _ => return .Err("unknown style") }
+    let width: u64 = ca_u64(args, "width") ?? 0u64
+    if args.get("width") is .Some(_) && (width < 10u64 || width > 100u64) { return .Err("width must be 10 to 100") }
+    let wait: f64 = ca_f64(args, "timeout") ?? 0.0f64
+    if args.get("timeout") is .Some(_) && !(wait > 0.0f64 && wait <= 86_400.0f64) { return .Err("timeout must be more than 0 and at most 86400 seconds") }
+    .Ok(AkAsk {
+        id: id.clone(), title, message, buttons: move buttons, focus, destructive, cancel, align, width, input,
+        placeholder: ca_str(args, "placeholder") ?? "", text, choices: move choices, multiple, other, other_on: false,
+        before: .None, cursor, until_ns: if wait > 0.0f64 { now_ns + (wait * 1_000.0f64).to_u64() * 1_000_000u64 } else { 0u64 },
+    })
+}
+
+priv fn ca_ask(mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, now_ns: u64) -> CaRes needs { ui.WindowHost, std.sys.Random } {
+    if cmd == "ask.open" {
+        let at: CaAt = match ca_resolve(app, false, target ?? "active", ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+        if app.wins[at.wi].model.tree.sessions[at.i].ask is .Some(_) { return .Fail("ask already pending") }
+        let ask: AkAsk = match ak_parse(cmd, args, bt_fresh_id(), now_ns) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+        let id: str = ask.id.clone()
+        app.wins[at.wi].model.tree.sessions[at.i].ask = .Some(move ask)
+        app.wins[at.wi].model.dirty = true
+        if ca_bool(args, "follow") { bt_show_window(mut app.wins[at.wi]) }
+        return .Id(id)
+    }
+    let .Some(id) = target else { return .Fail("${cmd} requires an ask id") }
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let hit: bool = match app.wins[wi].model.tree.sessions[si].ask { .Some(a) => tr_lower(a.id) == tr_lower(id), .None => false }
+            if !hit { continue }
+            if cmd == "ask.result" { return .Result(ak_plain("pending")) }
+            bt_ask_end(mut app, wi, si, ak_plain("cancelled"))
+            return .Done
+        }
+    }
+    for d in app.agent.asked { if tr_lower(d.0) == tr_lower(id) { return .Result(d.1.clone()) } }
+    .Fail("unknown ask: ${id}")
+}
+
+/// Closes the session's dialog and keeps `result` for `ask.result`.
+priv fn bt_ask_end(mut app: BtApp, wi: u64, si: u64, result: str) {
+    if std.mem.replace(mut app.wins[wi].model.tree.sessions[si].ask, .None) is .Some(a) { bt_ask_keep(mut app.agent, a.id, result) }
+    app.wins[wi].model.dirty = true
+}
+
+priv fn bt_ask_keep(mut agent: BtAgent, id: str, result: str) {
+    agent.asked.push((id.clone(), result.clone()))
+    if agent.asked.len() > AG_ANSWER_CAP { let _ = agent.asked.try_remove(0u64) }
+}
+
+/// Applies what a key or click did to the dialog on screen.
+priv fn bt_ask_did(mut app: BtApp, wi: u64, si: u64, did: AkDid) {
+    let result: str = match app.wins[wi].model.tree.sessions[si].ask {
+        .None => return,
+        .Some(a) => match did {
+            .Press(i) => ak_answer(a, .Some(i)),
+            .Escape => ak_answer(a, .None),
+            _ => "",
+        },
+    }
+    if result.is_empty() { app.wins[wi].model.dirty = true } else { bt_ask_end(mut app, wi, si, result) }
+}
+
+/// What the user did to the dialog on screen.
+priv enum AkEvent {
+    Key { key: i32, shift: bool, command: bool },
+    Type(str),
+    /// Pasted text goes only into a text field, never to a hotkey.
+    Paste(str),
+    Press(u64),
+    Row(u64),
+}
+
+priv fn bt_ask_apply(mut app: BtApp, wi: u64, event: AkEvent) {
+    let .Some(si) = ak_shown(app.wins[wi].model) else { return }
+    let did: AkDid = .Nothing
+    if std.mem.replace(mut app.wins[wi].model.tree.sessions[si].ask, .None) is .Some(ask) {
+        let a: AkAsk = ask
+        did = match event {
+            .Key { key, shift, command } => ak_key(mut a, key, shift, command),
+            .Type(text) => ak_type(mut a, text),
+            .Paste(text) => if ak_takes_text(a) { ak_type(mut a, text) } else { AkDid.Nothing },
+            .Press(i) => AkDid.Press(i),
+            .Row(i) => {
+                ak_toggle(mut a, i)
+                AkDid.Changed
+            }
+        }
+        app.wins[wi].model.tree.sessions[si].ask = .Some(move a)
+    }
+    bt_ask_did(mut app, wi, si, did)
+}
+
+priv fn bt_ask_event(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, text: str) {
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+    if ev.kind == ui.engine.EV_KEY {
+        if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { return }
+        bt_ask_apply(mut app, wi, .Key { key: ev.a, shift: mods.shift, command: mods.super_key })
+    } else if ev.kind == ui.engine.EV_COMMIT {
+        if !text.is_empty() { bt_ask_apply(mut app, wi, .Type(text.clone())) }
+    } else if ev.kind == ui.engine.EV_TEXT && !mods.ctrl && !mods.super_key && bt_is_typed(ev.b) {
+        bt_ask_apply(mut app, wi, .Type(std.text.from_scalar(ev.b.to_u32())))
+    }
+}
+
+/// Cancels dialogs whose time is up, and those whose session is gone.
+priv fn bt_ask_expire(mut app: BtApp, now_ns: u64) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let over: bool = match app.wins[wi].model.tree.sessions[si].ask { .Some(a) => a.until_ns > 0u64 && now_ns >= a.until_ns, .None => false }
+            if over { bt_ask_end(mut app, wi, si, ak_plain("cancelled")) }
+        }
+    }
+}

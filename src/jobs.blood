@@ -1,0 +1,442 @@
+/// Shell lines the app starts for `keymap.conf` commands and `hooks.conf` hooks. Each runs under a
+/// `__job` process of this program, which waits for it and reports back over the control socket, so
+/// the app never waits for a script and needs no timer to learn that one ended.
+namespace bterm
+
+priv const JB_QUEUE_CAP: u64 = 256u64
+
+/// One hook and the events waiting for its script.
+priv struct JbHook {
+    priv hook: KfHook,
+    /// The job running for it, 0 when idle.
+    priv job: u64,
+    priv since_ns: u64,
+    /// Sequence numbers of the events still to run.
+    priv queue: Vec<JbTurn>,
+    priv dropped: u64,
+    priv failure: str,
+    /// Removed from the file while its script runs.
+    priv retired: bool,
+}
+
+/// What one run of a hook is given.
+priv struct JbTurn {
+    priv env: Vec<(str, str)>,
+    priv input: str,
+}
+
+/// A custom command that has not ended yet.
+priv struct JbCommand {
+    priv job: u64,
+    priv name: str,
+    priv session: str,
+    priv error_hud: bool,
+    priv position: str,
+}
+
+priv struct JbState {
+    /// This program's own path, empty when it is unknown and nothing can start.
+    priv exe: str,
+    priv next: u64,
+    priv commands: Vec<JbCommand>,
+    priv hooks: Vec<JbHook>,
+    priv notes: Vec<KfNote>,
+    /// The last event the hooks have seen.
+    priv seen: u64,
+    priv launched: bool,
+}
+
+priv fn jb_new() -> JbState {
+    JbState { exe: "", next: 1u64, commands: Vec.new<JbCommand>(), hooks: Vec.new<JbHook>(), notes: Vec.new<KfNote>(), seen: 0u64, launched: false }
+}
+
+/// Where `keymap.conf` and `hooks.conf` live: `~/.config/agterm-blood`, or `config` inside a state
+/// directory of one's own. Empty for a run without a state directory.
+priv fn jb_config_dir(agent: BtAgent) -> str needs { std.sys.Env } {
+    if agent.state_dir.is_empty() { return "" }
+    if std.sys.Env.var_non_empty("AGTERM_BLOOD_STATE_DIR") is .Some(_) { return "${agent.state_dir}/config" }
+    match std.sys.Env.var_non_empty("HOME") { .Some(h) => "${h}/.config/agterm-blood", .None => "" }
+}
+
+/// The file's text, "" when there is none. One that cannot be read is reported like a bad line.
+priv fn jb_read(path: str, mut notes: Vec<KfNote>) -> str needs { std.sys.Fs } {
+    if !cio_path_exists(path) { return "" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        _ => {
+            notes.push(KfNote { line: 0u64, message: "cannot read ${path}" })
+            ""
+        }
+    }
+}
+
+/// Rebuilds the keymap from the config file's bindings and `keymap.conf`.
+priv fn bt_load_keymap(mut app: BtApp) needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    app.keymap = km_build(app.platform, app.cfg.keys.view_of())
+    let dir: str = jb_config_dir(app.agent)
+    if !dir.is_empty() {
+        let text: str = jb_read("${dir}/keymap.conf", mut app.keymap.notes)
+        kf_apply(mut app.keymap, text, app.platform)
+    }
+    app.leader = Vec.new<BtChord>()
+    bt_refresh_palette_entries_all(mut app)
+}
+
+/// Rereads `hooks.conf`. A hook whose line stayed keeps its script, its queue and its counters.
+priv fn bt_load_hooks(mut app: BtApp) needs { std.sys.Env, std.sys.Fs } {
+    let dir: str = jb_config_dir(app.agent)
+    if dir.is_empty() { return }
+    let unread: Vec<KfNote> = Vec.new<KfNote>()
+    let text: str = jb_read("${dir}/hooks.conf", mut unread)
+    let (found, notes) = kf_hooks(text)
+    // Keeps the hooks that run now when their file cannot be read.
+    if unread.len() > 0u64 {
+        app.agent.jobs.notes = move unread
+        return
+    }
+    let old: Vec<JbHook> = std.mem.replace(mut app.agent.jobs.hooks, Vec.new<JbHook>())
+    for h in move found {
+        let at: Option<u64> = .None
+        for k in 0..old.len() { if old[k].hook.kind == h.kind && old[k].hook.shell == h.shell { at = .Some(k) } }
+        if at is .Some(k) {
+            if old.try_remove(k) is .Some(kept) {
+                kept.hook.line = h.line
+                kept.retired = false
+                app.agent.jobs.hooks.push(move kept)
+            }
+        } else {
+            app.agent.jobs.hooks.push(JbHook { hook: move h, job: 0u64, since_ns: 0u64, queue: Vec.new<JbTurn>(), dropped: 0u64, failure: "", retired: false })
+        }
+    }
+    for h in move old {
+        if h.job == 0u64 { continue }
+        h.queue = Vec.new<JbTurn>()
+        h.retired = true
+        app.agent.jobs.hooks.push(move h)
+    }
+    app.agent.jobs.notes = move notes
+}
+
+/// Starts `shell` detached and answers its job number, or 0.
+priv fn jb_start(mut agent: BtAgent, shell: str, env: [(str, str)], cwd: str, input: str, capture: bool) -> u64 needs { std.sys.Process, std.sys.Env } {
+    if agent.jobs.exe.is_empty() { return 0u64 }
+    let job: u64 = agent.jobs.next
+    agent.jobs.next += 1u64
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let path: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    let vars: Vec<(str, str)> = Vec.new<(str, str)>()
+    for e in env { vars.push((e.0.clone(), e.1.clone())) }
+    // The last two hold `agtermctl` wherever the real agterm is installed.
+    vars.push(("PATH", "${path}:/usr/local/bin:/opt/homebrew/bin:/Applications/agterm.app/Contents/MacOS:${home}/Applications/agterm.app/Contents/MacOS"))
+    vars.push(("AGTERM_STATE_DIR", agent.state_dir.clone()))
+    let socket: str = ct_socket_path(agent.state_dir)
+    vars.push(("AGTERM_SOCKET", socket.clone()))
+    let words: Vec<str> = [agent.jobs.exe.clone(), "__job", socket, "${job}", if capture { "1" } else { "0" }, cwd.clone(), shell.clone(), input.clone()]
+    if kp_detach(vars.view_of(), words.view_of()) { job } else { 0u64 }
+}
+
+/// `__job SOCKET JOB CAPTURE CWD SHELL INPUT`: runs the line, waits, and reports.
+priv fn jb_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if words.len() < 6u64 { return 2u8 }
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    cmd.args = ["-c", words[4u64].clone()]
+    cmd.cwd = words[3u64].clone()
+    let capture: bool = words[2u64] == "1"
+    let code: u64 = 127u64
+    let text: str = ""
+    try {
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: if words[5u64].is_empty() { .Null } else { .Pipe }, stdout: .Null, stderr: if capture { .Capture } else { .Null },
+            own_group: false, reset_sigpipe: true, detached: false,
+        })?
+        if !words[5u64].is_empty() {
+            // A script that never reads its input is fine.
+            let _: Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str("${words[5u64]}\n"))
+            child.close_stdin()
+        }
+        let exit: std.sys.Exit = if capture {
+            let out: std.sys.Output = child.close()?
+            text = out.stderr.trim().clone()
+            out.status
+        } else {
+            child.wait()?
+        }
+        code = match exit { .Code { code: c } => c.to_u64(), .Signal { number } => 128u64 + number.to_u64(), .Unknown => 1u64 }
+    } catch { std.sys.IoError { .. } => { text = "cannot start /bin/sh" } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "job.done")
+    w.key("args")
+    w.begin_object()
+    w.field_str("id", words[1u64])
+    w.field_u64("code", code)
+    w.field_str("text", ch_truncate_utf8(text, 600u64))
+    w.end_object()
+    w.end_object()
+    jb_send(words[0u64], "${std.json.Writer.finish(move w)}\n")
+    0u8
+}
+
+/// Writes one request. The socket is a blocking one, so the read ends with the answer.
+priv fn jb_send(path: str, line: str) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+    if move got is .Ok(fd) {
+        let wire: HdWire = hd_wire(move fd)
+        wire.tx.push_str(line)
+        hd_flush(mut wire)
+        let _ = hd_recv(mut wire)
+        let HdWire { fd: open, .. } = move wire
+        std.os.close_quiet(move open)
+    }
+}
+
+/// The values a custom command sees, empty without a session.
+priv fn jb_command_vars(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
+    let m: view BtWinModel = app.wins[wi].model
+    let (session, name, workspace, place): (str, str, str, str) = match bt_find_pane_session(m, pane) {
+        .Some((si, _)) => {
+            let s: view TrSession = m.tree.sessions[si]
+            let title: str = match tr_find_workspace(m.tree, s.workspace) { .Some(w) => m.tree.workspaces[w].name.clone(), .None => "" }
+            (s.id.clone(), sb_session_label(m, s), s.workspace.clone(), title)
+        }
+        .None => ("", "", "", ""),
+    }
+    let (cwd, picked): (str, str) = match bt_find_pane_idx(m.panes.view_of(), pane) {
+        .Some(pi) => (m.panes[pi].cwd.clone(), m.panes[pi].state.term.selected_text()),
+        .None => ("", ""),
+    }
+    let role: str = "left"
+    if bt_find_pane_session(m, pane) is .Some((_, ti)) { role = tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)) }
+    [
+        ("AGT_SESSION_ID", session), ("AGT_SESSION_NAME", name), ("AGT_SESSION_PWD", cwd), ("AGT_SESSION_HOST", ""),
+        ("AGT_WORKSPACE_ID", workspace), ("AGT_WORKSPACE_NAME", place), ("AGT_WINDOW_ID", m.uuid.clone()), ("AGT_WINDOW_NAME", m.native_title.clone()),
+        ("AGT_PANE", role), ("AGT_PANE_ID", tr_pane_id(m.tree, pane)), ("AGT_SELECTION", picked), ("AGT_SOCKET", ct_socket_path(app.agent.state_dir)),
+    ]
+}
+
+/// Starts the custom command `at` for a pane. The answer names what kept it from starting.
+priv fn bt_run_command(mut app: BtApp, wi: u64, pane: PaneId, at: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
+    if at >= app.keymap.commands.len() { return .Err("no such command") }
+    let vars: Vec<(str, str)> = jb_command_vars(app, wi, pane)
+    let shell: str = kf_expand(app.keymap.commands[at].shell, vars.view_of())
+    let error_hud: bool = app.keymap.commands[at].error_hud
+    let cwd: str = vars[2u64].1.clone()
+    let job: u64 = jb_start(mut app.agent, shell, vars.view_of(), cwd, "", error_hud)
+    let name: str = app.keymap.commands[at].name.clone()
+    if job == 0u64 { return .Err("cannot start ${name}") }
+    app.agent.jobs.commands.push(JbCommand { job, name, session: vars[0u64].1.clone(), error_hud, position: app.keymap.commands[at].position.clone() })
+    .Ok(())
+}
+
+/// Queues new events for the hooks that listen, and starts every hook that is free.
+priv fn bt_run_hooks(mut app: BtApp, now_ns: u64) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if app.agent.state_dir.is_empty() { return }
+    if !app.agent.jobs.launched {
+        app.agent.jobs.launched = true
+        bt_emit(mut app, "app.launched", "", "", "", "{}")
+    }
+    if app.agent.jobs.seen == app.agent.seq { return bt_start_hooks(mut app, now_ns) }
+    for e in app.agent.events {
+        if e.seq <= app.agent.jobs.seen { continue }
+        for k in 0..app.agent.jobs.hooks.len() {
+            if app.agent.jobs.hooks[k].retired || app.agent.jobs.hooks[k].hook.kind != e.kind { continue }
+            let status: str = ""
+            let doc: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(e.payload)
+            if move doc is .Ok(d) { status = ca_str(d.root(), "status") ?? "" }
+            app.agent.jobs.hooks[k].queue.push(JbTurn {
+                env: [
+                    ("AGT_EVENT_KIND", e.kind.clone()), ("AGT_EVENT_STATUS", status), ("AGT_EVENT_HOST", ""), ("AGT_SESSION_ID", e.session.clone()),
+                    ("AGT_WORKSPACE_ID", e.workspace.clone()), ("AGT_WINDOW_ID", e.window.clone()), ("AGT_SOCKET", ct_socket_path(app.agent.state_dir)),
+                ],
+                input: ca_event_json(e),
+            })
+            if app.agent.jobs.hooks[k].queue.len() > JB_QUEUE_CAP {
+                let _ = app.agent.jobs.hooks[k].queue.try_remove(0u64)
+                app.agent.jobs.hooks[k].dropped += 1u64
+            }
+        }
+    }
+    app.agent.jobs.seen = app.agent.seq
+    bt_start_hooks(mut app, now_ns)
+}
+
+priv fn bt_start_hooks(mut app: BtApp, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    for k in 0..app.agent.jobs.hooks.len() {
+        if app.agent.jobs.hooks[k].job != 0u64 { continue }
+        let turn: JbTurn = match app.agent.jobs.hooks[k].queue.try_remove(0u64) { .Some(t) => move t, .None => continue }
+        let shell: str = app.agent.jobs.hooks[k].hook.shell.clone()
+        let job: u64 = jb_start(mut app.agent, shell, turn.env.view_of(), "", turn.input, false)
+        app.agent.jobs.hooks[k].job = job
+        app.agent.jobs.hooks[k].since_ns = now_ns
+        if job == 0u64 { app.agent.jobs.hooks[k].failure = "cannot start" }
+    }
+}
+
+/// `job.done`, sent by `jb_main`: tells the user about a failure once.
+priv fn ca_job_done(
+    mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let job: u64 = try { std.num.parse_u64(ca_str(args, "id") ?? "0")? } catch { _ => 0u64 }
+    let code: u64 = ca_u64(args, "code") ?? 1u64
+    let text: str = ca_str(args, "text") ?? ""
+    if job == 0u64 { return .Fail("no such job") }
+    let window: u64 = ca_front_window(app) ?? 0u64
+    for k in 0..app.agent.jobs.hooks.len() {
+        if app.agent.jobs.hooks[k].job != job { continue }
+        app.agent.jobs.hooks[k].job = 0u64
+        if app.agent.jobs.hooks[k].retired {
+            let _ = app.agent.jobs.hooks.try_remove(k)
+        } else if code == 0u64 {
+            app.agent.jobs.hooks[k].failure = ""
+        } else {
+            let first: bool = app.agent.jobs.hooks[k].failure.is_empty()
+            app.agent.jobs.hooks[k].failure = "exit ${code}"
+            let kind: str = app.agent.jobs.hooks[k].hook.kind.clone()
+            if first { bt_set_toast(mut app, window, "Hook on ${kind} failed (exit ${code})", now_ns) }
+        }
+        return .Done
+    }
+    for k in 0..app.agent.jobs.commands.len() {
+        if app.agent.jobs.commands[k].job != job { continue }
+        if app.agent.jobs.commands.try_remove(k) is .Some(c) {
+            if code == 0u64 { return .Done }
+            let title: str = "${c.name} failed (exit ${code})"
+            if c.error_hud && !c.session.is_empty() {
+                let w: std.json.Writer = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("cmd", "session.hud.open")
+                w.field_str("target", c.session)
+                w.key("args")
+                w.begin_object()
+                w.field_str("message", title)
+                w.field_str("detail", text)
+                w.field_str("position", c.position)
+                w.field_f64("hideAfter", 10.0f64)
+                w.end_object()
+                w.end_object()
+                let shown: CaRes = ca_run(mut app, std.json.Writer.finish(move w), mux, now_ns)
+                if !(shown is .Fail(_)) { return .Done }
+            }
+            bt_set_toast(mut app, window, title, now_ns)
+        }
+        return .Done
+    }
+    .Fail("no such job")
+}
+
+/// `keymap.list`, `keymap.run`, `keymap.run.pane`, `hooks.list`, and the two reloads.
+priv fn ca_conf(
+    mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, now_ns: u64,
+) -> CaRes needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match cmd {
+        "keymap.reload" => {
+            bt_load_keymap(mut app)
+            .Result("{\"count\":${app.keymap.notes.len()}}")
+        }
+        "hooks.reload" => {
+            bt_load_hooks(mut app)
+            .Result("{\"count\":${app.agent.jobs.notes.len()}}")
+        }
+        "keymap.run" | "keymap.run.pane" => {
+            let .Some(name) = ca_str(args, "name") else { return .Fail("keymap.run requires a command name") }
+            let at: Option<u64> = .None
+            for i in 0..app.keymap.commands.len() { if app.keymap.commands[i].name == name { at = .Some(i) } }
+            let .Some(i) = at else { return .Fail("no such custom command: ${name}") }
+            let to: CaAt = match ca_resolve(app, false, target ?? "active", ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+            let id: str = app.wins[to.wi].model.tree.sessions[to.i].id.clone()
+            let pane: PaneId = match ca_pane(app.wins[to.wi].model, to.i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            match bt_run_command(mut app, to.wi, pane, i) { .Ok(_) => .Id(id), .Err(e) => .Fail(e.clone()) }
+        }
+        "keymap.list" => .Result(jb_keymap_json(app.keymap, "${jb_config_dir(app.agent)}/keymap.conf", app.platform)),
+        "hooks.list" => .Result(jb_hooks_json(app.agent, "${jb_config_dir(app.agent)}/hooks.conf", now_ns)),
+        _ => .Fail("unsupported command: ${cmd}"),
+    }
+}
+
+priv fn jb_notes_json(mut w: std.json.Writer, notes: [KfNote]) {
+    w.key("diagnostics")
+    w.begin_array()
+    for n in notes {
+        w.begin_object()
+        w.field_u64("line", n.line)
+        w.field_str("message", n.message)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn jb_keymap_json(km: BtKeymap, path: str, platform: ui.terminal.HostPlatform) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("keymap")
+    w.begin_object()
+    w.field_str("path", path)
+    w.key("actions")
+    w.begin_array()
+    for a in KF_NAMED {
+        w.begin_object()
+        w.field_str("action", a.0)
+        let own: Option<u64> = .None
+        for i in 0..km.bound.len() { if km.bound[i].name == a.0 { own = .Some(i) } }
+        if own is .Some(i) {
+            w.field_str("chord", km.bound[i].keys)
+            w.field_bool("overridden", true)
+        } else {
+            for b in km.bindings { if b.action == a.1 { w.field_str("chord", km_format_chord_display(b.chord, platform)); break } }
+        }
+        w.end_object()
+    }
+    for b in km.bound {
+        let named: bool = false
+        for a in KF_NAMED { if a.0 == b.name { named = true } }
+        if named { continue }
+        w.begin_object()
+        w.field_str("action", b.name)
+        w.field_str("chord", b.keys)
+        w.field_bool("overridden", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("commands")
+    w.begin_array()
+    for c in km.commands {
+        w.begin_object()
+        w.field_str("name", c.name)
+        if !c.keys.is_empty() { w.field_str("shortcut", c.keys) }
+        w.field_bool("errorHud", c.error_hud)
+        w.field_str("errorPosition", c.position)
+        w.field_bool("repeats", false)
+        w.end_object()
+    }
+    w.end_array()
+    jb_notes_json(mut w, km.notes.view_of())
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn jb_hooks_json(agent: BtAgent, path: str, now_ns: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("hooks")
+    w.begin_object()
+    w.field_str("path", path)
+    jb_notes_json(mut w, agent.jobs.notes.view_of())
+    w.key("hooks")
+    w.begin_array()
+    for h in agent.jobs.hooks {
+        w.begin_object()
+        w.field_str("kind", h.hook.kind)
+        w.field_str("command", h.hook.shell)
+        w.field_u64("line", h.hook.line)
+        if h.job != 0u64 { w.field_f64("elapsedSeconds", dm_elapsed_ns(h.since_ns, now_ns).to_f64() / 1.0e9f64) }
+        w.field_u64("pending", h.queue.len())
+        w.field_u64("dropped", h.dropped)
+        if !h.failure.is_empty() { w.field_str("lastFailure", h.failure) }
+        if h.retired { w.field_bool("retired", true) }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}

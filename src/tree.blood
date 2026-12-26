@@ -1,0 +1,725 @@
+/// The workspace → session → companion tree behind the sidebar and the control socket.
+///
+/// A session is a `LyTab` plus the metadata agterm keeps about it. The layout stays the owner of tabs
+/// and panes: `tr_adopt` gives every new tab a session and `tr_prune` drops the sessions whose tab is
+/// gone, so no layout transition has to know that the tree exists. Pure: ids come from the caller.
+namespace bterm
+
+priv const TR_SIDEBAR_MIN_PT: f32 = 160.0
+priv const TR_SIDEBAR_MAX_PT: f32 = 600.0
+priv const TR_SIDEBAR_DEFAULT_PT: f32 = 230.0
+
+@derive(Copy, Eq, Show)
+priv enum TrStatus { Idle, Active, Completed, Blocked }
+
+priv fn tr_status_name(s: TrStatus) -> str {
+    match s {
+        .Idle => "idle",
+        .Active => "active",
+        .Completed => "completed",
+        .Blocked => "blocked",
+    }
+}
+
+priv fn tr_status_parse(s: str) -> Option<TrStatus> {
+    match s {
+        "idle" => .Some(.Idle),
+        "active" => .Some(.Active),
+        "completed" => .Some(.Completed),
+        "blocked" => .Some(.Blocked),
+        _ => .None,
+    }
+}
+
+/// Lower is more urgent, as in agterm's `AgentStatus`.
+priv fn tr_status_rank(s: TrStatus) -> u64 {
+    match s {
+        .Blocked => 0u64,
+        .Active => 1u64,
+        .Completed => 2u64,
+        .Idle => 3u64,
+    }
+}
+
+@derive(Eq, Show)
+priv struct TrWorkspace {
+    priv id: str,
+    priv name: str,
+    priv collapsed: bool,
+    /// In the window's focus set, which `focus_filter` narrows the sidebar to.
+    priv focused: bool,
+    priv tint: str = "",
+    priv tint_on: u8 = 1u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum TrPaneRole { Left, Right }
+
+/// A pane's durable identity, the `paneID` agents address.
+@derive(Eq, Show)
+priv struct TrPane {
+    priv pane: PaneId,
+    priv id: str,
+    /// Last known working directory, where the pane's shell starts after a relaunch.
+    priv cwd: str,
+    /// The holder on another Mac this pane shows, empty for a shell of its own.
+    priv far: str = "",
+}
+
+/// Where a session attached from another Mac comes from, and what of it was mirrored last.
+priv struct TrFar {
+    priv host: str,
+    priv session: str,
+    priv name: str = "",
+    priv unseen: u64 = 0u64,
+    /// Every pane there that was ever attached here: one closed here stays closed.
+    priv known: Vec<str> = Vec.new<str>(),
+}
+
+@derive(Copy, Eq, Show)
+priv enum TrCoverKind { Scratch, Overlay }
+
+/// A terminal shown over a session's panes: its scratch shell or an overlay program. It lives in a
+/// layout tab of its own, which belongs to the session instead of being one.
+priv struct TrCover {
+    priv kind: TrCoverKind,
+    priv tab: TabId,
+    priv pane: PaneId,
+    priv id: str,
+    /// Keep the program's last screen after it exits, until a key press.
+    priv hold: bool,
+    /// Share of the workspace a floating overlay takes on both axes; 0 covers it all.
+    priv percent: u64,
+    priv hidden: bool,
+    /// A page shown in place of a program.
+    priv page: Option<PgPage> = .None,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PgKind { Html, Url, Markdown, Text, Image }
+
+/// A page over a session. A web view draws it, on top of a cover whose terminal only holds the place.
+priv struct PgPage {
+    /// The web view's number.
+    priv view: u64,
+    priv kind: PgKind,
+    /// The file or the address it was opened with.
+    priv source: str,
+    /// The folder an HTML file may read, empty for none.
+    priv grant: str,
+    priv flags: u64,
+    /// `loading`, `loaded` or `failed`.
+    priv state: str = "loading",
+    priv error: str = "",
+    priv title: str = "",
+    priv url: str = "",
+    priv back: bool = false,
+    priv forward: bool = false,
+    /// With a text file: the last lines to show (0 for all), and the line to mark.
+    priv tail: u64 = 0u64,
+    priv line: u64 = 0u64,
+    /// Where the view was put last, and whether it was shown.
+    priv at: Option<LyRect> = .None,
+    priv shown: bool = false,
+}
+
+/// A passive message panel over a session. It takes no input.
+priv struct TrHud {
+    priv message: str,
+    priv detail: str,
+    /// One of `TR_HUD_POSITIONS`.
+    priv position: u64,
+    priv background: str,
+    priv ink: str,
+    priv spinner: str,
+    priv hide_after: f64,
+    /// When it hides itself; 0 keeps it until it is closed.
+    priv until_ns: u64,
+}
+
+/// Row by row, so an index splits into its row and its column.
+priv const TR_HUD_POSITIONS: [str; 9] = [
+    "top-left", "top-center", "top-right", "center-left", "center", "center-right", "bottom-left", "bottom-center", "bottom-right",
+]
+
+priv struct TrSession {
+    priv id: str,
+    priv tab: TabId,
+    priv workspace: str,
+    /// The parent session's id for a companion, empty for a top-level session.
+    priv parent: str,
+    /// The user's own name; empty shows the terminal title.
+    priv name: str,
+    priv context: str,
+    priv status: TrStatus,
+    priv status_blink: bool,
+    priv status_auto_reset: bool,
+    priv status_changed_ms: u64,
+    priv selected_ms: u64,
+    priv flagged: bool,
+    priv unseen: u64,
+    priv collapsed: bool,
+    priv panes: Vec<TrPane>,
+    priv covers: Vec<TrCover>,
+    /// Exit status of the last overlay program that ran to its end.
+    priv overlay_exit: Option<u64>,
+    priv hud: Option<TrHud>,
+    /// A caller's question, shown while the session is.
+    priv ask: Option<AkAsk>,
+    /// Keep the session's program on screen after it exits.
+    priv hold: bool,
+    /// The label at the last sync, which names the session in its `session.closed`.
+    priv label: str,
+    /// `session.created` went out for it.
+    priv announced: bool,
+    /// What the last sync saw shown: 1 the split, 2 the scratch, 255 before the first one.
+    priv seen_panes: u8 = 255u8,
+    /// The split was put away with its shell running. The layout keeps it as a zoom on the first pane.
+    priv split_hidden: bool = false,
+    /// A color name or `#rrggbb`, empty for none, and whether it shows on the icon (1), the name (2) or both.
+    priv tint: str = "",
+    priv tint_on: u8 = 1u8,
+    /// One line under the row saying what the session is doing. Never saved.
+    priv info: str = "",
+    priv info_after: f64 = 0.0f64,
+    priv info_until_ns: u64 = 0u64,
+    /// Out of the sidebar until this wall-clock time; 0 when it is not snoozed.
+    priv snooze_ms: u64 = 0u64,
+    priv snooze_wake: str = "",
+    priv far: Option<TrFar> = .None,
+}
+
+/// Whether the session, or the parent it goes with, is put away now. A blocked one that asked for it shows.
+priv fn tr_snoozed(t: TrTree, i: u64) -> bool {
+    if t.sessions[i].snooze_ms > 0u64 { return !(t.sessions[i].snooze_wake == "while-blocked" && t.sessions[i].status is .Blocked) }
+    if tr_find_session(t, t.sessions[i].parent) is .Some(p) { return t.sessions[p].snooze_ms > 0u64 && tr_snoozed(t, p) }
+    false
+}
+
+priv struct TrTree {
+    priv workspaces: Vec<TrWorkspace>,
+    /// Sidebar order. A companion always follows its parent, in the parent's workspace.
+    priv sessions: Vec<TrSession>,
+    priv active_workspace: str,
+    priv sidebar_visible: bool,
+    priv sidebar_w: f32,
+    /// Show only flagged sessions.
+    priv flagged_only: bool,
+    /// Show only workspaces in the focus set. Never on while the set is empty.
+    priv focus_filter: bool,
+    /// The window's own name, "" for one named after its session.
+    priv title: str,
+    /// Bumped by every change worth saving.
+    priv rev: u64,
+    /// The `rev` and the active session the last sync pass reported.
+    priv seen_rev: u64,
+    priv seen_active: str,
+}
+
+/// Where a new session goes. Empty fields fall back to the active workspace's end.
+priv struct TrPlace {
+    priv workspace: str,
+    priv parent: str,
+    priv name: str,
+}
+
+priv fn tr_place_default() -> TrPlace {
+    TrPlace { workspace: "", parent: "", name: "" }
+}
+
+priv fn tr_new() -> TrTree {
+    TrTree {
+        workspaces: Vec.new<TrWorkspace>(),
+        sessions: Vec.new<TrSession>(),
+        active_workspace: "",
+        sidebar_visible: false,
+        sidebar_w: TR_SIDEBAR_DEFAULT_PT,
+        flagged_only: false,
+        focus_filter: false,
+        title: "",
+        rev: 0u64,
+        seen_rev: 0u64,
+        seen_active: "",
+    }
+}
+
+priv fn tr_touch(mut t: TrTree) { t.rev += 1u64 }
+
+priv fn tr_find_workspace(t: TrTree, id: str) -> Option<u64> {
+    for i in 0..t.workspaces.len() {
+        if t.workspaces[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tr_find_session(t: TrTree, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for i in 0..t.sessions.len() {
+        if t.sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tr_find_tab(t: TrTree, tab: TabId) -> Option<u64> {
+    for i in 0..t.sessions.len() {
+        if t.sessions[i].tab == tab { return .Some(i) }
+        for c in t.sessions[i].covers { if c.tab == tab { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn tr_cover_of(s: TrSession, kind: TrCoverKind) -> Option<u64> {
+    for i in 0..s.covers.len() { if s.covers[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+/// Session and cover indices of the cover holding `pane`.
+priv fn tr_find_cover(t: TrTree, pane: PaneId) -> Option<(u64, u64)> {
+    for i in 0..t.sessions.len() {
+        for k in 0..t.sessions[i].covers.len() { if t.sessions[i].covers[k].pane == pane { return .Some((i, k)) } }
+    }
+    .None
+}
+
+/// The tab that represents the session on screen: a shown overlay, else a shown scratch, else its panes.
+priv fn tr_front_tab(s: TrSession) -> TabId {
+    for kind in [TrCoverKind.Overlay, TrCoverKind.Scratch] {
+        if tr_cover_of(s, kind) is .Some(k) && !s.covers[k].hidden { return s.covers[k].tab }
+    }
+    s.tab
+}
+
+/// What a floating overlay leaves visible behind it.
+priv fn tr_under_tab(s: TrSession) -> TabId {
+    if tr_cover_of(s, .Scratch) is .Some(k) && !s.covers[k].hidden { s.covers[k].tab } else { s.tab }
+}
+
+/// The floating overlay on screen: its session and the share of the workspace it takes.
+priv fn tr_floating(t: TrTree, ws: LyWorkspace) -> Option<(u64, u64)> {
+    let .Some(i) = tr_active_session(t, ws) else { return .None }
+    let .Some(k) = tr_cover_of(t.sessions[i], .Overlay) else { return .None }
+    if t.sessions[i].covers[k].percent == 0u64 || t.sessions[i].covers[k].tab != ws.tabs[ws.active].id { return .None }
+    .Some((i, t.sessions[i].covers[k].percent))
+}
+
+priv fn tr_tab_index(ws: LyWorkspace, tab: TabId) -> Option<u64> {
+    for i in 0..ws.tabs.len() {
+        if ws.tabs[i].id == tab { return .Some(i) }
+    }
+    .None
+}
+
+/// The session on screen: the one behind the layout's active tab.
+priv fn tr_active_session(t: TrTree, ws: LyWorkspace) -> Option<u64> {
+    if ws.active >= ws.tabs.len() { return .None }
+    tr_find_tab(t, ws.tabs[ws.active].id)
+}
+
+priv fn tr_add_workspace(mut t: TrTree, id: str, name: str, collapsed: bool) -> u64 {
+    t.workspaces.push(TrWorkspace { id: id.clone(), name: name.clone(), collapsed, focused: false })
+    if t.active_workspace.is_empty() { t.active_workspace = id.clone() }
+    tr_touch(mut t)
+    t.workspaces.len() - 1u64
+}
+
+/// Inserts at `at`, which every caller keeps within `0..=len`.
+priv fn tr_insert(mut t: TrTree, at: u64, move s: TrSession) {
+    try { t.sessions.insert(at, move s)? } catch { std.NotFound { .. } => {} }
+}
+
+/// The index just past `parent` and its companions.
+priv fn tr_family_end(t: TrTree, parent: u64) -> u64 {
+    let end: u64 = parent + 1u64
+    while end < t.sessions.len() && t.sessions[end].parent == t.sessions[parent].id {
+        end += 1u64
+    }
+    end
+}
+
+priv fn tr_companion_count(t: TrTree, parent: u64) -> u64 {
+    tr_family_end(t, parent) - parent - 1u64
+}
+
+/// Gives `tab` a session with id `id`, or returns the one it has. A companion of a companion becomes a
+/// companion of the same parent: the tree nests one level.
+priv fn tr_adopt(mut t: TrTree, tab: TabId, id: str, place: TrPlace) -> u64 {
+    if tr_find_tab(t, tab) is .Some(i) { return i }
+    let workspace: str = if tr_find_workspace(t, place.workspace) is .Some(_) { place.workspace.clone() } else { t.active_workspace.clone() }
+    let parent: str = ""
+    let at: u64 = t.sessions.len()
+    if tr_find_session(t, place.parent) is .Some(found) {
+        let top: u64 = match tr_find_session(t, t.sessions[found].parent) {
+            .Some(up) => up,
+            .None => found,
+        }
+        parent = t.sessions[top].id.clone()
+        workspace = t.sessions[top].workspace.clone()
+        at = tr_family_end(t, top)
+    }
+    let made: TrSession = TrSession {
+        id: id.clone(), tab, workspace, parent, name: place.name.clone(), context: "",
+        status: .Idle, status_blink: false, status_auto_reset: false, status_changed_ms: 0u64, selected_ms: 0u64,
+        flagged: false, unseen: 0u64, collapsed: false, panes: Vec.new<TrPane>(),
+        covers: Vec.new<TrCover>(), overlay_exit: .None, hud: .None, ask: .None, hold: false, label: "", announced: false,
+    }
+    tr_insert(mut t, at, move made)
+    tr_touch(mut t)
+    at
+}
+
+/// Drops sessions whose tab the layout no longer has, promotes their orphaned companions to top-level
+/// sessions, and forgets the panes that closed. Returns the ids of the dropped sessions.
+priv fn tr_prune(mut t: TrTree, ws: LyWorkspace) -> Vec<str> {
+    let gone: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < t.sessions.len() {
+        match tr_tab_index(ws, t.sessions[i].tab) {
+            .Some(ti) => {
+                let c: u64 = 0u64
+                while c < t.sessions[i].covers.len() {
+                    if tr_tab_index(ws, t.sessions[i].covers[c].tab) is .None { let _ = t.sessions[i].covers.try_remove(c) } else { c += 1u64 }
+                }
+                let k: u64 = 0u64
+                while k < t.sessions[i].panes.len() {
+                    if ly_find_pane_in_tab(ws.tabs[ti], t.sessions[i].panes[k].pane) is .None {
+                        let _ = t.sessions[i].panes.try_remove(k)
+                        tr_touch(mut t)
+                    } else {
+                        k += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            .None => {
+                gone.push(t.sessions[i].id.clone())
+                let _ = t.sessions.try_remove(i)
+                tr_touch(mut t)
+            }
+        }
+    }
+    for id in gone {
+        for k in 0..t.sessions.len() {
+            if t.sessions[k].parent == id { t.sessions[k].parent = "" }
+        }
+    }
+    gone
+}
+
+priv fn tr_pane_id(t: TrTree, pane: PaneId) -> str {
+    for s in t.sessions {
+        for p in s.panes {
+            if p.pane == pane { return p.id.clone() }
+        }
+        for c in s.covers { if c.pane == pane { return c.id.clone() } }
+    }
+    ""
+}
+
+/// `left` is the first leaf of a tab, `right` every other one.
+priv fn tr_pane_role(tab: LyTab, pane: PaneId) -> TrPaneRole {
+    let panes: Vec<PaneId> = ly_tab_panes(tab)
+    if panes.len() > 0u64 && panes[0u64] != pane { .Right } else { .Left }
+}
+
+priv fn tr_role_name(r: TrPaneRole) -> str {
+    match r { .Left => "left", .Right => "right" }
+}
+
+/// Moves a session, and its companions with it, to the end of `workspace`.
+priv fn tr_move_to_workspace(mut t: TrTree, id: str, workspace: str) -> bool {
+    let .Some(from) = tr_find_session(t, id) else { return false }
+    if tr_find_workspace(t, workspace) is .None { return false }
+    t.sessions[from].parent = ""
+    let count: u64 = tr_family_end(t, from) - from
+    for _ in 0..count {
+        if t.sessions.try_remove(from) is .Some(s) {
+            s.workspace = workspace.clone()
+            t.sessions.push(move s)
+        }
+    }
+    tr_touch(mut t)
+    true
+}
+
+/// Takes a session and its companions out of the tree, in order.
+priv fn tr_take_family(mut t: TrTree, at: u64) -> Vec<TrSession> {
+    let out: Vec<TrSession> = Vec.new<TrSession>()
+    for _ in 0..tr_family_end(t, at) - at { if t.sessions.try_remove(at) is .Some(s) { out.push(move s) } }
+    out
+}
+
+/// Moves a session next to `anchor`: a companion among its siblings, a top-level session with its
+/// companions beside the anchor's whole group. A companion never leaves its group this way.
+priv fn tr_move_beside(mut t: TrTree, id: str, anchor: str, after: bool) -> bool {
+    let .Some(from) = tr_find_session(t, id) else { return false }
+    let .Some(near) = tr_find_session(t, anchor) else { return false }
+    if from == near { return false }
+    let parent: str = t.sessions[from].parent.clone()
+    let beside: u64 = near
+    if parent.is_empty() {
+        beside = tr_find_session(t, t.sessions[near].parent) ?? near
+        if beside == from { return false }
+    } else if t.sessions[near].parent != parent {
+        return false
+    }
+    let beside_id: str = t.sessions[beside].id.clone()
+    let workspace: str = t.sessions[beside].workspace.clone()
+    let family: Vec<TrSession> = tr_take_family(mut t, from)
+    let i: u64 = tr_find_session(t, beside_id) ?? 0u64
+    let at: u64 = if after { tr_family_end(t, i) } else { i }
+    for s in move family {
+        s.workspace = workspace.clone()
+        tr_insert(mut t, at, move s)
+        at += 1u64
+    }
+    tr_touch(mut t)
+    true
+}
+
+/// Puts a session under `parent` as its companion number `index`, the last one without an index. Its own
+/// companions become the new parent's, right after it.
+priv fn tr_move_under(mut t: TrTree, id: str, parent: str, index: Option<u64>) -> Result<(), str> {
+    if id == parent { return .Err("a session cannot move under itself") }
+    let .Some(from) = tr_find_session(t, id) else { return .Err("no such session: ${id}") }
+    let .Some(up) = tr_find_session(t, parent) else { return .Err("no such session: ${parent}") }
+    if !t.sessions[up].parent.is_empty() { return .Err("the new parent must be a top-level session") }
+    let workspace: str = t.sessions[up].workspace.clone()
+    let family: Vec<TrSession> = tr_take_family(mut t, from)
+    let i: u64 = tr_find_session(t, parent) ?? 0u64
+    let last: u64 = tr_family_end(t, i)
+    let at: u64 = if index is .Some(n) { std.num.min(i + 1u64 + std.num.min(n, last), last) } else { last }
+    for s in move family {
+        s.workspace = workspace.clone()
+        s.parent = parent.clone()
+        tr_insert(mut t, at, move s)
+        at += 1u64
+    }
+    tr_touch(mut t)
+    .Ok(())
+}
+
+/// Makes a companion a top-level session right after the group it leaves.
+priv fn tr_promote(mut t: TrTree, id: str) -> bool {
+    let .Some(from) = tr_find_session(t, id) else { return false }
+    let .Some(up) = tr_find_session(t, t.sessions[from].parent) else { return false }
+    let end: u64 = tr_family_end(t, up)
+    if t.sessions.try_remove(from) is .Some(s) {
+        s.parent = ""
+        tr_insert(mut t, end - 1u64, move s)
+    }
+    tr_touch(mut t)
+    true
+}
+
+/// Moves a session `up`, `down`, to the `top` or the `bottom` of its siblings. `false` for another word.
+priv fn tr_reorder(mut t: TrTree, id: str, to: str) -> bool {
+    let .Some(from) = tr_find_session(t, id) else { return false }
+    let peers: Vec<str> = Vec.new<str>()
+    let k: u64 = 0u64
+    for s in t.sessions {
+        if s.workspace != t.sessions[from].workspace || s.parent != t.sessions[from].parent { continue }
+        if s.id == id { k = peers.len() }
+        peers.push(s.id.clone())
+    }
+    let last: u64 = peers.len() - 1u64
+    let want: u64 = match to {
+        "up" => if k > 0u64 { k - 1u64 } else { 0u64 },
+        "down" => std.num.min(k + 1u64, last),
+        "top" => 0u64,
+        "bottom" => last,
+        _ => return false,
+    }
+    if want != k { let _ = tr_move_beside(mut t, id, peers[want], want > k) }
+    true
+}
+
+priv fn tr_reorder_workspace(mut t: TrTree, at: u64, to: str) -> bool {
+    let last: u64 = t.workspaces.len() - 1u64
+    let want: u64 = match to {
+        "up" => if at > 0u64 { at - 1u64 } else { 0u64 },
+        "down" => std.num.min(at + 1u64, last),
+        "top" => 0u64,
+        "bottom" => last,
+        _ => return false,
+    }
+    if t.workspaces.try_remove(at) is .Some(w) { try { t.workspaces.insert(want, move w)? } catch { std.NotFound { .. } => {} } }
+    tr_touch(mut t)
+    true
+}
+
+/// Whether the session's split exists but is out of sight.
+priv fn tr_split_hidden(s: TrSession, tab: LyTab) -> bool { s.split_hidden && (tab.zoomed is .Some(_)) }
+
+/// Whether the focus filter leaves the workspace out.
+priv fn tr_filtered(t: TrTree, w: TrWorkspace) -> bool { t.focus_filter && !w.focused }
+
+/// Changes one workspace's place in the focus set as `workspace.focus` does. `false` for another mode.
+priv fn tr_focus_workspace(mut t: TrTree, at: u64, mode: str) -> bool {
+    let sole: bool = t.focus_filter && t.workspaces[at].focused
+    for k in 0..t.workspaces.len() { if k != at && t.workspaces[k].focused { sole = false } }
+    match mode {
+        "add" => { t.workspaces[at].focused = true }
+        "off" => { t.workspaces[at].focused = false }
+        "on" | "toggle" => {
+            let on: bool = mode == "on" || !sole
+            for k in 0..t.workspaces.len() { t.workspaces[k].focused = on && k == at }
+            t.focus_filter = on
+        }
+        _ => return false,
+    }
+    tr_set_filter(mut t, t.focus_filter)
+    true
+}
+
+priv fn tr_set_filter(mut t: TrTree, on: bool) {
+    let any: bool = false
+    for w in t.workspaces { if w.focused { any = true } }
+    t.focus_filter = on && any
+    tr_touch(mut t)
+}
+
+/// Every session the sidebar's filters let through, in sidebar order, folded ones included.
+priv fn tr_order(t: TrTree) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for w in t.workspaces {
+        if tr_filtered(t, w) { continue }
+        for i in tr_workspace_sessions(t, w.id) { if !t.flagged_only || t.sessions[i].flagged { out.push(i) } }
+    }
+    out
+}
+
+/// The most recently used session the filters let through, when they hide `from`.
+priv fn tr_visible_instead(t: TrTree, from: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in tr_order(t) {
+        if i == from { return .None }
+        let newer: bool = match best { .Some(b) => t.sessions[i].selected_ms > t.sessions[b].selected_ms, .None => true }
+        if newer { best = .Some(i) }
+    }
+    best
+}
+
+/// Session indices of one workspace in sidebar order.
+priv fn tr_workspace_sessions(t: TrTree, workspace: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0..t.sessions.len() {
+        if t.sessions[i].workspace == workspace { out.push(i) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+priv enum TrRow {
+    Workspace(u64),
+    Session { idx: u64, companion: bool, has_companions: bool },
+}
+
+/// The sidebar rows from top to bottom, folded groups left out.
+priv fn tr_rows(t: TrTree) -> Vec<TrRow> {
+    let rows: Vec<TrRow> = Vec.new<TrRow>()
+    for w in 0..t.workspaces.len() {
+        if tr_filtered(t, t.workspaces[w]) { continue }
+        let members: Vec<u64> = tr_workspace_sessions(t, t.workspaces[w].id)
+        if t.flagged_only {
+            let any: bool = false
+            for i in members { if t.sessions[i].flagged { any = true } }
+            if !any { continue }
+        }
+        rows.push(TrRow.Workspace(w))
+        if t.workspaces[w].collapsed { continue }
+        let folded: bool = false
+        for i in members {
+            if tr_snoozed(t, i) { continue }
+            let companion: bool = !t.sessions[i].parent.is_empty()
+            if t.flagged_only {
+                if t.sessions[i].flagged { rows.push(TrRow.Session { idx: i, companion: false, has_companions: false }) }
+                continue
+            }
+            if companion && folded { continue }
+            let has: bool = !companion && tr_companion_count(t, i) > 0u64
+            if !companion { folded = has && t.sessions[i].collapsed }
+            rows.push(TrRow.Session { idx: i, companion, has_companions: has })
+        }
+    }
+    rows
+}
+
+/// What a row shows for itself and everything folded inside it.
+@derive(Copy, Eq, Show)
+priv struct TrBadge {
+    priv status: TrStatus,
+    priv blink: bool,
+    priv unseen: u64,
+}
+
+priv fn tr_badge_add(mut b: TrBadge, s: TrSession) {
+    b.unseen = b.unseen.saturating_add(s.unseen)
+    if tr_status_rank(s.status) < tr_status_rank(b.status) {
+        b.status = s.status
+        b.blink = s.status_blink
+    }
+}
+
+priv fn tr_session_badge(t: TrTree, idx: u64) -> TrBadge {
+    let s: view TrSession = t.sessions[idx]
+    let b: TrBadge = TrBadge { status: s.status, blink: s.status_blink, unseen: s.unseen }
+    if s.collapsed && s.parent.is_empty() {
+        for i in idx + 1u64..tr_family_end(t, idx) { tr_badge_add(mut b, t.sessions[i]) }
+    }
+    b
+}
+
+/// A workspace's unseen total always shows; its status only while its sessions are folded away.
+priv fn tr_workspace_badge(t: TrTree, w: u64) -> TrBadge {
+    let b: TrBadge = TrBadge { status: .Idle, blink: false, unseen: 0u64 }
+    for i in tr_workspace_sessions(t, t.workspaces[w].id) { tr_badge_add(mut b, t.sessions[i]) }
+    if !t.workspaces[w].collapsed { b.status = .Idle; b.blink = false }
+    b
+}
+
+/// The session `delta` rows away from `from` among the shown ones, wrapping, folded ones included.
+priv fn tr_neighbor(t: TrTree, from: u64, delta: i64) -> Option<u64> {
+    let order: Vec<u64> = tr_order(t)
+    if order.is_empty() { return .None }
+    let at: i64 = if delta > 0i64 { -1i64 } else { 0i64 }
+    for k in 0..order.len() { if order[k] == from { at = k.to_i64() } }
+    let n: i64 = order.len().to_i64()
+    .Some(order[(((at + delta) % n + n) % n).to_u64()])
+}
+
+/// The next session wanting attention after `from`: blocked first, then completed or unseen.
+priv fn tr_next_attention(t: TrTree, from: Option<u64>) -> Option<u64> {
+    let n: u64 = t.sessions.len()
+    let start: u64 = match from { .Some(i) => i + 1u64, .None => 0u64 }
+    let fallback: Option<u64> = .None
+    for k in 0..n {
+        let i: u64 = (start + k) % n
+        if from == .Some(i) { continue }
+        let s: view TrSession = t.sessions[i]
+        if s.status is .Blocked { return .Some(i) }
+        if (fallback is .None) && ((s.status is .Completed) || s.unseen > 0u64) { fallback = .Some(i) }
+    }
+    fallback
+}
+
+priv fn tr_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+priv enum TrFound { One(u64), Missing, Ambiguous(u64) }
+
+/// agterm's target rule: an exact id, else a unique case-insensitive prefix.
+priv fn tr_match_id(ids: [str], target: str) -> TrFound {
+    if target.is_empty() { return .Missing }
+    let needle: str = tr_lower(target)
+    let hits: u64 = 0u64
+    let hit: u64 = 0u64
+    for i in 0..ids.len() {
+        let id: str = tr_lower(ids[i])
+        if id == needle { return .One(i) }
+        if id.starts_with(needle) { hits += 1u64; hit = i }
+    }
+    if hits == 0u64 { .Missing } else if hits == 1u64 { .One(hit) } else { .Ambiguous(hits) }
+}

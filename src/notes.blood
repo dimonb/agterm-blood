@@ -1,0 +1,207 @@
+/// What a caller writes on a session: a tint, an info line, a progress bar, a snooze. Also the quick
+/// terminal's commands.
+namespace bterm
+
+priv const NT_PROGRESS_NS: u64 = 15_000_000_000u64
+
+priv fn nt_parse_tint(args: std.json.DocNode, was_on: u8, was: str) -> Result<(str, u8), str> {
+    let name: str = tr_lower((ca_str(args, "color") ?? ca_str(args, "tint") ?? "").trim())
+    let parts: Vec<str> = ca_strings(args, "tintOn")
+    if name == "clear" || ca_bool(args, "clear") { return if parts.is_empty() { .Ok(("", 1u8)) } else { .Err("clear takes no --on") } }
+    let known: bool = name.len() == 7u64 && name.starts_with("#")
+    if known { for i in 1u64..7u64 { if ch_hex_digit(name.byte(i)) is .None { known = false } } }
+    for t in SB_TINTS { if t.0 == name { known = true } }
+    if !known { return .Err("invalid tint: ${name}") }
+    let on: u8 = 0u8
+    for p in parts {
+        match p { "icon" => on |= 1u8, "name" => on |= 2u8, _ => return .Err("invalid --on: ${p}") }
+    }
+    if on == 0u8 { on = if was.is_empty() { 1u8 } else { was_on } }
+    .Ok((name, on))
+}
+
+priv fn nt_tint(mut w: std.json.Writer, tint: str, on: u8) {
+    if tint.is_empty() { return }
+    w.field_str("tint", tint)
+    let parts: Vec<str> = Vec.new<str>()
+    if on & 1u8 != 0u8 { parts.push("icon") }
+    if on & 2u8 != 0u8 { parts.push("name") }
+    ms_write_strings(mut w, "tintOn", parts.view_of())
+}
+
+priv fn nt_node(mut w: std.json.Writer, m: BtWinModel, i: u64) {
+    let s: view TrSession = m.tree.sessions[i]
+    nt_tint(mut w, s.tint, s.tint_on)
+    if !s.info.is_empty() {
+        w.field_str("info", s.info)
+        if s.info_after > 0.0f64 { w.field_f64("infoHideAfter", s.info_after) }
+    }
+    if s.snooze_ms > 0u64 {
+        w.field_f64("snoozedUntil", s.snooze_ms.to_f64() / 1000.0f64)
+        w.field_str("snoozeWake", s.snooze_wake)
+        if !tr_snoozed(m.tree, i) { w.field_bool("snoozeShowing", true) }
+    }
+    let until: u64 = if tr_find_session(m.tree, s.parent) is .Some(p) { std.num.max(s.snooze_ms, m.tree.sessions[p].snooze_ms) } else { s.snooze_ms }
+    if until > 0u64 { w.field_f64("snoozeEffectiveUntil", until.to_f64() / 1000.0f64) }
+    let any: bool = false
+    for k in 0..s.panes.len() {
+        let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), s.panes[k].pane) else { continue }
+        let .Some(p) = m.panes[pi].progress else { continue }
+        if !any {
+            w.key("progress")
+            w.begin_array()
+            any = true
+        }
+        w.begin_object()
+        w.field_str("pane", if k == 0u64 { "left" } else { "right" })
+        w.field_str("state", match p.state { .Error => "error", .Paused => "pause", .Indeterminate => "indeterminate", _ => "set" })
+        if p.progress is .Some(n) { w.field_u64("percent", n.to_u64()) }
+        w.end_object()
+    }
+    if any { w.end_array() }
+}
+
+/// Ends the snooze of the session, and of the parent that hides it.
+priv fn sn_wake(mut t: TrTree, i: u64) {
+    t.sessions[i].snooze_ms = 0u64
+    if tr_find_session(t, t.sessions[i].parent) is .Some(p) { t.sessions[p].snooze_ms = 0u64 }
+    tr_touch(mut t)
+}
+
+/// Clears what has run out: info lines, progress bars, snoozes. Also stamps fresh `recent` entries.
+priv fn bt_notes_expire(mut app: BtApp, now_ns: u64) needs { std.sys.Clock } {
+    for k in 0..app.agent.recent.len() { if app.agent.recent[k].saved.closed_ms == 0u64 { app.agent.recent[k].saved.closed_ms = bt_wall_ms() } }
+    let wall: u64 = 0u64
+    for wi in 0..app.wins.len() {
+        for i in 0..app.wins[wi].model.tree.sessions.len() {
+            let info_ns: u64 = app.wins[wi].model.tree.sessions[i].info_until_ns
+            if info_ns > 0u64 && now_ns >= info_ns {
+                app.wins[wi].model.tree.sessions[i].info = ""
+                app.wins[wi].model.tree.sessions[i].info_until_ns = 0u64
+                tr_touch(mut app.wins[wi].model.tree)
+            }
+            let until: u64 = app.wins[wi].model.tree.sessions[i].snooze_ms
+            if until == 0u64 { continue }
+            if wall == 0u64 { wall = bt_wall_ms() }
+            let called: bool = app.wins[wi].model.tree.sessions[i].snooze_wake == "on-blocked" && app.wins[wi].model.tree.sessions[i].status is .Blocked
+            if wall >= until || called {
+                app.wins[wi].model.tree.sessions[i].snooze_ms = 0u64
+                tr_touch(mut app.wins[wi].model.tree)
+            }
+        }
+        for p in 0..app.wins[wi].model.panes.len() {
+            let bar_ns: u64 = app.wins[wi].model.panes[p].progress_until_ns
+            if bar_ns > 0u64 && now_ns >= bar_ns {
+                app.wins[wi].model.panes[p].progress = .None
+                app.wins[wi].model.panes[p].progress_until_ns = 0u64
+                app.wins[wi].model.dirty = true
+            }
+        }
+    }
+}
+
+priv fn nt_command(
+    mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_ns: u64,
+) -> CaRes needs { std.sys.Clock } {
+    let (wi, i): (u64, u64) = (at.wi, at.i)
+    let id: str = app.wins[wi].model.tree.sessions[i].id.clone()
+    match cmd {
+        "session.tint" => {
+            let (tint, on): (str, u8) = match nt_parse_tint(args, app.wins[wi].model.tree.sessions[i].tint_on, app.wins[wi].model.tree.sessions[i].tint) { .Ok(t) => t, .Err(e) => return .Fail(e) }
+            app.wins[wi].model.tree.sessions[i].tint = tint
+            app.wins[wi].model.tree.sessions[i].tint_on = on
+        }
+        "session.info" => {
+            let text: str = ca_str(args, "text") ?? ""
+            let after: f64 = ca_f64(args, "hideAfter") ?? 0.0f64
+            if !(after >= 0.0f64 && after <= 86_400.0f64) { return .Fail("${cmd}: --hide-after must be 0...86400 seconds") }
+            if ca_bool(args, "markdown") { return .Fail("${cmd}: --markdown is not supported by agterm-blood") }
+            if !ca_bool(args, "clear") {
+                if text.trim().is_empty() || text.len() > 512u64 { return .Fail("${cmd} requires a line of 1...512 bytes") }
+                for b in 0..text.len() { if text.byte(b) < 32u8 || text.byte(b) == 127u8 { return .Fail("${cmd} takes one line without control characters") } }
+            } else if !text.is_empty() { return .Fail("${cmd}: --clear takes no text") }
+            app.wins[wi].model.tree.sessions[i].info = text
+            app.wins[wi].model.tree.sessions[i].info_after = after
+            app.wins[wi].model.tree.sessions[i].info_until_ns = if after > 0.0f64 { now_ns + (after * 1_000.0f64).to_u64() * 1_000_000u64 } else { 0u64 }
+        }
+        "session.snooze" => {
+            let wake: str = ca_str(args, "wake") ?? ""
+            if !(wake.is_empty() || wake == "never" || wake == "while-blocked" || wake == "on-blocked") { return .Fail("invalid wake: ${wake}") }
+            let was: u64 = app.wins[wi].model.tree.sessions[i].snooze_ms
+            let wall: u64 = bt_wall_ms()
+            let hours: u64 = match ca_str(args, "for") ?? "" { "1h" => 1u64, "4h" => 4u64, "8h" => 8u64, "1d" => 24u64, "2d" => 48u64, "1w" => 168u64, _ => 0u64 }
+            let until: u64 = if ca_f64(args, "until") is .Some(t) {
+                if !(t > wall.to_f64() / 1000.0f64 && t < 100_000_000_000.0f64) { return .Fail("${cmd}: until must be in the future") }
+                (t * 1000.0f64).to_u64()
+            } else if hours > 0u64 { wall + hours * 3_600_000u64 } else { was }
+            if until == 0u64 { return .Fail(if wake.is_empty() { "${cmd} requires until or wake" } else { "session is not snoozed" }) }
+            app.wins[wi].model.tree.sessions[i].snooze_ms = until
+            if !wake.is_empty() { app.wins[wi].model.tree.sessions[i].snooze_wake = wake } else if was == 0u64 { app.wins[wi].model.tree.sessions[i].snooze_wake = "while-blocked" }
+        }
+        "session.unsnooze" => if tr_find_session(app.wins[wi].model.tree, id) is .Some(k) { sn_wake(mut app.wins[wi].model.tree, k) },
+        "session.swap" => {
+            let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
+            let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, tab) else { return .Fail("no split") }
+            if app.wins[wi].model.ws.tabs[ti].zoomed is .Some(_) { return .Fail("the split is hidden") }
+            let root: u64 = app.wins[wi].model.ws.tabs[ti].root
+            let turned: Option<LyNode> = match app.wins[wi].model.ws.tabs[ti].nodes[root] {
+                .Split { id: split, dir, ratio, first, second } => .Some(LyNode.Split { id: split, dir, ratio: 1.0 - ratio, first: second, second: first }),
+                .Leaf { .. } => .None,
+            }
+            let .Some(node) = turned else { return .Fail("no split") }
+            app.wins[wi].model.ws.tabs[ti].nodes[root] = node
+            app.wins[wi].model.tree.sessions[i].panes.reverse()
+        }
+        _ => {
+            let pane: PaneId = match ca_pane(app.wins[wi].model, i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
+            let percent: Option<u64> = ca_u64(args, "percent")
+            if ca_f64(args, "percent") is .Some(_) && (percent ?? 101u64) > 100u64 { return .Fail("${cmd}: percent must be 0...100") }
+            let state: vt.ProgressState = match ca_str(args, "mode") ?? "" {
+                "set" => .Normal, "pause" => .Paused, "error" => .Error, "indeterminate" => .Indeterminate, "clear" => .Hidden,
+                other => return .Fail("invalid progress state: ${other}"),
+            }
+            if state is .Normal && percent is .None { return .Fail("${cmd}: set requires a percent") }
+            if (state is .Hidden || state is .Indeterminate) && percent is .Some(_) { return .Fail("${cmd}: this state takes no percent") }
+            let share: Option<u8> = match percent { .Some(p) => .Some(p.to_u8()), .None => .None }
+            app.wins[wi].model.panes[pi].progress = apply_progress(app.wins[wi].model.panes[pi].progress, state, share)
+            app.wins[wi].model.panes[pi].progress_until_ns = if state is .Hidden { 0u64 } else { now_ns + NT_PROGRESS_NS }
+        }
+    }
+    tr_touch(mut app.wins[wi].model.tree)
+    app.wins[wi].model.dirty = true
+    .Id(id)
+}
+
+priv fn nt_quick(
+    mut app: BtApp, cmd: str, target: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if cmd == "surface.cursor" {
+        // `surface:<session>:<kind>`, or a session id.
+        let words: Vec<str> = Vec.new<str>()
+        for p in target.split(":") { words.push(p.clone()) }
+        let id: str = if words.len() == 3u64 && words[0u64] == "surface" { words[1u64].clone() } else { target.clone() }
+        let at: CaAt = match ca_resolve(app, false, id, ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+        let second: bool = words.len() == 3u64 && (words[2u64] == "right" || words[2u64] == "split")
+        let pane: PaneId = if second {
+            if app.wins[at.wi].model.tree.sessions[at.i].panes.len() < 2u64 { return .Fail("no split") }
+            app.wins[at.wi].model.tree.sessions[at.i].panes[1u64].pane
+        } else { match ca_pane(app.wins[at.wi].model, at.i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) } }
+        let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .Fail("surface not realized") }
+        return .Result("{\"cursor\":{\"column\":${app.wins[at.wi].model.panes[pi].state.term.cursor().col}}}")
+    }
+    let have: Option<u64> = bt_find_quick_win_id(app.wins.view_of())
+    let shown: bool = match have { .Some(q) => match bt_find_win_idx(app.wins.view_of(), q) { .Some(wi) => app.wins[wi].visible, .None => false }, .None => false }
+    if cmd == "quick" {
+        if app.agent.hidden { return .Fail("quick does not work under AGTERM_BLOOD_HIDDEN=1") }
+        let .Some(on) = ca_toggle(ca_str(args, "mode"), "show", "hide", shown) else { return .Fail("invalid mode") }
+        if on != shown { bt_toggle_quick_terminal(mut app, mux, now_ns) }
+        return .Done
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), have ?? 0u64) else { return .Fail("the quick terminal is not running") }
+    if app.wins[wi].model.panes.is_empty() { return .Fail("the quick terminal is not running") }
+    if cmd == "quick.text" { return ca_one("text", ca_pane_text(app.wins[wi].model.panes[0u64], args)) }
+    let .Some(text) = ca_str(args, "text") else { return .Fail("quick.type requires text") }
+    let pane: PaneId = app.wins[wi].model.panes[0u64].id
+    ca_type(mut app, wi, pane, text, mux)
+}
