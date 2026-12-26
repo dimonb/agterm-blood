@@ -55,9 +55,9 @@ typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
 };
 
-/// Runs in a world of its own, so tagged buttons work with the page's JavaScript off.
 void agb_insert_track(WKUserContentController *ucc);
 
+/// Runs in a world of its own, so tagged buttons work with the page's JavaScript off.
 static NSString *const kTagScript = @"(()=>{"
     "const send=(el,extra)=>{let args={};try{args=JSON.parse(el.getAttribute('data-agterm-args')||'{}')}catch(e){return}"
     "for(const k of Object.keys(extra)){if(k in args)return;args[k]=extra[k]}"
