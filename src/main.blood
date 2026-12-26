@@ -3147,7 +3147,10 @@ priv fn bt_dispatch_pane_actions(
                 }
             }
             .OpenLink(target) => {
-                dm_open_link(target, !is_remote)
+                match target {
+                    .Url(uri) if app.agent.look.links != "browser" => app.agent.clicked.push((win_id, pane_id, uri.clone())),
+                    _ => dm_open_link(target, !is_remote),
+                }
             }
             .OscExt(ext) => {
                 if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
@@ -3250,14 +3253,17 @@ priv fn bt_spawn_pane(
     let socket: str = if bt_mux_is_active(mux) && far is .None { bt_keep_socket(app, wi, pane_id) } else { "" }
     let kept: Option<HdLink> = if socket.is_empty() { .None } else {
         let launch: DmLaunch = dm_local_launch(cmd, enable_si, login_shell, agent_env.view_of())
-        bt_keep_open(app.agent.holder, socket, launch, eff_cwd, app.cfg.scrollback_lines, size)
+        bt_keep_open(app.agent.holder, socket, launch, rp_cwd(app, wi, pane_id, eff_cwd), app.cfg.scrollback_lines, size)
     }
     if move kept is .Some(link) {
         app.agent.kept.push(kp_name(tr_pane_id(app.wins[wi].model.tree, pane_id)))
         let mux_id: u64 = app.next_mux_id
         app.next_mux_id += 1u64
+        let (holder, fresh): (u64, bool) = (NvSys.peer_pid(link.wire.raw), link.fresh)
         bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_link(move link) })
         app.wins[wi].model.panes.push(bt_pane_entry(pane_id, mux_id, move state, eff_cwd, true))
+        app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].holder = holder
+        rp_replay(mut app, wi, pane_id, mux_id, fresh && cmd.is_empty(), mux)
         return true
     }
     let open_tr: Option<DmTransport> = dm_open_transport_in(
@@ -3327,6 +3333,10 @@ priv fn bt_spawn_pane(
         }
     }
     app.wins[wi].model.panes.push(bt_pane_entry(pane_id, mux_id, move state, eff_cwd, is_running))
+    if is_running {
+        app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].shell = NvSys.child(0u64)
+        rp_replay(mut app, wi, pane_id, mux_id, cmd.is_empty(), mux)
+    }
     if actions.len() > 0u64 {
         bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, false, false)
     }
@@ -3945,7 +3955,7 @@ priv fn bt_sync_hotkey(
     if app.is_headless || app.quitting {
         return
     }
-    let want: str = app.cfg.quick_terminal_hotkey.trim()
+    let want: str = if app.keymap.hotkey.is_empty() { app.cfg.quick_terminal_hotkey.trim().clone() } else { app.keymap.hotkey.clone() }
     if !want.is_empty() && want == app.hotkey_raw && app.hotkey_win_id != 0u64
         && (bt_find_win_idx(app.wins.view_of(), app.hotkey_win_id) is .Some(_))
     {
@@ -4373,8 +4383,21 @@ priv fn bt_exec_split(
     mux: view BtMux,
     now_ns: u64,
 ) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let cwd: str = bt_focused_cwd(app, win_id)
+    bt_split_into(mut app, win_id, dir, cwd, "", mux, now_ns)
+}
+
+/// Splits the active pane; the new one starts in `cwd` and runs `cmd`, or a shell without one.
+priv fn bt_split_into(
+    mut app: BtApp,
+    win_id: u64,
+    dir: SplitDir,
+    cwd: str,
+    cmd: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     // A cover is one terminal; splitting it would add a pane to a tab no session lists.
     if ly_active_pane(app.wins[wi].model.ws) is .Some(p) && tr_find_cover(app.wins[wi].model.tree, p) is .Some(_) { return }
     let .Some(new_pane) = ly_split(mut app.wins[wi].model.ws, dir) else { return }
@@ -4391,7 +4414,7 @@ priv fn bt_exec_split(
     }
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
     let size: vt.GridSize = metrics.grid_for(rect.w, rect.h)
-    if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, "", true, mux, now_ns) {
+    if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, cmd, cmd.is_empty(), mux, now_ns) {
         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
             let _ = ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
         }
@@ -4488,12 +4511,14 @@ priv fn bt_exec_action(
         .Unbound => {}
         .NewTab => bt_exec_new_tab(mut app, win_id, mux, now_ns),
         .CloseTab => {
+            if zm_leave(mut app, win_id, mux, now_ns) { return }
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let active: u64 = app.wins[wi].model.ws.active
                 bt_request_close_tab(mut app, win_id, active, mux, now_ns)
             }
         }
         .ClosePane => {
+            if zm_leave(mut app, win_id, mux, now_ns) { return }
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                     bt_request_close_pane(mut app, win_id, pid, mux, now_ns)
@@ -4598,6 +4623,7 @@ priv fn bt_exec_action(
         }
         .ToggleZoom => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if !app.agent.state_dir.is_empty() && !app.wins[wi].model.is_quick { return bt_run_request(mut app, win_id, "{\"cmd\":\"surface.zoom\",\"args\":{\"mode\":\"toggle\"}}", mux, now_ns) }
                 if ly_toggle_zoom(mut app.wins[wi].model.ws) {
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -6357,7 +6383,7 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
 }
 
 priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
-    let wait: u64 = if app.inline_locals.len() > 0u64 { 4u64 } else { bt_IDLE_POLL_MS }
+    let wait: u64 = if app.inline_locals.len() > 0u64 { 4u64 } else if app.agent.clearing { 50u64 } else { bt_IDLE_POLL_MS }
     let wi: u64 = 0u64
     while wi < app.wins.len() {
         wait = bt_win_wait_ms(app.wins[wi], now_ns, wait)
@@ -6568,6 +6594,7 @@ priv fn bt_run_app_inner(
             }
         }
         bt_sync_tree(mut app, mux, post_ns)
+        rp_tick(mut app, post_ns, false)
         bt_save_state(mut app, post_ns, false)
         bt_reap_kept(mut app, post_ns)
         pg_place(mut app)
@@ -6585,6 +6612,7 @@ priv fn bt_run_app_inner(
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
     }
+    rp_tick(mut app, std.sys.Clock.now(), true)
     bt_save_state(mut app, std.sys.Clock.now(), true)
     bt_close_all(mut app, mux)
     dm_finish_cmd_exit_code(true, app.initial_cmd_exit_code)
@@ -6616,6 +6644,7 @@ priv fn bt_run_with_control(
         }
     }
     bt_agent_load(mut app.agent)
+    rp_init(mut app.agent)
     bt_keep_init(mut app.agent)
     app.agent.hidden = std.sys.Env.var("AGTERM_BLOOD_HIDDEN") == .Some("1")
     app.agent.jobs.exe = try { std.sys.Process.self_path()? } catch { _ => "" }

@@ -43,6 +43,15 @@ typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
 };
 
+void agb_insert_track(WKUserContentController *ucc);
+
+/// Where persistent pages keep their logins. A hidden test run has its own, so it cannot touch the user's.
+static WKWebsiteDataStore *saved_store(void) {
+    const char *hidden = getenv("AGTERM_BLOOD_HIDDEN");
+    if (!hidden || strcmp(hidden, "1") != 0) return WKWebsiteDataStore.defaultDataStore;
+    return [WKWebsiteDataStore dataStoreForIdentifier:[[NSUUID alloc] initWithUUIDString:@"A67E0B10-0D00-4000-8000-7E5700000001"]];
+}
+
 /// Runs in a world of its own, so tagged buttons work with the page's JavaScript off.
 static NSString *const kTagScript = @"(()=>{"
     "const send=(el,extra)=>{let args={};try{args=JSON.parse(el.getAttribute('data-agterm-args')||'{}')}catch(e){return}"
@@ -242,7 +251,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         AgbPage *p = [AgbPage new];
         p.ident = ident; p.host = host; p.wake = wake; p.flags = flags; p.name = str(name, name_len);
         WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
-        cfg.websiteDataStore = (flags & AgbPersistent) ? WKWebsiteDataStore.defaultDataStore : WKWebsiteDataStore.nonPersistentDataStore;
+        cfg.websiteDataStore = (flags & AgbPersistent) ? saved_store() : WKWebsiteDataStore.nonPersistentDataStore;
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
         // A file that names no encoding is UTF-8, as it is when shown without a folder grant.
         @try { [cfg.preferences setValue:@"UTF-8" forKey:@"defaultTextEncodingName"]; } @catch (NSException *e) { }
@@ -252,6 +261,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             "(document.head||document.documentElement).prepend(s)}", [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding]];
         WKContentWorld *own = [WKContentWorld worldWithName:@"agterm"];
         [ucc addUserScript:[[WKUserScript alloc] initWithSource:style injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+        agb_insert_track(ucc);
         if (flags & AgbBridge) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
             [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTagScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
@@ -422,6 +432,33 @@ static BOOL spin(BOOL *done, NSTimeInterval seconds) {
 }
 
 static NSData *g_read;
+
+// 0 idle, 1 removing, 2 removed and not yet told.
+static uint64_t g_clear;
+
+/// Starts removing the saved store, which can take WebKit seconds. Returns how many pages keep the store in
+/// use; it starts only at 0.
+uint64_t agb_browser_clear(void) {
+    uint64_t open = 0;
+    for (AgbPage *p in g_pages.objectEnumerator) open += (p.flags & AgbPersistent) != 0;
+    if (open) return open;
+    g_clear = 1;
+    [saved_store() removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast
+        completionHandler:^{ g_clear = 2; }];
+    return 0;
+}
+
+/// Where the removal is. Reading the end of it makes it idle again.
+uint64_t agb_browser_clearing(void) {
+    uint64_t now = g_clear;
+    if (now == 2) g_clear = 0;
+    return now;
+}
+
+// For the other native files.
+WKWebView *agb_page_web(uint64_t ident) { return ((AgbPage *)g_pages[@(ident)]).web; }
+NSWindow *agb_window(uint64_t win) { return [g_windows objectForKey:@(win)]; }
+BOOL agb_spin(BOOL *done, NSTimeInterval seconds) { return spin(done, seconds); }
 
 /// Reads the main frame as it is now, `{page,title,html|text}` or `{error}`, and returns its size.
 size_t agb_page_read(uint64_t ident, uint64_t visible) {

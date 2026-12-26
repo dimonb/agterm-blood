@@ -46,6 +46,22 @@ priv struct BtAgent {
     priv todo: Vec<(u64, str)> = Vec.new<(u64, str)>(),
     /// Closed sessions, oldest first.
     priv recent: Vec<RcEntry> = Vec.new<RcEntry>(),
+    /// `none`, `rerun` or `live`: what the next launch does, and what this one was started with.
+    priv restore_mode: str = "live",
+    priv restore_launch: str = "live",
+    priv look: TrLook = TrLook {},
+    /// Links clicked in a terminal while they open over the session: window, pane and address.
+    priv clicked: Vec<(u64, PaneId, str)> = Vec.new<(u64, PaneId, str)>(),
+    /// The saved web store is being cleared, and the connection that waits for it.
+    priv clearing: bool = false,
+    priv clear_conn: u64 = 0u64,
+    /// Programs never started again by themselves.
+    priv denied: Vec<str> = Vec.new<str>(),
+    priv captured_ns: u64 = 0u64,
+    /// Typed into the next shell that starts, instead of what its pane has to run.
+    priv run_next: str = "",
+    /// The state file could not be written last time.
+    priv unsaved: bool = false,
     priv page_next: u64 = 1u64,
     priv page_live: Vec<(u64, str)> = Vec.new<(u64, str)>(),
     priv page_done: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>(),
@@ -90,7 +106,9 @@ priv fn bt_agent_load(mut agent: BtAgent) needs { std.sys.Fs, std.Log } {
     match move parsed {
         .Ok(file) if file.version == SS_VERSION => {
             agent.saved = text
-            let SsFile { windows, recent, .. } = move file
+            let SsFile { windows, recent, restore_mode, compact, weight, flagged_layout, links, .. } = move file
+            agent.look = TrLook { compact, weight, layout: flagged_layout, links }
+            agent.restore_mode = restore_mode
             agent.restore = move windows
             for r in move recent { agent.recent.push(RcEntry { saved: move r, live_until_ns: 0u64 }) }
         }
@@ -219,7 +237,7 @@ priv fn bt_realize_active(
         if bt_find_pane_session(app.wins[wi].model, p) is .Some((si, _)) {
             for tp in app.wins[wi].model.tree.sessions[si].panes { if tp.pane == p { cwd = tp.cwd.clone() } }
         }
-        if !bt_spawn_pane(mut app, win_id, p, metrics.grid_for(rect.w, rect.h), cwd, "", true, mux, now_ns) {
+        if !bt_spawn_pane(mut app, win_id, p, metrics.grid_for(rect.w, rect.h), cwd, rp_made(app, wi, p), true, mux, now_ns) {
             let _ = ly_close_pane(mut app.wins[wi].model.ws, p)
         }
     }
@@ -235,6 +253,7 @@ priv fn bt_create_session(
     let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return .Err("too many sessions") }
     bt_adopt_tabs(mut app.wins[wi].model, place)
     let id: str = if bt_find_pane_session(app.wins[wi].model, pane) is .Some((si, _)) { app.wins[wi].model.tree.sessions[si].id.clone() } else { "" }
+    if rp_find(app.wins[wi].model.tree, pane) is .Some((si, k)) { app.wins[wi].model.tree.sessions[si].panes[k].again.made = cmd.clone() }
     let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
     if !bt_spawn_pane(mut app, win_id, pane, metrics.grid_for(bounds.w, bounds.h), cwd, cmd, cmd.is_empty(), mux, now_ns) {
@@ -507,6 +526,7 @@ priv fn bt_settle_covers(
     mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if zm_settle(mut app.wins[wi].model) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
     let orphans: Vec<PaneId> = Vec.new<PaneId>()
     let back: Option<TabId> = .None
     for s in app.wins[wi].model.tree.sessions {
@@ -535,7 +555,7 @@ priv fn bt_settle_covers(
     let shown: TabId = app.wins[at].model.ws.tabs[active].id
     let want: TabId = back ?? shown
     if tr_find_tab(app.wins[at].model.tree, want) is .Some(si) {
-        if tr_front_tab(app.wins[at].model.tree.sessions[si]) != shown { bt_show_tab(mut app, win_id, want, mux, now_ns) }
+        if (app.wins[at].model.zoom is .None) && tr_front_tab(app.wins[at].model.tree.sessions[si]) != shown { bt_show_tab(mut app, win_id, want, mux, now_ns) }
     }
     for si in 0..app.wins[at].model.tree.sessions.len() {
         let over: bool = match app.wins[at].model.tree.sessions[si].hud { .Some(h) => h.until_ns > 0u64 && now_ns >= h.until_ns, .None => false }
@@ -579,6 +599,8 @@ priv fn bt_sync_tree(
 ) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let ids: Vec<u64> = Vec.new<u64>()
     for w in app.wins { ids.push(w.model.win_id) }
+    lk_share(mut app)
+    lk_clicks(mut app, mux, now_ns)
     bt_ask_expire(mut app, now_ns)
     bt_notes_expire(mut app, now_ns)
     for win_id in ids {
@@ -619,6 +641,7 @@ priv fn bt_sync_tree(
                 let previous: str = app.wins[wi].model.tree.seen_active.clone()
                 let name: str = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[a])
                 app.wins[wi].model.tree.seen_active = id.clone()
+                xt_visit(mut app.wins[wi].model, id)
                 app.wins[wi].model.side_reveal = true
                 app.wins[wi].model.tree.active_workspace = place.clone()
                 app.wins[wi].model.tree.sessions[a].selected_ms = bt_wall_ms()
@@ -670,7 +693,8 @@ priv fn bt_save_state(mut app: BtApp, now_ns: u64, force: bool) needs { std.sys.
         if !w.model.is_quick { windows.push(ss_capture(w.model.uuid, w.model.tree, w.model.ws)) }
     }
     if windows.is_empty() { return }
-    let text: str = std.json.encode<SsFile>(SsFile { version: SS_VERSION, windows: move windows, recent: rc_saved(app.agent) })
+    let text: str = std.json.encode<SsFile>(SsFile { version: SS_VERSION, windows: move windows, recent: rc_saved(app.agent), restore_mode: app.agent.restore_mode.clone(), compact: app.agent.look.compact, weight: app.agent.look.weight.clone(), flagged_layout: app.agent.look.layout.clone(), links: app.agent.look.links.clone() })
+    app.agent.unsaved = false
     if text == app.agent.saved { return }
     let done: bool = try {
         std.sys.Fs.write_atomic("${app.agent.state_dir}/${AG_STATE_NAME}", std.bytes.of_str(text))?
@@ -681,6 +705,7 @@ priv fn bt_save_state(mut app: BtApp, now_ns: u64, force: bool) needs { std.sys.
             false
         }
     }
+    app.agent.unsaved = !done
     if done { app.agent.saved = text }
 }
 

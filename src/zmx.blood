@@ -1,0 +1,319 @@
+/// `zmx.*`: the shell holders under the names agterm gives its own. A daemon here is a holder, named by
+/// the first 16 hex digits of its pane's id.
+namespace bterm
+
+/// How long a holder has to answer. One started by an older build never does.
+priv const ZX_ANSWER_NS: u64 = 400_000_000u64
+priv const ZX_END_NS: u64 = 4_000_000_000u64
+
+/// A connection that asks a holder something without joining it as a window.
+priv struct ZxProbe {
+    priv name: str,
+    priv wire: HdWire,
+    /// The shell in it, 0 before it starts.
+    priv shell: u64,
+    priv text: std.bytes.Bytes,
+    priv clients: Option<u64>,
+}
+
+priv struct ZxRow {
+    priv name: str,
+    priv state: str,
+    priv observation: str,
+    priv clients: Option<u64> = .None,
+    priv shell: u64 = 0u64,
+    priv window: str = "",
+    priv window_name: str = "",
+    priv workspace: str = "",
+    priv workspace_name: str = "",
+    priv session: str = "",
+    priv session_name: str = "",
+    priv pane: str = "",
+}
+
+/// `what` and `lines` are those of `HD_ASK`.
+priv fn zx_open(dir: str, name: str, what: u8, lines: u64) -> Option<ZxProbe> needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let fd: std.os.Fd = match kp_connect("${dir}/${name}") { .Some(f) => move f, .None => return .None }
+    let wire: HdWire = hd_wire(move fd)
+    let ask: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    ask.push_byte(what)
+    ask.push_u32_le(std.num.min(lines, CA_MAX_TEXT_ROWS).to_u32())
+    hd_put(mut wire.tx, HD_ASK, ask.view_of())
+    hd_flush(mut wire)
+    let shell: u64 = NvSys.child(NvSys.peer_pid(wire.raw))
+    .Some(ZxProbe { name: name.clone(), wire: move wire, shell, text: std.bytes.Bytes.new(), clients: .None })
+}
+
+priv fn zx_close(move p: ZxProbe) needs { std.os.Libc } {
+    let ZxProbe { wire, .. } = move p
+    let HdWire { fd, .. } = move wire
+    std.os.close_quiet(move fd)
+}
+
+/// Reads until every holder answered or `limit_ns` is over.
+priv fn zx_wait(mut probes: Vec<ZxProbe>, limit_ns: u64) needs { std.os.Libc, std.sys.Clock } {
+    let since: u64 = std.sys.Clock.now()
+    loop {
+        let waiting: bool = false
+        for i in 0..probes.len() {
+            if probes[i].clients is .Some(_) || probes[i].wire.gone { continue }
+            while hd_recv(mut probes[i].wire) {}
+            while hd_frame(probes[i].wire.rx.view_of(), probes[i].wire.rx_off) is .Some(f) {
+                match f.kind {
+                    0u8 => {
+                        probes[i].wire.gone = true
+                        break
+                    }
+                    HD_TEXT => probes[i].text.push_bytes(probes[i].wire.rx.view_of()[f.start..f.end]),
+                    HD_TOLD => if f.end >= f.start + 4u64 {
+                        let p: [u8] = probes[i].wire.rx.view_of()
+                        probes[i].clients = .Some(hd_u16(p, f.start) | (hd_u16(p, f.start + 2u64) << 16u64))
+                    },
+                    _ => {}
+                }
+                hd_take(mut probes[i].wire, f.end)
+            }
+            if probes[i].clients is .None && !probes[i].wire.gone { waiting = true }
+        }
+        if !waiting || dm_elapsed_ns(since, std.sys.Clock.now()) > limit_ns { return }
+        dm_sleep_backoff_ms(2u64)
+    }
+}
+
+/// The shell of the holder `name`, 0 when none runs.
+priv fn zx_shell(dir: str, name: str) -> u64 needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if name.is_empty() { return 0u64 }
+    match kp_connect("${dir}/${name}") {
+        .Some(fd) => {
+            let shell: u64 = NvSys.child(NvSys.peer_pid(fd.borrow().raw_fd()))
+            std.os.close_quiet(move fd)
+            shell
+        }
+        .None => 0u64,
+    }
+}
+
+/// Ends the holder and its shell, and waits until it is gone. `false` when it is still there.
+priv fn zx_end(dir: str, name: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let path: str = "${dir}/${name}"
+    let since: u64 = std.sys.Clock.now()
+    let asked: bool = false
+    loop {
+        match kp_connect(path) {
+            .Some(fd) => {
+                let wire: HdWire = hd_wire(move fd)
+                if !asked {
+                    hd_put(mut wire.tx, HD_KILL, [])
+                    hd_flush(mut wire)
+                    asked = true
+                }
+                let HdWire { fd: open, .. } = move wire
+                std.os.close_quiet(move open)
+            }
+            .None => {
+                try { std.sys.Fs.remove(path)? } catch { _ => {} }
+                return true
+            }
+        }
+        if dm_elapsed_ns(since, std.sys.Clock.now()) > ZX_END_NS { return false }
+        dm_sleep_backoff_ms(5u64)
+    }
+}
+
+/// The panes that own a holder, running or not.
+priv fn zx_claims(app: BtApp, now_ns: u64) -> Vec<ZxRow> {
+    let out: Vec<ZxRow> = Vec.new<ZxRow>()
+    for w in app.wins {
+        if w.model.is_quick { continue }
+        let title: str = if w.model.tree.title.is_empty() { w.model.native_title.clone() } else { w.model.tree.title.clone() }
+        for s in w.model.tree.sessions {
+            let place: str = match tr_find_workspace(w.model.tree, s.workspace) { .Some(k) => w.model.tree.workspaces[k].name.clone(), .None => "" }
+            for k in 0..s.panes.len() {
+                if !s.panes[k].far.is_empty() || kp_name(s.panes[k].id).is_empty() { continue }
+                out.push(ZxRow {
+                    name: kp_name(s.panes[k].id), state: "claimed", observation: "absent", window: w.model.uuid.clone(), window_name: title.clone(),
+                    workspace: s.workspace.clone(), workspace_name: place.clone(), session: s.id.clone(), session_name: sb_session_label(w.model, s),
+                    pane: if k == 0u64 { "left" } else { "right" },
+                })
+            }
+        }
+    }
+    for r in app.agent.recent {
+        if r.live_until_ns <= now_ns { continue }
+        for s in r.saved.sessions {
+            for n in s.nodes { if !n.pane.is_empty() { out.push(ZxRow { name: kp_name(n.pane), state: "pendingClose", observation: "absent", session: s.id.clone(), session_name: s.name.clone() }) } }
+        }
+    }
+    out
+}
+
+priv fn zx_rows(app: BtApp, now_ns: u64) -> Option<Vec<ZxRow>> needs { NvSys, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let dir: str = kp_dir(app.agent.state_dir)
+    let rows: Vec<ZxRow> = zx_claims(app, now_ns)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let found: Vec<std.sys.DirEntry> = match move listed { .Ok(l) => move l, .Err(_) => return .None }
+    for e in found {
+        if e.name.len() != 16u64 { continue }
+        let known: bool = false
+        for r in rows { if r.name == e.name { known = true } }
+        if !known { rows.push(ZxRow { name: e.name.clone(), state: "orphan", observation: "absent" }) }
+    }
+    rows.sort_by(|a, b| a.name.cmp(b.name))
+    let probes: Vec<ZxProbe> = Vec.new<ZxProbe>()
+    for r in rows { if zx_open(dir, r.name, 0u8, 0u64) is .Some(p) { probes.push(move p) } }
+    zx_wait(mut probes, ZX_ANSWER_NS)
+    for p in move probes {
+        for k in 0..rows.len() {
+            if rows[k].name != p.name { continue }
+            rows[k].observation = "running"
+            rows[k].clients = p.clients
+            rows[k].shell = p.shell
+        }
+        zx_close(move p)
+    }
+    .Some(move rows)
+}
+
+priv fn zx_list(app: BtApp, rows: [ZxRow]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("zmx")
+    w.begin_object()
+    rp_status(mut w, app.agent)
+    w.field_bool("inventoryComplete", true)
+    w.key("endpoint")
+    w.begin_object()
+    w.field_str("executable", app.agent.holder)
+    w.field_str("socketDirectory", kp_dir(app.agent.state_dir))
+    w.end_object()
+    w.key("entries")
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field_str("daemon", r.name)
+        w.field_str("state", r.state)
+        w.field_str("observation", r.observation)
+        if r.clients is .Some(n) { w.field_u64("clients", n) }
+        if r.shell > 0u64 { w.field_u64("leaderPID", r.shell) }
+        if !r.window.is_empty() {
+            w.field_str("windowID", r.window)
+            w.field_str("windowName", r.window_name)
+            w.field_str("windowState", "open")
+        }
+        if !r.workspace.is_empty() {
+            w.field_str("workspaceID", r.workspace)
+            w.field_str("workspaceName", r.workspace_name)
+        }
+        if !r.session.is_empty() {
+            w.field_str("sessionID", r.session)
+            w.field_str("sessionName", r.session_name)
+        }
+        if !r.pane.is_empty() { w.field_str("pane", r.pane) }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn zx_prune(mut app: BtApp, now_ns: u64) -> CaRes needs { NvSys, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let rows: Vec<ZxRow> = match zx_rows(app, now_ns) { .Some(r) => move r, .None => return .Fail("could not read the zmx session list") }
+    let dir: str = kp_dir(app.agent.state_dir)
+    let said: Vec<str> = Vec.new<str>()
+    let killed: u64 = 0u64
+    for r in rows {
+        if r.state != "orphan" { continue }
+        if r.observation == "absent" {
+            try { std.sys.Fs.remove("${dir}/${r.name}")? } catch { _ => {} }
+            said.push("${r.name}: cleaned up a stale socket")
+        } else if r.clients is .None {
+            said.push("${r.name}: not killed (it does not say whether a window is attached)")
+        } else if r.clients != .Some(0u64) {
+            said.push("${r.name}: not killed (a window is attached)")
+        } else if zx_end(dir, r.name) {
+            said.push("killed ${r.name}")
+            killed += 1u64
+        } else {
+            said.push("${r.name}: not killed (it did not end)")
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", if said.is_empty() { "no orphan daemons" } else { std.text.join(said, "; ") })
+    w.field_u64("affected", killed)
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}
+
+/// Ends one pane's shell and closes the pane, as when the shell exits by itself. There is no undo.
+priv fn zx_kill(
+    mut app: BtApp, target: str, second: bool, pin: str, window: Option<str>, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let side: str = if second { "right" } else { "left" }
+    let at: CaAt = match ca_resolve(app, false, target, window) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    let k: u64 = if second { 1u64 } else { 0u64 }
+    if k >= app.wins[at.wi].model.tree.sessions[at.i].panes.len() || !app.wins[at.wi].model.tree.sessions[at.i].panes[k].far.is_empty() {
+        return .Fail("no ${side} pane daemon for session ${id}")
+    }
+    let pane: PaneId = app.wins[at.wi].model.tree.sessions[at.i].panes[k].pane
+    if !pin.is_empty() && tr_lower(pin) != tr_lower(app.wins[at.wi].model.tree.sessions[at.i].panes[k].id) {
+        return .Fail("pane ${pin} is no longer the ${side} pane; nothing was killed")
+    }
+    let name: str = kp_name(app.wins[at.wi].model.tree.sessions[at.i].panes[k].id)
+    let dir: str = kp_dir(app.agent.state_dir)
+    let runs: bool = match kp_connect("${dir}/${name}") {
+        .Some(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        }
+        .None => false,
+    }
+    if !runs { return .Fail("${name} is not running") }
+    if !zx_end(dir, name) { return .Fail("${name} did not end") }
+    bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
+    .Result("{\"id\":\"${id}\",\"text\":\"killed ${name}\",\"pane\":\"${side}\"}")
+}
+
+priv fn zx_command(
+    mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let window: Option<str> = ca_str(args, "window")
+    let second: bool = false
+    if cmd == "zmx.kill" || cmd == "zmx.kill.pane" {
+        if target is .None { return .Fail("${cmd} requires an explicit --target") }
+        match tr_lower(ca_str(args, "pane") ?? "") { "left" | "top" | "primary" => {}, "right" | "bottom" | "split" => second = true, _ => return .Fail("${cmd} requires --pane left|right") }
+        if cmd == "zmx.kill.pane" && (ca_str(args, "paneID") ?? "").is_empty() { return .Fail("zmx.kill.pane requires --pane-id") }
+    }
+    if (cmd == "zmx.kill" || cmd == "zmx.kill.pane" || cmd == "zmx.reset") && !ca_bool(args, "force") { return .Fail("${cmd} requires --force") }
+    let name: str = (ca_str(args, "name") ?? "").trim().clone()
+    if cmd == "zmx.screen" && name.is_empty() { return .Fail("zmx.screen requires a daemon name") }
+    if app.agent.holder.is_empty() { return .Fail("zmx is unavailable in this instance") }
+    match cmd {
+        "zmx.list" => match zx_rows(app, now_ns) { .Some(rows) => .Result(zx_list(app, rows.view_of())), .None => .Fail("could not read the zmx session list") },
+        "zmx.screen" => {
+            let lines: Option<u64> = ca_u64(args, "lines")
+            if ca_f64(args, "lines") is .Some(_) && (ca_bool(args, "all") || (lines ?? 0u64) == 0u64) { return .Fail("zmx.screen takes --all or a positive --lines") }
+            let probes: Vec<ZxProbe> = Vec.new<ZxProbe>()
+            let plain: bool = name.len() == 16u64
+            for i in 0..name.len() { if ch_hex_digit(name.byte(i)) is .None { plain = false } }
+            if plain { if zx_open(kp_dir(app.agent.state_dir), name, if ca_bool(args, "all") { 3u8 } else if lines is .Some(_) { 2u8 } else { 1u8 }, lines ?? 0u64) is .Some(p) { probes.push(move p) } }
+            zx_wait(mut probes, ZX_ANSWER_NS * 10u64)
+            let res: CaRes = .Fail("could not read the zmx screen of ${name}")
+            for p in move probes {
+                if p.clients is .Some(_) { res = ca_one("text", std.text.from_utf8_lossy(p.text.view_of())) }
+                zx_close(move p)
+            }
+            res
+        }
+        "zmx.prune" => zx_prune(mut app, now_ns),
+        "zmx.reset" => .Fail("zmx.reset is not supported by agterm-blood: every pane has a holder of its own, so there is no shared server to restart. End one with zmx.kill, or restart its shell with session.restart"),
+        _ => {
+            if target == .Some("active") { return .Fail("${cmd} needs a session id; 'active' is not accepted") }
+            if window == .Some("active") { return .Fail("${cmd} needs a window id; 'active' is not accepted") }
+            zx_kill(mut app, target ?? "", second, if cmd == "zmx.kill.pane" { ca_str(args, "paneID") ?? "" } else { "" }, window, mux, now_ns)
+        }
+    }
+}

@@ -1,0 +1,377 @@
+/// Running a pane's program again: the line pinned to the pane, or the one it ran last, once its shell is
+/// gone, as after a reboot. Also `restore.*`, `session.restore` and `session.restart`.
+///
+/// A line is typed into a fresh shell, so the shell stays when the program ends.
+namespace bterm
+
+priv const RP_CAPTURE_NS: u64 = 300_000_000_000u64
+priv const RP_MAX_PIN: u64 = 1_024u64
+priv const RP_MAX_LINE: u64 = 4_096u64
+/// A terminal that no shell reads yet keeps at most 1024 bytes of a line.
+priv const RP_MAX_TYPED: u64 = 900u64
+priv const RP_SURVIVOR_NS: u64 = 1_000_000_000u64
+priv const RP_SHELLS: str = " zsh bash sh fish dash ksh tcsh csh "
+
+/// The program in front of a pane's terminal.
+priv struct RpFront {
+    priv pid: u64,
+    priv start: u64,
+    priv argv: Vec<str>,
+    priv cwd: str,
+}
+
+priv fn rp_front(shell: u64) -> Option<RpFront> needs { NvSys } {
+    if shell == 0u64 { return .None }
+    let room: buf<u8> = std.buf.filled<u8>(1_048_576u64, 0u8)
+    let size: u64 = {
+        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
+        NvSys.front(shell, mut into)
+    }
+    if size == 0u64 { return .None }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(pg_str(room, size))
+    let doc: std.json.Doc = match move parsed { .Ok(d) => move d, .Err(_) => return .None }
+    let root: std.json.DocNode = doc.root()
+    let argv: Vec<str> = ca_strings(root, "argv")
+    if argv.is_empty() || argv[0u64].is_empty() { return .None }
+    if argv[0u64].starts_with("-") { argv[0u64] = argv[0u64][1u64..argv[0u64].len()].clone() }
+    .Some(RpFront { pid: ca_u64(root, "pid") ?? 0u64, start: ca_u64(root, "start") ?? 0u64, argv, cwd: ca_str(root, "cwd") ?? "" })
+}
+
+priv fn rp_base(path: str) -> str {
+    let at: u64 = path.len()
+    while at > 0u64 && path.byte(at - 1u64) != 47u8 { at -= 1u64 }
+    path[at..path.len()].clone()
+}
+
+/// Whether a shell, not a program, has the terminal. A shell running a script or a `-c` line is a program.
+priv fn rp_idle(argv: [str]) -> bool {
+    if !RP_SHELLS.contains(" ${rp_base(argv[0u64])} ") { return false }
+    let k: u64 = 1u64
+    while k < argv.len() {
+        // How this app starts bash.
+        if argv[k] == "--rcfile" { k += 2u64; continue }
+        if !argv[k].starts_with("-") || argv[k] == "-c" { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// One shell line that zsh, bash and fish all read as these arguments.
+priv fn rp_line(argv: [str]) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    for i in 0..argv.len() {
+        if i > 0u64 { out.push_str(" ") }
+        let plain: bool = !argv[i].is_empty()
+        for b in 0..argv[i].len() {
+            let c: u8 = argv[i].byte(b)
+            let word: bool = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8 || c == 47u8 || c == 95u8 || c == 58u8 || c == 44u8 || c == 43u8 || c == 64u8
+            if !word { plain = false }
+        }
+        if plain { out.push_str(argv[i]) } else { out.push_str("'${argv[i].replace("\\", "'\\\\'").replace("'\\\\'", "\u{1}").replace("'", "'\\''").replace("\u{1}", "'\\\\'")}'") }
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// The line that runs `f` again, or why there is none.
+priv fn rp_replayable(f: RpFront, denied: [str]) -> Result<str, str> {
+    let name: str = rp_base(f.argv[0u64])
+    if rp_idle(f.argv.view_of()) { return .Err("no replayable foreground program: ${name} holds the pane") }
+    for d in denied { if d == name { return .Err("${name} is on the restore denylist") } }
+    for a in f.argv { if ak_controls(a, false) || a.contains("\u{FFFD}") { return .Err("the foreground program's arguments cannot be replayed") } }
+    let line: str = rp_line(f.argv.view_of())
+    if line.len() > RP_MAX_LINE { return .Err("the foreground program's command line is too long to replay (max ${RP_MAX_LINE} bytes)") }
+    if f.cwd.is_empty() { return .Err("the foreground program's working directory is unavailable") }
+    .Ok(line)
+}
+
+/// How this run treats shells: `live` keeps them, `rerun` starts their programs again, `none` neither.
+priv fn rp_active(agent: BtAgent) -> str { if agent.restore_launch == "live" && agent.holder.is_empty() { "none" } else { agent.restore_launch.clone() } }
+
+/// Reads the mode this run started in, and the programs never started again. Also drops the line files of
+/// the run before.
+priv fn rp_init(mut agent: BtAgent) needs { std.sys.Env, std.sys.Fs } {
+    let old: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(agent.state_dir)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+    for e in old { if e.name.starts_with("run-") && e.name.ends_with(".sh") { try { std.sys.Fs.remove("${agent.state_dir}/${e.name}")? } catch { _ => {} } } }
+    agent.restore_launch = agent.restore_mode.clone()
+    agent.denied = ["tmux", "screen", "zellij"]
+    let path: str = "${jb_config_dir(agent)}/restore-denylist.conf"
+    if !cio_path_exists(path) { return }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return }
+    agent.denied = Vec.new<str>()
+    for raw in text.split("\n") { if !raw.trim().is_empty() && !raw.trim().starts_with("#") { agent.denied.push(raw.trim().clone()) } }
+}
+
+priv fn rp_find(t: TrTree, pane: PaneId) -> Option<(u64, u64)> {
+    for i in 0..t.sessions.len() { for k in 0..t.sessions[i].panes.len() { if t.sessions[i].panes[k].pane == pane { return .Some((i, k)) } } }
+    .None
+}
+
+/// The shell of a pane, also of one not shown yet since the app started. 0 when it has none.
+priv fn rp_shell(app: BtApp, wi: u64, pane: PaneId) -> u64 needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) {
+        if !app.wins[wi].model.panes[pi].running { return 0u64 }
+        if app.wins[wi].model.panes[pi].holder == 0u64 { return app.wins[wi].model.panes[pi].shell }
+        return NvSys.child(app.wins[wi].model.panes[pi].holder)
+    }
+    let path: str = bt_keep_socket(app, wi, pane)
+    if path.is_empty() { 0u64 } else { zx_shell(kp_dir(app.agent.state_dir), rp_base(path)) }
+}
+
+/// Notes what every pane runs, and returns how many run something. A pane without a shell keeps what it
+/// had: it has not been shown since the app started.
+priv fn rp_capture(mut app: BtApp) -> u64 needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let count: u64 = 0u64
+    for wi in 0..app.wins.len() {
+        if app.wins[wi].model.is_quick { continue }
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() {
+                if !app.wins[wi].model.tree.sessions[si].panes[k].far.is_empty() { continue }
+                let shell: u64 = rp_shell(app, wi, app.wins[wi].model.tree.sessions[si].panes[k].pane)
+                if shell == 0u64 { continue }
+                let (line, cwd): (str, str) = match rp_front(shell) {
+                    .Some(f) => match rp_replayable(f, app.agent.denied.view_of()) { .Ok(l) => (l.clone(), f.cwd.clone()), .Err(_) => ("", "") },
+                    .None => ("", ""),
+                }
+                if !line.is_empty() { count += 1u64 }
+                app.wins[wi].model.tree.sessions[si].panes[k].again.ran = line
+                app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = cwd
+            }
+        }
+    }
+    count
+}
+
+/// The regular capture, every five minutes, and with `now` at once.
+priv fn rp_tick(mut app: BtApp, now_ns: u64, now: bool) needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if app.agent.state_dir.is_empty() || app.agent.restore_mode == "none" { return }
+    if app.agent.captured_ns == 0u64 { app.agent.captured_ns = now_ns }
+    if !now && dm_elapsed_ns(app.agent.captured_ns, now_ns) < RP_CAPTURE_NS { return }
+    app.agent.captured_ns = now_ns
+    let _ = rp_capture(mut app)
+}
+
+/// Where the pane's next shell starts: the directory of the program that will run again.
+priv fn rp_cwd(app: BtApp, wi: u64, pane: PaneId, cwd: str) -> str needs { std.sys.Fs } {
+    let .Some((si, k)) = rp_find(app.wins[wi].model.tree, pane) else { return cwd.clone() }
+    let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
+    if a.pinned || a.ran.is_empty() || !cio_path_exists(a.ran_cwd) { cwd.clone() } else { a.ran_cwd.clone() }
+}
+
+/// The command a restored pane was created with, when nothing better is known to run in it.
+priv fn rp_made(app: BtApp, wi: u64, pane: PaneId) -> str needs { std.sys.Fs } {
+    if rp_active(app.agent) == "none" { return "" }
+    let .Some((si, k)) = rp_find(app.wins[wi].model.tree, pane) else { return "" }
+    let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
+    if a.pinned || (!a.ran.is_empty() && cio_path_exists(a.ran_cwd)) { "" } else { a.made.clone() }
+}
+
+/// Types into a shell that just started what belongs there: the line a command left for it, the pane's
+/// pin, or what the pane ran last. A shell that was still there gets nothing.
+priv fn rp_replay(mut app: BtApp, wi: u64, pane: PaneId, mux_id: u64, fresh: bool, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Fs } {
+    let line: str = std.mem.replace(mut app.agent.run_next, "")
+    if rp_find(app.wins[wi].model.tree, pane) is .Some((si, k)) {
+        if line.is_empty() && fresh && rp_active(app.agent) != "none" {
+            let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
+            if a.pinned { line = a.pin.clone() } else if cio_path_exists(a.ran_cwd) { line = a.ran.clone() }
+        }
+        app.wins[wi].model.tree.sessions[si].panes[k].again.ran = ""
+        app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = ""
+    }
+    if line.is_empty() || ak_controls(line, false) { return }
+    if line.len() > RP_MAX_TYPED {
+        let path: str = "${app.agent.state_dir}/run-${mux_id}.sh"
+        let kept: bool = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${line}\n"))?; true } catch { _ => false }
+        if !kept { return }
+        line = ". ${rp_line([path])}"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte(13u8)
+    bt_send_pty_bytes(mut app, mux_id, move out, mux)
+}
+
+priv fn rp_status(mut w: std.json.Writer, agent: BtAgent) {
+    w.key("restore")
+    w.begin_object()
+    w.field_str("configured", agent.restore_mode)
+    w.field_str("requestedAtLaunch", agent.restore_launch)
+    w.field_str("active", rp_active(agent))
+    w.field_bool("restartRequired", agent.restore_mode != agent.restore_launch)
+    if agent.restore_launch == "live" && agent.holder.is_empty() { w.field_str("unavailableReason", "the shell holders are off or could not be set up") }
+    w.end_object()
+}
+
+/// `restore.mode`, `restore.capture` and `restore.clear`.
+priv fn rp_command(mut app: BtApp, cmd: str, args: std.json.DocNode, now_ns: u64) -> CaRes needs { NvSys, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.Log } {
+    match cmd {
+        "restore.mode" => {
+            if ca_str(args, "mode") is .Some(mode) {
+                if !(mode == "none" || mode == "rerun" || mode == "live") { return .Fail("invalid restore mode: ${mode}") }
+                app.agent.restore_mode = mode
+                bt_save_state(mut app, now_ns, true)
+            }
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            rp_status(mut w, app.agent)
+            w.end_object()
+            .Result(std.json.Writer.finish(move w))
+        }
+        "restore.capture" => {
+            if app.agent.restore_mode != "rerun" { return .Fail("restore.capture requires rerun mode; configured restore mode is ${app.agent.restore_mode}") }
+            let count: u64 = rp_capture(mut app)
+            bt_save_state(mut app, now_ns, true)
+            .Result("{\"count\":${count},\"text\":\"captured ${count} ${if count == 1u64 { "pane" } else { "panes" }}\"}")
+        }
+        _ => {
+            for wi in 0..app.wins.len() {
+                for si in 0..app.wins[wi].model.tree.sessions.len() {
+                    for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() { app.wins[wi].model.tree.sessions[si].panes[k].again.ran = "" }
+                }
+            }
+            bt_save_state(mut app, now_ns, true)
+            .Done
+        }
+    }
+}
+
+/// The pane of `session.restore` and `session.restart` by its id, else by its side. `strict` refuses an
+/// unknown id even beside a side.
+priv fn rp_pick(s: TrSession, args: std.json.DocNode, strict: bool, scratch: str) -> Result<u64, str> {
+    let side: Option<str> = ca_str(args, "pane")
+    if ca_str(args, "paneID") is .Some(id) {
+        for k in 0..s.panes.len() { if tr_lower(s.panes[k].id) == tr_lower(id) { return .Ok(k) } }
+        for c in s.covers { if c.kind == .Scratch && tr_lower(c.id) == tr_lower(id) { return .Err(scratch.clone()) } }
+        if strict || side is .None { return .Err("unknown pane id: ${id}") }
+    }
+    match side ?? "left" {
+        "left" | "top" | "primary" => .Ok(0u64),
+        "right" | "bottom" | "split" => if s.panes.len() > 1u64 { .Ok(1u64) } else { .Err("session has no split") },
+        "scratch" => .Err(scratch.clone()),
+        _ => .Err("--pane must be left, right, or scratch"),
+    }
+}
+
+/// `session.restore`: pins what the pane's next shell runs.
+priv fn rp_pin(mut app: BtApp, at: CaAt, args: std.json.DocNode, now_ns: u64) -> CaRes needs { std.sys.Fs, std.Log } {
+    let mode: str = ca_str(args, "mode") ?? ""
+    let line: str = ""
+    match mode {
+        "set" => {
+            let .Some(command) = ca_str(args, "command") else { return .Fail("session.restore set requires a command") }
+            if ak_controls(command, false) { return .Fail("command must not contain control characters") }
+            if command.len() > RP_MAX_PIN { return .Fail("command too long (max ${RP_MAX_PIN} bytes)") }
+            line = command
+        }
+        "none" | "clear" => {}
+        _ => return .Fail("invalid restore mode: ${mode} (set|none|clear)"),
+    }
+    let k: u64 = match rp_pick(app.wins[at.wi].model.tree.sessions[at.i], args, false, "the scratch terminal is never restored") { .Ok(k) => k, .Err(e) => return .Fail(e.clone()) }
+    let was: (bool, str) = (app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pinned, app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pin.clone())
+    app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pinned = mode != "clear"
+    app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pin = line
+    bt_save_state(mut app, now_ns, true)
+    if app.agent.unsaved {
+        app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pinned = was.0
+        app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pin = was.1.clone()
+        return .Fail("failed to save the restore override, the previous value is still in effect")
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", app.wins[at.wi].model.tree.sessions[at.i].id)
+    w.field_str("pane", if k == 0u64 { "left" } else { "right" })
+    if mode != "clear" && rp_active(app.agent) == "none" { w.field_str("text", "saved for rerun and live modes; active restore mode is none") }
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}
+
+/// The pins in the session's node of the tree.
+priv fn rp_node(mut w: std.json.Writer, s: TrSession) {
+    for k in 0..s.panes.len() { if k < 2u64 && s.panes[k].again.pinned { w.field_str(if k == 0u64 { "restoreCommand" } else { "splitRestoreCommand" }, s.panes[k].again.pin) } }
+}
+
+/// `session.restart`: a new shell in the pane's place, running the given line or the pane's program again.
+/// Nothing ends before the line is known.
+priv fn rp_restart(
+    mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let given: Option<str> = ca_str(args, "command")
+    if given is .Some(c) {
+        if c.trim().is_empty() { return .Fail("session.restart takes a non-empty command, or none to replay") }
+        if ak_controls(c, false) { return .Fail("command must not contain control characters") }
+        if c.len() > RP_MAX_LINE { return .Fail("command too long (max ${RP_MAX_LINE} bytes)") }
+    }
+    if ca_str(args, "pane") is .None && ca_str(args, "paneID") is .None { return .Fail("session.restart requires --pane-id or --pane") }
+    let (wi, si): (u64, u64) = (at.wi, at.i)
+    let win_id: u64 = app.wins[wi].model.win_id
+    let k: u64 = match rp_pick(app.wins[wi].model.tree.sessions[si], args, true, "session.restart does not address the scratch pane") { .Ok(k) => k, .Err(e) => return .Fail(e.clone()) }
+    let (pane, pane_id): (PaneId, str) = (app.wins[wi].model.tree.sessions[si].panes[k].pane, app.wins[wi].model.tree.sessions[si].panes[k].id.clone())
+    let side: str = if k == 0u64 { "left" } else { "right" }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
+    if app.wins[wi].model.panes[pi].holder == 0u64 { return .Fail("session.restart needs Live sessions mode; this pane has no live shell to replace") }
+    let old: u64 = rp_shell(app, wi, pane)
+    if old == 0u64 { return .Fail("the pane's shell is not running") }
+    let front: Option<RpFront> = rp_front(old)
+    let cwd: str = app.wins[wi].model.tree.sessions[si].panes[k].cwd.clone()
+    let line: str = match given { .Some(c) => c.clone(), .None => "" }
+    if given is .None {
+        let why: str = "the pane's foreground program cannot be read"
+        if front is .Some(f) {
+            why = ""
+            match rp_replayable(f, app.agent.denied.view_of()) { .Ok(l) => { line = l.clone(); cwd = f.cwd.clone() }, .Err(e) => { why = e.clone() } }
+        }
+        if !why.is_empty() { return .Fail("${why}; pass --command to name the line. nothing was changed") }
+    }
+    if !zx_end(kp_dir(app.agent.state_dir), kp_name(pane_id)) { return .Fail("the pane's shell did not end; nothing was replaced") }
+    if front is .Some(f) && f.pid != old {
+        let since: u64 = std.sys.Clock.now()
+        while NvSys.proc_alive(f.pid, f.start, 0u64) == 1u64 {
+            if dm_elapsed_ns(since, std.sys.Clock.now()) > RP_SURVIVOR_NS {
+                let _ = NvSys.proc_alive(f.pid, f.start, 1u64)
+                break
+            }
+            dm_sleep_backoff_ms(10u64)
+        }
+    }
+    let size: vt.GridSize = app.wins[wi].model.panes[pi].state.term.size()
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    if app.wins[wi].model.panes.try_remove(pi) is .Some(entry) {
+        let BtPaneEntry { state, mux_id, .. } = move entry
+        state.release_gpu_media(mut app.wins[wi].sh)
+        bt_remove_pty(mut app, mux_id, mux)
+    }
+    app.agent.run_next = line.clone()
+    app.wins[wi].model.tree.sessions[si].panes[k].again.made = ""
+    let begun: bool = bt_spawn_pane(mut app, win_id, pane, size, cwd, "", true, mux, now_ns)
+    app.agent.run_next = ""
+    if app.wins[wi].model.tree.sessions[si].ask is .Some(_) { bt_ask_end(mut app, wi, si, ak_plain("cancelled")) }
+    app.wins[wi].model.tree.sessions[si].hud = .None
+    app.wins[wi].model.tree.sessions[si].status = .Idle
+    app.wins[wi].model.tree.sessions[si].status_auto_reset = false
+    app.wins[wi].model.dirty = true
+    if !begun {
+        bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
+        return .Fail("the old shell ended (pid ${old}) and a new one did not start; the pane is closed")
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    let new: u64 = 0u64
+    let since: u64 = std.sys.Clock.now()
+    while new == 0u64 && dm_elapsed_ns(since, std.sys.Clock.now()) < KP_START_NS {
+        new = rp_shell(app, wi, pane)
+        if new == 0u64 { dm_sleep_backoff_ms(5u64) }
+    }
+    if new == 0u64 { return .Fail("the old shell ended (pid ${old}) and the new one has not started yet") }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", app.wins[wi].model.tree.sessions[si].id)
+    w.field_str("text", "restarted ${side} pane: shell ${old} -> ${new}${if given is .None { "; replay requested: ${line}" } else { "" }}")
+    w.field_str("pane", side)
+    w.key("restart")
+    w.begin_object()
+    w.field_str("paneID", pane_id)
+    w.field_u64("oldPid", old)
+    w.field_u64("newPid", new)
+    if given is .None { if front is .Some(f) { ms_write_strings(mut w, "replayedArgv", f.argv.view_of()) } }
+    w.end_object()
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}

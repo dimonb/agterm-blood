@@ -1,0 +1,152 @@
+/// `surface.zoom`: one terminal fills its window, over the sidebar and whatever covers it. It is a view: the
+/// split, the focus and the session that was on screen come back when it ends. A split that is put away is
+/// kept as the layout's own zoom (`LyTab.zoomed`); this is `LyWorkspace.solo`, so neither undoes the other.
+namespace bterm
+
+priv struct ZmAt {
+    priv wi: u64,
+    priv tab: TabId,
+    priv pane: PaneId,
+    priv id: str,
+}
+
+priv fn zm_kind(word: str) -> str {
+    match word {
+        "left" | "top" | "primary" => "left",
+        "right" | "bottom" | "split" => "right",
+        "scratch" | "overlay" | "overlay-left" | "overlay-right" => word.clone(),
+        _ => "",
+    }
+}
+
+/// The terminal of that kind in session `si`.
+priv fn zm_surface(m: BtWinModel, si: u64, kind: str) -> Option<(TabId, PaneId)> {
+    let s: view TrSession = m.tree.sessions[si]
+    match kind {
+        "left" | "right" => {
+            let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return .None }
+            let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
+            let k: u64 = if kind == "left" { 0u64 } else { 1u64 }
+            if k < panes.len() { .Some((s.tab, panes[k])) } else { .None }
+        }
+        "scratch" => match tr_cover_of(s, .Scratch) { .Some(k) => .Some((s.covers[k].tab, s.covers[k].pane)), .None => .None },
+        "overlay" => match tr_cover_of(s, .Overlay) {
+            .Some(k) => if s.covers[k].hidden || (s.covers[k].page is .Some(_)) { .None } else { .Some((s.covers[k].tab, s.covers[k].pane)) },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Resolves `surface:<session>:<kind>`.
+priv fn zm_find(app: BtApp, target: str, window: Option<str>) -> Result<ZmAt, str> {
+    let words: Vec<str> = target.split(":")
+    let kind: str = if words.len() == 3u64 && words[0u64] == "surface" && words[1u64].len() == 36u64 { zm_kind(words[2u64]) } else { "" }
+    if kind.is_empty() { return .Err("invalid surface: ${target}") }
+    let at: CaAt = match ca_resolve(app, false, words[1u64], window) { .Ok(a) => a, .Err(_) => return .Err("no such surface: ${target}") }
+    let id: str = "surface:${app.wins[at.wi].model.tree.sessions[at.i].id}:${kind}"
+    match zm_surface(app.wins[at.wi].model, at.i, kind) {
+        .Some((tab, pane)) => .Ok(ZmAt { wi: at.wi, tab, pane, id }),
+        .None => .Err("surface not available: ${id}"),
+    }
+}
+
+/// The terminal that has the keyboard.
+priv fn zm_front(m: BtWinModel) -> Option<(TabId, PaneId, str)> {
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return .None }
+    let .Some(pane) = ly_active_pane(m.ws) else { return .None }
+    for kind in ["overlay", "scratch", "left", "right"] {
+        if zm_surface(m, si, kind) is .Some((tab, p)) && p == pane { return .Some((tab, p, "surface:${m.tree.sessions[si].id}:${kind}")) }
+    }
+    .None
+}
+
+priv fn zm_begin(mut m: BtWinModel, tab: TabId, pane: PaneId, id: str) {
+    let _ = zm_end(mut m, true)
+    let .Some(ti) = tr_tab_index(m.ws, tab) else { return }
+    m.zoom = .Some(BtZoom { id: id.clone(), tab, pane, focus: m.ws.tabs[ti].focused, active: m.ws.tabs[m.ws.active].id })
+    let _ = ly_select_tab(mut m.ws, ti)
+    m.ws.tabs[ti].focused = pane
+    m.ws.solo = .Some(pane)
+}
+
+/// Ends the zoom; `back` returns the focus and the session that were there before it.
+priv fn zm_end(mut m: BtWinModel, back: bool) -> bool {
+    let .Some(z) = m.zoom else { return false }
+    let (tab, focus, active): (TabId, PaneId, TabId) = (z.tab, z.focus, z.active)
+    m.zoom = .None
+    m.ws.solo = .None
+    m.dirty = true
+    if !back { return true }
+    if tr_tab_index(m.ws, tab) is .Some(ti) && ly_find_pane_in_tab(m.ws.tabs[ti], focus) is .Some(_) { m.ws.tabs[ti].focused = focus }
+    if tr_tab_index(m.ws, active) is .Some(ti) { let _ = ly_select_tab(mut m.ws, ti) }
+    true
+}
+
+/// Ends a zoom whose terminal closed, was hidden, or lost the screen or the focus to something else.
+priv fn zm_settle(mut m: BtWinModel) -> bool {
+    let .Some(z) = m.zoom else { return false }
+    let (tab, pane): (TabId, PaneId) = (z.tab, z.pane)
+    let .Some(ti) = tr_tab_index(m.ws, tab) else { return zm_end(mut m, true) }
+    if ly_find_pane_in_tab(m.ws.tabs[ti], pane) is .None { return zm_end(mut m, m.ws.active == ti) }
+    if m.ws.active != ti || m.ws.tabs[ti].focused != pane { return zm_end(mut m, false) }
+    let hidden: bool = match tr_find_cover(m.tree, pane) { .Some((s, k)) => m.tree.sessions[s].covers[k].kind == .Overlay && m.tree.sessions[s].covers[k].hidden, .None => false }
+    if hidden { zm_end(mut m, true) } else { false }
+}
+
+/// Leaves the zoom, as Cmd+W does before it closes anything.
+priv fn zm_leave(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if !zm_end(mut app.wins[wi].model, true) { return false }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    true
+}
+
+priv fn zm_command(
+    mut app: BtApp, target: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let word: str = ca_str(args, "mode") ?? "toggle"
+    if ca_toggle(.Some(word.clone()), "show", "hide", false) is .None { return .Fail("invalid zoom mode: ${word}") }
+    if target == "quick" { return .Fail("surface not available: quick") }
+    let front: bool = target == "active"
+    let win_id: u64 = 0u64
+    let (tab, pane, id): (TabId, PaneId, str) = (TabId { raw: 0u64 }, PaneId { raw: 0u64 }, "")
+    if front {
+        win_id = match ca_window(app, ca_str(args, "window")) { .Ok(w) => w, .Err(e) => return .Fail(e) }
+        let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+        if app.wins[wi].model.zoom is .Some(z) {
+            tab = z.tab
+            pane = z.pane
+            id = z.id.clone()
+        } else {
+            if word == "hide" { return .Done }
+            let .Some((t, p, name)) = zm_front(app.wins[wi].model) else { return .Fail("no active surface") }
+            tab = t
+            pane = p
+            id = name
+        }
+    } else {
+        match zm_find(app, target, ca_str(args, "window")) {
+            .Ok(at) => {
+                win_id = app.wins[at.wi].model.win_id
+                tab = at.tab
+                pane = at.pane
+                id = at.id.clone()
+            }
+            // What is gone is not zoomed.
+            .Err(e) => return if word == "hide" && e.starts_with("surface not available: ") { .Id(e[23u64..e.len()].clone()) } else { .Fail(e.clone()) },
+        }
+    }
+    let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+    let on: bool = match app.wins[wi].model.zoom { .Some(z) => z.id == id, .None => false }
+    let want: bool = ca_toggle(.Some(word.clone()), "show", "hide", on) ?? on
+    if want == on { return .Id(id) }
+    if want {
+        if !(app.wins[wi].model.overlay is BtOverlay.None) { return .Fail("pick pending") }
+        zm_begin(mut app.wins[wi].model, tab, pane, id)
+        bt_realize_active(mut app, win_id, mux, now_ns)
+    } else { let _ = zm_end(mut app.wins[wi].model, true) }
+    app.wins[wi].model.dirty = true
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    .Id(id)
+}
