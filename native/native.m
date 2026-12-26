@@ -56,6 +56,8 @@ typedef NS_OPTIONS(uint64_t, AgbFlags) {
 };
 
 /// Runs in a world of its own, so tagged buttons work with the page's JavaScript off.
+void agb_insert_track(WKUserContentController *ucc);
+
 static NSString *const kTagScript = @"(()=>{"
     "const send=(el,extra)=>{let args={};try{args=JSON.parse(el.getAttribute('data-agterm-args')||'{}')}catch(e){return}"
     "for(const k of Object.keys(extra)){if(k in args)return;args[k]=extra[k]}"
@@ -261,6 +263,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             "(document.head||document.documentElement).prepend(s)}", [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding]];
         WKContentWorld *own = [WKContentWorld worldWithName:@"agterm"];
         [ucc addUserScript:[[WKUserScript alloc] initWithSource:style injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+        agb_insert_track(ucc);
         if (flags & AgbBridge) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
             [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTagScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
@@ -431,6 +434,11 @@ static BOOL spin(BOOL *done, NSTimeInterval seconds) {
 }
 
 static NSData *g_read;
+
+// For the other native files.
+WKWebView *agb_page_web(uint64_t ident) { return ((AgbPage *)g_pages[@(ident)]).web; }
+NSWindow *agb_window(uint64_t win) { return [g_windows objectForKey:@(win)]; }
+BOOL agb_spin(BOOL *done, NSTimeInterval seconds) { return spin(done, seconds); }
 
 /// Reads the main frame as it is now, `{page,title,html|text}` or `{error}`, and returns its size.
 size_t agb_page_read(uint64_t ident, uint64_t visible) {

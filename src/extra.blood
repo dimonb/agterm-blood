@@ -1,0 +1,183 @@
+/// Commands that act on a session as a whole, close it under a condition or copy it, and `insert`.
+namespace bterm
+
+priv const XT_MAX_TEXT: u64 = 4_194_304u64
+
+priv fn xt_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let c: u8 = s.byte(i)
+        let dash: bool = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if dash != (c == 45u8) { return false }
+        if !dash && !((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+/// `session.close.checked`: closes a session only when its companions are the ones the caller knows of.
+priv fn xt_close_checked(
+    mut app: BtApp, target: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let cmd: str = "session.close.checked"
+    let id: str = tr_lower(target)
+    if !xt_uuid(id) { return .Fail("${cmd} requires one full target UUID") }
+    if args.get("expectCompanions") is .None { return .Fail("${cmd} requires expectCompanions (use [] for none)") }
+    if (args.get("targets") is .Some(_)) || ca_bool(args, "undoable") { return .Fail("${cmd} does not support batch or undoable close") }
+    for key in ["opID", "epoch", "rev", "panes", "scratch"] { if args.get(key) is .Some(_) { return .Fail("${cmd} does not support catalog operation arguments") } }
+    let window: str = tr_lower(ca_str(args, "window") ?? "")
+    if !xt_uuid(window) { return .Fail("${cmd} requires a full UUID for --window") }
+    let want: Vec<str> = Vec.new<str>()
+    for c in ca_strings(args, "expectCompanions") {
+        if !xt_uuid(c) { return .Fail("${cmd} requires full UUIDs in expectCompanions") }
+        if !want.contains(tr_lower(c)) { want.push(tr_lower(c)) }
+    }
+    let at: Option<u64> = .None
+    for i in 0..app.wins.len() { if tr_lower(app.wins[i].model.uuid) == window { at = .Some(i) } }
+    let .Some(wi) = at else { return .Fail("no such window: ${window}") }
+    let .Some(si) = tr_find_session(app.wins[wi].model.tree, id) else { return .Fail("no such session: ${id}") }
+    let family: Vec<str> = [id.clone()]
+    if app.wins[wi].model.tree.sessions[si].parent.is_empty() {
+        for k in si + 1u64..tr_family_end(app.wins[wi].model.tree, si) { family.push(app.wins[wi].model.tree.sessions[k].id.clone()) }
+    }
+    let same: bool = want.len() + 1u64 == family.len()
+    for w in want { if !family.contains(w) || w == id { same = false } }
+    if !same { return .Fail("session companions changed; read tree before retrying") }
+    let _ = ca_close(mut app, [id.clone()], mux, now_ns)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    if family.len() > 1u64 { w.field_u64("affected", family.len()) }
+    ms_write_strings(mut w, "closed", family.view_of())
+    if app.agent.recent.len() > 0u64 { w.field_str("recentID", app.agent.recent[app.agent.recent.len() - 1u64].saved.id) }
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}
+
+/// `session.split.close.pane`: closes the pane that is named, whichever side it is on now.
+priv fn xt_close_pane(
+    mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let want: str = (ca_str(args, "paneID") ?? "").trim().clone()
+    if want.is_empty() { return .Fail("session.split.close.pane requires --pane-id") }
+    let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    let n: u64 = app.wins[at.wi].model.tree.sessions[at.i].panes.len()
+    for k in 0..n {
+        if n < 2u64 || tr_lower(app.wins[at.wi].model.tree.sessions[at.i].panes[k].id) != tr_lower(want) { continue }
+        let (win_id, pane): (u64, PaneId) = (app.wins[at.wi].model.win_id, app.wins[at.wi].model.tree.sessions[at.i].panes[k].pane)
+        bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
+        return .Id(id)
+    }
+    .Fail("pane ${want} is not one of two open panes of the session; nothing was closed")
+}
+
+/// What a copy of a pane runs, empty for a plain shell, and where.
+priv fn xt_plan(app: BtApp, at: CaAt, k: u64) -> Result<(str, str), str> needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let p: view TrPane = app.wins[at.wi].model.tree.sessions[at.i].panes[k]
+    let side: str = if k == 0u64 { "left" } else { "right" }
+    if bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), p.pane) is .None { return .Err("${side} pane is not realized; nothing was created") }
+    let .Some(f) = rp_front(rp_shell(app, at.wi, p.pane)) else { return .Err("${side} pane: the pane's foreground program cannot be read; nothing was created") }
+    if rp_idle(f.argv.view_of()) { return .Ok(("", if f.cwd.is_empty() { p.cwd.clone() } else { f.cwd.clone() })) }
+    match rp_replayable(f, app.agent.denied.view_of()) { .Ok(line) => .Ok((line.clone(), f.cwd.clone())), .Err(e) => .Err("${side} pane: ${e}; nothing was created") }
+}
+
+/// `session.companion.duplicate`: a companion with the same panes, running what they run.
+priv fn xt_copy(
+    mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let wi: u64 = at.wi
+    let win_id: u64 = app.wins[wi].model.win_id
+    if tr_cover_of(app.wins[wi].model.tree.sessions[at.i], .Overlay) is .Some(k) {
+        let c: view TrCover = app.wins[wi].model.tree.sessions[at.i].covers[k]
+        if !c.hidden && (c.page is .None) { return .Fail("a program overlay covers the session; nothing was created") }
+    }
+    let plans: Vec<(str, str)> = Vec.new<(str, str)>()
+    for k in 0..app.wins[wi].model.tree.sessions[at.i].panes.len() {
+        match xt_plan(app, at, k) { .Ok(p) => plans.push(p.clone()), .Err(e) => return .Fail(e.clone()) }
+    }
+    if plans.is_empty() { return .Fail("left pane is not realized; nothing was created") }
+    let split: Option<(SplitDir, f32)> = .None
+    if tr_tab_index(app.wins[wi].model.ws, app.wins[wi].model.tree.sessions[at.i].tab) is .Some(ti) {
+        if app.wins[wi].model.ws.tabs[ti].nodes[app.wins[wi].model.ws.tabs[ti].root] is .Split { dir, ratio, .. } { split = .Some((dir, ratio)) }
+    }
+    let place: TrPlace = tr_place_default()
+    let s: view TrSession = app.wins[wi].model.tree.sessions[at.i]
+    place.parent = if s.parent.is_empty() { s.id.clone() } else { s.parent.clone() }
+    let parent: str = place.parent.clone()
+    let before: TabId = app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active].id
+    let made: str = match bt_create_session(mut app, win_id, place, plans[0u64].1, plans[0u64].0, true, mux, now_ns) { .Ok(m) => m.clone(), .Err(e) => return .Fail(e.clone()) }
+    if split is .Some((dir, ratio)) && plans.len() > 1u64 {
+        bt_split_into(mut app, win_id, dir, plans[1u64].1, plans[1u64].0, mux, now_ns)
+        let ti: u64 = app.wins[wi].model.ws.active
+        if app.wins[wi].model.ws.tabs[ti].nodes[app.wins[wi].model.ws.tabs[ti].root] is .Split { id, .. } { let _ = ly_resize_split(mut app.wins[wi].model.ws, id, ratio) }
+        let first: Vec<PaneId> = ly_tab_panes(app.wins[wi].model.ws.tabs[ti])
+        let _ = ly_focus_pane(mut app.wins[wi].model.ws, first[0u64])
+    }
+    if ca_bool(args, "noSelect") { if tr_tab_index(app.wins[wi].model.ws, before) is .Some(ti) { let _ = ly_select_tab(mut app.wins[wi].model.ws, ti) } }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    .Result("{\"id\":\"${made}\",\"parent\":\"${parent}\"}")
+}
+
+/// Types into the field of the question on screen.
+priv fn xt_insert_ask(mut app: BtApp, wi: u64, id: str, text: str) -> CaRes {
+    let owner: Option<u64> = .None
+    for i in 0..app.wins[wi].model.tree.sessions.len() { if app.wins[wi].model.tree.sessions[i].ask is .Some(a) && a.id == id { owner = .Some(i) } }
+    let .Some(si) = owner else { return .Fail("ask is not pending in this window") }
+    if ak_shown(app.wins[wi].model) != .Some(si) || !(app.wins[wi].model.overlay is BtOverlay.None) { return .Fail("ask is not on top") }
+    let .Some(ask) = app.wins[wi].model.tree.sessions[si].ask.clone() else { return .Fail("ask is not pending in this window") }
+    if !ak_takes_text(ask) { return .Fail("field does not have focus") }
+    let many: bool = ask.input is .Multiline
+    if !many && text.contains("\n") { return .Fail("field takes one line") }
+    if ak_controls(text, many) { return .Fail("text has control characters the field refuses") }
+    if ask.text.len() + text.len() > AK_MAX_TEXT { return .Fail("text exceeds the field's limit") }
+    let _ = ak_type(mut ask, text)
+    app.wins[wi].model.tree.sessions[si].ask = .Some(ask)
+    app.wins[wi].model.dirty = true
+    .Done
+}
+
+/// `insert` and `insert.submit`: typing into a page's or a question's own text field.
+priv fn xt_insert(mut app: BtApp, cmd: str, args: std.json.DocNode) -> CaRes needs { NvSys } {
+    let submit: bool = cmd == "insert.submit"
+    let window: str = (ca_str(args, "window") ?? "").trim().clone()
+    if window.is_empty() { return .Fail("insert requires a window") }
+    if tr_lower(window) == "active" { return .Fail("insert requires a window id, not active") }
+    let (page, ask): (Option<str>, Option<str>) = (ca_str(args, "page"), ca_str(args, "ask"))
+    if page is .Some(p) && ask is .None && !xt_uuid(p.trim()) { return .Fail("invalid page id: ${p}") }
+    if submit && page is .None && ask is .Some(_) { return .Fail("insert.submit takes a page, not an ask") }
+    if (page is .None) == (ask is .None) { return .Fail("insert requires exactly one of page or ask") }
+    if ask is .Some(a) && a.trim().is_empty() { return .Fail("insert requires an ask id") }
+    let text: str = ca_str(args, "text") ?? ""
+    if text.is_empty() { return .Fail("insert requires text") }
+    if text.contains("\u{0}") { return .Fail("text must not contain a NUL byte") }
+    if text.len() > XT_MAX_TEXT { return .Fail("text exceeds the field's limit") }
+    let win_id: u64 = match ca_window(app, .Some(window)) { .Ok(id) => id, .Err(e) => return .Fail(e.clone()) }
+    let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+    // No test window is ever the key window.
+    let any: bool = app.agent.hidden
+    if !any && NvSys.window_key(win_id) != 1u64 { return .Fail("window is not the key window") }
+    if ask is .Some(a) { return xt_insert_ask(mut app, wi, a.trim(), text) }
+    if ak_controls(text.replace("\t", " "), true) { return .Fail("text has control characters the field refuses") }
+    let m: view BtWinModel = app.wins[wi].model
+    if m.overlay is .Palette { .. } { return .Fail("command palette is open") }
+    let shown: Option<PgPage> = .None
+    if bt_modal(m) || (m.zoom is .Some(_)) { return .Fail("page is not on top") }
+    if tr_active_session(m.tree, m.ws) is .Some(si) && tr_cover_of(m.tree.sessions[si], .Overlay) is .Some(k) {
+        if !m.tree.sessions[si].covers[k].hidden && tr_lower(m.tree.sessions[si].covers[k].id) == tr_lower((page ?? "").trim()) { shown = m.tree.sessions[si].covers[k].page.clone() }
+    }
+    let .Some(p) = shown else { return .Fail("page is not on top") }
+    if p.state == "loading" { return .Fail("page not loaded") }
+    if p.state == "failed" { return .Fail("page failed to load: ${p.error}") }
+    let raw: buf<u8> = std.buf.filled<u8>(1_024u64, 0u8)
+    let size: u64 = {
+        let into: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, raw.len())
+        NvSys.insert(p.view, win_id, if any { 1u64 } else { 0u64 }, if submit { 1u64 } else { 0u64 }, nv(text).view_of(), mut into)
+    }
+    let said: str = pg_str(raw, size)
+    if said.is_empty() { return .Done }
+    let why: str = said[1u64..said.len()].clone()
+    match said[0u64..1u64] {
+        "u" => .FailWith("insertion unconfirmed: the field may have changed", "{\"insert\":\"unconfirmed\"}"),
+        "s" => .FailWith("text inserted, Return not pressed: ${why}", "{\"insert\":\"unsubmitted\"}"),
+        _ => .Fail(why),
+    }
+}
