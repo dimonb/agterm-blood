@@ -1,5 +1,6 @@
 // The parts of AppKit that Blood's window library has no call for: web pages over a session, and window
 // placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
+#include <sys/stat.h>
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #include <signal.h>
@@ -53,7 +54,7 @@ uint64_t agb_term_asked(void) { return g_term != 0; }
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256,
 };
 
 /// Runs in a world of its own, so tagged buttons work with the page's JavaScript off.
@@ -193,6 +194,10 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     if (!m.frameInfo.isMainFrame || ![m.body isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:m.body]) {
         return reply(nil, @"invalid request");
     }
+    if (self.flags & AgbViewer) {
+        emit(self, @"view", m.body);
+        return reply(@YES, nil);
+    }
     NSMutableDictionary *req = [m.body mutableCopy];
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
     if ([@[ @"session.overlay.page", @"window.input", @"job.done" ] containsObject:cmd]) {
@@ -275,6 +280,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             "(document.head||document.documentElement).prepend(s)}", [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding]];
         WKContentWorld *own = [WKContentWorld worldWithName:@"agterm"];
         [ucc addUserScript:[[WKUserScript alloc] initWithSource:style injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+        if (flags & AgbViewer) [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
         if (flags & AgbBridge) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
             [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTagScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
@@ -448,18 +454,61 @@ static BOOL spin(BOOL *done, NSTimeInterval seconds) {
 static NSData *g_read;
 
 /// Reads the main frame as it is now, `{page,title,html|text}` or `{error}`, and returns its size.
-size_t agb_page_read(uint64_t ident, uint64_t visible) {
-    AgbPage *p = g_pages[@(ident)];
+static size_t run_script(AgbPage *p, NSString *js) {
     if (!p) return 0;
     __block BOOL done = NO;
     __block id got = nil;
-    NSString *js = [NSString stringWithFormat:@"return {page:location.href,title:document.title,%@}",
-        visible ? @"text:document.body?document.body.innerText:''" : @"html:document.documentElement.outerHTML"];
     [p.web callAsyncJavaScript:js arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"]
         completionHandler:^(id r, NSError *e) { got = r; done = YES; }];
     if (!spin(&done, 5)) got = @{ @"error" : @"the page did not answer after 5 seconds" };
     if (![got isKindOfClass:NSDictionary.class]) got = @{ @"error" : @"the page could not be read" };
     g_read = [NSJSONSerialization dataWithJSONObject:got options:0 error:nil];
+    return g_read.length;
+}
+
+size_t agb_page_read(uint64_t ident, uint64_t visible) {
+    return run_script(g_pages[@(ident)], [NSString stringWithFormat:@"return {page:location.href,title:document.title,%@}",
+        visible ? @"text:document.body?document.body.innerText:''" : @"html:document.documentElement.outerHTML"]);
+}
+
+size_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
+
+/// Changes whenever the file does; 0 while there is no such file.
+uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
+    struct stat st;
+    if (stat(str(path, path_len).fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    uint64_t t = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec;
+    return ((t * 31 + (uint64_t)st.st_size) * 31 + st.st_ino) | 1;
+}
+
+/// The end of a file, from the start of a line where it holds one.
+size_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most) {
+    g_read = nil;
+    NSFileHandle *f = [NSFileHandle fileHandleForReadingAtPath:str(path, path_len)];
+    unsigned long long size = 0;
+    if (![f seekToEndReturningOffset:&size error:nil]) return 0;
+    BOOL cut = size > most;
+    if (![f seekToOffset:cut ? size - most : 0 error:nil]) return 0;
+    NSData *d = [f readDataUpToLength:most error:nil];
+    [f closeAndReturnError:nil];
+    const void *nl = cut && d.length ? memchr(d.bytes, '\n', d.length) : NULL;
+    if (nl) d = [d subdataWithRange:NSMakeRange((const char *)nl - (const char *)d.bytes + 1, d.length - ((const char *)nl - (const char *)d.bytes) - 1)];
+    g_read = d;
+    return d.length;
+}
+
+/// A picture inside `folder` as a `data:` address.
+size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path, size_t path_len, uint64_t most) {
+    g_read = nil;
+    NSString *dir = [NSURL fileURLWithPath:str(folder, folder_len)].URLByResolvingSymlinksInPath.path;
+    NSURL *file = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:str(path, path_len)]].URLByStandardizingPath.URLByResolvingSymlinksInPath;
+    NSString *type = @{ @"png" : @"png", @"jpg" : @"jpeg", @"jpeg" : @"jpeg", @"gif" : @"gif", @"webp" : @"webp" }[file.pathExtension.lowercaseString];
+    NSDictionary *about = [NSFileManager.defaultManager attributesOfItemAtPath:file.path error:nil];
+    if (!type || ![file.path hasPrefix:[dir stringByAppendingString:@"/"]] || ![about.fileType isEqual:NSFileTypeRegular]) return 0;
+    if (about.fileSize * 4 / 3 + 64 > most) return 0;
+    NSString *data = [[NSData dataWithContentsOfURL:file] base64EncodedStringWithOptions:0];
+    if (!data.length) return 0;
+    g_read = [[NSString stringWithFormat:@"data:image/%@;base64,%@", type, data] dataUsingEncoding:NSUTF8StringEncoding];
     return g_read.length;
 }
 

@@ -32,7 +32,7 @@ Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included
 | Text | `session.type` `.text` `.copy` `.paste` `.paste.text` `.selectall` `.search` |
 | Panes | `session.split` `.split.close` `.focus` `.resize` `.swap` `.scratch` `surface.cursor` |
 | Overlays | `session.overlay.open` `.close` `.result` `.resize` `.hide` `.show` `.toggle` `.text` `.copy`, over the session or with `--pane` over one pane |
-| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page`; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height` |
+| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height` |
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
@@ -63,6 +63,11 @@ a web address gets no such bridge. Links leaving the page open in the browser af
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
 
+Text and markdown pages have a viewer of their own (`src/viewer.blood`). In a page `/` finds, `n` and `N` step through
+the matches, `w` wraps long lines, `e` lays out JSON Lines, CSV and TSV records, `[` and `]` step through a diff's
+changes, `F` follows a log. A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp
+pictures from the file's own folder; any other picture is its description.
+
 ## Dashboard
 
 ⌘⇧G, or `agtermctl dashboard`, lays a grid of up to nine live terminals over the window. Arrows move the
@@ -79,7 +84,7 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 ## Not there yet
 
 - Remote sessions, the iPhone app, `agterm-server`.
-- Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF, diff and log-following pages, syntax colors, pictures inside markdown; markdown in a HUD or an info line.
+- Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
 - `global-hotkey` and `open` lines in `keymap.conf`; `--error-pane`;
   `surface.zoom`; `session.restart`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
