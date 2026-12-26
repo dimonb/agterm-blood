@@ -21,7 +21,9 @@ It speaks agterm's protocol, so agterm's own CLI drives it:
     agtermctl tree --socket ~/Library/Application\ Support/agterm-blood/agterm.sock
 
 Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included, so `agtermctl` there needs no
-`--socket` and never reaches a real agterm running beside it.
+`--socket` and never reaches a real agterm running beside it. The CLI of an agterm in `/Applications` or
+`~/Applications` is on their PATH. So agterm's agent skill and agent status hooks, installed from agterm's Help menu,
+work here unchanged.
 
 | Area | Commands |
 |---|---|
