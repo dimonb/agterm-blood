@@ -1,5 +1,6 @@
 // The parts of AppKit that Blood's window library has no call for: web pages over a session, and window
 // placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
+#include <sys/stat.h>
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #include <signal.h>
@@ -41,6 +42,7 @@ static NSColor *ns_color(NSString *hex, NSColor *fallback) {
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256,
 };
 
 void agb_insert_track(WKUserContentController *ucc);
@@ -70,9 +72,13 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
+@property(nonatomic) BOOL quiet;
 @end
 
 @implementation AgbWebView
+- (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
+- (BOOL)becomeFirstResponder { return !self.quiet && [super becomeFirstResponder]; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return self.quiet || [super acceptsFirstMouse:event]; }
 // The app's own shortcuts keep working while the page has the keyboard; editing ones stay with the page.
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
@@ -188,20 +194,33 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     if (!m.frameInfo.isMainFrame || ![m.body isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:m.body]) {
         return reply(nil, @"invalid request");
     }
+    if (self.flags & AgbViewer) {
+        emit(self, @"view", m.body);
+        return reply(@YES, nil);
+    }
     NSMutableDictionary *req = [m.body mutableCopy];
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
     if ([@[ @"session.overlay.page", @"window.input", @"job.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
     }
-    if (![req[@"target"] isKindOfClass:NSString.class]) {
+    NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};
+    BOOL named = [req[@"target"] isKindOfClass:NSString.class];
+    // The page's own overlay is meant by a command that names neither a session nor a pane.
+    BOOL own = !named && !args[@"pane"];
+    if (!named) {
         [req removeObjectForKey:@"target"];
-        if ([cmd hasPrefix:@"session."]) req[@"target"] = self.session;
+        if ([cmd hasPrefix:@"session."] && self.session.length) req[@"target"] = self.session;
         if ([cmd hasPrefix:@"window."]) req[@"target"] = self.window;
+        if (!self.session.length && !args[@"window"] && ![cmd hasPrefix:@"window."]) {
+            NSMutableDictionary *here = [args mutableCopy];
+            here[@"window"] = self.window;
+            req[@"args"] = here;
+        }
     }
     NSString *line = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
     uint64_t rid = g_next_reply++;
     g_replies[@(rid)] = reply;
-    emit(self, @"request", @{ @"reply" : @(rid), @"line" : line });
+    emit(self, @"request", @{ @"reply" : @(rid), @"line" : line, @"own" : @(own) });
 }
 
 - (void)closeTapped { emit(self, @"close", nil); }
@@ -262,6 +281,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         WKContentWorld *own = [WKContentWorld worldWithName:@"agterm"];
         [ucc addUserScript:[[WKUserScript alloc] initWithSource:style injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
         agb_insert_track(ucc);
+        if (flags & AgbViewer) [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
         if (flags & AgbBridge) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
             [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTagScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
@@ -278,6 +298,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.box.hidden = YES;
         p.web = [[AgbWebView alloc] initWithFrame:p.box.bounds configuration:cfg];
         p.web.shell = shell_view(window);
+        p.web.quiet = (flags & AgbPanel) != 0;
         p.web.navigationDelegate = p;
         p.web.UIDelegate = p;
         p.web.underPageBackgroundColor = ground;
@@ -293,10 +314,10 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             if (flags & AgbNavigation) {
                 [views addObject:strip_button(p, @"chevron.left", @"Back", @selector(backTapped))];
                 [views addObject:strip_button(p, @"chevron.right", @"Forward", @selector(forwardTapped))];
-                [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             }
+            if (flags & (AgbNavigation | AgbRow)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             [views addObject:p.label];
-            [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
+            if (!(flags & AgbRow)) [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
             [views addObject:strip_button(p, @"xmark", @"Close", @selector(closeTapped))];
             NSStackView *row = [NSStackView stackViewWithViews:views];
             row.translatesAutoresizingMaskIntoConstraints = YES;
@@ -461,18 +482,61 @@ NSWindow *agb_window(uint64_t win) { return [g_windows objectForKey:@(win)]; }
 BOOL agb_spin(BOOL *done, NSTimeInterval seconds) { return spin(done, seconds); }
 
 /// Reads the main frame as it is now, `{page,title,html|text}` or `{error}`, and returns its size.
-size_t agb_page_read(uint64_t ident, uint64_t visible) {
-    AgbPage *p = g_pages[@(ident)];
+static size_t run_script(AgbPage *p, NSString *js) {
     if (!p) return 0;
     __block BOOL done = NO;
     __block id got = nil;
-    NSString *js = [NSString stringWithFormat:@"return {page:location.href,title:document.title,%@}",
-        visible ? @"text:document.body?document.body.innerText:''" : @"html:document.documentElement.outerHTML"];
     [p.web callAsyncJavaScript:js arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"]
         completionHandler:^(id r, NSError *e) { got = r; done = YES; }];
     if (!spin(&done, 5)) got = @{ @"error" : @"the page did not answer after 5 seconds" };
     if (![got isKindOfClass:NSDictionary.class]) got = @{ @"error" : @"the page could not be read" };
     g_read = [NSJSONSerialization dataWithJSONObject:got options:0 error:nil];
+    return g_read.length;
+}
+
+size_t agb_page_read(uint64_t ident, uint64_t visible) {
+    return run_script(g_pages[@(ident)], [NSString stringWithFormat:@"return {page:location.href,title:document.title,%@}",
+        visible ? @"text:document.body?document.body.innerText:''" : @"html:document.documentElement.outerHTML"]);
+}
+
+size_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
+
+/// Changes whenever the file does; 0 while there is no such file.
+uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
+    struct stat st;
+    if (stat(str(path, path_len).fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    uint64_t t = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec;
+    return ((t * 31 + (uint64_t)st.st_size) * 31 + st.st_ino) | 1;
+}
+
+/// The end of a file, from the start of a line where it holds one.
+size_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most) {
+    g_read = nil;
+    NSFileHandle *f = [NSFileHandle fileHandleForReadingAtPath:str(path, path_len)];
+    unsigned long long size = 0;
+    if (![f seekToEndReturningOffset:&size error:nil]) return 0;
+    BOOL cut = size > most;
+    if (![f seekToOffset:cut ? size - most : 0 error:nil]) return 0;
+    NSData *d = [f readDataUpToLength:most error:nil];
+    [f closeAndReturnError:nil];
+    const void *nl = cut && d.length ? memchr(d.bytes, '\n', d.length) : NULL;
+    if (nl) d = [d subdataWithRange:NSMakeRange((const char *)nl - (const char *)d.bytes + 1, d.length - ((const char *)nl - (const char *)d.bytes) - 1)];
+    g_read = d;
+    return d.length;
+}
+
+/// A picture inside `folder` as a `data:` address.
+size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path, size_t path_len, uint64_t most) {
+    g_read = nil;
+    NSString *dir = [NSURL fileURLWithPath:str(folder, folder_len)].URLByResolvingSymlinksInPath.path;
+    NSURL *file = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:str(path, path_len)]].URLByStandardizingPath.URLByResolvingSymlinksInPath;
+    NSString *type = @{ @"png" : @"png", @"jpg" : @"jpeg", @"jpeg" : @"jpeg", @"gif" : @"gif", @"webp" : @"webp" }[file.pathExtension.lowercaseString];
+    NSDictionary *about = [NSFileManager.defaultManager attributesOfItemAtPath:file.path error:nil];
+    if (!type || ![file.path hasPrefix:[dir stringByAppendingString:@"/"]] || ![about.fileType isEqual:NSFileTypeRegular]) return 0;
+    if (about.fileSize * 4 / 3 + 64 > most) return 0;
+    NSString *data = [[NSData dataWithContentsOfURL:file] base64EncodedStringWithOptions:0];
+    if (!data.length) return 0;
+    g_read = [[NSString stringWithFormat:@"data:image/%@;base64,%@", type, data] dataUsingEncoding:NSUTF8StringEncoding];
     return g_read.length;
 }
 
@@ -507,6 +571,93 @@ uint64_t agb_page_snapshot(uint64_t ident, const uint8_t *path, size_t path_len)
         done = YES;
     }];
     return spin(&done, 5) && ok;
+}
+
+// MARK: - pictures
+
+static NSMutableData *g_picture;
+static const size_t kPictureSide = 3072;
+
+static CGImageRef picture_of_text(NSString *text, NSColor *ink) CF_RETURNS_RETAINED {
+    NSAttributedString *line = [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName : [NSFont boldSystemFontOfSize:256], NSForegroundColorAttributeName : ink }];
+    NSSize size = line.size;
+    const CGFloat pad = 256 * 0.3;
+    CGFloat scale = MIN(1, kPictureSide / MAX(size.width + 2 * pad, size.height + 2 * pad));
+    size_t w = ceil((size.width + 2 * pad) * scale), h = ceil((size.height + 2 * pad) * scale);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, w * 4, space, (uint32_t)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    if (!c) return NULL;
+    CGContextScaleCTM(c, scale, scale);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:NO];
+    [line drawAtPoint:NSMakePoint(pad, pad)];
+    [NSGraphicsContext restoreGraphicsState];
+    CGImageRef out = CGBitmapContextCreateImage(c);
+    CGContextRelease(c);
+    return out;
+}
+
+/// Decodes a file (kind 0) or draws a line of text in `color` (kind 1) for `agb_picture_take`. `out`
+/// gets the pixels' width and height and the picture's own. With `tile`, a small picture is repeated an
+/// odd number of times in one, which leaves the middle and every edge where they were.
+uint64_t agb_picture_load(uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *color, size_t color_len,
+                          uint64_t tile, uint64_t *out, size_t cap) {
+    g_picture = nil;
+    if (cap < 4) return 0;
+    CGImageRef image = NULL;
+    size_t own_w = 0, own_h = 0;
+    if (kind == 1) {
+        NSString *hex = str(color, color_len);
+        if (![hex hasPrefix:@"#"]) hex = [@"#" stringByAppendingString:hex];
+        image = picture_of_text(str(source, source_len), ns_color(hex, NSColor.whiteColor));
+    } else {
+        NSURL *url = [NSURL fileURLWithPath:str(source, source_len)];
+        CGImageSourceRef from = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!from) return 0;
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(from, 0, NULL));
+        own_w = [props[(id)kCGImagePropertyPixelWidth] unsignedLongValue];
+        own_h = [props[(id)kCGImagePropertyPixelHeight] unsignedLongValue];
+        if ([props[(id)kCGImagePropertyOrientation] intValue] >= 5) { size_t t = own_w; own_w = own_h; own_h = t; }
+        NSDictionary *how = @{ (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES, (id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+                               (id)kCGImageSourceThumbnailMaxPixelSize : @(kPictureSide) };
+        image = CGImageSourceCreateThumbnailAtIndex(from, 0, (__bridge CFDictionaryRef)how);
+        CFRelease(from);
+    }
+    if (!image) return 0;
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    if (own_w == 0 || own_h == 0) { own_w = w; own_h = h; }
+    size_t across = 1, down = 1;
+    if (tile) {
+        while (w * across < 256) across += 2;
+        while (h * down < 256) down += 2;
+    }
+    size_t full_w = w * across, full_h = h * down;
+    NSMutableData *pixels = [NSMutableData dataWithLength:full_w * full_h * 4];
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(pixels.mutableBytes, full_w, full_h, 8, full_w * 4, space, (uint32_t)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    if (!c) { CGImageRelease(image); return 0; }
+    for (size_t y = 0; y < down; y++)
+        for (size_t x = 0; x < across; x++) CGContextDrawImage(c, CGRectMake(x * w, y * h, w, h), image);
+    CGContextRelease(c);
+    CGImageRelease(image);
+    uint8_t *p = pixels.mutableBytes;
+    for (size_t i = 0; i < full_w * full_h; i++, p += 4) {
+        unsigned a = p[3];
+        if (a == 0 || a == 255) continue;
+        for (int k = 0; k < 3; k++) p[k] = (uint8_t)MIN(255u, (p[k] * 255u + a / 2) / a);
+    }
+    g_picture = pixels;
+    out[0] = full_w; out[1] = full_h; out[2] = own_w * across; out[3] = own_h * down;
+    return pixels.length;
+}
+
+size_t agb_picture_take(uint8_t *out, size_t cap) {
+    size_t n = copy_out(g_picture ?: [NSData data], out, cap);
+    g_picture = nil;
+    return n;
 }
 
 // MARK: - windows

@@ -1,0 +1,404 @@
+/// The dashboard: a view-only grid of live terminals over the window. Its terminals are the sessions' own,
+/// resized to their cells until it closes.
+namespace bterm
+
+priv const DS_MAX: u64 = 9u64
+priv const DS_GAP_PT: f32 = 12.0
+/// The caption hangs this far below its cell.
+priv const DS_HANG_PT: f32 = 8.0
+/// Between a cell's edge and its terminal, room for the ring.
+priv const DS_RING_PT: f32 = 2.0
+priv const DS_MIN_FONT: f32 = 6.0
+
+@derive(Copy, Eq, Show)
+priv enum DsFont { Untouched, Fixed(f32), Auto }
+
+priv struct DsGrid {
+    priv panes: Vec<PaneId>,
+    priv at: u64 = 0u64,
+    priv font: DsFont = .Untouched,
+}
+
+/// Columns and rows for `n` cells.
+priv fn ds_shape(n: u64) -> (u64, u64) {
+    let cols: u64 = 1u64
+    while cols * cols < n { cols += 1u64 }
+    (cols, std.num.max(1u64, (n + cols - 1u64) / cols))
+}
+
+priv fn ds_size(d: DsGrid, base: f32) -> Option<f32> {
+    match d.font {
+        .Untouched => .None,
+        .Fixed(size) => .Some(size),
+        .Auto => {
+            let factor: f32 = match ds_shape(d.panes.len()) { (1u64, _) => 1.0, (2u64, 1u64) => 0.85, (2u64, _) => 0.75, (_, 2u64) => 0.62, _ => 0.55 }
+            .Some(std.f32.max(DS_MIN_FONT, std.f32.round(base * factor)))
+        }
+    }
+}
+
+priv fn ds_index(d: DsGrid, pane: PaneId) -> Option<u64> {
+    for i in 0..d.panes.len() { if d.panes[i] == pane { return .Some(i) } }
+    .None
+}
+
+/// Where an arrow key leads from cell `at`. It stays put at an edge or a missing cell.
+priv fn ds_move(at: u64, n: u64, key: i32) -> u64 {
+    let (cols, _): (u64, u64) = ds_shape(n)
+    match key {
+        ui.engine.HOST_KEY_LEFT if at % cols > 0u64 => at - 1u64,
+        ui.engine.HOST_KEY_RIGHT if at % cols + 1u64 < cols && at + 1u64 < n => at + 1u64,
+        ui.engine.HOST_KEY_UP if at >= cols => at - cols,
+        ui.engine.HOST_KEY_DOWN if at + cols < n => at + cols,
+        _ => at,
+    }
+}
+
+/// The width and height of one cell with its ring.
+priv fn ds_cell(m: BtWinModel, n: u64) -> (f32, f32) {
+    let (cols, rows): (u64, u64) = ds_shape(n)
+    let (nc, nr): (f32, f32) = (cols.to_f32(), rows.to_f32())
+    let w: f32 = (m.win_w - DS_GAP_PT * (nc + 1.0)) / nc
+    let h: f32 = (m.win_h - bt_chrome_bar_height(m) - DS_GAP_PT * (nr + 1.0) - DS_HANG_PT) / nr
+    (std.f32.max(8.0, std.f32.floor(w)), std.f32.max(8.0, std.f32.floor(h)))
+}
+
+/// The terminals of the grid and their places in the window.
+priv fn ds_rects(m: BtWinModel) -> Vec<LyPaneRect> {
+    let out: Vec<LyPaneRect> = Vec.new<LyPaneRect>()
+    let .Some(d) = m.dash else { return out }
+    if d.panes.is_empty() { return out }
+    let (cols, _): (u64, u64) = ds_shape(d.panes.len())
+    let (w, h): (f32, f32) = ds_cell(m, d.panes.len())
+    for i in 0..d.panes.len() {
+        out.push(LyPaneRect { pane: d.panes[i], rect: LyRect {
+            x: DS_GAP_PT + (i % cols).to_f32() * (w + DS_GAP_PT) + DS_RING_PT,
+            y: bt_chrome_bar_height(m) + DS_GAP_PT + (i / cols).to_f32() * (h + DS_GAP_PT) + DS_RING_PT,
+            w: w - 2.0 * DS_RING_PT, h: h - 2.0 * DS_RING_PT,
+        } })
+    }
+    out
+}
+
+/// Session index of a terminal, and 0 for the left pane or 1 for the right one.
+priv fn ds_find(m: BtWinModel, pane: PaneId) -> Option<(u64, u64)> {
+    for i in 0..m.tree.sessions.len() {
+        for k in 0..m.tree.sessions[i].panes.len() { if m.tree.sessions[i].panes[k].pane == pane { return .Some((i, k)) } }
+    }
+    .None
+}
+
+/// `<session>:left` or `<session>:right`, as the command takes it.
+priv fn ds_ref(m: BtWinModel, pane: PaneId) -> str {
+    let .Some((si, k)) = ds_find(m, pane) else { return "" }
+    "${m.tree.sessions[si].id}:${if k == 0u64 { "left" } else { "right" }}"
+}
+
+priv fn ds_node(mut w: std.json.Writer, m: BtWinModel) {
+    let .Some(d) = m.dash else { return }
+    if d.at >= d.panes.len() { return }
+    w.key("dashboardMembers")
+    w.begin_array()
+    for p in d.panes { w.str(ds_ref(m, p)) }
+    w.end_array()
+    w.field_str("dashboardHighlighted", ds_ref(m, d.panes[d.at]))
+    if ds_size(d, m.cfg.font_size) is .Some(size) { w.field_f64("dashboardFontSize", size.to_f64()) }
+    w.field_str("dashboardFontMode", match d.font { .Untouched => "untouched", .Fixed(_) => "fixed", .Auto => "auto" })
+}
+
+/// What covers a pane in its session: the kind, and the page's title or the program's.
+priv fn ds_cover(m: BtWinModel, s: TrSession, pane: PaneId) -> Option<(str, str)> {
+    for c in s.covers {
+        let over: bool = match c.kind {
+            .Overlay => c.percent == 0u64 && !tr_overlay_held(s),
+            .Pane => c.base == .Some(pane),
+            _ => false,
+        }
+        if !over || c.hidden { continue }
+        if c.page is .Some(p) { return .Some(("HTML overlay", if p.title.is_empty() { pg_name(p) } else { p.title.clone() })) }
+        let title: str = match bt_find_pane_idx(m.panes.view_of(), c.pane) { .Some(pi) => m.panes[pi].title.clone(), .None => "" }
+        return .Some(("Program overlay", if title == dm_DEFAULT_TITLE { "" } else { title }))
+    }
+    .None
+}
+
+priv fn ds_draw(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
+    let .Some(d) = m.dash else { return }
+    if d.panes.is_empty() { return }
+    let (cols, rows): (u64, u64) = ds_shape(d.panes.len())
+    let (w, h): (f32, f32) = ds_cell(m, d.panes.len())
+    v.col("dash", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ch_bg(pal, 1.0)), clip_children: true }) }) { mut v =>
+        if bar_h > 0.0 {
+            v.row("bar", ui.Box {
+                w: .Fill, h: .Fixed { pt: bar_h }, align: .Center,
+                pad: ui.Insets { left: if m.top_inset > 0.0 { 86.0 } else { 14.0 }, top: 0.0, right: 14.0, bottom: 0.0 },
+            }) { mut v =>
+                v.text_box("title", if m.tree.title.is_empty() { "Dashboard" } else { "Dashboard — ${ch_sanitize_title(m.tree.title)}" }, .Fill, .Hug,
+                    ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_MEDIUM))
+                ch_bar_button(mut v, "exit", pal, "xmark", "Exit Dashboard", .DashClose, 28.0, 12.0, ch_bg(pal, 1.0), ch_quiet(pal))
+            }
+        }
+        for r in 0u64..rows {
+            v.row_ix(r, ui.Box {
+                w: .Fill, h: .Fixed { pt: h + DS_GAP_PT }, gap: DS_GAP_PT,
+                pad: ui.Insets { left: DS_GAP_PT, top: DS_GAP_PT, right: 0.0, bottom: 0.0 },
+            }) { mut v =>
+                for c in 0u64..cols { if r * cols + c < d.panes.len() { ds_draw_cell(m, pal, d.panes[r * cols + c], r * cols + c, r * cols + c == d.at, w, h, mut v) } }
+            }
+        }
+    }
+}
+
+priv fn ds_draw_cell(m: BtWinModel, pal: ChPalette, pane: PaneId, i: u64, on: bool, w: f32, h: f32, mut v: ui.View<BtMsg>) {
+    let .Some((si, k)) = ds_find(m, pane) else { return }
+    let s: view TrSession = m.tree.sessions[si]
+    let split: bool = s.panes.len() > 1u64
+    let down: bool = false
+    if tr_tab_index(m.ws, s.tab) is .Some(ti) { for n in m.ws.tabs[ti].nodes { if n is .Split { dir, .. } { down = dir == .Vertical } } }
+    let mark: str = if !split { "" } else if k > 0u64 { if down { " ▼" } else { " ▶" } } else if down { " ▲" } else { " ◀" }
+    let label: str = std.text.concat(sb_session_label(m, s), mark)
+    let (iw, ih): (f32, f32) = (w - 2.0 * DS_RING_PT, h - 2.0 * DS_RING_PT)
+    v.stack_ix(i, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h + DS_HANG_PT } }) { mut v =>
+        v.on_click(BtMsg.DashPick(i))
+        v.describe(ch_selection(on), label)
+        v.stack("frame", ui.Box {
+            w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(DS_RING_PT),
+            style: v.style(ui.Style { radius: 7.0, border_w: if on { 1.5 } else { 1.0 }, border: .Some(if on { ch_ink(pal) } else { divider_color(pal) }) }),
+        }) { mut v =>
+            v.stack("face", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: ih }, style: v.style(ui.Style { bg: .Some(ch_bg(pal, 1.0)), radius: 5.0, clip_children: true }) }) { mut v =>
+                v.decorative()
+                if ds_cover(m, s, pane) is .Some((kind, name)) {
+                    v.col("cover", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                        ch_symbol(mut v, if kind == "HTML overlay" { "doc.richtext" } else { "terminal" }, 28.0, 22.0, ch_ink(pal), false)
+                        v.text("kind", kind, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_MEDIUM))
+                        let room: u64 = (ch_clamp_f32(iw - 24.0, 14.0, 4000.0) / 7.0).to_u64()
+                        if !name.is_empty() { v.text("name", ch_truncate_utf8(ch_sanitize_title(name), room), ch_text_style(mut v, ch_quiet(pal), 12.0, ui.FACE_REGULAR)) }
+                    }
+                } else if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
+                    bk_view_pane(m, pi, iw, ih, mut v)
+                }
+            }
+        }
+        v.col("caption", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            ds_draw_caption(m, pal, s.status, label, on, w, mut v)
+        }
+    }
+}
+
+priv fn ds_draw_caption(m: BtWinModel, pal: ChPalette, status: TrStatus, label: str, on: bool, w: f32, mut v: ui.View<BtMsg>) {
+    let idle: bool = status is .Idle
+    let fill: ui.Color = if idle { tinted(pal, ch_bg(pal, 1.0), 0.22, 0.16) } else { sb_status_ink(pal, status) }
+    let ink: ui.Color = if !idle { shade(1.0) } else if on { ch_ink(pal) } else { ch_quiet(pal) }
+    let room: u64 = (ch_clamp_f32(w - 36.0, 14.0, 2000.0) / 6.6).to_u64()
+    v.row("pill", ui.Box {
+        w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, pad: ui.Insets.xy(7.0, 0.0),
+        style: v.style(ui.Style { corners: .Capsule, bg: .Some(fill) }),
+    }) { mut v => v.text("label", ch_truncate_utf8(label, room), ch_text_style(mut v, ink, 10.5, ui.FACE_MEDIUM)) }
+}
+
+/// The window's most recently used terminal sessions the sidebar shows, newest first.
+priv fn ds_recent(t: TrTree) -> Vec<u64> {
+    let left: Vec<u64> = Vec.new<u64>()
+    for i in tr_order(t) { if !pr_is_page(t.sessions[i]) { left.push(i) } }
+    let out: Vec<u64> = Vec.new<u64>()
+    while !left.is_empty() && out.len() < DS_MAX {
+        let best: u64 = 0u64
+        for k in 0..left.len() { if t.sessions[left[k]].selected_ms > t.sessions[left[best]].selected_ms { best = k } }
+        if left.try_remove(best) is .Some(i) { out.push(i) } else { break }
+    }
+    out
+}
+
+/// A target's session part and pane: 0 left, 1 right, none for all.
+priv fn ds_target(raw: str) -> Option<(str, Option<u64>)> {
+    let colon: u64 = raw.find(":") ?? raw.len()
+    if colon == 0u64 { return .None }
+    if colon == raw.len() { return .Some((raw.clone(), .None)) }
+    let head: str = raw[0u64..colon].clone()
+    let side: str = raw[colon + 1u64..].clone()
+    match tr_lower(side) {
+        "left" | "top" | "primary" => .Some((head, .Some(0u64))),
+        "right" | "bottom" | "split" => .Some((head, .Some(1u64))),
+        _ => .None,
+    }
+}
+
+/// `dashboard`, from its arguments. The key and the palette go through `ds_toggle`.
+priv fn ds_command(
+    mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let targets: Vec<str> = ca_strings(args, "targets")
+    let (fixed, auto_size, mru): (Option<f64>, bool, bool) = (ca_f64(args, "fontSize"), ca_bool(args, "autoSize"), ca_bool(args, "mru"))
+    let shut: bool = ca_bool(args, "close")
+    if shut && (!targets.is_empty() || mru || auto_size || fixed is .Some(_)) { return .Fail("dashboard --close takes no ids, --mru, or font options") }
+    if auto_size && fixed is .Some(_) { return .Fail("dashboard: --font-size is mutually exclusive with --auto-size") }
+    if fixed is .Some(size) && !(size > 0.0f64 && size < 1000.0f64) { return .Fail("dashboard --font-size must be a positive number") }
+    if mru && !targets.is_empty() { return .Fail("dashboard --mru cannot be combined with explicit session ids") }
+    if !shut && !mru && targets.is_empty() { return .Fail("dashboard requires at least one session id") }
+    for raw in targets { if ds_target(raw) is .None { return .Fail("dashboard: invalid session id '${raw}' — use <id>, <id>:left, or <id>:right") } }
+    let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+    if shut {
+        ds_close(mut app, win_id, mux, now_ns)
+        return .Done
+    }
+    if !(app.wins[wi].model.overlay is BtOverlay.None) { return .Fail("a dialog is already open") }
+    let t: view TrTree = app.wins[wi].model.tree
+    let asked: Vec<(u64, Option<u64>)> = Vec.new<(u64, Option<u64>)>()
+    let missed: Vec<str> = Vec.new<str>()
+    if mru {
+        for i in ds_recent(t) { asked.push((i, .None)) }
+        if asked.is_empty() { return .Fail("no recent sessions") }
+    } else {
+        let ids: Vec<str> = Vec.new<str>()
+        for s in t.sessions { ids.push(s.id.clone()) }
+        for raw in targets {
+            let (head, side): (str, Option<u64>) = ds_target(raw) ?? ("", .None)
+            let hit: Option<u64> = if head == "active" { tr_active_session(t, app.wins[wi].model.ws) } else {
+                match ca_find("session", ids.view_of(), head) { .Ok(i) => .Some(i), .Err(_) => .None }
+            }
+            if hit is .Some(i) && (side ?? 0u64) < t.sessions[i].panes.len() { asked.push((i, side)) } else { missed.push(raw.clone()) }
+        }
+    }
+    let panes: Vec<PaneId> = Vec.new<PaneId>()
+    for a in asked {
+        if pr_is_page(t.sessions[a.0]) { continue }
+        for k in 0..t.sessions[a.0].panes.len() {
+            let pane: PaneId = t.sessions[a.0].panes[k].pane
+            if (a.1 is .None || a.1 == .Some(k)) && !panes.contains(pane) { panes.push(pane) }
+        }
+    }
+    if panes.is_empty() { return .Fail("no dashboard sessions resolved") }
+    let notes: Vec<str> = Vec.new<str>()
+    if !missed.is_empty() { notes.push("unresolved: ${std.text.join(missed, ", ")}") }
+    if panes.len() > DS_MAX {
+        notes.push("dropped ${panes.len() - DS_MAX} pane(s) beyond the ${DS_MAX}-cell limit")
+        while panes.len() > DS_MAX { let _ = panes.try_pop() }
+    }
+    let font: DsFont = if auto_size { .Auto } else if fixed is .Some(size) { .Fixed(size.to_f32()) } else { .Untouched }
+    ds_open(mut app, win_id, move panes, font, mux, now_ns)
+    if notes.is_empty() { .Done } else { ca_one("text", std.text.join(notes, "; ")) }
+}
+
+priv fn ds_open(
+    mut app: BtApp, win_id: u64, move panes: Vec<PaneId>, font: DsFont, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    ds_close(mut app, win_id, mux, now_ns)
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let _ = zm_end(mut app.wins[wi].model, true)
+    for p in panes {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p) is .Some(_) { continue }
+        if bt_find_pane_session(app.wins[wi].model, p) is .Some((_, ti)) { bt_realize_tab(mut app, win_id, ti, mux, now_ns) }
+    }
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.dash = .Some(DsGrid { panes: move panes, font })
+    app.wins[wi].model.dirty = true
+    ds_apply(mut app, win_id, mux, now_ns)
+}
+
+/// Gives the grid's terminals its font size and their cells.
+priv fn ds_apply(
+    mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(d) = app.wins[wi].model.dash else { return }
+    let panes: Vec<PaneId> = d.panes.clone()
+    if ds_size(d, app.cfg.font_size) is .Some(size) { ds_metrics(mut app, wi, panes.view_of(), size) }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, true)
+}
+
+priv fn ds_metrics(mut app: BtApp, wi: u64, panes: [PaneId], size: f32) needs { ui.WindowHost } {
+    let metrics: ui.terminal.CellMetrics = bt_metrics_at(app.wins[wi].sh, app.cfg, size, app.wins[wi].reg_face, app.is_headless)
+    for p in panes {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p) is .Some(pi) {
+            app.wins[wi].model.panes[pi].state.set_metrics(metrics, size)
+            app.wins[wi].model.panes[pi].state.dirty = true
+        }
+    }
+}
+
+priv fn ds_close(
+    mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(d) = app.wins[wi].model.dash else { return }
+    let size: f32 = ch_clamp_f32(app.cfg.font_size, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32())
+    let (panes, sized): (Vec<PaneId>, bool) = (d.panes.clone(), !(d.font is .Untouched))
+    if sized { ds_metrics(mut app, wi, panes.view_of(), size) }
+    app.wins[wi].model.dash = .Some(DsGrid { panes: Vec.new<PaneId>() })
+    app.wins[wi].model.dirty = true
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, true)
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) { app.wins[wi2].model.dash = .None }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+/// The key and the palette: the most recently used sessions, their text sized to the grid.
+priv fn ds_toggle(
+    mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].model.dash is .Some(_) { ds_close(mut app, win_id, mux, now_ns); return }
+    if app.wins[wi].model.is_quick { return }
+    let t: view TrTree = app.wins[wi].model.tree
+    let panes: Vec<PaneId> = Vec.new<PaneId>()
+    for i in ds_recent(t) { for p in t.sessions[i].panes { if panes.len() < DS_MAX { panes.push(p.pane) } } }
+    if !panes.is_empty() { ds_open(mut app, win_id, move panes, .Auto, mux, now_ns) }
+}
+
+priv fn ds_key(
+    mut app: BtApp, win_id: u64, key: i32, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(d) = app.wins[wi].model.dash else { return }
+    let (at, n): (u64, u64) = (d.at, d.panes.len())
+    if key == ui.engine.HOST_KEY_ESCAPE { ds_close(mut app, win_id, mux, now_ns); return }
+    if key == ui.engine.HOST_KEY_ENTER { ds_enter(mut app, win_id, at, mux, now_ns); return }
+    ds_highlight(mut app.wins[wi].model, ds_move(at, n, key))
+}
+
+priv fn ds_highlight(mut m: BtWinModel, at: u64) {
+    let d: Option<DsGrid> = std.mem.replace(mut m.dash, .None)
+    if move d is .Some(g) { m.dash = .Some(DsGrid { at, ..g }) }
+    m.dirty = true
+}
+
+/// Leaves the grid for the session and pane of cell `i`.
+priv fn ds_enter(
+    mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(d) = app.wins[wi].model.dash else { return }
+    if i >= d.panes.len() { return }
+    let pane: PaneId = d.panes[i]
+    ds_close(mut app, win_id, mux, now_ns)
+    let .Some((si, k)) = ds_find(app.wins[wi].model, pane) else { return }
+    if k > 0u64 { app.wins[wi].model.tree.sessions[si].split_hidden = false }
+    let _ = ly_focus_pane(mut app.wins[wi].model.ws, pane)
+    let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
+    bt_show_tab(mut app, win_id, tab, mux, now_ns)
+}
+
+/// Drops the cells of closed terminals, and keeps the rest at the grid's font size.
+priv fn ds_sync(
+    mut app: BtApp, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    for wi in 0..app.wins.len() {
+        let m: view BtWinModel = app.wins[wi].model
+        let .Some(d) = m.dash else { continue }
+        let (win_id, font, lit): (u64, DsFont, PaneId) = (m.win_id, d.font, d.panes[d.at])
+        let kept: Vec<PaneId> = Vec.new<PaneId>()
+        for p in d.panes { if ds_find(m, p) is .Some(_) { kept.push(p) } }
+        let stale: bool = kept.len() != d.panes.len()
+        if ds_size(d, app.cfg.font_size) is .Some(size) {
+            for p in kept { if bt_find_pane_idx(m.panes.view_of(), p) is .Some(pi) && m.panes[pi].state.font_size_pt != size { stale = true } }
+        }
+        if kept.is_empty() { ds_close(mut app, win_id, mux, now_ns); continue }
+        if !stale { continue }
+        let at: u64 = 0u64
+        for k in 0..kept.len() { if kept[k] == lit { at = k } }
+        app.wins[wi].model.dash = .Some(DsGrid { panes: move kept, at, font })
+        app.wins[wi].model.dirty = true
+        ds_apply(mut app, win_id, mux, now_ns)
+    }
+}

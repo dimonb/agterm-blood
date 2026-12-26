@@ -31,8 +31,9 @@ Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included
 | Companions | `session.companion.new` `.duplicate` `.move` `.promote` `.convert` |
 | Text | `session.type` `.text` `.copy` `.paste` `.paste.text` `.selectall` `.search` |
 | Panes | `session.split` `.split.close` `.split.close.pane` `.focus` `.resize` `.swap` `.scratch` `surface.cursor` `surface.zoom` |
-| Overlays | `session.overlay.open` `.close` `.result` `.resize` `.hide` `.show` `.toggle` `.text` `.copy` |
-| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page`; `insert` `insert.submit` `browser.links` `browser.clear` |
+| Overlays | `session.overlay.open` `.close` `.result` `.resize` `.hide` `.show` `.toggle` `.text` `.copy`, over the session or with `--pane` over one pane |
+| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
+| Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
 | Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` |
@@ -93,6 +94,20 @@ A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is 
 reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
 a web address gets no such bridge. Links leaving the page open in the browser after a question.
 
+A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
+relaunch loads them again from their file or address.
+
+Text and markdown pages have a viewer of their own (`src/viewer.blood`). In a page `/` finds, `n` and `N` step through
+the matches, `w` wraps long lines, `e` lays out JSON Lines, CSV and TSV records, `[` and `]` step through a diff's
+changes, `F` follows a log. A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp
+pictures from the file's own folder; any other picture is its description.
+
+## Dashboard
+
+⌘⇧G, or `agtermctl dashboard`, lays a grid of up to nine live terminals over the window. Arrows move the
+highlight, Enter or a click goes to that session and pane, Esc leaves. While it is open its terminals have the
+size of their cells.
+
 ## Keys, commands and hooks
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
@@ -107,13 +122,15 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 
 - The iPhone app, remote windows (`window.remote.*`). A host running the original agterm
   can't be attached.
-- Overlays over one split pane; pages as sessions, companions or sidebar panels; files dropped on a page; PDF,
-  diff and log-following pages, syntax colors, pictures inside markdown; markdown in a HUD or an info line.
-- `open` lines in `keymap.conf`; `--error-pane`; the dashboard; session backgrounds; zooming the quick terminal.
-  The actions `rename_window`, `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`,
-  `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+- Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
+  `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
+- `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
+  `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`, `edit_flagged_sessions` and
+  `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
+- A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
+- The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
 - `--serve` on Linux is written but has not been built there yet.
 - At most 512 sessions a window, scratch terminals and overlays included.

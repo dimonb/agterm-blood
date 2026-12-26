@@ -1,0 +1,260 @@
+/// Pages that have a place of their own: page sessions, and the panel at the bottom of the sidebar.
+namespace bterm
+
+/// Commands a page session refuses: they act on a terminal, or would cover or float the page.
+priv const PR_REFUSED: [str; 20] = [
+    "session.type", "session.text", "session.copy", "session.paste", "session.paste.text", "session.selectall", "session.search",
+    "session.background", "session.lead", "session.swap", "session.focus", "session.resize", "session.split", "session.split.close",
+    "session.split.close.pane", "session.scratch", "session.restart", "session.restore", "session.overlay.open", "session.hud.open",
+]
+priv const PN_BAR_PT: f32 = 24.0
+priv const PN_HEIGHT: u64 = 180u64
+priv const PN_MIN_DRAG_PT: f32 = 40.0
+/// What the session list keeps of the sidebar however tall the panel asks to be.
+priv const PN_LIST_PT: f32 = 160.0
+priv const PN_NONE: str = "no sidebar panel"
+
+/// What of a page is saved with its session or its window.
+@derive(std.Json)
+priv struct SsPage {
+    priv id: str,
+    /// The argument it was opened with: `html`, `url` or `markdownFile`.
+    priv kind: str,
+    priv source: str,
+    priv grant: str = "",
+    priv flags: u64 = 0u64,
+    priv color: str = "",
+}
+
+@derive(std.Json)
+priv struct SsPanel {
+    priv page: SsPage,
+    priv height: u64,
+    priv collapsed: bool = false,
+}
+
+priv fn pr_save(id: str, p: PgPage) -> SsPage {
+    let kind: str = match p.kind { .Url => "url", .Markdown => "markdownFile", _ => "html" }
+    SsPage { id: id.clone(), kind, source: p.source.clone(), grant: p.grant.clone(), flags: p.flags & ~NV_VIEWER, color: p.color.clone() }
+}
+
+priv fn pr_load(s: SsPage) -> PgPage {
+    let kind: PgKind = match s.kind { "url" => .Url, "markdownFile" => .Markdown, _ => .Html }
+    PgPage { view: 0u64, kind, source: s.source.clone(), grant: s.grant.clone(), flags: if kind == .Markdown { s.flags | NV_VIEWER } else { s.flags }, color: s.color.clone() }
+}
+
+priv fn pr_is_page(s: TrSession) -> bool { tr_cover_of(s, .Page) is .Some(_) }
+
+/// Gives session `i` the page `p` for its only pane.
+priv fn pr_put(mut t: TrTree, i: u64, pane: PaneId, id: str, move p: PgPage) {
+    let tab: TabId = t.sessions[i].tab
+    t.sessions[i].covers.push(TrCover {
+        kind: .Page, tab, pane, id: id.clone(), hold: false, percent: 0u64, hidden: false, page: .Some(move p),
+    })
+}
+
+/// Why a page session cannot run the command; empty when it can, or when another kind of session is meant.
+priv fn pr_refusal(app: BtApp, cmd: str, target: str, args: std.json.DocNode) -> str {
+    let barred: bool = (cmd == "session.overlay.resize" && !ca_bool(args, "full"))
+        || (cmd == "ask.open" && ca_str(args, "style") != .Some("gui"))
+        || (cmd == "surface.zoom" && ca_str(args, "mode") != .Some("hide") && target != "active")
+        || (cmd == "surface.cursor" && target != "active")
+    for c in PR_REFUSED { if c == cmd { barred = true } }
+    if !barred { return "" }
+    let of: str = target.clone()
+    if target.starts_with("surface:") {
+        let rest: str = target[8u64..].clone()
+        of = rest[0u64..rest.find(":") ?? rest.len()].clone()
+    }
+    match ca_resolve(app, false, of, ca_str(args, "window")) {
+        .Ok(at) if pr_is_page(app.wins[at.wi].model.tree.sessions[at.i]) => "${cmd}: not available on a page session",
+        _ => "",
+    }
+}
+
+/// `session.page` and `session.companion.page`: a page as a session after the target's group, or under it.
+priv fn pr_open(
+    mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let under: bool = cmd == "session.companion.page"
+    let row: str = if under { "page companion" } else { "page session" }
+    let found: Option<PgPage> = match pg_spec(args) { .Ok(p) => p.clone(), .Err(e) => return .Fail(e) }
+    let needs_page: str = "a ${row} needs --html, --url or --markdown"
+    let .Some(page) = found else { return .Fail(needs_page) }
+    if page.kind != .Html && page.kind != .Url && page.kind != .Markdown { return .Fail(needs_page) }
+    if ca_str(args, "pane") is .Some(_) || ca_f64(args, "sizePercent") is .Some(_) || ca_f64(args, "width") is .Some(_) || ca_f64(args, "height") is .Some(_) {
+        return .Fail("a ${row} is full size: it takes no --pane, --size-percent, --width or --height")
+    }
+    if ca_str(args, "color") is .Some(c) && !bk_is_color(c) { return .Fail("invalid color: ${c} (#rrggbb)") }
+    let bad: str = pg_refusal(cmd, page)
+    if !bad.is_empty() { return .Fail(bad) }
+    let wi: u64 = at.wi
+    let win_id: u64 = app.wins[wi].model.win_id
+    let target: str = app.wins[wi].model.tree.sessions[at.i].id.clone()
+    let before: u64 = app.wins[wi].model.ws.active
+    let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return .Fail("could not create ${row}") }
+    bt_adopt_tabs(mut app.wins[wi].model, TrPlace { workspace: "", parent: if under { target.clone() } else { "" }, name: "" })
+    let .Some((si, _)) = bt_find_pane_session(app.wins[wi].model, pane) else { return .Fail("could not create ${row}") }
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    let page_id: str = bt_fresh_id()
+    pr_put(mut app.wins[wi].model.tree, si, pane, page_id, page)
+    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    if !bt_spawn_pane(mut app, win_id, pane, metrics.grid_for(bounds.w, bounds.h), "/", PG_FILLER, false, mux, now_ns) {
+        let _ = ly_close_pane(mut app.wins[wi].model.ws, pane)
+        let _ = tr_prune(mut app.wins[wi].model.tree, app.wins[wi].model.ws)
+        return .Fail("could not create ${row}")
+    }
+    if !under { let _ = tr_move_beside(mut app.wins[wi].model.tree, id, target, true) }
+    if !ca_bool(args, "follow") { let _ = ly_select_tab(mut app.wins[wi].model.ws, before) }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("pageID", page_id)
+    if under && tr_find_session(app.wins[wi].model.tree, id) is .Some(k) { w.field_str("parent", app.wins[wi].model.tree.sessions[k].parent) }
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}
+
+/// The height the panel's page has on screen, the header not counted.
+priv fn pn_room(m: BtWinModel) -> f32 {
+    let top: f32 = if m.top_inset > 0.0 { BT_TABBAR_H_PT } else { SB_EDGE_PT }
+    std.f32.max(0.0, m.win_h - top - SB_FOOTER_H_PT - PN_BAR_PT - PN_LIST_PT)
+}
+
+priv fn pn_height(m: BtWinModel, n: TrPanel) -> f32 {
+    if n.collapsed { 0.0 } else { std.f32.min(n.height.to_f32(), pn_room(m)) }
+}
+
+/// Where the panel's page is, unless the sidebar or the panel is folded away.
+priv fn pn_rect(m: BtWinModel) -> Option<LyRect> {
+    let .Some(n) = m.tree.panel else { return .None }
+    let (w, h): (f32, f32) = (bt_sidebar_w(m), pn_height(m, n))
+    if w < 1.0 || h < 8.0 { return .None }
+    .Some(LyRect { x: 6.0, y: m.win_h - SB_FOOTER_H_PT - h, w: w - 12.0, h: h - 6.0 })
+}
+
+/// The panel's edge, header and the ground its page lies on.
+priv fn pn_draw(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
+    let .Some(n) = m.tree.panel else { return }
+    let title: str = if n.page.title.is_empty() { pg_name(n.page) } else { n.page.title.clone() }
+    v.stack("side_panel", ui.Box { w: .Fill, h: .Fixed { pt: PN_BAR_PT + pn_height(m, n) } }) { mut v =>
+        v.row("head", ui.Box {
+            w: .Fill, h: .Fixed { pt: PN_BAR_PT }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, top: 2.0, right: 10.0, bottom: 0.0 },
+        }) { mut v =>
+            v.on_click(.PanelFold)
+            v.describe(0u8, if n.collapsed { "Expand ${title}" } else { "Collapse ${title}" })
+            ch_symbol(mut v, if n.collapsed { "chevron.right" } else { "chevron.down" }, 10.0, 9.0, ch_quiet(pal), false)
+            let chars: u64 = (ch_clamp_f32(width - 44.0, 20.0, 2000.0) / 7.4).to_u64()
+            v.text("title", ch_truncate_utf8(ch_sanitize_title(title), chars).upper(), ch_text_style(mut v, ch_quiet(pal), 11.0, ui.FACE_MEDIUM))
+        }
+        v.stack("edge", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 } }) { mut v =>
+            if !n.collapsed {
+                v.on_drag(|ev| match ev.kind {
+                    .Start => .None,
+                    .Move => .Some(BtMsg.PanelDrag { dy: std.f32.round(ev.dy).to_i64(), done: false }),
+                    .End | .Cancel => .Some(BtMsg.PanelDrag { dy: std.f32.round(ev.dy).to_i64(), done: true }),
+                })
+            }
+            ch_hairline_h(mut v, "line", pal, 0.12)
+        }
+    }
+}
+
+priv fn pn_drag(mut m: BtWinModel, dy: i64, done: bool) {
+    let room: f32 = pn_room(m)
+    let .Some(n) = m.tree.panel.clone() else { return }
+    let from: f32 = n.drag ?? pn_height(m, n)
+    let least: f32 = std.f32.min(from, PN_MIN_DRAG_PT)
+    let height: u64 = if room >= PN_MIN_DRAG_PT { ch_clamp_f32(from - dy.to_f32(), least, room).to_u64() } else { n.height }
+    m.tree.panel = .Some(TrPanel { height, drag: if done { .None } else { .Some(from) }, ..n })
+    m.dirty = true
+    if done { tr_touch(mut m.tree) }
+}
+
+priv fn pn_fold(mut m: BtWinModel, collapsed: bool) {
+    let .Some(n) = m.tree.panel.clone() else { return }
+    m.tree.panel = .Some(TrPanel { collapsed, ..n })
+    m.dirty = true
+    tr_touch(mut m.tree)
+}
+
+priv fn pn_command(mut app: BtApp, cmd: str, args: std.json.DocNode) -> CaRes needs { NvSys, ui.WindowHost, std.sys.Fs, std.sys.Random } {
+    if cmd == "sidebar.panel.open" { return pn_open(mut app, args) }
+    let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+    let height: f64 = ca_f64(args, "height") ?? 0.0f64
+    if cmd == "sidebar.panel.height" && !(height >= 1.0f64 && height <= 100_000.0f64) { return .Fail("height must be a positive number of points") }
+    if cmd == "sidebar.panel.attach" { return .Fail("${cmd} is not supported by agterm-blood") }
+    let .Some(n) = app.wins[wi].model.tree.panel.clone() else { return .Fail(PN_NONE) }
+    if ca_str(args, "page") is .Some(page) && tr_lower(page) != tr_lower(n.id) { return .Fail("the window's sidebar panel changed") }
+    match cmd {
+        "sidebar.panel.close" => {
+            app.wins[wi].model.tree.panel = .None
+            app.wins[wi].model.dirty = true
+            tr_touch(mut app.wins[wi].model.tree)
+        }
+        "sidebar.panel.reload" => {
+            let bad: str = pg_reload(mut app, .Panel(wi))
+            if !bad.is_empty() { return .Fail(bad) }
+        }
+        "sidebar.panel.collapse" | "sidebar.panel.expand" => pn_fold(mut app.wins[wi].model, cmd == "sidebar.panel.collapse"),
+        "sidebar.panel.height" => {
+            app.wins[wi].model.tree.panel = .Some(TrPanel { height: height.to_u64(), ..n })
+            app.wins[wi].model.dirty = true
+            tr_touch(mut app.wins[wi].model.tree)
+        }
+        _ => return .Fail("unsupported command: ${cmd}"),
+    }
+    .Done
+}
+
+priv fn pn_open(mut app: BtApp, args: std.json.DocNode) -> CaRes needs { NvSys, ui.WindowHost, std.sys.Fs, std.sys.Random } {
+    let cmd: str = "sidebar.panel.open"
+    let .Some(source) = ca_str(args, "html") else { return .Fail("${cmd} requires an html file") }
+    let page: PgPage = PgPage {
+        view: 0u64, kind: .Html, source, grant: ca_str(args, "cwd") ?? "",
+        flags: NV_BRIDGE | NV_CHROMELESS | NV_PANEL | (if ca_bool(args, "javascript") { NV_SCRIPT } else { 0u64 }),
+    }
+    let bad: str = pg_refusal(cmd, page)
+    if !bad.is_empty() { return .Fail(bad) }
+    let height: f64 = ca_f64(args, "height") ?? PN_HEIGHT.to_f64()
+    if !(height >= 1.0f64 && height <= 100_000.0f64) { return .Fail("height must be a positive number of points") }
+    let all: bool = ca_bool(args, "allWindows")
+    if all && ca_str(args, "window") is .Some(_) { return .Fail("--all-windows and --window are exclusive") }
+    let into: Vec<u64> = Vec.new<u64>()
+    if all {
+        for wi in 0..app.wins.len() { if !app.wins[wi].model.is_quick { into.push(wi) } }
+        if into.is_empty() { return .Fail("no open window") }
+    } else {
+        match ca_window(app, ca_str(args, "window")) { .Ok(id) => into.push(bt_find_win_idx(app.wins.view_of(), id) ?? 0u64), .Err(e) => return .Fail(e) }
+    }
+    let id: str = ""
+    for wi in into {
+        id = bt_fresh_id()
+        app.wins[wi].model.tree.panel = .Some(TrPanel { id: id.clone(), page: page.clone(), height: height.to_u64(), collapsed: false })
+        app.wins[wi].model.dirty = true
+        tr_touch(mut app.wins[wi].model.tree)
+        let why: str = pg_attach(mut app, .Panel(wi))
+        if !why.is_empty() { return .Fail("${cmd}: ${why}") }
+    }
+    if all { ca_one("text", "opened in ${into.len()} window(s)") } else { ca_one("pageID", id) }
+}
+
+/// The tree's `sidebarPanel`.
+priv fn pn_node(mut w: std.json.Writer, t: TrTree) {
+    let .Some(n) = t.panel else { return }
+    w.key("sidebarPanel")
+    w.begin_object()
+    w.field_str("id", n.id)
+    w.field_str("file", n.page.source)
+    if !n.page.grant.is_empty() { w.field_str("cwd", n.page.grant) }
+    if n.page.flags & NV_SCRIPT != 0u64 { w.field_bool("javascript", true) }
+    w.field_u64("height", n.height)
+    if n.collapsed { w.field_bool("collapsed", true) }
+    if !n.page.title.is_empty() { w.field_str("title", n.page.title) }
+    w.field_str("state", n.page.state)
+    if !n.page.error.is_empty() { w.field_str("error", n.page.error) }
+    w.end_object()
+}
