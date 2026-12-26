@@ -1,0 +1,126 @@
+/// Drawing while the user drags a window's edge. AppKit runs that drag as a loop of its own and `poll` returns
+/// only when the button is up, so the app lends itself to a callback, which draws every step from inside.
+namespace bterm
+
+/// The grids follow the edge at most this often: each new size makes the program inside redraw.
+priv const LV_GRID_NS: u64 = 50_000_000u64
+
+priv struct LvLoan {
+    app: BtApp,
+    mux: BtMux,
+}
+
+priv fn lv_share(mux: view BtMux) -> BtMux {
+    match mux {
+        .None => BtMux.None,
+        .Active { shared, waker } => BtMux.Active { shared: shared.share(), waker: waker.share() },
+    }
+}
+
+/// What the shells sent since the last call, starting with what a drag held back.
+priv fn lv_take_events(mut app: BtApp, mux: view BtMux) -> Vec<BtMuxEvent> {
+    let out: Vec<BtMuxEvent> = std.mem.replace(mut app.held, Vec.new<BtMuxEvent>())
+    if mux is .Active { shared, waker } {
+        let drained: Vec<BtMuxEvent> = bt_mux_drain_events(shared, waker)
+        for ev in move drained { out.push(move ev) }
+    }
+    move out
+}
+
+priv fn lv_read(
+    mut win: BtWin, events: view buf<ui.engine.HostEvent>, count: u64, mut out: Vec<(ui.engine.HostEvent, str)>,
+) needs { ui.WindowHost } {
+    for i in 0..count {
+        let ev: ui.engine.HostEvent = events.get(i)
+        let ime_text: str = dm_read_ime(win.sh, ev.kind, mut win.ime_scratch)
+        out.push((ev, move ime_text))
+    }
+}
+
+/// Waits for the events of one window, drawing by itself during a drag of any window's edge.
+priv fn lv_poll(
+    mut app: BtApp, mux: view BtMux, win_id: u64, wait_ms: u64,
+) -> Vec<(ui.engine.HostEvent, str)> needs { NvSys, ui.WindowHost, pty.PtySys, std.sys.Poll, std.os.Libc, std.Log } {
+    let out: Vec<(ui.engine.HostEvent, str)> = Vec.new<(ui.engine.HostEvent, str)>()
+    let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return move out }
+    if !app.wins[at].sh.is_open() { return move out }
+    let host: u64 = app.wins[at].sh.host_handle()
+    let none: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
+    let ev_buf: buf<ui.engine.HostEvent> = std.mem.replace(mut app.ev_buf, std.buf.filled<ui.engine.HostEvent>(1u64, none))
+    let (count, LvLoan { app: back, mux: shared }) = {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, dm_EVENT_BUF_CAP)
+        match std.hot.try_box_new<LvLoan>(LvLoan { app: move app, mux: lv_share(mux) }) {
+            .Ok(loan) => {
+                let n: u64 = ui.poll_live(host, wait_ms, mut into, NvSys.live_frame(), loan)
+                (n, std.hot.box_into_inner<LvLoan>(loan))
+            }
+            .Err(whole) => (ui.WindowHost.poll(host, wait_ms, mut into), move whole),
+        }
+    }
+    app = move back
+    bt_mux_release(move shared)
+    for i in 0..app.wins.len() {
+        if !app.wins[i].live { continue }
+        app.wins[i].live = false
+        app.wins[i].model.dirty = true
+        let _ = app.wins[i].sh.present(mut app.wins[i].scene, .Idle, false)
+    }
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        lv_read(mut app.wins[wi], ev_buf, count, mut out)
+    }
+    app.ev_buf = move ev_buf
+    move out
+}
+
+/// Takes the shells' output up to the first event that can close a pane: AppKit still holds the window.
+priv fn lv_feed(
+    mut app: BtApp, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.Log } {
+    let feed: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+    let held: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+    let events: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
+    for ev in move events {
+        if held.is_empty() && ev is BtMuxEvent.Output { .. } { feed.push(move ev) } else { held.push(move ev) }
+    }
+    app.held = move held
+    bt_apply_mux_events(mut app, move feed, mux, now_ns)
+}
+
+/// One step of a drag: a new size of the window, or a display tick between two sizes.
+@c_fn("agb_live_frame")
+pub fn lv_frame(host: u64, ev: ui.engine.HostEvent, loan: u64) -> u64 {
+    provide {
+        std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.os.Libc,
+        pty.PtySys, ui.terminal.KittyTransferSys, ui.WindowHost, ui.desktop.DesktopSys, NvSys,
+    } {
+        provide { http.DnsLookup, ui.desktop.Host.Live, std.Log.Null } {
+            let LvLoan { app, mux } = std.hot.box_take<LvLoan>(loan)
+            let done: bool = lv_step(mut app, mux, host, ev)
+            std.hot.box_put<LvLoan>(loan, LvLoan { app: move app, mux: move mux })
+            if done { 1u64 } else { 0u64 }
+        }
+    }
+}
+
+priv fn lv_step(
+    mut app: BtApp, mux: view BtMux, host: u64, ev: ui.engine.HostEvent,
+) -> bool needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let at: Option<u64> = .None
+    for i in 0..app.wins.len() { if app.wins[i].sh.host_handle() == host { at = .Some(i) } }
+    let .Some(wi) = at else { return false }
+    let sized: bool = ev.kind == ui.engine.EV_RESIZE
+    if !sized && !app.wins[wi].live { return false }
+    let win_id: u64 = app.wins[wi].model.win_id
+    let now_ns: u64 = std.sys.Clock.now()
+    app.wins[wi].live = true
+    lv_feed(mut app, mux, now_ns)
+    if sized { let _ = bt_handle_host_event(mut app, win_id, ev, "", mux, now_ns) }
+    if dm_elapsed_ns(app.live_grid_ns, now_ns) >= LV_GRID_NS {
+        app.live_grid_ns = now_ns
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, true)
+    }
+    pg_place(mut app)
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(i) { bt_step_present_window(mut app.wins[i], now_ns, false, sized) }
+    true
+}
