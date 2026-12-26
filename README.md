@@ -133,5 +133,6 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
 - `--serve` on Linux is written but has not been built there yet.
+- `session.duplicate`, `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
