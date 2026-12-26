@@ -72,6 +72,8 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
 - When the connection drops, the pane keeps its last screen and connects again by itself. Closing the row here
   ends nothing there; closing the session there closes the row, once its undo time is over.
 - A new companion or scratch of such a row is a local shell.
+- `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
+  state, socket and commands, so its sessions show up in `agtermctl zmx tree HOST`.
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
 
 ## Pages
@@ -89,12 +91,13 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 
 ## Not there yet
 
-- The iPhone app, `agterm-server` on Linux, remote windows (`window.remote.*`). A host running the original agterm
+- The iPhone app, remote windows (`window.remote.*`). A host running the original agterm
   can't be attached.
 - Overlays over one split pane; pages as sessions, companions or sidebar panels; files dropped on a page; PDF,
   diff and log-following pages, syntax colors, pictures inside markdown; markdown in a HUD or an info line.
 - `global-hotkey` and `open` lines in `keymap.conf`; `--error-pane`; the dashboard; session backgrounds;
   `surface.zoom`; `session.restart`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
+- `--serve` on Linux is written but has not been built there yet.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.

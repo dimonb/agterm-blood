@@ -1,0 +1,21 @@
+// Linux has no windows or web views here, only `--serve`: these calls find nothing.
+
+#include <stddef.h>
+#include <stdint.h>
+
+uint64_t agb_claim(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+uint64_t agb_page_open(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, const void *a5, size_t a6, const void *a7, size_t a8, const void *a9, size_t a10, const void *a11, size_t a12) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; (void)a12; return 0; }
+void agb_page_home(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; }
+uint64_t agb_page_load(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+void agb_page_place(uint64_t a0, float a1, float a2, float a3, float a4, float a5, uint64_t a6, uint64_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }
+uint64_t agb_page_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
+void agb_page_close(uint64_t a0) { (void)a0; }
+uint64_t agb_page_read(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_page_take(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_page_snapshot(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+uint64_t agb_event(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+void agb_reply(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
+uint64_t agb_file_check(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+uint64_t agb_window_state(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+uint64_t agb_window_move(uint64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+uint64_t agb_window_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }

@@ -37,18 +37,6 @@ static NSColor *ns_color(NSString *hex, NSColor *fallback) {
 
 // MARK: - leaving
 
-static volatile sig_atomic_t g_term;
-static void on_term(int sig) { (void)sig; g_term = 1; }
-
-/// Turns SIGTERM and SIGHUP into a normal exit, which saves the tree. A handler, unlike an ignored
-/// signal, is not passed on to the shells.
-void agb_watch_term(void) {
-    struct sigaction a = { .sa_handler = on_term };
-    sigaction(SIGTERM, &a, NULL);
-    sigaction(SIGHUP, &a, NULL);
-}
-uint64_t agb_term_asked(void) { return g_term != 0; }
-
 // MARK: - pages
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
@@ -530,48 +518,4 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
         default: return 0;
     }
     return 1;
-}
-
-// The terminal end of `agterm-blood __attach`, which shows a kept shell in the terminal it runs in.
-
-#include <poll.h>
-#include <sys/ioctl.h>
-#include <termios.h>
-
-static struct termios g_tty_before;
-static bool g_tty_raw;
-
-static void agb_winch(int sig) { (void)sig; }
-
-/// Turns raw input on (1) or puts the terminal back (0). 0 when stdin is no terminal.
-uint64_t agb_tty_raw(uint64_t on) {
-    if (!on) {
-        if (g_tty_raw) tcsetattr(0, TCSADRAIN, &g_tty_before);
-        g_tty_raw = false;
-        return 1;
-    }
-    if (tcgetattr(0, &g_tty_before) != 0) return 0;
-    struct termios raw = g_tty_before;
-    cfmakeraw(&raw);
-    if (tcsetattr(0, TCSADRAIN, &raw) != 0) return 0;
-    g_tty_raw = true;
-    // No SA_RESTART: a resize has to end the wait below.
-    struct sigaction sa = {.sa_handler = agb_winch};
-    sigaction(SIGWINCH, &sa, NULL);
-    return 1;
-}
-
-/// Columns in the low 16 bits, then rows, then width and height in pixels. 0 when unknown.
-uint64_t agb_tty_size(void) {
-    struct winsize w;
-    if (ioctl(0, TIOCGWINSZ, &w) != 0) return 0;
-    return (uint64_t)w.ws_col | (uint64_t)w.ws_row << 16 | (uint64_t)w.ws_xpixel << 32 | (uint64_t)w.ws_ypixel << 48;
-}
-
-/// Waits for stdin or `fd`. Bits: 1 stdin has input or ended, 2 `fd` has input or ended, 4 `fd` takes output.
-uint64_t agb_wait_two(int32_t fd, uint64_t want_write, int32_t ms) {
-    struct pollfd p[2] = {{.fd = 0, .events = POLLIN}, {.fd = fd, .events = POLLIN | (want_write ? POLLOUT : 0)}};
-    if (poll(p, 2, ms) <= 0) return 0;
-    const short in = POLLIN | POLLHUP | POLLERR | POLLNVAL;
-    return (p[0].revents & in ? 1 : 0) | (p[1].revents & in ? 2 : 0) | (p[1].revents & POLLOUT ? 4 : 0);
 }

@@ -37,7 +37,8 @@ priv const dm_PTY_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
 // `ui.WindowHost` is intentionally non-`shareable` (most calls require the UI thread); bind the
 // thread-safe, ABA-guarded `blood_ui_post_event` wake entry directly for the background PTY worker.
 priv shareable extern service DmHostPostSys {
-    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
+    fn wake() -> u64 = "agb_wake"
 }
 
 priv struct DmApp {
@@ -1925,6 +1926,8 @@ priv struct BtWin {
 priv struct BtApp {
     is_demo: bool,
     is_headless: bool,
+    /// `--serve`: no window at all, sessions for other Macs to attach.
+    serving: bool = false,
     default_cols: u64,
     default_rows: u64,
     initial_cmd: str,
@@ -2413,7 +2416,7 @@ priv fn bt_sync_mux_hosts(app: BtApp, mux: view BtMux, exclude_win_id: u64) {
             let i: u64 = 0u64
             while i < app.wins.len() {
                 if app.wins[i].model.win_id != exclude_win_id {
-                    let h: u64 = app.wins[i].sh.host_handle()
+                    let h: u64 = if app.serving { dm_NO_WINDOW } else { app.wins[i].sh.host_handle() }
                     if h != 0u64 {
                         handles.push(h)
                     }
@@ -3348,8 +3351,12 @@ priv fn bt_open_window(
             min_h_pt: 160.0 + init_bar_h,
         }
     }
-    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(is_dark), surface_mode)
-    if !sh.is_open() {
+    let sh: ui.Window = if app.serving {
+        ui.Window.headless_with(bt_ui_theme_for(is_dark), surface_mode, ui.Capabilities.none())
+    } else {
+        ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(is_dark), surface_mode)
+    }
+    if !app.serving && !sh.is_open() {
         return .None
     }
     if app.agent.hidden { let _ = sh.set_dock_icon_visible(false) }
@@ -6469,6 +6476,9 @@ priv fn bt_run_headless_demo(
     if ok { 0u8 } else { 1u8 }
 }
 
+/// How often a windowless run looks at its timers; output and requests wake it.
+priv const bt_SERVE_NAP_MS: u64 = 1_000u64
+
 priv fn bt_run_app_inner(
     mut app: BtApp,
     parsed: DmArgs,
@@ -6492,16 +6502,18 @@ priv fn bt_run_app_inner(
         if app.initial_cmd.len() > 0u64 && app.wins[wi].model.panes.len() > 0u64 {
             app.initial_cmd_mux_id = app.wins[wi].model.panes[0u64].mux_id
         }
-        bt_step_present_window(mut app.wins[wi], now0, false, true)
+        if !app.serving { bt_step_present_window(mut app.wins[wi], now0, false, true) }
     }
     while app.agent.restore.len() > 0u64 {
         let _ = bt_open_window(mut app, mux, false, parsed.cols, parsed.rows, app.initial_cwd.clone(), "", true, now0)
     }
     bt_sync_hotkey(mut app, mux, now0)
     NvSys.watch_term()
-    while !app.quitting && app.wins.len() > 0u64 {
+    while !app.quitting && (app.wins.len() > 0u64 || app.serving) {
         app.quit_prompted_this_tick = false
         if NvSys.term_asked() == 1u64 { break }
+        // A server whose last session ended starts over with a fresh one.
+        if app.wins.len() == 0u64 && (bt_open_window(mut app, mux, false, parsed.cols, parsed.rows, "", "", true, std.sys.Clock.now()) is .None) { break }
         let now_ns: u64 = std.sys.Clock.now()
         let mux_events: Vec<BtMuxEvent> = match mux {
             .Active { shared, waker } => bt_mux_drain_events(shared, waker),
@@ -6518,11 +6530,12 @@ priv fn bt_run_app_inner(
         bt_reconcile_hotkey_and_liveness(mut app, mux, now_ns)
         if !app.quitting { bt_sync_tree(mut app, mux, now_ns) }
         if app.quitting || app.wins.len() == 0u64 {
+            if app.serving && !app.quitting { continue }
             break
         }
         let wait_ms: u64 = bt_compute_wait_ms(app, std.sys.Clock.now())
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
-        bt_poll_all_windows(mut app, wait_ms, mut polled)
+        if app.serving { NvSys.nap(bt_SERVE_NAP_MS) } else { bt_poll_all_windows(mut app, wait_ms, mut polled) }
         let ev_now_ns: u64 = std.sys.Clock.now()
         for pair in move polled {
             let (wid, evs) = move pair
@@ -6548,6 +6561,7 @@ priv fn bt_run_app_inner(
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, ev_now_ns)
         if app.quitting || app.wins.len() == 0u64 {
+            if app.serving && !app.quitting { continue }
             break
         }
         let post_ns: u64 = std.sys.Clock.now()
@@ -6560,6 +6574,7 @@ priv fn bt_run_app_inner(
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
         if app.quitting || app.wins.len() == 0u64 {
+            if app.serving && !app.quitting { continue }
             break
         }
         bt_tick_windows(mut app, mux, post_ns)
@@ -6568,6 +6583,7 @@ priv fn bt_run_app_inner(
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
             bt_reload_config(mut app, target_id, mux, post_ns, false)
             if app.quitting || app.wins.len() == 0u64 {
+                if app.serving && !app.quitting { continue }
                 break
             }
         }
@@ -6582,7 +6598,7 @@ priv fn bt_run_app_inner(
             wi += 1u64
         }
         for wid in move win_ids {
-            if bt_find_win_idx(app.wins.view_of(), wid) is .Some(idx) {
+            if !app.serving && bt_find_win_idx(app.wins.view_of(), wid) is .Some(idx) {
                 bt_step_present_window(mut app.wins[idx], post_ns, false, false)
             }
             bt_drain_win_msgs(mut app, wid, mux, post_ns)
@@ -6682,7 +6698,8 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
     needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let is_demo: bool = parsed.mode is DmMode.Demo
-    let is_headless: bool = parsed.screenshot is .Some(_)
+    let serving: bool = parsed.serve
+    let is_headless: bool = serving || (parsed.screenshot is .Some(_))
     let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
     let home: str = match std.sys.Env.var_non_empty("HOME") {
         .Some(h) => h,
@@ -6725,6 +6742,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
     let app: BtApp = BtApp {
         is_demo,
         is_headless,
+        serving,
         default_cols: parsed.cols,
         default_rows: parsed.rows,
         initial_cmd,
@@ -6745,9 +6763,9 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
             ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 },
         ),
         rx_buf: std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP),
-        agent: bt_agent_new(if is_demo || is_headless { "" } else { ct_state_dir(home) }, parsed.headless_mode is DmHeadlessMode.Sidebar),
+        agent: bt_agent_new(if is_demo || (is_headless && !serving) { "" } else { ct_state_dir(home) }, parsed.headless_mode is DmHeadlessMode.Sidebar),
     }
-    if !is_demo && !is_headless && std.os.target_os() < 2u8 && std.tasks.Tasks.width() > 1u64 {
+    if !is_demo && (!is_headless || serving) && std.os.target_os() < 2u8 && std.tasks.Tasks.width() > 1u64 {
         let setup: Option<(std.sys.Poller, std.sys.Waker)> = try {
             let poller: std.sys.Poller = std.sys.Poll.open()?
             let waker_res: Result<std.sys.Waker, std.sys.IoError> = try {
