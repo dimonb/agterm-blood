@@ -1,0 +1,228 @@
+/// The small processes behind sessions attached from another Mac. They are this same binary.
+///
+/// On the host, started by ssh: `__attach` shows a kept shell in ssh's terminal, `__ctl` passes one
+/// request to the app there, `__follow` prints what the app offers whenever it changes.
+/// On this Mac: `__fetch` runs one request over ssh and hands the answer to the app, `__watch` keeps a
+/// `__follow` running and connects again when it drops.
+namespace bterm
+
+priv const FR_CONNECT_TIMEOUT: str = "10"
+priv const FR_POLL_MS: u64 = 1_000u64
+/// How often the host's state goes out unchanged, so a dead connection or a closed app shows.
+priv const FR_BEAT_NS: u64 = 10_000_000_000u64
+priv const FR_REPLY_NS: u64 = 20_000_000_000u64
+
+/// `s` as one word of a shell command.
+priv fn fr_quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+/// An ssh destination that can't be read as an option or split into words.
+priv fn fr_host_ok(host: str) -> bool {
+    if host.is_empty() || host.starts_with("-") { return false }
+    for i in 0..host.len() { if host.byte(i) <= 0x20u8 || host.byte(i) == 0x7Fu8 { return false } }
+    true
+}
+
+/// The command that runs this program on `host` with `words`. `AGTERM_BLOOD_SSH` replaces `ssh`.
+priv fn fr_ssh(host: str, terminal: bool, words: [str]) -> str needs { std.sys.Env } {
+    let far: str = "PATH=\"$$HOME/.local/bin:$$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/agterm-blood.app/Contents/MacOS:$$HOME/Applications/agterm-blood.app/Contents/MacOS\" exec agterm-blood"
+    for w in words { far.push(" ${fr_quote(w)}") }
+    let ssh: str = std.sys.Env.var_non_empty("AGTERM_BLOOD_SSH") ?? "ssh"
+    let how: str = if terminal { "-t" } else { "-T -o BatchMode=yes" }
+    "exec ${fr_quote(ssh)} ${how} -o ConnectTimeout=${FR_CONNECT_TIMEOUT} -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -- ${fr_quote(host)} ${fr_quote(far)}"
+}
+
+priv fn fr_state_dir() -> str needs { std.sys.Env } { ct_state_dir(std.sys.Env.var("HOME") ?? "") }
+
+/// Sends one request to the app at `path` and waits for its answer.
+priv fn fr_ask(path: str, line: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let .Some(fd) = kp_connect(path) else { return .None }
+    let wire: HdWire = hd_wire(move fd)
+    wire.tx.push_str("${line}\n")
+    let since: u64 = std.sys.Clock.now()
+    let out: Option<str> = .None
+    while out is .None && !wire.gone && dm_elapsed_ns(since, std.sys.Clock.now()) < FR_REPLY_NS {
+        hd_flush(mut wire)
+        if !hd_recv(mut wire) && !wire.gone { dm_sleep_backoff_ms(2u64) }
+        let end: Option<u64> = .None
+        for i in 0..wire.rx.len() { if end is .None && wire.rx.view_of()[i] == 0x0Au8 { end = .Some(i) } }
+        if end is .Some(n) { out = .Some(std.text.from_utf8_lossy(wire.rx.view_of()[0u64..n])) }
+    }
+    let HdWire { fd: open, .. } = move wire
+    std.os.close_quiet(move open)
+    out
+}
+
+priv fn fr_print(text: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    all.push_str(text)
+    fr_write(1i32, all.view_of())
+}
+
+priv fn fr_write(fd: i32, data: [u8]) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let at: u64 = 0u64
+    while at < data.len() {
+        let sent: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, data[at..data.len()])
+        match sent {
+            .Ok(n) => { if n <= 0i64 { return false } else { at += n.to_u64() } }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code != std.os.EAGAIN { return false }
+                dm_sleep_backoff_ms(2u64)
+            }
+        }
+    }
+    true
+}
+
+/// `__ctl JSON`: one request to the app here, its answer on stdout.
+priv fn fr_ctl_main(words: [str]) -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.is_empty() { return 2u8 }
+    let line: str = fr_ask(ct_socket_path(fr_state_dir()), words[0u64]) ?? ct_error_line("agterm-blood is not running on this host")
+    if fr_print("${line.trim()}\n") { 0u8 } else { 1u8 }
+}
+
+/// `__follow`: a `zmx.tree` answer per line until stdout closes.
+priv fn fr_follow_main() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let path: str = ct_socket_path(fr_state_dir())
+    let last: str = ""
+    let told: u64 = 0u64
+    loop {
+        let line: str = fr_ask(path, "{\"cmd\":\"zmx.tree\"}") ?? ct_error_line("agterm-blood is not running on this host")
+        let now: u64 = std.sys.Clock.now()
+        if line != last || dm_elapsed_ns(told, now) > FR_BEAT_NS {
+            if !fr_print("${line.trim()}\n") { return 0u8 }
+            last = line
+            told = now
+        }
+        dm_sleep_backoff_ms(FR_POLL_MS)
+    }
+}
+
+priv fn fr_size() -> Option<std.bytes.Bytes> needs { NvSys } {
+    let raw: u64 = NvSys.tty_size()
+    let (cols, rows) = (raw & 0xFFFFu64, (raw >> 16u64) & 0xFFFFu64)
+    if cols == 0u64 || rows == 0u64 { return .None }
+    let pixels: vt.PixelSize = vt.PixelSize { width: ((raw >> 32u64) & 0xFFFFu64).to_u32(), height: ((raw >> 48u64) & 0xFFFFu64).to_u32() }
+    .Some(hd_size_payload(vt.GridSize { rows, cols }, .Some(pixels)))
+}
+
+/// `__attach NAME`: this terminal becomes a window onto the kept shell. 0 when the shell ended, 3 when
+/// there is none by that name.
+priv fn fr_attach_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.is_empty() || words[0u64].len() != 16u64 || words[0u64].contains("/") { return 2u8 }
+    let .Some(fd) = kp_connect("${kp_dir(fr_state_dir())}/${words[0u64]}") else { return 3u8 }
+    let wire: HdWire = hd_wire(move fd)
+    let _ = NvSys.tty_raw(1u64)
+    let seen: u64 = NvSys.tty_size()
+    let hello: std.bytes.Bytes = fr_size() ?? hd_size_payload(vt.GridSize { rows: 24u64, cols: 80u64 }, .None)
+    hd_put(mut wire.tx, HD_HELLO, hello.view_of())
+    let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
+    let done: bool = false
+    while !done && !wire.gone {
+        hd_flush(mut wire)
+        let ready: u64 = NvSys.wait_two(wire.raw, if hd_backlog(wire) > 0u64 { 1u64 } else { 0u64 }, 1_000i32)
+        let size: u64 = NvSys.tty_size()
+        if size != seen {
+            seen = size
+            if fr_size() is .Some(p) { hd_put(mut wire.tx, HD_SIZE, p.view_of()) }
+        }
+        if ready & 1u64 != 0u64 {
+            let got: Result<i64, std.os.Errno> = try std.os.Libc.read(0i32, mut std.buf.slice_u8_mut(mut chunk, 0u64, HD_CHUNK))
+            match got {
+                .Ok(n) => { if n <= 0i64 { done = true } else { hd_put(mut wire.tx, HD_INPUT, std.buf.slice_u8(chunk, 0u64, n.to_u64())) } }
+                .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { done = true } }
+            }
+        }
+        if ready & 2u64 != 0u64 { let _ = hd_recv(mut wire) }
+        while hd_frame(wire.rx.view_of(), wire.rx_off) is .Some(f) {
+            match f.kind {
+                0u8 => { wire.gone = true }
+                HD_OUTPUT => { if !fr_write(1i32, wire.rx.view_of()[f.start..f.end]) { done = true } }
+                HD_EXIT => { done = true }
+                _ => {}
+            }
+            hd_take(mut wire, f.end)
+            if wire.gone { break }
+        }
+    }
+    let HdWire { fd: open, .. } = move wire
+    std.os.close_quiet(move open)
+    let _ = NvSys.tty_raw(0u64)
+    0u8
+}
+
+priv fn fr_shell(command: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: false,
+    })?
+}
+
+/// ssh's own complaint, its last line.
+priv fn fr_reason(stderr: str) -> str {
+    let last: str = ""
+    for l in stderr.split("\n") { if !l.trim().is_empty() { last = l.trim().clone() } }
+    if last.is_empty() { "the connection closed" } else { ch_truncate_utf8(last, 300u64) }
+}
+
+priv fn fr_report(socket: str, cmd: str, id: str, ok: bool, text: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let answer: str = fr_ask(socket, mn_request(cmd, "", [("id", id.clone()), ("state", if ok { "ok" } else { "failed" }), ("text", text.clone())])) ?? ""
+    answer.starts_with("{\"ok\":true")
+}
+
+/// `__fetch SOCKET ID COMMAND`: runs the ssh command and reports what it printed.
+priv fn fr_fetch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.len() < 3u64 { return 2u8 }
+    let (ok, text) = try {
+        let child: std.sys.IoChild = fr_shell(words[2u64])?
+        let out: std.sys.Output = child.close()?
+        let line: str = out.stdout.trim().clone()
+        if line.starts_with("{") { (true, line) } else { (false, fr_reason(out.stderr)) }
+    } catch { _ => (false, "cannot start ssh") }
+    if fr_report(words[0u64], "remote.done", words[1u64], ok, text) { 0u8 } else { 1u8 }
+}
+
+/// `__watch SOCKET ID COMMAND`: reports each line of the host's `__follow`, and connects again when it
+/// drops. Ends when the app is gone or no longer wants this watcher.
+priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.len() < 3u64 { return 2u8 }
+    let pause_ms: u64 = 1_000u64
+    loop {
+        let why: str = "cannot start ssh"
+        let wanted: bool = true
+        try {
+            let child: std.sys.IoChild = fr_shell(words[2u64])?
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            let open: bool = true
+            while open && wanted {
+                let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, FR_BEAT_NS * 4u64)
+                match n {
+                    .Ok(count) => { if count == 0u64 { open = false } }
+                    .Err(_) => { open = false }
+                }
+                let from: u64 = 0u64
+                for i in 0..got.len() {
+                    if got.view_of()[i] != 0x0Au8 { continue }
+                    let line: str = std.text.from_utf8_lossy(got.view_of()[from..i])
+                    from = i + 1u64
+                    if !line.starts_with("{") || !wanted { continue }
+                    pause_ms = 1_000u64
+                    wanted = fr_report(words[0u64], "remote.state", words[1u64], true, line)
+                }
+                if from > 0u64 {
+                    let rem: u64 = got.len() - from
+                    got.copy_within(0u64, from, rem)
+                    got.truncate(rem)
+                }
+            }
+            let err: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut err, 200_000_000u64)
+            why = fr_reason(std.text.from_utf8_lossy(err.view_of()))
+            child.abort()
+        } catch { _ => {} }
+        if !wanted || !fr_report(words[0u64], "remote.state", words[1u64], false, why) { return 0u8 }
+        dm_sleep_backoff_ms(pause_ms)
+        pause_ms = std.num.min(pause_ms * 2u64, 30_000u64)
+    }
+}

@@ -26,7 +26,7 @@ Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included
 | Area | Commands |
 |---|---|
 | Read | `version` `tree` `window.list` `events.read` |
-| Sessions | `session.new` `.duplicate` `.close` `.select` `.go` `.rename` `.move` `.flag` `.context` `.seen` `.collapse` `.expand` `.expand` `.status` `.reveal` `.tint` `.info` `.progress` `.snooze` `.unsnooze` `.undo` |
+| Sessions | `session.new` `.duplicate` `.close` `.select` `.go` `.rename` `.move` `.flag` `.context` `.seen` `.collapse` `.expand` `.status` `.reveal` `.tint` `.info` `.progress` `.snooze` `.unsnooze` `.undo` |
 | Closed sessions | `recent.list` `.open` `.clear` |
 | Companions | `session.companion.new` `.move` `.promote` `.convert` |
 | Text | `session.type` `.text` `.copy` `.paste` `.paste.text` `.selectall` `.search` |
@@ -35,6 +35,7 @@ Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included
 | Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
+| Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` |
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
 | Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` |
 | App | `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
@@ -53,6 +54,26 @@ Closing a session ends its shell. Scratch terminals, overlays and the quick term
 A closed session stays in `recent.list` (the last 20). For 15 seconds its shells keep running, and
 `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones.
 
+## Sessions on other Macs
+
+A session of another Mac that runs agterm-blood opens here as a row with a cloud: the same shell, shown in both
+places. List the hosts in `remotes.conf` in the config directory, one ssh destination per line with an optional
+label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` or `new_remote_session` in
+`keymap.conf`, or use the CLI:
+
+    agtermctl zmx tree studio.local
+    agtermctl zmx attach studio.local SESSION --companions
+    agtermctl session new --remote studio.local
+
+- ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
+  `/opt/homebrew/bin`, or the app in `/Applications` or `~/Applications`.
+- Name, status, context, badge and a split opened there show here too. The terminal takes the size of whoever
+  typed last.
+- When the connection drops, the pane keeps its last screen and connects again by itself. Closing the row here
+  ends nothing there; closing the session there closes the row, once its undo time is over.
+- A new companion or scratch of such a row is a local shell.
+- `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
+
 ## Pages
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
@@ -68,7 +89,8 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 
 ## Not there yet
 
-- Remote sessions, the iPhone app, `agterm-server`.
+- The iPhone app, `agterm-server` on Linux, remote windows (`window.remote.*`). A host running the original agterm
+  can't be attached.
 - Overlays over one split pane; pages as sessions, companions or sidebar panels; files dropped on a page; PDF,
   diff and log-following pages, syntax colors, pictures inside markdown; markdown in a HUD or an info line.
 - `global-hotkey` and `open` lines in `keymap.conf`; `--error-pane`; the dashboard; session backgrounds;
