@@ -6,7 +6,7 @@ APP := build/agterm-blood.app
 # would ask for everything again; a certificate keeps the grants. Override with `make app SIGN_ID=...`.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning | awk '/Developer ID Application|Apple Development/ {print $$2; exit}')
 
-.PHONY: check test lint build app sign run clean
+.PHONY: check test lint build app icon sign run clean
 
 check: ; blood check
 test: ; blood test
@@ -25,7 +25,16 @@ app:
 	blood build bterm.main -o build/agterm-blood.app.new
 	mv build/agterm-blood.app.new $(APP)/Contents/MacOS/agterm-blood
 	cp packaging/Info.plist $(APP)/Contents/Info.plist
+	$(MAKE) icon
 	$(MAKE) sign
+
+# packaging/AppIcon.icon is an Icon Composer document. actool (Xcode 26+) turns it into Assets.car, which
+# macOS 26 draws with live glass and tints, and AppIcon.icns for older systems.
+icon:
+	mkdir -p $(APP)/Contents/Resources
+	xcrun actool packaging/AppIcon.icon --compile $(APP)/Contents/Resources --app-icon AppIcon \
+		--platform macosx --target-device mac --minimum-deployment-target 14.0 \
+		--output-partial-info-plist build/icon.plist --errors --warnings
 
 sign:
 	codesign --force --sign "$(or $(SIGN_ID),-)" $(APP)
