@@ -142,7 +142,7 @@ priv fn ca_resolve(app: BtApp, workspace: bool, target: str, window: Option<str>
 priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<PaneId, str> {
     let s: view TrSession = m.tree.sessions[si]
     if ca_str(args, "paneID") is .Some(id) {
-        for c in s.covers { if c.id == id { return .Ok(c.pane) } }
+        for c in s.covers { if c.id == id && c.kind != .Page { return .Ok(c.pane) } }
         for p in s.panes { if p.id == id { return .Ok(p.pane) } }
         if ca_str(args, "pane") is .None { return .Err("no pane ${id} in this session") }
     }
@@ -183,7 +183,8 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
             if k == 1u64 { w.field_str("splitCwd", cwd) }
         }
         w.field_bool("split", panes.len() > 1u64 && !tr_split_hidden(s, tab))
-        w.field_bool("realized", live == panes.len())
+        w.field_bool("realized", live == panes.len() && !pr_is_page(s))
+        if pr_is_page(s) { w.field_str("content", "page") }
         if panes.len() > 1u64 {
             w.field_bool("hasSplit", true)
             w.field_bool("splitFocused", tab.focused != panes[0u64])
@@ -198,19 +199,22 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
             w.begin_object()
             w.field_str("id", "${s.id}:${if k == 0u64 { "primary" } else { "split" }}")
             w.field_str("kind", if k == 0u64 { "primary" } else { "split" })
-            w.field_bool("active", active && front == s.tab && panes[k] == tab.focused)
-            w.field_bool("visible", active && front == s.tab && (tab.zoomed is .None || tab.zoomed == .Some(panes[k])))
+            let bare: bool = active && front == s.tab && ly_front(tab, panes[k]) == panes[k]
+            w.field_bool("active", bare && panes[k] == tab.focused)
+            w.field_bool("visible", bare && (tab.zoomed is .None || tab.zoomed == .Some(panes[k])))
             let pid: str = tr_pane_id(t, panes[k])
             if !pid.is_empty() { w.field_str("paneID", pid) }
             w.end_object()
         }
         for c in s.covers {
-            let kind: str = if c.kind == .Scratch { "scratch" } else { "overlay" }
+            if c.kind == .Page { continue }
+            let kind: str = if c.kind == .Scratch { "scratch" } else if c.base is .Some(b) { if b == panes[0u64] { "overlay-left" } else { "overlay-right" } } else { "overlay" }
+            let seen: bool = active && front == c.tab && !c.hidden && !(c.base is .Some(b) && tr_put_away(s, b))
             w.begin_object()
             w.field_str("id", "${s.id}:${kind}")
             w.field_str("kind", kind)
-            w.field_bool("active", active && front == c.tab)
-            w.field_bool("visible", active && front == c.tab)
+            w.field_bool("active", seen && (c.base is .None || c.base == .Some(tab.focused)))
+            w.field_bool("visible", seen)
             w.field_str("paneID", c.id)
             w.end_object()
         }
@@ -221,18 +225,7 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
         w.field_bool("realized", false)
     }
     w.field_bool("active", active)
-    let over: Option<u64> = tr_cover_of(s, .Overlay)
-    w.field_bool("overlay", over is .Some(_))
-    if over is .Some(k) {
-        if s.covers[k].percent > 0u64 { w.field_u64("overlaySizePercent", s.covers[k].percent) }
-        if s.covers[k].page is .Some(p) { pg_node(mut w, p, s.covers[k].id, s.covers[k].hidden) }
-        if s.covers[k].hidden {
-            w.key("hiddenOverlays")
-            w.begin_array()
-            w.str("session")
-            w.end_array()
-        }
-    }
+    pg_overlays_node(mut w, s)
     let scratch: Option<u64> = tr_cover_of(s, .Scratch)
     w.field_bool("scratch", if scratch is .Some(k) { !s.covers[k].hidden } else { false })
     if scratch is .Some(k) { w.field_str("scratchPaneID", s.covers[k].id) }
@@ -300,6 +293,8 @@ priv fn ca_tree(m: BtWinModel) -> str {
     w.field_f64("sidebarWidth", t.sidebar_w.to_f64())
     w.field_bool("workspaceFilter", t.focus_filter)
     w.field_str("sidebarMode", if t.flagged_only { "flagged" } else { "tree" })
+    pn_node(mut w, t)
+    ds_node(mut w, m)
     w.key("app")
     w.begin_object()
     w.field_str("version", CA_VERSION)
@@ -906,6 +901,7 @@ priv fn ca_session(
     let id: str = app.wins[wi].model.tree.sessions[at.i].id.clone()
     let win_id: u64 = app.wins[wi].model.win_id
     match cmd {
+        "session.page" | "session.companion.page" => pr_open(mut app, cmd, at, args, mux, now_ns),
         "session.companion.new" => ca_session_new(mut app, args, .Some(at), mux, now_ns),
         "session.select" => {
             let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
@@ -1005,7 +1001,7 @@ priv fn ca_session(
             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             .Id(id)
         }
-        _ => if cmd.starts_with("session.overlay.") { ca_overlay(mut app, cmd, at, args, mux, now_ns) } else { .Fail("unsupported command: ${cmd}") },
+        _ => if cmd.starts_with("session.overlay.") { ca_overlay(mut app, cmd, at, .None, args, mux, now_ns) } else { .Fail("unsupported command: ${cmd}") },
     }
 }
 
@@ -1049,62 +1045,126 @@ priv fn ca_scratch(
     .Id(id)
 }
 
+/// The overlay `pane` names, the session's without it.
+priv fn ca_slot(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<TrSlot, str> {
+    let .Some(name) = ca_str(args, "pane") else { return .Ok(.Session) }
+    let at: u64 = match name {
+        "left" | "top" | "primary" => 0u64,
+        "right" | "bottom" | "split" => 1u64,
+        _ => return .Err("session.overlay: --pane must be left or right"),
+    }
+    let s: view TrSession = m.tree.sessions[si]
+    .Ok(if at < s.panes.len() { .Pane(s.panes[at].pane) } else { .Nowhere })
+}
+
+/// Starts an overlay's terminal in `slot`, which is free.
+priv fn ca_open_slot(
+    mut app: BtApp, at: CaAt, slot: TrSlot, cwd: str, command: str, hold: bool, percent: u64, mux: view BtMux, now_ns: u64,
+) -> bool needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    if slot is .Pane(base) {
+        for p in 0..app.wins[at.wi].model.tree.sessions[at.i].panes.len() {
+            if app.wins[at.wi].model.tree.sessions[at.i].panes[p].pane == base { app.wins[at.wi].model.tree.sessions[at.i].panes[p].overlay_exit = .None }
+        }
+        return bt_open_pane_cover(mut app, win_id, at.i, base, cwd, command, hold, mux, now_ns)
+    }
+    app.wins[at.wi].model.tree.sessions[at.i].overlay_exit = .None
+    bt_open_cover(mut app, win_id, at.i, .Overlay, cwd, command, hold, percent, mux, now_ns)
+}
+
+/// `own` is the overlay of the page that sent the command, `.None` for a caller who names one in `args`.
 priv fn ca_overlay(
-    mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, cmd: str, at: CaAt, own: Option<TrSlot>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let win_id: u64 = app.wins[at.wi].model.win_id
     let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
-    if ca_str(args, "pane") is .Some(_) { return .Fail("pane overlays are not supported by agterm-blood") }
-    let have: Option<u64> = tr_cover_of(app.wins[at.wi].model.tree.sessions[at.i], .Overlay)
+    let row: bool = tr_cover_of(app.wins[at.wi].model.tree.sessions[at.i], .Page) is .Some(_)
+    let sized: bool = ca_f64(args, "sizePercent") is .Some(_)
     let percent: u64 = ca_u64(args, "sizePercent") ?? 0u64
-    if (ca_f64(args, "sizePercent") is .Some(_)) && (percent == 0u64 || percent > 100u64) { return .Fail("${cmd}: --size-percent must be 1...100") }
+    let spec: Option<PgPage> = .None
+    if cmd == "session.overlay.open" {
+        match pg_spec(args) { .Ok(p) => spec = p.clone(), .Err(e) => return .Fail(e) }
+        if ca_str(args, "color") is .Some(c) && !bk_is_color(c) { return .Fail("invalid color: ${c} (#rrggbb)") }
+    }
+    if cmd == "session.overlay.resize" && ca_str(args, "pane") is .Some(_) { return .Fail("${cmd}: --pane is not supported (pane overlays are always full)") }
+    let slot: TrSlot = match own {
+        .Some(given) => given,
+        .None => match ca_slot(app.wins[at.wi].model, at.i, args) { .Ok(s) => s, .Err(e) => return .Fail(e) },
+    }
+    let over_pane: bool = !(slot is .Session)
+    if over_pane && sized { return .Fail("${cmd}: --pane is mutually exclusive with --size-percent") }
+    if sized && (percent == 0u64 || percent > 100u64) { return .Fail("${cmd}: --size-percent must be 1...100") }
+    let have: Option<u64> = tr_cover_in(app.wins[at.wi].model.tree.sessions[at.i], slot)
+    let hud: bool = !over_pane && app.wins[at.wi].model.tree.sessions[at.i].hud is .Some(_)
     match cmd {
         "session.overlay.open" => {
-            for key in PG_KEYS { if ca_str(args, key.0) is .Some(source) { return pg_open(mut app, at, key.1, source, args, percent, mux, now_ns) } }
-            let command: str = ca_str(args, "command") ?? ""
-            if command.is_empty() { return .Fail("session.overlay.open requires a command") }
-            if have is .Some(_) || app.wins[at.wi].model.tree.sessions[at.i].hud is .Some(_) { return .Fail("overlay already open") }
+            if have is .Some(k) {
+                if app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden { return .Fail("overlay hidden") }
+                return .Fail(if over_pane { "pane overlay already open" } else { "overlay already open" })
+            }
+            if hud { return .Fail("overlay already open") }
+            let laid_out: bool = match slot { .Session => true, .Pane(p) => !tr_put_away(app.wins[at.wi].model.tree.sessions[at.i], p), .Nowhere => false }
+            if !laid_out { return .Fail("pane not visible") }
+            if spec is .Some(page) { return pg_open(mut app, at, slot, page, args, percent, mux, now_ns) }
             let cwd: str = ca_str(args, "cwd") ?? ca_session_cwd(app, at)
-            app.wins[at.wi].model.tree.sessions[at.i].overlay_exit = .None
-            if !bt_open_cover(mut app, win_id, at.i, .Overlay, cwd, command, ca_bool(args, "wait"), percent, mux, now_ns) { return .Fail("failed to start the overlay's program") }
+            if !ca_open_slot(mut app, at, slot, cwd, ca_str(args, "command") ?? "", ca_bool(args, "wait"), percent, mux, now_ns) { return .Fail("failed to start the overlay's program") }
+            if ca_str(args, "color") is .Some(c) && tr_cover_in(app.wins[at.wi].model.tree.sessions[at.i], slot) is .Some(k) {
+                app.wins[at.wi].model.tree.sessions[at.i].covers[k].back = .Some(TrBack { kind: "color", colorHex: c, opacity: .None })
+            }
             ca_follow(mut app, at, args, mux, now_ns)
         }
         "session.overlay.submit" | "session.overlay.page" | "session.overlay.reload" | "session.overlay.navigate" => {
-            return pg_command(mut app, cmd, at, args, mux, now_ns)
+            return pg_command(mut app, cmd, at, slot, args, mux, now_ns)
         }
         "session.overlay.result" => {
             if ca_str(args, "page") is .Some(page) { return pg_outcome(app, page) }
-            if have is .Some(k) {
-                return .Fail(if app.wins[at.wi].model.tree.sessions[at.i].covers[k].page is .Some(_) { "no overlay result: the slot holds a page" } else { "overlay still running" })
+            if pg_cover(app.wins[at.wi].model.tree.sessions[at.i], slot) is .Some(k) {
+                return .Fail(if app.wins[at.wi].model.tree.sessions[at.i].covers[k].page is .Some(_) { "no overlay result: the slot holds an html page" } else { "overlay still running" })
             }
-            if app.wins[at.wi].model.tree.sessions[at.i].hud is .Some(_) { return .Fail("no overlay result: the slot holds a hud") }
-            let .Some(code) = app.wins[at.wi].model.tree.sessions[at.i].overlay_exit else { return .Fail("no overlay result") }
+            if hud { return .Fail("no overlay result: the slot holds a hud") }
+            let done: Option<u64> = if over_pane { .None } else { app.wins[at.wi].model.tree.sessions[at.i].overlay_exit }
+            if slot is .Pane(base) { for p in app.wins[at.wi].model.tree.sessions[at.i].panes { if p.pane == base { done = p.overlay_exit } } }
+            let .Some(code) = done else { return .Fail("no overlay result") }
             return .Result("{\"exitCode\":${code}}")
         }
         "session.overlay.close" => {
-            if have is .None {
-                if app.wins[at.wi].model.tree.sessions[at.i].hud is .None { return .Fail("no overlay") }
-                app.wins[at.wi].model.tree.sessions[at.i].hud = .None
+            if pg_cover(app.wins[at.wi].model.tree.sessions[at.i], slot) is .Some(k) {
+                pg_close(mut app, .Cover { wi: at.wi, i: at.i, k }, mux, now_ns)
             } else {
-                let _ = bt_close_cover(mut app, win_id, at.i, .Overlay, mux, now_ns)
+                if !hud { return .Fail("no overlay") }
+                app.wins[at.wi].model.tree.sessions[at.i].hud = .None
             }
         }
         "session.overlay.resize" => {
-            let .Some(k) = have else { return .Fail("no overlay") }
-            if percent == 0u64 && !ca_bool(args, "full") { return .Fail("session.overlay.resize requires --size-percent or --full") }
-            app.wins[at.wi].model.tree.sessions[at.i].covers[k].percent = percent
-            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            if sized && ca_bool(args, "full") { return .Fail("${cmd}: --full is mutually exclusive with --size-percent") }
+            if !sized && !ca_bool(args, "full") { return .Fail("${cmd} requires --size-percent or --full") }
+            if !row {
+                let .Some(k) = have else { return .Fail("no overlay") }
+                app.wins[at.wi].model.tree.sessions[at.i].covers[k].percent = percent
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            }
         }
         "session.overlay.hide" | "session.overlay.show" | "session.overlay.toggle" => {
-            let .Some(k) = have else { return .Fail("no overlay") }
-            let was: bool = app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden
-            app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden = if cmd == "session.overlay.toggle" { !was } else { cmd == "session.overlay.hide" }
+            let (any, shown): (bool, bool) = (false, false)
+            for pass in 0u64..2u64 {
+                let hide: bool = if cmd == "session.overlay.toggle" { shown } else { cmd == "session.overlay.hide" }
+                for k in 0..app.wins[at.wi].model.tree.sessions[at.i].covers.len() {
+                    let kind: TrCoverKind = app.wins[at.wi].model.tree.sessions[at.i].covers[k].kind
+                    if kind == .Scratch || kind == .Page || (over_pane && have != .Some(k)) { continue }
+                    any = true
+                    if pass == 0u64 { shown = shown || !app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden } else { bt_hide_cover(mut app.wins[at.wi].model, at.i, k, hide) }
+                }
+                if pass == 1u64 { shown = !hide }
+            }
+            if !any && !(row && !over_pane && cmd == "session.overlay.show") { return .Fail("no overlay") }
+            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            return .Result("{\"id\":\"${id}\",\"text\":\"${if shown && any { "shown" } else { "hidden" }}\"}")
         }
         "session.overlay.text" | "session.overlay.copy" => {
-            let .Some(k) = have else { return .Fail("no overlay") }
-            if app.wins[at.wi].model.tree.sessions[at.i].covers[k].page is .Some(_) { return .Fail("the overlay is an html page") }
+            let .Some(k) = pg_cover(app.wins[at.wi].model.tree.sessions[at.i], slot) else { return .Fail(if hud { "no overlay to read: the slot holds a hud" } else { "no overlay" }) }
+            if app.wins[at.wi].model.tree.sessions[at.i].covers[k].page is .Some(_) { return .Fail("no overlay to read: the slot holds an html page") }
             let pane: PaneId = app.wins[at.wi].model.tree.sessions[at.i].covers[k].pane
-            let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .Fail("no overlay") }
+            let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .Fail("overlay not realized") }
             if cmd == "session.overlay.text" { return ca_one("text", ca_pane_text(app.wins[at.wi].model.panes[pi], args)) }
             let picked: str = app.wins[at.wi].model.panes[pi].state.term.selected_text()
             return if picked.is_empty() { .Fail("no selection") } else { ca_one("text", picked) }
@@ -1392,12 +1452,15 @@ priv fn ca_run(
     let args: std.json.DocNode = match root.get("args") { .Some(a) => a, .None => root }
     let target: Option<str> = ca_str(root, "target")
     let to: str = target ?? "active"
+    let barred: str = pr_refusal(app, cmd, to, args)
+    if !barred.is_empty() { return .Fail(barred) }
     match cmd {
         "version" => .Result("{\"app\":{\"version\":\"${CA_VERSION}\"}}"),
         "tree" => match ca_window(app, ca_str(args, "window")) {
             .Ok(id) => .Result(ca_tree(app.wins[bt_find_win_idx(app.wins.view_of(), id) ?? 0u64].model)),
             .Err(e) => .Fail(e),
         },
+        "dashboard" => ds_command(mut app, args, mux, now_ns),
         "window.input" => ca_input(mut app, args, mux, now_ns),
         "job.done" => ca_job_done(mut app, args, mux, now_ns),
         "keymap.reload" | "keymap.list" | "keymap.run" | "keymap.run.pane" | "hooks.reload" | "hooks.list" => ca_conf(mut app, cmd, target, args, now_ns),
@@ -1423,6 +1486,7 @@ priv fn ca_run(
             if cmd.starts_with("session.") { return ca_session(mut app, cmd, to, args, mux, now_ns) }
             if cmd.starts_with("workspace.") { return ca_workspace(mut app, cmd, to, args, mux, now_ns) }
             if cmd.starts_with("window.") { return ca_window_cmd(mut app, cmd, target, args, mux, now_ns) }
+            if cmd.starts_with("sidebar.panel.") { return pn_command(mut app, cmd, args) }
             if cmd.starts_with("sidebar") { return ca_sidebar(mut app, cmd, args, mux, now_ns) }
             .Fail("unsupported command: ${cmd}")
         }

@@ -56,7 +56,7 @@ priv struct TrWorkspace {
 priv enum TrPaneRole { Left, Right }
 
 /// What is drawn behind a terminal. The field names are agterm's, on the wire and in the saved state.
-@derive(std.Json, Eq)
+@derive(std.Json, Eq, Show)
 priv struct TrBack {
     /// `image`, `text` or `color`.
     priv kind: str,
@@ -80,6 +80,8 @@ priv struct TrPane {
     priv far: str = "",
     /// Drawn instead of the session's own background.
     priv back: Option<TrBack> = .None,
+    /// Exit status of the last overlay program over this pane that ran to its end.
+    priv overlay_exit: Option<u64> = .None,
 }
 
 /// Where a session attached from another Mac comes from, and what of it was mirrored last.
@@ -93,7 +95,18 @@ priv struct TrFar {
 }
 
 @derive(Copy, Eq, Show)
-priv enum TrCoverKind { Scratch, Overlay }
+priv enum TrCoverKind {
+    Scratch,
+    Overlay,
+    /// An overlay over one pane. It stands in the session's own tab, in front of that pane.
+    Pane,
+    /// The page of a page session. Its terminal is the session's only pane.
+    Page,
+}
+
+/// The overlay a command addresses: the session's, the one over a pane, or one over a pane there is not.
+@derive(Copy, Eq, Show)
+priv enum TrSlot { Session, Pane(PaneId), Nowhere }
 
 /// A terminal shown over a session's panes: its scratch shell or an overlay program. It lives in a
 /// layout tab of its own, which belongs to the session instead of being one.
@@ -110,14 +123,17 @@ priv struct TrCover {
     /// A page shown in place of a program.
     priv page: Option<PgPage> = .None,
     priv back: Option<TrBack> = .None,
+    /// The pane a `Pane` cover is over, and whether it opened over the session's overlay and so hides it.
+    priv base: Option<PaneId> = .None,
+    priv above: bool = false,
 }
 
 @derive(Copy, Eq, Show)
-priv enum PgKind { Html, Url, Markdown, Text, Image }
+priv enum PgKind { Html, Url, Markdown, Text, Image, Pdf }
 
-/// A page over a session. A web view draws it, on top of a cover whose terminal only holds the place.
+/// A page in a web view. Over a session it covers a terminal that only holds the place.
 priv struct PgPage {
-    /// The web view's number.
+    /// The web view's number, 0 until it has one.
     priv view: u64,
     priv kind: PgKind,
     /// The file or the address it was opened with.
@@ -135,9 +151,24 @@ priv struct PgPage {
     /// With a text file: the last lines to show (0 for all), and the line to mark.
     priv tail: u64 = 0u64,
     priv line: u64 = 0u64,
+    /// Behind a page that sets none, as `#rrggbb`; empty for the terminal's.
+    priv color: str = "",
+    /// The view shows why the page could not be read, in place of the page.
+    priv note: bool = false,
     /// Where the view was put last, and whether it was shown.
     priv at: Option<LyRect> = .None,
     priv shown: bool = false,
+}
+
+/// The page at the bottom of a window's sidebar.
+priv struct TrPanel {
+    priv id: str,
+    priv page: PgPage,
+    /// Points asked for the page; the sidebar shows as many as leave the sessions their room.
+    priv height: u64,
+    priv collapsed: bool,
+    /// The height shown when a drag of the edge began.
+    priv drag: Option<f32> = .None,
 }
 
 /// A passive message panel over a session. It takes no input.
@@ -232,6 +263,7 @@ priv struct TrTree {
     /// The `rev` and the active session the last sync pass reported.
     priv seen_rev: u64,
     priv seen_active: str,
+    priv panel: Option<TrPanel> = .None,
 }
 
 /// Where a new session goes. Empty fields fall back to the active workspace's end.
@@ -291,6 +323,26 @@ priv fn tr_cover_of(s: TrSession, kind: TrCoverKind) -> Option<u64> {
     .None
 }
 
+priv fn tr_cover_in(s: TrSession, slot: TrSlot) -> Option<u64> {
+    match slot {
+        .Session => tr_cover_of(s, .Overlay),
+        .Pane(pane) => {
+            for i in 0..s.covers.len() { if s.covers[i].base == .Some(pane) { return .Some(i) } }
+            .None
+        }
+        .Nowhere => .None,
+    }
+}
+
+/// Whether the split's hiding leaves `pane` out of the layout.
+priv fn tr_put_away(s: TrSession, pane: PaneId) -> bool { s.split_hidden && s.panes.len() > 1u64 && s.panes[0u64].pane != pane }
+
+/// Whether an overlay over a pane, opened after the session's own one, keeps that one out of sight.
+priv fn tr_overlay_held(s: TrSession) -> bool {
+    for c in s.covers { if c.base is .Some(pane) && c.above && !c.hidden && !tr_put_away(s, pane) { return true } }
+    false
+}
+
 /// Session and cover indices of the cover holding `pane`.
 priv fn tr_find_cover(t: TrTree, pane: PaneId) -> Option<(u64, u64)> {
     for i in 0..t.sessions.len() {
@@ -307,6 +359,7 @@ priv fn tr_pane_back(s: TrSession, pane: PaneId) -> Option<TrBack> {
 /// The tab that represents the session on screen: a shown overlay, else a shown scratch, else its panes.
 priv fn tr_front_tab(s: TrSession) -> TabId {
     for kind in [TrCoverKind.Overlay, TrCoverKind.Scratch] {
+        if kind == .Overlay && tr_overlay_held(s) { continue }
         if tr_cover_of(s, kind) is .Some(k) && !s.covers[k].hidden { return s.covers[k].tab }
     }
     s.tab
@@ -400,7 +453,9 @@ priv fn tr_prune(mut t: TrTree, ws: LyWorkspace) -> Vec<str> {
             .Some(ti) => {
                 let c: u64 = 0u64
                 while c < t.sessions[i].covers.len() {
-                    if tr_tab_index(ws, t.sessions[i].covers[c].tab) is .None { let _ = t.sessions[i].covers.try_remove(c) } else { c += 1u64 }
+                    let gone: bool = tr_tab_index(ws, t.sessions[i].covers[c].tab) is .None
+                        || (t.sessions[i].covers[c].base is .Some(base) && ly_base(ws.tabs[ti], t.sessions[i].covers[c].pane) != base)
+                    if gone { let _ = t.sessions[i].covers.try_remove(c) } else { c += 1u64 }
                 }
                 let k: u64 = 0u64
                 while k < t.sessions[i].panes.len() {

@@ -53,6 +53,7 @@ uint64_t agb_term_asked(void) { return g_term != 0; }
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
+    AgbRow = 64, AgbPanel = 128,
 };
 
 /// Runs in a world of its own, so tagged buttons work with the page's JavaScript off.
@@ -73,9 +74,13 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
+@property(nonatomic) BOOL quiet;
 @end
 
 @implementation AgbWebView
+- (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
+- (BOOL)becomeFirstResponder { return !self.quiet && [super becomeFirstResponder]; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return self.quiet || [super acceptsFirstMouse:event]; }
 // The app's own shortcuts keep working while the page has the keyboard; editing ones stay with the page.
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
@@ -193,15 +198,24 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     if ([@[ @"session.overlay.page", @"window.input", @"job.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
     }
-    if (![req[@"target"] isKindOfClass:NSString.class]) {
+    NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};
+    BOOL named = [req[@"target"] isKindOfClass:NSString.class];
+    // The page's own overlay is meant by a command that names neither a session nor a pane.
+    BOOL own = !named && !args[@"pane"];
+    if (!named) {
         [req removeObjectForKey:@"target"];
-        if ([cmd hasPrefix:@"session."]) req[@"target"] = self.session;
+        if ([cmd hasPrefix:@"session."] && self.session.length) req[@"target"] = self.session;
         if ([cmd hasPrefix:@"window."]) req[@"target"] = self.window;
+        if (!self.session.length && !args[@"window"] && ![cmd hasPrefix:@"window."]) {
+            NSMutableDictionary *here = [args mutableCopy];
+            here[@"window"] = self.window;
+            req[@"args"] = here;
+        }
     }
     NSString *line = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
     uint64_t rid = g_next_reply++;
     g_replies[@(rid)] = reply;
-    emit(self, @"request", @{ @"reply" : @(rid), @"line" : line });
+    emit(self, @"request", @{ @"reply" : @(rid), @"line" : line, @"own" : @(own) });
 }
 
 - (void)closeTapped { emit(self, @"close", nil); }
@@ -277,6 +291,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.box.hidden = YES;
         p.web = [[AgbWebView alloc] initWithFrame:p.box.bounds configuration:cfg];
         p.web.shell = shell_view(window);
+        p.web.quiet = (flags & AgbPanel) != 0;
         p.web.navigationDelegate = p;
         p.web.UIDelegate = p;
         p.web.underPageBackgroundColor = ground;
@@ -292,10 +307,10 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             if (flags & AgbNavigation) {
                 [views addObject:strip_button(p, @"chevron.left", @"Back", @selector(backTapped))];
                 [views addObject:strip_button(p, @"chevron.right", @"Forward", @selector(forwardTapped))];
-                [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             }
+            if (flags & (AgbNavigation | AgbRow)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             [views addObject:p.label];
-            [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
+            if (!(flags & AgbRow)) [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
             [views addObject:strip_button(p, @"xmark", @"Close", @selector(closeTapped))];
             NSStackView *row = [NSStackView stackViewWithViews:views];
             row.translatesAutoresizingMaskIntoConstraints = YES;
