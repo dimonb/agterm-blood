@@ -725,6 +725,23 @@ uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
     return 1;
 }
 
+/// Copies out AppKit's own text for a window's frame. Nothing for a full-screen window, whose frame is the screen's.
+size_t agb_window_frame(uint64_t win, uint8_t *out, size_t cap) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w || (w.styleMask & NSWindowStyleMaskFullScreen)) return 0;
+    return copy_out([w.stringWithSavedFrame dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+}
+
+/// Puts a window where `agb_window_frame` found it. When that display is gone or changed AppKit picks the nearest
+/// place, which may have the title bar off the screen, so the limits of a move apply too.
+uint64_t agb_window_reframe(uint64_t win, const uint8_t *frame, size_t frame_len) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w || frame_len == 0) return 0;
+    [w setFrameFromString:str(frame, frame_len)];
+    int64_t at[8];
+    return agb_window_state(win, at, 8) && agb_window_move(win, at[0], at[1], -1) == 1;
+}
+
 /// `op`: 0 zoom, 1 full screen, 2 minimize, 3 restore, 4 raise.
 uint64_t agb_window_do(uint64_t win, uint64_t op) {
     NSWindow *w = [g_windows objectForKey:@(win)];

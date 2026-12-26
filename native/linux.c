@@ -25,6 +25,8 @@ uint64_t agb_picture_load(uint64_t a0, const void *a1, size_t a2, const void *a3
 uint64_t agb_picture_take(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_window_state(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_move(uint64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+size_t agb_window_frame(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+uint64_t agb_window_reframe(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_browser_clear(void) {  return 0; }
 uint64_t agb_browser_clearing(void) {  return 0; }
