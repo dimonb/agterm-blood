@@ -26,21 +26,23 @@ Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included
 | Area | Commands |
 |---|---|
 | Read | `version` `tree` `window.list` `events.read` |
-| Sessions | `session.new` `.duplicate` `.close` `.select` `.go` `.rename` `.move` `.flag` `.context` `.seen` `.collapse` `.expand` `.expand` `.status` `.reveal` `.tint` `.info` `.progress` `.snooze` `.unsnooze` `.undo` |
+| Sessions | `session.new` `.duplicate` `.close` `.select` `.go` `.rename` `.move` `.flag` `.context` `.seen` `.collapse` `.expand` `.status` `.reveal` `.tint` `.info` `.progress` `.snooze` `.unsnooze` `.undo` `.restart` `.restore` `.terminate` `.close.checked` |
 | Closed sessions | `recent.list` `.open` `.clear` |
-| Companions | `session.companion.new` `.move` `.promote` `.convert` |
+| Companions | `session.companion.new` `.duplicate` `.move` `.promote` `.convert` |
 | Text | `session.type` `.text` `.copy` `.paste` `.paste.text` `.selectall` `.search` |
-| Panes | `session.split` `.split.close` `.focus` `.resize` `.swap` `.scratch` `surface.cursor` |
+| Panes | `session.split` `.split.close` `.split.close.pane` `.focus` `.resize` `.swap` `.scratch` `surface.cursor` `surface.zoom` |
 | Overlays | `session.overlay.open` `.close` `.result` `.resize` `.hide` `.show` `.toggle` `.text` `.copy` |
-| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page` |
-| Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` |
+| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page`; `insert` `insert.submit` `browser.links` `browser.clear` |
+| Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
-| Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` |
+| Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` `.density` `.workspace-weight` `.flagged-layout` `.projection.set` `.projection.show` `.projection.delete` |
+| Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
 | App | `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
 
-Two commands are this app's own: `window.screenshot` with an absolute `path`, and `window.input`, which feeds
-mouse and key events to a window started with `AGTERM_BLOOD_HIDDEN=1` (tests only). Any other command answers
+Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
+command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
+`AGTERM_BLOOD_HIDDEN=1` (tests only). Such a window keeps web logins apart from the normal ones. Any other command answers
 `unsupported command`.
 
 ## Shells outlive the app
@@ -53,6 +55,15 @@ Closing a session ends its shell. Scratch terminals, overlays and the quick term
 A closed session stays in `recent.list` (the last 20). For 15 seconds its shells keep running, and
 `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones.
 
+`zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
+ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
+
+After a reboot the shells are gone. A pane shown again then gets a new shell, which runs the line pinned with
+`session.restore`, else the program that was in front when the app last looked: every five minutes and at quit.
+Programs named in `restore-denylist.conf`, one a line, never run again by themselves; without the file these are
+`tmux`, `screen` and `zellij`. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no
+shells and starts the programs again, `none` does neither.
+
 ## Pages
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
@@ -63,7 +74,7 @@ a web address gets no such bridge. Links leaving the page open in the browser af
 
 `keymap.conf` and `hooks.conf` in `~/.config/agterm-blood` (`config/` inside `AGTERM_BLOOD_STATE_DIR` when that is
 set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
-`--error-hud`, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
+`--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
 `keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
 
 ## Not there yet
@@ -71,8 +82,11 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 - Remote sessions, the iPhone app, `agterm-server`.
 - Overlays over one split pane; pages as sessions, companions or sidebar panels; files dropped on a page; PDF,
   diff and log-following pages, syntax colors, pictures inside markdown; markdown in a HUD or an info line.
-- `global-hotkey` and `open` lines in `keymap.conf`; `--error-pane`; the dashboard; session backgrounds;
-  `surface.zoom`; `session.restart`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+- `open` lines in `keymap.conf`; `--error-pane`; the dashboard; session backgrounds; zooming the quick terminal.
+  The actions `rename_window`, `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`,
+  `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+- No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
+- A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
