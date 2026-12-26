@@ -14,6 +14,12 @@ priv enum RmKind {
     Split,
     /// Only mirror the listing.
     Refresh,
+    /// Open a remote window.
+    Open,
+    /// A remote window's request; its answer waits for the listing that shows its effect.
+    Forward,
+    /// That listing. The session it is about is then selected.
+    Shown,
 }
 
 /// A request on its way to a host.
@@ -28,6 +34,8 @@ priv struct RmJob {
     priv workspace: str,
     priv select: bool,
     priv group: bool,
+    /// With `Shown`, the answer already in hand.
+    priv reply: str = "",
 }
 
 priv struct RmHost {
@@ -44,6 +52,8 @@ priv struct RmState {
     priv hosts: Vec<RmHost>,
     /// Answers for connections whose request finished later.
     priv replies: Vec<(u64, str)>,
+    /// Names of what was detached, for the menu.
+    priv names: Vec<(str, str)> = Vec.new<(str, str)>(),
 }
 
 priv fn rm_new() -> RmState {
@@ -100,6 +110,31 @@ priv fn rm_own_tree(app: BtApp) -> str {
     w.field_str("socketDirectory", kp_dir(app.agent.state_dir))
     w.end_object()
     w.field_u64("presentation", 1u64)
+    w.key("windows")
+    w.begin_array()
+    for win in app.wins {
+        let t: view TrTree = win.model.tree
+        if win.model.is_quick || t.mirror is .Some(_) { continue }
+        w.begin_object()
+        w.field_str("id", win.model.uuid)
+        w.field_str("name", if t.title.is_empty() { win.model.native_title } else { t.title })
+        if tr_active_session(t, win.model.ws) is .Some(i) { w.field_str("selected", t.sessions[i].id) }
+        w.key("workspaces")
+        w.begin_array()
+        for p in t.workspaces {
+            w.begin_object()
+            w.field_str("id", p.id)
+            w.field_str("name", p.name)
+            if !p.tint.is_empty() {
+                w.field_str("tint", p.tint)
+                w.field_u64("tintOn", p.tint_on.to_u64())
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
     w.key("sessions")
     w.begin_array()
     for win in app.wins {
@@ -126,6 +161,11 @@ priv fn rm_own_tree(app: BtApp) -> str {
             if panes.len() > 1u64 { w.field_str("splitAxis", if rm_stacked(m.ws.tabs[ti]) { "horizontal" } else { "vertical" }) }
             if !(s.status is .Idle) { w.field_str("status", tr_status_name(s.status)) }
             if s.unseen > 0u64 { w.field_u64("unseen", s.unseen) }
+            if s.flagged { w.field_bool("flagged", true) }
+            if !s.tint.is_empty() {
+                w.field_str("tint", s.tint)
+                w.field_u64("tintOn", s.tint_on.to_u64())
+            }
             if s.parent.is_empty() {
                 w.key("companions")
                 w.begin_array()
@@ -277,9 +317,10 @@ priv fn rm_menu(
         let items: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
         for h in rm_hosts(app.agent) { if !rm_is_self(h.0, own) { items.push((h.0.clone(), h.1.clone(), if h.0 == h.1 { "" } else { h.0.clone() })) } }
         if items.is_empty() { return .Fail("no hosts in ${jb_config_dir(app.agent)}/remotes.conf") }
-        if items.len() > 1u64 { return rm_offer(mut app, win_id, "${RM_PICK_HOST}${mode}", if mode == "new" { "New session on" } else { "Attach from" }, items.view_of(), mux, now_ns) }
+        if items.len() > 1u64 { return rm_offer(mut app, win_id, "${RM_PICK_HOST}${mode}", if mode == "new" { "New session on" } else if mode == "window" { "Open a window of" } else { "Attach from" }, items.view_of(), mux, now_ns) }
         one = items[0u64].0.clone()
     }
+    if mode == "window" { return ca_run(mut app, mn_request("window.remote.open", "", [("host", one)]), mux, now_ns) }
     if mode == "new" { return ca_run(mut app, mn_request("session.remote.new", "", [("host", one)]), mux, now_ns) }
     let job: RmJob = rm_job(mut app.agent, .Choose, win_id, one, "")
     let sent: CaRes = rm_send(mut app.agent, move job, RM_LIST)
@@ -327,6 +368,15 @@ priv fn rm_picked(mut app: BtApp, wi: u64, answer: AgAnswer) -> bool {
         if answer.row is .Some(_) { app.agent.todo.push((win_id, mn_request("remote.menu", "", [("mode", mode), ("host", answer.item.clone()), ("window", window)]))) }
         return true
     }
+    if answer.id.starts_with(MI_PICK) {
+        let host: str = answer.id[MI_PICK.len()..answer.id.len()].clone()
+        if answer.row is .Some(_) { app.agent.todo.push((win_id, mn_request("window.remote.open", "", [("host", host), ("originWindow", answer.item.clone())]))) }
+        return true
+    }
+    if answer.id.starts_with(MI_PICK_HIDDEN) {
+        if answer.row is .Some(_) { mi_todo(mut app, wi, if answer.item.starts_with("w") { "workspace.reattach" } else { "session.reattach" }, answer.item[1u64..answer.item.len()].clone(), []) }
+        return true
+    }
     if answer.id.starts_with(RM_PICK_SESSION) {
         let host: str = answer.id[RM_PICK_SESSION.len()..answer.id.len()].clone()
         if answer.row is .Some(_) { app.agent.todo.push((win_id, mn_request("zmx.attach.group", answer.item, [("host", host), ("window", window)]))) }
@@ -366,7 +416,8 @@ priv fn rm_report(
     let .Some(job) = app.agent.remote.jobs.try_remove(i) else { return .Fail("no such request") }
     let conn: u64 = job.conn
     let win_id: u64 = job.win_id
-    let res: CaRes = if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else { .Fail("${job.host}: ${why}") }
+    // What the request did stands, even if the listing after it did not come.
+    let res: CaRes = if !why.is_empty() && !job.reply.is_empty() { .Result(job.reply.clone()) } else if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else { .Fail("${job.host}: ${why}") }
     match res {
         .Later => {}
         _ if conn != 0u64 => app.agent.remote.replies.push((conn, ca_line(res))),
@@ -379,6 +430,16 @@ priv fn rm_report(
 priv fn rm_finish(
     mut app: BtApp, move job: RmJob, root: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if job.kind is .Forward {
+        let said: Option<std.json.DocNode> = root.get("result")
+        let made: str = if said is .Some(r) && job.select { ca_str(r, "id") ?? "" } else { "" }
+        let next: RmJob = RmJob {
+            id: app.agent.remote.next, conn: job.conn, win_id: job.win_id, kind: .Shown, host: job.host.clone(), session: made,
+            workspace: "", select: job.select, group: false, reply: if said is .Some(r) { r.encode() } else { "{}" },
+        }
+        app.agent.remote.next += 1u64
+        return match rm_send(mut app.agent, move next, RM_LIST) { .Fail(e) => .Fail(e.clone()), _ => .Later }
+    }
     let .Some(result) = root.get("result") else { return .Fail("${job.host} gave no result") }
     if job.kind is .New || job.kind is .Split {
         // The other side did it; its listing says what to show.
@@ -402,6 +463,16 @@ priv fn rm_finish(
             named.end_object()
             let head: str = std.json.Writer.finish(move named)
             .Result("{\"remote\":${head[0u64..head.len() - 1u64]},${v[1u64..v.len()]}}")
+        }
+        .Open => mi_open(mut app, job, remote, mux, now_ns),
+        .Shown => {
+            rm_mirror(mut app, job.host, root, true, mux, now_ns)
+            if bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_session(app.wins[wi].model.tree, job.session) is .Some(si) && job.select {
+                let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
+                bt_show_tab(mut app, job.win_id, tab, mux, now_ns)
+                bt_realize_active(mut app, job.win_id, mux, now_ns)
+            }
+            if job.reply == "{}" { .Done } else { .Result(job.reply.clone()) }
         }
         .Refresh => {
             rm_mirror(mut app, job.host, root, true, mux, now_ns)
@@ -454,7 +525,7 @@ priv fn rm_attach(
         }
         if hits != 1u64 { up = "" }
     }
-    let id: str = match rm_open(mut app, wi, job.host, entry, up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(e) }
     let members: std.json.Writer = std.json.Writer.new()
     members.begin_array()
     if job.group && entry.get("companions") is .Some(all) {
@@ -464,7 +535,7 @@ priv fn rm_attach(
             members.begin_object()
             members.field_str("origin", origin)
             match rm_entry(list, origin) {
-                .Some(e) => match rm_open(mut app, wi, job.host, e, id, job.workspace) {
+                .Some(e) => match rm_open(mut app, wi, job.host, e, bt_fresh_id(), id, job.workspace) {
                     .Ok(made) => members.field_str("id", made),
                     .Err(why) => members.field_str("error", why),
                 },
@@ -486,8 +557,15 @@ priv fn rm_attach(
 }
 
 /// Adds a row for a listed session. Its panes connect when it is first shown.
-priv fn rm_open(mut app: BtApp, wi: u64, host: str, entry: std.json.DocNode, parent: str, workspace: str) -> Result<str, str> needs { std.sys.Random } {
+priv fn rm_open(mut app: BtApp, wi: u64, host: str, entry: std.json.DocNode, id: str, parent: str, workspace: str) -> Result<str, str> needs { std.sys.Random } {
     if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { return .Err("too many sessions") }
+    let row: SsSession = match rm_row(host, entry, id, parent, workspace) { .Ok(r) => r.clone(), .Err(e) => return .Err(e.clone()) }
+    let _ = ss_put_back(row, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
+    tr_touch(mut app.wins[wi].model.tree)
+    .Ok(id.clone())
+}
+
+priv fn rm_row(host: str, entry: std.json.DocNode, id: str, parent: str, workspace: str) -> Result<SsSession, str> needs { std.sys.Random } {
     let nodes: Vec<SsNode> = Vec.new<SsNode>()
     if entry.get("panes") is .Some(panes) {
         for i in 0..panes.len() {
@@ -503,15 +581,11 @@ priv fn rm_open(mut app: BtApp, wi: u64, host: str, entry: std.json.DocNode, par
         nodes.push(SsNode { pane: "", cwd: "", vertical: ca_str(entry, "splitAxis") == .Some("horizontal"), ratio: 0.5f64, first: 0u64, second: 1u64 })
         root = 2u64
     }
-    let id: str = bt_fresh_id()
     let name: str = ca_str(entry, "name") ?? ""
-    let row: SsSession = SsSession {
+    .Ok(SsSession {
         id: id.clone(), workspace: workspace.clone(), parent: parent.clone(), name: name.clone(), context: ca_str(entry, "context") ?? "",
         flagged: false, collapsed: false, focused, root, nodes: move nodes, host: host.clone(), far: ca_str(entry, "id") ?? "", far_name: name,
-    }
-    let _ = ss_put_back(row, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
-    tr_touch(mut app.wins[wi].model.tree)
-    .Ok(id)
+    })
 }
 
 /// A holder's name goes into a command line on the host and comes from outside.
@@ -577,6 +651,11 @@ priv fn rm_mirror(
             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
         }
     }
+    let why: str = ""
+    for h in app.agent.remote.hosts { if h.host == host { why = h.error.clone() } }
+    let mirrors: Vec<u64> = Vec.new<u64>()
+    for w in app.wins { if w.model.tree.mirror is .Some(m) && m.host == host { mirrors.push(w.model.win_id) } }
+    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, why, mux, now_ns) } }
 }
 
 /// Adds the host's new split to a row with one pane.
@@ -672,6 +751,7 @@ priv fn rm_tick(
     while app.agent.todo.try_remove(0u64) is .Some(next) { bt_run_request(mut app, next.0, next.1, mux, now_ns) }
     if app.agent.jobs.exe.is_empty() { return }
     let used: Vec<str> = Vec.new<str>()
+    for w in app.wins { if w.model.tree.mirror is .Some(m) && !used.contains(m.host) { used.push(m.host.clone()) } }
     for w in app.wins { for s in w.model.tree.sessions { if s.far is .Some(f) && !used.contains(f.host) { used.push(f.host.clone()) } } }
     let k: u64 = 0u64
     while k < app.agent.remote.hosts.len() {

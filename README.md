@@ -36,7 +36,7 @@ Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
-| Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` |
+| Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` `window.remote.open` `.reconnect` `.dismiss` `session.detach` `.reattach` `workspace.detach` `.reattach` |
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
 | Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` `.density` `.workspace-weight` `.flagged-layout` `.projection.set` `.projection.show` `.projection.delete` |
 | Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
@@ -44,8 +44,11 @@ Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included
 
 Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only). Such a window keeps web logins apart from the normal ones. Any other command answers
-`unsupported command`.
+`AGTERM_BLOOD_HIDDEN=1` (tests only). Such a window keeps web logins apart from the normal ones.
+
+Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
+own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
+`session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`.
 
 ## Shells outlive the app
 
@@ -88,6 +91,12 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
   state, socket and commands, so its sessions show up in `agtermctl zmx tree HOST`.
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
 
+A remote window shows a whole window of another Mac: `agtermctl window remote open studio.local`, right-click a
+workspace ▸ Open Remote Window…, or bind `open_remote_window`. Creating, renaming, moving, flagging and closing
+sessions and workspaces there act on that Mac, and its own changes show up here. ⌘W and Detach only hide a session
+here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
+Mac can't be reached the last sidebar stays, with the reason on top.
+
 ## Pages
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
@@ -120,8 +129,8 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 
 ## Not there yet
 
-- The iPhone app, remote windows (`window.remote.*`). A host running the original agterm
-  can't be attached.
+- The iPhone app. A host running the original agterm can't be attached.
+- In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
 - Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
   `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,

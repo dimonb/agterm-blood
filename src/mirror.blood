@@ -1,0 +1,480 @@
+/// Remote windows: a window whose sidebar is that of one window of another Mac, or of a host running
+/// `--serve`. Creating, renaming, moving and closing go to the host as the same request; `remote.blood`
+/// brings its listing, from which `mi_sync` rebuilds the rows. Rows keep the host's ids. What is shown,
+/// focused, folded or detached stays with this window.
+namespace bterm
+
+@derive(std.Json, Eq, Show)
+priv struct TrMirror {
+    priv host: str,
+    /// The window it mirrors, by the host's id.
+    priv window: str,
+    /// Hidden here, running there.
+    priv sessions: Vec<str> = Vec.new<str>(),
+    priv workspaces: Vec<str> = Vec.new<str>(),
+    /// `connecting`, `connected`, `disconnected` or `refused`.
+    priv state: str = "connecting",
+    priv reason: str = "",
+}
+
+/// Requests a remote window passes on: about a session, a workspace, or the window.
+priv const MI_SESSION: str = " session.close session.terminate session.rename session.move session.flag session.context session.status session.tint session.info session.progress session.snooze session.unsnooze session.duplicate session.restart session.restore session.companion.new session.companion.move session.companion.promote session.companion.convert session.companion.duplicate session.split.close session.split.close.pane "
+priv const MI_WORKSPACE: str = " workspace.rename workspace.move workspace.delete workspace.tint workspace.flag "
+priv const MI_WINDOW: str = " session.new workspace.new session.undo recent.list recent.open recent.clear "
+/// Those that make a session, which is then selected here and never there.
+priv const MI_MAKES: str = " session.new session.duplicate session.companion.new session.companion.duplicate recent.open session.undo "
+/// What would leave a row the host does not know.
+priv const MI_BARRED: str = " session.page session.companion.page session.swap session.close.checked session.remote.new zmx.attach zmx.attach.group "
+
+priv const MI_PICK: str = "remote-window:"
+priv const MI_PICK_HIDDEN: str = "remote-hidden:"
+
+priv fn mi_of(app: BtApp, wi: u64) -> Option<TrMirror> { app.wins[wi].model.tree.mirror.clone() }
+
+/// The request with its target and `more` in place of what it named; `drop` lists the arguments left out.
+priv fn mi_line(cmd: str, target: str, args: std.json.DocNode, drop: str, more: [(str, str)], quiet: bool) -> str {
+    let whole: str = mn_request(cmd, target, more)
+    let out: str = whole[0u64..whole.len() - 2u64].clone()
+    let first: bool = more.is_empty()
+    let it: std.json.DocFields = args.fields()
+    while it.next(args) is .Some(f) {
+        let key: str = f.key_str()
+        if drop.contains(" ${key} ") || (quiet && key == "noSelect") || key.contains("\"") || key.contains("\\") { continue }
+        out.push("${if first { "" } else { "," }}\"${key}\":${f.value.encode()}")
+        first = false
+    }
+    if quiet { out.push("${if first { "" } else { "," }}\"noSelect\":true") }
+    out.push("}}")
+    out
+}
+
+/// Sends a request that is about a remote window's rows to its host. `.None` for any other.
+priv fn mi_forward(
+    mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode,
+) -> Option<CaRes> needs { std.sys.Env, std.sys.Process } {
+    let any: bool = false
+    for w in app.wins { if w.model.tree.mirror is .Some(_) { any = true } }
+    if !any { return .None }
+    let word: str = " ${cmd} "
+    let window: Option<str> = ca_str(args, "window")
+    let (on_session, on_workspace, on_window, barred): (bool, bool, bool, bool) = (MI_SESSION.contains(word), MI_WORKSPACE.contains(word), MI_WINDOW.contains(word), MI_BARRED.contains(word))
+    if !on_session && !on_workspace && !on_window && !barred { return .None }
+    let to: str = target ?? "active"
+    let (wi, ids): (u64, Vec<str>) = (0u64, Vec.new<str>())
+    if on_session || (barred && cmd.starts_with("session.") && cmd != "session.remote.new") || on_workspace {
+        let names: Vec<str> = if on_workspace { Vec.new<str>() } else { ca_strings(args, "targets") }
+        if names.is_empty() { names.push(to.clone()) }
+        let home: Option<u64> = .None
+        for n in names {
+            let at: CaAt = match ca_resolve(app, on_workspace, n, window) { .Ok(a) => a, .Err(_) => return .None }
+            if home is .Some(h) && h != at.wi && (app.wins[h].model.tree.mirror is .Some(_) || app.wins[at.wi].model.tree.mirror is .Some(_)) { return .Some(.Fail("${cmd}: the sessions are in different windows")) }
+            home = .Some(at.wi)
+            ids.push(if on_workspace { app.wins[at.wi].model.tree.workspaces[at.i].id.clone() } else { app.wins[at.wi].model.tree.sessions[at.i].id.clone() })
+        }
+        wi = home ?? 0u64
+    } else {
+        let at: Option<u64> = .None
+        if cmd == "session.new" {
+            for (key, place) in [("workspace", true), ("after", false), ("before", false)] {
+                if ca_str(args, key) is .Some(n) && ca_resolve(app, place, n, window) is .Ok(a) { at = .Some(a.wi) }
+            }
+        }
+        wi = match at {
+            .Some(w) => w,
+            .None => match ca_window(app, window) { .Ok(id) => bt_find_win_idx(app.wins.view_of(), id) ?? 0u64, .Err(_) => return .None },
+        }
+    }
+    let .Some(m) = mi_of(app, wi) else {
+        // A local session has no way into the host's tree.
+        if cmd == "session.move" || cmd.starts_with("session.companion.") {
+            for (key, place) in [("workspace", true), ("after", false), ("before", false), ("parent", false)] {
+                if ca_str(args, key) is .Some(n) && ca_resolve(app, place, n, .None) is .Ok(a) && app.wins[a.wi].model.tree.mirror is .Some(_) { return .Some(.Fail("${cmd}: a session cannot move into a remote window")) }
+            }
+        }
+        return .None
+    }
+    if barred { return .Some(.Fail("${cmd}: not available in a remote window")) }
+    if m.state != "connected" { return .Some(.Fail("${m.host} is not connected")) }
+    let makes: bool = MI_MAKES.contains(word)
+    let drop: str = " window target targets paneID "
+    let more: Vec<(str, str)> = Vec.new<(str, str)>()
+    if on_window { more.push(("window", m.window.clone())) }
+    // A place named by a prefix or as `active` means one here.
+    for (key, place) in [("workspace", true), ("after", false), ("before", false), ("parent", false)] {
+        let .Some(n) = ca_str(args, key) else { continue }
+        match ca_resolve(app, place, n, .Some(app.wins[wi].model.uuid.clone())) {
+            .Ok(a) => more.push((key.clone(), if place { app.wins[wi].model.tree.workspaces[a.i].id.clone() } else { app.wins[wi].model.tree.sessions[a.i].id.clone() })),
+            .Err(e) => return .Some(.Fail(e.clone())),
+        }
+        drop.push("${key} ")
+    }
+    if cmd == "session.new" && ca_str(args, "workspace") is .None && ca_str(args, "workspaceName") is .None && ca_str(args, "after") is .None && ca_str(args, "before") is .None {
+        more.push(("workspace", app.wins[wi].model.tree.active_workspace.clone()))
+    }
+    let aim: str = ""
+    if ids.len() == 1u64 { aim = ids[0u64].clone() } else if on_window && target is .Some(t) { aim = t.clone() }
+    let line: str = mi_line(cmd, aim, args, drop, more.view_of(), makes)
+    if ids.len() > 1u64 {
+        let list: std.json.Writer = std.json.Writer.new()
+        list.begin_object()
+        ms_write_strings(mut list, "targets", ids.view_of())
+        list.end_object()
+        let all: str = std.json.Writer.finish(move list)
+        let cut: u64 = line.find("\"args\":{") ?? 0u64
+        let rest: str = line[cut + 8u64..line.len()].clone()
+        line = "${line[0u64..cut + 8u64]}${all[1u64..all.len() - 1u64]}${if rest.starts_with("}") { "" } else { "," }}${rest}"
+    }
+    let win_id: u64 = app.wins[wi].model.win_id
+    let job: RmJob = rm_job(mut app.agent, .Forward, win_id, m.host, "")
+    job.select = makes && !ca_bool(args, "noSelect")
+    .Some(rm_send(mut app.agent, move job, line))
+}
+
+/// The UI's own way to say the same: a request about this window.
+priv fn mi_todo(mut app: BtApp, wi: u64, cmd: str, target: str, args: [(str, str)]) {
+    let all: Vec<(str, str)> = [("window", app.wins[wi].model.uuid.clone())]
+    for a in args { all.push((a.0.clone(), a.1.clone())) }
+    app.agent.todo.push((app.wins[wi].model.win_id, mn_request(cmd, target, all.view_of())))
+}
+
+priv fn mi_window(remote: std.json.DocNode, id: str) -> Option<u64> {
+    let .Some(all) = remote.get("windows") else { return .None }
+    for i in 0..all.len() { if all.at(i) is .Some(w) && ca_str(w, "id") == .Some(id.clone()) { return .Some(i) } }
+    .None
+}
+
+/// The listed sessions this window shows, in the host's order.
+priv fn mi_listed(m: TrMirror, remote: std.json.DocNode) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let .Some(list) = remote.get("sessions") else { return out }
+    for i in 0..list.len() {
+        let .Some(s) = list.at(i) else { continue }
+        if ca_str(s, "windowID") != .Some(m.window.clone()) || m.workspaces.contains(ca_str(s, "workspaceID") ?? "") { continue }
+        if m.sessions.contains(ca_str(s, "id") ?? "") || m.sessions.contains(ca_str(s, "parent") ?? "") { continue }
+        out.push(i)
+    }
+    out
+}
+
+priv fn mi_places(m: TrMirror, window: std.json.DocNode, old: [TrWorkspace]) -> Vec<TrWorkspace> {
+    let out: Vec<TrWorkspace> = Vec.new<TrWorkspace>()
+    let .Some(list) = window.get("workspaces") else { return out }
+    for i in 0..list.len() {
+        let .Some(w) = list.at(i) else { continue }
+        let id: str = ca_str(w, "id") ?? ""
+        if id.is_empty() || m.workspaces.contains(id) { continue }
+        let place: TrWorkspace = TrWorkspace {
+            id: id.clone(), name: ca_str(w, "name") ?? "", collapsed: false, focused: false,
+            tint: ca_str(w, "tint") ?? "", tint_on: (ca_u64(w, "tintOn") ?? 1u64).to_u8(),
+        }
+        for o in old { if o.id == id { place.collapsed = o.collapsed; place.focused = o.focused } }
+        out.push(move place)
+    }
+    out
+}
+
+/// Opens a window on `job.session`, an id or its beginning, or on the host's only one.
+priv fn mi_open(
+    mut app: BtApp, job: RmJob, remote: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(all) = remote.get("windows") else { return .Fail("${job.host} runs an older agterm-blood") }
+    let hits: Vec<u64> = Vec.new<u64>()
+    let names: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
+    for i in 0..all.len() {
+        let .Some(w) = all.at(i) else { continue }
+        let id: str = ca_str(w, "id") ?? ""
+        names.push((id.clone(), ca_str(w, "name") ?? id.clone(), ""))
+        if id.starts_with(tr_lower(job.session)) { hits.push(i) }
+    }
+    if hits.is_empty() { return .Fail(if job.session.is_empty() { "${job.host} has no open window" } else { "${job.host} has no window ${job.session}" }) }
+    if hits.len() > 1u64 {
+        if job.conn == 0u64 { return rm_offer(mut app, job.win_id, "${MI_PICK}${job.host}", "Window of ${job.host}", names.view_of(), mux, now_ns) }
+        let said: str = ""
+        for k in 0..names.len() { said.push("${if k > 0u64 { ", " } else { "" }}${names[k].1} (${ch_truncate_utf8(names[k].0, 8u64)})") }
+        return .Fail("${job.host} has several open windows, name one with --origin-window: ${said}")
+    }
+    let .Some(window) = all.at(hits[0u64]) else { return .Fail("no such window") }
+    let m: TrMirror = TrMirror { host: job.host.clone(), window: ca_str(window, "id") ?? "", state: "connected" }
+    let have: str = ""
+    for w in app.wins { if w.model.tree.mirror is .Some(o) && o.host == m.host && o.window == m.window { have = w.model.uuid.clone() } }
+    if !have.is_empty() { return match ca_run(mut app, mn_request("window.select", have, []), mux, now_ns) { .Fail(e) => .Fail(e.clone()), _ => .Id(have) } }
+    let places: Vec<SsWorkspace> = Vec.new<SsWorkspace>()
+    for w in mi_places(m, window, []) { places.push(SsWorkspace { id: w.id.clone(), name: w.name.clone(), collapsed: false, tint: w.tint.clone(), tint_on: w.tint_on }) }
+    let rows: Vec<SsSession> = Vec.new<SsSession>()
+    if remote.get("sessions") is .Some(list) {
+        for i in mi_listed(m, remote) {
+            if list.at(i) is .Some(e) && rm_row(m.host, e, ca_str(e, "id") ?? "", ca_str(e, "parent") ?? "", ca_str(e, "workspaceID") ?? "") is .Ok(row) { rows.push(row.clone()) }
+        }
+    }
+    if rows.is_empty() || places.is_empty() { return .Fail("${job.host} has no session to show in that window") }
+    let selected: str = ca_str(window, "selected") ?? ""
+    let uuid: str = bt_fresh_id()
+    // `bt_open_window` takes the first saved window for its own.
+    app.agent.restore.clear()
+    app.agent.restore.push(SsWindow {
+        id: uuid.clone(), sidebar_visible: true, sidebar_w: TR_SIDEBAR_DEFAULT_PT.to_f64(), flagged_only: false, title: m.host.clone(),
+        active_workspace: places[0u64].id.clone(), selected, workspaces: move places, sessions: move rows, mirror: .Some(m),
+    })
+    let made: Option<u64> = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, "", "", true, now_ns)
+    app.agent.restore.clear()
+    if made is .None { return .Fail("cannot open a window") }
+    .Id(uuid)
+}
+
+/// Brings a remote window in step with its host's listing.
+priv fn mi_sync(
+    mut app: BtApp, wi: u64, remote: Option<std.json.DocNode>, why: str, mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(m) = mi_of(app, wi) else { return }
+    let win_id: u64 = app.wins[wi].model.win_id
+    let window: Option<u64> = if remote is .Some(r) { mi_window(r, m.window) } else { .None }
+    let (state, reason): (str, str) = if remote is .None { ("disconnected", why.clone()) } else if window is .None { ("refused", "that window is closed there") } else { ("connected", "") }
+    if m.state != state || m.reason != reason {
+        m.state = state.clone()
+        m.reason = reason
+        app.wins[wi].model.tree.mirror = .Some(m.clone())
+        app.wins[wi].model.dirty = true
+        tr_touch(mut app.wins[wi].model.tree)
+    }
+    let (.Some(r), .Some(k)) = (remote, window) else { return }
+    let .Some(windows) = r.get("windows") else { return }
+    let .Some(node) = windows.at(k) else { return }
+    let .Some(list) = r.get("sessions") else { return }
+    let (sessions, workspaces): (Vec<str>, Vec<str>) = (mi_still(mut app.agent, m.sessions.view_of(), list), if node.get("workspaces") is .Some(w) { mi_still(mut app.agent, m.workspaces.view_of(), w) } else { m.workspaces.clone() })
+    if sessions.len() != m.sessions.len() || workspaces.len() != m.workspaces.len() {
+        m.sessions = move sessions
+        m.workspaces = move workspaces
+        app.wins[wi].model.tree.mirror = .Some(m.clone())
+        tr_touch(mut app.wins[wi].model.tree)
+    }
+    let places: Vec<TrWorkspace> = mi_places(m, node, app.wins[wi].model.tree.workspaces.view_of())
+    let shown: Vec<u64> = mi_listed(m, r)
+    // The host lost its last session a moment ago and makes another; an empty window would only close.
+    if places.is_empty() || shown.is_empty() { return }
+    let changed: bool = places.len() != app.wins[wi].model.tree.workspaces.len()
+    if !changed {
+        for k in 0..places.len() {
+            let o: view TrWorkspace = app.wins[wi].model.tree.workspaces[k]
+            if o.id != places[k].id || o.name != places[k].name || o.tint != places[k].tint || o.tint_on != places[k].tint_on { changed = true }
+        }
+    }
+    if changed {
+        app.wins[wi].model.tree.workspaces = move places
+        if tr_find_workspace(app.wins[wi].model.tree, app.wins[wi].model.tree.active_workspace) is .None { app.wins[wi].model.tree.active_workspace = app.wins[wi].model.tree.workspaces[0u64].id.clone() }
+        tr_touch(mut app.wins[wi].model.tree)
+    }
+    let order: Vec<str> = Vec.new<str>()
+    for i in shown {
+        let .Some(e) = list.at(i) else { continue }
+        let id: str = ca_str(e, "id") ?? ""
+        let parent: str = ca_str(e, "parent") ?? ""
+        if !parent.is_empty() && !order.contains(parent) { parent = "" }
+        let place: str = ca_str(e, "workspaceID") ?? ""
+        if tr_find_session(app.wins[wi].model.tree, id) is .None && rm_open(mut app, wi, m.host, e, id, parent, place) is .Err(_) { continue }
+        order.push(id.clone())
+        let .Some(si) = tr_find_session(app.wins[wi].model.tree, id) else { continue }
+        let (tint, on, flagged, name): (str, u8, bool, str) = (ca_str(e, "tint") ?? "", (ca_u64(e, "tintOn") ?? 1u64).to_u8(), ca_bool(e, "flagged"), ca_str(e, "name") ?? "")
+        let same: bool = {
+            let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+            s.workspace == place && s.parent == parent && s.flagged == flagged && s.tint == tint && s.tint_on == on && s.name == name
+        }
+        if same { continue }
+        app.wins[wi].model.tree.sessions[si].workspace = place
+        app.wins[wi].model.tree.sessions[si].parent = parent
+        app.wins[wi].model.tree.sessions[si].flagged = flagged
+        app.wins[wi].model.tree.sessions[si].tint = tint
+        app.wins[wi].model.tree.sessions[si].tint_on = on
+        app.wins[wi].model.tree.sessions[si].name = name
+        tr_touch(mut app.wins[wi].model.tree)
+    }
+    mi_order(mut app.wins[wi].model.tree, order.view_of())
+    mi_drop(mut app, win_id, order.view_of(), mux, now_ns)
+}
+
+/// The hidden ids the host still has, whose names it notes for the menu.
+priv fn mi_still(mut agent: BtAgent, hidden: [str], list: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if hidden.len() == 0u64 { return out }
+    for i in 0..list.len() {
+        let .Some(e) = list.at(i) else { continue }
+        let id: str = ca_str(e, "id") ?? ""
+        for h in hidden { if h == id { out.push(id.clone()); mi_name(mut agent, id, ca_str(e, "name") ?? "") } }
+    }
+    out
+}
+
+priv fn mi_name(mut agent: BtAgent, id: str, name: str) {
+    if name.is_empty() { return }
+    for k in 0..agent.remote.names.len() {
+        if agent.remote.names[k].0 == id { agent.remote.names[k] = (id.clone(), name.clone()); return }
+    }
+    agent.remote.names.push((id.clone(), name.clone()))
+}
+
+/// Puts the sessions in the order of `ids`; one that is not there goes to the end.
+priv fn mi_order(mut t: TrTree, ids: [str]) {
+    let done: u64 = 0u64
+    for id in ids {
+        let .Some(at) = tr_find_session(t, id) else { continue }
+        if at != done && t.sessions.try_remove(at) is .Some(s) {
+            tr_insert(mut t, done, move s)
+            tr_touch(mut t)
+        }
+        done += 1u64
+    }
+}
+
+/// Closes the rows whose id is not in `keep`. Nothing ends on the host.
+priv fn mi_drop(
+    mut app: BtApp, win_id: u64, keep: [str], mux: view BtMux, now_ns: u64,
+) needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let gone: Vec<TabId> = Vec.new<TabId>()
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        for s in app.wins[wi].model.tree.sessions {
+            let stays: bool = false
+            for k in keep { if k == s.id { stays = true } }
+            if !stays { gone.push(s.tab) }
+        }
+    }
+    for tab in gone {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+        if tr_tab_index(app.wins[wi].model.ws, tab) is .Some(ti) { bt_close_tab_only(mut app, win_id, ti, mux, now_ns) }
+    }
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_drop_closed(mut app, wi) }
+}
+
+priv fn mi_command(
+    mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if cmd == "window.remote.open" {
+        let host: str = ca_str(args, "host") ?? ""
+        if host.is_empty() && target is .Some(t) { host = t.clone() }
+        if host.is_empty() { return .Fail("window.remote.open requires a host") }
+        if app.serving { return .Fail("window.remote.open: this host has no windows") }
+        let win_id: u64 = match ca_window(app, .None) { .Ok(id) => id, .Err(e) => return .Fail(e.clone()) }
+        let job: RmJob = rm_job(mut app.agent, .Open, win_id, host, ca_str(args, "originWindow") ?? "")
+        return rm_send(mut app.agent, move job, RM_LIST)
+    }
+    let window: Option<str> = ca_str(args, "window")
+    if cmd.starts_with("window.") && target is .Some(t) { window = .Some(t.clone()) }
+    if cmd == "session.detach" || cmd == "workspace.detach" { return mi_detach(mut app, cmd == "workspace.detach", target ?? "active", args, mux, now_ns) }
+    let win_id: u64 = match ca_window(app, window) { .Ok(id) => id, .Err(e) => return .Fail(e.clone()) }
+    let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+    let .Some(m) = mi_of(app, wi) else { return .Fail("${cmd}: not a remote window") }
+    let uuid: str = app.wins[wi].model.uuid.clone()
+    match cmd {
+        // Every request here ends with an answer or a failure, so no mark is ever left to drop.
+        "window.remote.dismiss" => .Id(uuid),
+        "window.remote.reconnect" => {
+            if m.state == "connected" { return .Id(uuid) }
+            let k: u64 = 0u64
+            while k < app.agent.remote.hosts.len() { if app.agent.remote.hosts[k].host == m.host { let _ = app.agent.remote.hosts.try_remove(k) } else { k += 1u64 } }
+            rm_revive(mut app, m.host, mux, now_ns)
+            .Id(uuid)
+        }
+        "window.remote.hidden" => {
+            // The menu's list of what is detached.
+            if m.sessions.is_empty() && m.workspaces.is_empty() { return .Fail("nothing is detached in this window") }
+            let items: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
+            for (id, name) in app.agent.remote.names {
+                if m.sessions.contains(id) { items.push(("s${id}", name.clone(), "session")) }
+                if m.workspaces.contains(id) { items.push(("w${id}", name.clone(), "workspace")) }
+            }
+            for id in m.sessions { mi_unnamed(app, id, "s", "session", mut items) }
+            for id in m.workspaces { mi_unnamed(app, id, "w", "workspace", mut items) }
+            rm_offer(mut app, win_id, "${MI_PICK_HIDDEN}${uuid}", "Show again", items.view_of(), mux, now_ns)
+        }
+        _ => {
+            let places: bool = cmd == "workspace.reattach"
+            let what: str = if places { "workspace" } else { "session" }
+            let want: str = target ?? ""
+            if want.is_empty() || want == "active" { return .Fail("${cmd} requires --target with a detached ${what}'s id") }
+            let hidden: Vec<str> = if places { m.workspaces.clone() } else { m.sessions.clone() }
+            let at: u64 = match ca_find(what, hidden.view_of(), want) { .Ok(i) => i, .Err(e) => return .Fail(e.clone()) }
+            let id: str = hidden[at].clone()
+            if places { let _ = m.workspaces.try_remove(at) } else { let _ = m.sessions.try_remove(at) }
+            app.wins[wi].model.tree.mirror = .Some(move m)
+            tr_touch(mut app.wins[wi].model.tree)
+            let job: RmJob = rm_job(mut app.agent, .Shown, win_id, (mi_of(app, wi) ?? TrMirror { host: "", window: "" }).host, if places { "" } else { id.clone() })
+            job.reply = "{\"id\":\"${id}\"}"
+            rm_send(mut app.agent, move job, RM_LIST)
+        }
+    }
+}
+
+priv fn mi_unnamed(app: BtApp, id: str, mark: str, what: str, mut items: Vec<(str, str, str)>) {
+    for i in items { if i.0 == "${mark}${id}" { return } }
+    items.push(("${mark}${id}", ch_truncate_utf8(id, 8u64), what.clone()))
+}
+
+/// Hides rows here and leaves them running there. A parent takes its companions with it.
+priv fn mi_detach(
+    mut app: BtApp, places: bool, target: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let cmd: str = if places { "workspace.detach" } else { "session.detach" }
+    let ids: Vec<str> = Vec.new<str>()
+    let home: Option<u64> = .None
+    let names: Vec<str> = if places { Vec.new<str>() } else { ca_strings(args, "targets") }
+    if names.is_empty() { names.push(target.clone()) }
+    for n in names {
+        let at: CaAt = match ca_resolve(app, places, n, ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e.clone()) }
+        if app.wins[at.wi].model.tree.mirror is .None { return .Fail("${cmd}: not a remote window") }
+        if home is .Some(h) && h != at.wi { return .Fail("${cmd}: the sessions are in different windows") }
+        home = .Some(at.wi)
+        ids.push(if places { app.wins[at.wi].model.tree.workspaces[at.i].id.clone() } else { app.wins[at.wi].model.tree.sessions[at.i].id.clone() })
+    }
+    let wi: u64 = home ?? 0u64
+    let .Some(m) = mi_of(app, wi) else { return .Fail("${cmd}: not a remote window") }
+    let keep: Vec<str> = Vec.new<str>()
+    let hidden: u64 = 0u64
+    for s in app.wins[wi].model.tree.sessions {
+        if if places { ids.contains(s.workspace) } else { ids.contains(s.id) || ids.contains(s.parent) } { hidden += 1u64 } else { keep.push(s.id.clone()) }
+    }
+    if keep.is_empty() { return .Fail("${cmd}: nothing would be left in the window; close the window instead, which leaves everything running") }
+    for id in ids {
+        let name: str = id.clone()
+        if places { if tr_find_workspace(app.wins[wi].model.tree, id) is .Some(k) { name = app.wins[wi].model.tree.workspaces[k].name.clone() } }
+        else if tr_find_session(app.wins[wi].model.tree, id) is .Some(k) { name = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[k]) }
+        mi_name(mut app.agent, id, name)
+        if places { m.workspaces.push(id.clone()) } else { m.sessions.push(id.clone()) }
+    }
+    app.wins[wi].model.tree.mirror = .Some(move m)
+    if places {
+        let k: u64 = 0u64
+        while k < app.wins[wi].model.tree.workspaces.len() { if ids.contains(app.wins[wi].model.tree.workspaces[k].id) { let _ = app.wins[wi].model.tree.workspaces.try_remove(k) } else { k += 1u64 } }
+        app.wins[wi].model.tree.active_workspace = app.wins[wi].model.tree.workspaces[0u64].id.clone()
+    }
+    tr_touch(mut app.wins[wi].model.tree)
+    let win_id: u64 = app.wins[wi].model.win_id
+    mi_drop(mut app, win_id, keep.view_of(), mux, now_ns)
+    if ids.len() == 1u64 { .Id(ids[0u64].clone()) } else { .Result("{\"affected\":${hidden}}") }
+}
+
+priv fn mi_node(mut w: std.json.Writer, t: TrTree) {
+    let .Some(m) = t.mirror else { return }
+    w.key("remote")
+    w.begin_object()
+    w.field_str("host", m.host)
+    w.field_str("catalogID", m.window)
+    w.field_str("originWindow", m.window)
+    w.field_str("state", m.state)
+    if !m.reason.is_empty() { w.field_str("reason", m.reason) }
+    if !m.sessions.is_empty() { ms_write_strings(mut w, "detachedSessions", m.sessions.view_of()) }
+    if !m.workspaces.is_empty() { ms_write_strings(mut w, "detachedWorkspaces", m.workspaces.view_of()) }
+    w.end_object()
+}
+
+priv const MI_STRIP_PT: f32 = 24.0
+
+/// The host's name over the sidebar's rows, and what is wrong with the connection.
+priv fn mi_draw(t: TrTree, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
+    let .Some(m) = t.mirror else { return }
+    let up: bool = m.state == "connected"
+    let said: str = if up { m.host.clone() } else if m.state == "connecting" { "${m.host}: connecting…" } else { "${m.host}: ${if m.reason.is_empty() { m.state.clone() } else { m.reason.clone() }}" }
+    let ink: ui.Color = if up { ch_quiet(pal) } else { ch_tone(pal, 0xFF9F0A, 0xC93400) }
+    v.row("side_host", ui.Box { w: .Fill, h: .Fixed { pt: MI_STRIP_PT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.describe(0u8, said)
+        ch_symbol(mut v, if up { "cloud" } else { "exclamationmark.triangle" }, 14.0, 11.0, ink, false)
+        v.text("t", ch_truncate_utf8(ch_sanitize_title(said), (ch_clamp_f32(width - 44.0, 24.0, 2000.0) / 6.0).to_u64()), ch_text_style(mut v, ink, 11.0, ui.FACE_MEDIUM))
+    }
+}
