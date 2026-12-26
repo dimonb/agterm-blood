@@ -84,6 +84,9 @@ a web address gets no such bridge. Links leaving the page open in the browser af
 
 ## Keys, commands and hooks
 
+Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
+do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
+
 `keymap.conf` and `hooks.conf` in `~/.config/agterm-blood` (`config/` inside `AGTERM_BLOOD_STATE_DIR` when that is
 set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
 `--error-hud`, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;

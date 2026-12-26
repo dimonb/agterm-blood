@@ -68,7 +68,10 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
-    if ((mods & NSEventModifierFlagCommand) && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
+    unichar code = key.length ? [key characterAtIndex:0] : 0;
+    BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
+        (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
+    if ((mods & NSEventModifierFlagCommand) && !line && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
             ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
         if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
