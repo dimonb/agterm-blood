@@ -35,6 +35,24 @@ State and the socket live in `~/Library/Application Support/agterm-blood`; setti
 `~/.config/agterm-blood/config.toml`. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
 socket paths stop at 104 bytes). A second instance on the same directory refuses to start.
 
+## Linux x86-64 (experimental)
+
+With the pinned Blood compiler and matching standard library described above:
+
+    blood pkg fetch
+    make linux                  # use BLOOD=/path/to/blood if needed
+    ./build/agterm-blood-linux-x86_64 --serve
+
+`make linux` targets baseline x86-64 (`BLOOD_CPU=generic`, no AVX required).
+`--serve` starts the control socket without opening a window. Set
+`AGTERM_BLOOD_STATE_DIR` to use a separate state directory.
+
+The windowed host needs development headers and libraries for Wayland, XCB
+(with RandR), xkbcommon, wgpu-native, FreeType, HarfBuzz and Fontconfig, plus a
+working Vulkan driver at runtime. The pinned Blood UI shader is rejected by
+wgpu-native on the tested lavapipe setup. Windowed rendering was verified only
+with a local Blood shader fix, which is not included here.
+
 ## Control
 
 It speaks agterm's protocol, so agterm's own CLI drives it:
