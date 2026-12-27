@@ -128,10 +128,10 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
     unichar code = key.length ? [key characterAtIndex:0] : 0;
     BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
         (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
-    // In a layout without Latin letters only `characters` has the one that Cmd makes of the key.
+    // In a layout without Latin letters only `characters` has the one that Cmd makes of the key, a period too.
     NSArray *edits = @[ @"c", @"v", @"x", @"a", @"z" ];
     BOOL edit = [edits containsObject:key] || [edits containsObject:event.characters.lowercaseString ?: @""];
-    BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [key isEqualToString:@"."];
+    BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [event.characters isEqualToString:@"."];
     if (cancel && event.isARepeat) return YES;
     if ((mods & NSEventModifierFlagCommand) && !line && !edit && !cancel) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
