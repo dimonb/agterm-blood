@@ -145,6 +145,8 @@ do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.
 set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
 `--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
 `keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
+In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
+gets them, and `keymap list` names both. A `map` line that binds nothing leaves the default key.
 
 ## Not there yet
 
