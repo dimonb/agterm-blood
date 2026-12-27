@@ -283,11 +283,18 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
         w.field_str("remoteHost", f.host)
         w.field_str("remoteSessionID", f.session)
     }
-    if !(s.status is .Idle) {
-        w.field_str("status", tr_status_name(s.status))
-        if s.status_blink { w.field_bool("statusBlink", true) }
-        w.field_f64("statusChangedAt", s.status_changed_ms.to_f64() / 1000.0f64)
+    if !(s.mark.status is .Idle) {
+        w.field_str("status", tr_status_name(s.mark.status))
+        if s.mark.pane is .Some(p) { w.field_str("statusPane", ca_role(m, i, p)) }
+        if s.mark.blink { w.field_bool("statusBlink", true) }
+        if s.mark.color is .Some(c) { w.field_str("statusColor", sb_hex(c)) }
+        if s.mark.shape is .Some(k) { w.field_str("statusShape", TR_SHAPES[k].0) }
     }
+    if s.status_changed_ms > 0u64 { w.field_f64("statusChangedAt", s.status_changed_ms.to_f64() / 1000.0f64) }
+    if s.status_since_ms > 0u64 { w.field_f64("statusSince", s.status_since_ms.to_f64() / 1000.0f64) }
+    let busy: Vec<str> = Vec.new<str>()
+    for k in s.working { if k.pane is .Some(p) { busy.push(ca_role(m, i, p)) } }
+    ms_write_strings(mut w, "activePanes", busy.view_of())
     nt_node(mut w, m, i)
     rp_node(mut w, s)
     if s.selected_ms > 0u64 { w.field_f64("lastSelectedAt", s.selected_ms.to_f64() / 1000.0f64) }
@@ -453,7 +460,7 @@ priv fn ca_pane_text(p: BtPaneEntry, args: std.json.DocNode) -> str {
 /// Types `text` as keystrokes: a newline is the Return key.
 priv fn ca_type(
     mut app: BtApp, wi: u64, pane: PaneId, text: str, mux: view BtMux,
-) -> CaRes needs { pty.PtySys, std.os.Libc, std.Log } {
+) -> CaRes needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
     if !app.wins[wi].model.panes[pi].running { return .Fail("the session's program has exited") }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
@@ -467,6 +474,7 @@ priv fn ca_type(
     }
     let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
     bt_send_pty_bytes(mut app, mux_id, move out, mux)
+    if !text.is_empty() { bt_typed(mut app, wi, pane, if text.contains("\n") || text.contains("\r") { .Submit } else { .Other }) }
     .Done
 }
 
@@ -482,24 +490,46 @@ priv fn ca_paste_bytes(text: str, framed: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// The pane that reports a status: the one named, else the main one. A program outlives the pane it was started
+/// in, so an id or a role nobody has any more means the main one too.
+priv fn ca_status_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<Option<PaneId>, str> {
+    let named: str = ca_str(args, "pane") ?? "left"
+    match named { "left" | "top" | "primary" | "right" | "bottom" | "split" | "scratch" => {}, _ => return .Err("invalid pane: ${named}") }
+    if ca_pane(m, si, args, .Main) is .Ok(p) { return .Ok(.Some(p)) }
+    match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => .Ok(.Some(ly_tab_panes(m.ws.tabs[ti])[0u64])), .None => .Ok(.None) }
+}
+
 priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes needs { NvSys, std.sys.Clock } {
     let .Some(word) = ca_str(args, "status") else { return .Fail("session.status requires a status") }
     let .Some(status) = tr_status_parse(word) else { return .Fail("invalid status: ${word}") }
-    let previous: TrStatus = app.wins[at.wi].model.tree.sessions[at.i].status
     let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    let mark: TrMark = TrMark { status, blink: ca_bool(args, "blink"), auto_reset: ca_bool(args, "autoReset") }
+    if ca_str(args, "color") is .Some(color) {
+        mark.color = sb_parse_hex(color)
+        if mark.color is .None { return .Fail("invalid color (expected #rrggbb)") }
+    }
+    if ca_str(args, "shape") is .Some(shape) {
+        let names: str = ""
+        for k in 0..TR_SHAPES.len() {
+            names = if k == 0u64 { TR_SHAPES[k].0.clone() } else { "${names}|${TR_SHAPES[k].0}" }
+            if TR_SHAPES[k].0 == shape { mark.shape = .Some(k) }
+        }
+        if mark.shape is .None { return .Fail("invalid shape: ${shape} (${names})") }
+    }
+    match ca_status_pane(app.wins[at.wi].model, at.i, args) { .Ok(p) => { mark.pane = p }, .Err(e) => return .Fail(e.clone()) }
     let sound: str = ca_str(args, "sound") ?? ""
     if !sound.is_empty() && NvSys.sound(nv(sound).view_of(), 0u64) == 0u64 { return .Fail("unknown sound: ${sound}") }
-    if ca_bool(args, "ifIdle") && !(previous is .Idle) { return .Id(id) }
-    if !sound.is_empty() && !app.agent.hidden { let _ = NvSys.sound(nv(sound).view_of(), 1u64) }
-    app.wins[at.wi].model.tree.sessions[at.i].status = status
-    app.wins[at.wi].model.tree.sessions[at.i].status_blink = ca_bool(args, "blink")
-    app.wins[at.wi].model.tree.sessions[at.i].status_auto_reset = ca_bool(args, "autoReset")
-    app.wins[at.wi].model.tree.sessions[at.i].status_changed_ms = bt_wall_ms()
-    app.wins[at.wi].model.dirty = true
-    let window: str = app.wins[at.wi].model.uuid.clone()
-    let place: str = app.wins[at.wi].model.tree.sessions[at.i].workspace.clone()
-    let name: str = sb_session_label(app.wins[at.wi].model, app.wins[at.wi].model.tree.sessions[at.i])
-    bt_emit(mut app, "status", window, place, id, bt_payload([("name", name), ("status", tr_status_name(status)), ("previous", tr_status_name(previous))]))
+    if ca_bool(args, "ifIdle") && !(app.wins[at.wi].model.tree.sessions[at.i].mark.status is .Idle) { return .Id(id) }
+    if (status is .Idle) && ca_str(args, "pane") is .None && ca_str(args, "paneID") is .None {
+        // Clear Status, and anyone who names no pane, means the whole session.
+        app.wins[at.wi].model.tree.sessions[at.i].working = Vec.new<TrMark>()
+        bt_set_mark(mut app, at.wi, at.i, TrMark {})
+    } else {
+        // An idle session has no mark, so nothing of the report stays.
+        let shown: TrMark = tr_report(mut app.wins[at.wi].model.tree.sessions[at.i], if status is .Idle { TrMark { pane: mark.pane } } else { mark })
+        bt_set_mark(mut app, at.wi, at.i, if shown.status is .Idle { TrMark {} } else { shown })
+    }
+    if !sound.is_empty() && !app.agent.hidden && !tr_snoozed(app.wins[at.wi].model.tree, at.i) { let _ = NvSys.sound(nv(sound).view_of(), 1u64) }
     .Id(id)
 }
 

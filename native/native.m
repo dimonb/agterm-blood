@@ -795,3 +795,5 @@ uint64_t agb_sound(const uint8_t *name, size_t name_len, uint64_t play) {
     });
     return 1;
 }
+
+uint64_t agb_still(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
