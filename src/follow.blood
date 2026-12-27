@@ -1,0 +1,161 @@
+/// Going to the sessions that need attention: the keys that step through them, in one window or in all, and
+/// auto-follow, which goes to the one blocked longest once the user has let the window be for a while.
+namespace bterm
+
+/// Auto-follow of one window.
+@derive(Copy)
+priv struct FwState {
+    /// When the user last did something in the window, 0 before that.
+    priv acted_ns: u64 = 0u64,
+    /// When to look for a blocked session, 0 while nothing is to be looked for.
+    priv due_ns: u64 = 0u64,
+    /// The statuses and the settings the last look went by.
+    priv seen: u64 = 0u64,
+    priv secs: u64 = 0u64,
+    priv from_active: bool = false,
+    /// The selection has just moved by itself.
+    priv jumped: bool = false,
+}
+
+/// Notes a key, a click or a move to another session. Runs with auto-follow off too: `tree` tells the time since.
+priv fn fw_act(mut m: BtWinModel, now_ns: u64) {
+    m.follow.acted_ns = std.num.max(now_ns, 1u64)
+    m.follow.due_ns = if m.cfg.auto_follow > 0u64 { now_ns + m.cfg.auto_follow * 1_000_000_000u64 } else { 0u64 }
+}
+
+/// Notes what the user does in a window. Typing in the quick terminal counts for the window behind it.
+priv fn fw_input(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, now_ns: u64) {
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT && ev.kind != ui.engine.EV_COMMIT && ev.kind != ui.engine.EV_DOWN { return }
+    let at: Option<u64> = if !app.wins[wi].model.is_quick { .Some(wi) } else if ca_front_window(app) is .Some(id) { bt_find_win_idx(app.wins.view_of(), id) } else { .None }
+    if at is .Some(i) { fw_act(mut app.wins[i].model, now_ns) }
+}
+
+/// A number that changes with the set of sessions that need attention or are at work.
+priv fn fw_sum(t: TrTree) -> u64 {
+    let sum: u64 = 7u64
+    for i in 0..t.sessions.len() {
+        if tr_attends(t, i, true) { sum = (sum % 1_000_000_007u64) * 1_000_003u64 + ly_tab_raw(t.sessions[i].tab) * 4u64 + tr_status_rank(t.sessions[i].mark.status) }
+    }
+    sum
+}
+
+/// Where auto-follow goes from session `here`: to the one blocked longest that it has not been to. It stays on a
+/// blocked one, and on one at work unless `from_active`.
+priv fn fw_target(t: TrTree, here: Option<u64>, from_active: bool) -> Option<u64> {
+    if here is .Some(h) {
+        if t.sessions[h].mark.status is .Blocked { return .None }
+        if t.sessions[h].mark.status is .Active && !from_active { return .None }
+    }
+    let best: Option<u64> = .None
+    for i in 0..t.sessions.len() {
+        let s: view TrSession = t.sessions[i]
+        if !(s.mark.status is .Blocked) || s.followed || tr_snoozed(t, i) { continue }
+        let sooner: bool = match best { .Some(b) => s.status_changed_ms < t.sessions[b].status_changed_ms, .None => true }
+        if sooner { best = .Some(i) }
+    }
+    best
+}
+
+/// Whether something in the window would be lost or covered by another session.
+priv fn fw_held(w: BtWin) -> bool {
+    !(w.model.overlay is BtOverlay.None) || w.model.dash is .Some(_) || w.model.zoom is .Some(_) || w.dragging
+}
+
+/// Starts the wait over when a status or a setting changed, and goes to a blocked session when it is over. Without
+/// one it waits for the next change or key.
+priv fn fw_tick(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost, NvSys } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.serving || app.wins[wi].model.is_quick {
+        app.wins[wi].model.follow.due_ns = 0u64
+        return
+    }
+    if NvSys.page_used(win_id) == 1u64 { fw_act(mut app.wins[wi].model, now_ns) }
+    let (secs, from_active): (u64, bool) = (app.cfg.auto_follow, app.cfg.follow_from_active)
+    let seen: u64 = if secs == 0u64 { 0u64 } else { fw_sum(app.wins[wi].model.tree) }
+    let f: FwState = app.wins[wi].model.follow
+    if f.seen != seen || f.secs != secs || f.from_active != from_active {
+        app.wins[wi].model.follow.seen = seen
+        app.wins[wi].model.follow.secs = secs
+        app.wins[wi].model.follow.from_active = from_active
+        app.wins[wi].model.follow.due_ns = if secs > 0u64 { now_ns + secs * 1_000_000_000u64 } else { 0u64 }
+        return
+    }
+    if f.due_ns == 0u64 || now_ns < f.due_ns { return }
+    app.wins[wi].model.follow.due_ns = 0u64
+    if fw_held(app.wins[wi]) { return }
+    let here: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
+    let .Some(to) = fw_target(app.wins[wi].model.tree, here, from_active) else { return }
+    app.wins[wi].model.tree.sessions[to].followed = true
+    app.wins[wi].model.follow.jumped = true
+    let tab: TabId = app.wins[wi].model.tree.sessions[to].tab
+    bt_show_tab(mut app, win_id, tab, mux, now_ns)
+}
+
+/// Which of `stops` comes next after `at`, or before it, going round. Without a place to start, the first step lands
+/// on an end.
+priv fn fw_ring(stops: [bool], at: Option<u64>, forward: bool) -> Option<u64> {
+    let n: u64 = stops.len()
+    let from: u64 = match at { .Some(k) => if forward { k + 1u64 } else { k }, .None => if forward { n } else { 0u64 } }
+    for k in 0..n {
+        let i: u64 = if forward { (from + k) % n } else { (from + n + n - 1u64 - k) % n }
+        if stops[i] && at != .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+/// The next session that needs attention in all windows, the one at `wi` first: its window and its place there. A
+/// window with something open over its sessions is passed by.
+priv fn fw_across(app: BtApp, wi: u64, forward: bool) -> Option<(u64, u64)> {
+    let all: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let stops: Vec<bool> = Vec.new<bool>()
+    let at: Option<u64> = .None
+    let here: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
+    for w in 0..app.wins.len() {
+        let m: view BtWinModel = app.wins[w].model
+        if m.is_quick || (w != wi && (!(m.overlay is BtOverlay.None) || m.dash is .Some(_))) { continue }
+        for i in tr_order(m.tree) {
+            if w == wi && here == .Some(i) { at = .Some(all.len()) }
+            all.push((w, i))
+            stops.push(tr_attends(m.tree, i, app.cfg.attention_active))
+        }
+    }
+    match fw_ring(stops.view_of(), at, forward) { .Some(k) => .Some(all[k]), .None => .None }
+}
+
+/// Goes to the next session that needs attention, or the previous one. With no other, the focus still goes to the
+/// pane that waits in this one.
+priv fn fw_step(mut app: BtApp, win_id: u64, forward: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let here: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
+    let hit: Option<(u64, u64)> = if app.cfg.attention_windows { fw_across(app, wi, forward) } else {
+        match tr_step_attention(app.wins[wi].model.tree, here, forward, app.cfg.attention_active) { .Some(i) => .Some((wi, i)), .None => .None }
+    }
+    match hit {
+        .Some((w, i)) if w != wi => fw_raise(mut app, w, i, mux, now_ns),
+        .Some((_, i)) => {
+            let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
+            bt_show_tab(mut app, win_id, tab, mux, now_ns)
+        }
+        .None => if here is .Some(si) && bt_face_asker(mut app, wi, si) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) },
+    }
+}
+
+/// Brings a window to the front with session `i` on screen.
+priv fn fw_raise(mut app: BtApp, wi: u64, i: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let win_id: u64 = app.wins[wi].model.win_id
+    let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
+    bt_show_window(mut app.wins[wi])
+    app.focused_win_id = win_id
+    fw_act(mut app.wins[wi].model, now_ns)
+    bt_show_tab(mut app, win_id, tab, mux, now_ns)
+}
+
+/// What `tree` tells about all this.
+priv fn fw_node(mut w: std.json.Writer, m: BtWinModel, now_ns: u64) {
+    if m.follow.acted_ns > 0u64 { w.field_u64("idleMs", now_ns.saturating_sub(m.follow.acted_ns) / 1_000_000u64) }
+    fw_delay(mut w, m)
+    w.field_bool("attentionIncludesActive", m.cfg.attention_active)
+    w.field_bool("attentionNavigationAcrossWindows", m.cfg.attention_windows)
+}
+
+priv fn fw_delay(mut w: std.json.Writer, m: BtWinModel) { if m.cfg.auto_follow > 0u64 { w.field_u64("autoFollowMs", m.cfg.auto_follow * 1_000u64) } }

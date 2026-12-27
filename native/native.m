@@ -106,7 +106,12 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @property(nonatomic) BOOL quiet;
 @end
 
+/// The window of the page the user pressed a key or the mouse in last, until `agb_page_used` is asked about it.
+static __weak NSWindow *g_used;
+
 @implementation AgbWebView
+- (void)keyDown:(NSEvent *)event { g_used = self.window; [super keyDown:event]; }
+- (void)mouseDown:(NSEvent *)event { g_used = self.window; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
 - (BOOL)becomeFirstResponder { return !self.quiet && [super becomeFirstResponder]; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return self.quiet || [super acceptsFirstMouse:event]; }
@@ -898,6 +903,14 @@ uint64_t agb_sound(const uint8_t *name, size_t name_len, uint64_t play) {
         [sound stop];
         [sound play];
     });
+    return 1;
+}
+
+/// Whether the user typed or clicked in a page of the window since the last call.
+uint64_t agb_page_used(uint64_t win) {
+    NSWindow *w = agb_window(win);
+    if (!w || g_used != w) return 0;
+    g_used = nil;
     return 1;
 }
 

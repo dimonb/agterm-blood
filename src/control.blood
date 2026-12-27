@@ -303,7 +303,7 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
     w.end_object()
 }
 
-priv fn ca_tree(m: BtWinModel) -> str {
+priv fn ca_tree(m: BtWinModel, now_ns: u64) -> str {
     let t: view TrTree = m.tree
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -331,6 +331,7 @@ priv fn ca_tree(m: BtWinModel) -> str {
     w.field_bool("workspaceFilter", t.focus_filter)
     if m.zoom is .Some(z) { w.field_str("zoomedSurface", z.id) }
     lk_node(mut w, t)
+    fw_node(mut w, m, now_ns)
     w.field_str("sidebarMode", if t.flagged_only { "flagged" } else { "tree" })
     pn_node(mut w, t)
     mi_node(mut w, t)
@@ -359,6 +360,7 @@ priv fn ca_windows(mut app: BtApp) -> str needs { NvSys, ui.WindowHost } {
         w.field_bool("open", true)
         w.field_bool("active", win.model.win_id == front)
         w.field_bool("sidebarVisible", win.model.tree.sidebar_visible)
+        fw_delay(mut w, win.model)
         mi_node(mut w, win.model.tree)
         let at: [i64; 8] = [0i64; 8]
         if NvSys.window_state(win.model.win_id, mut at) == 1u64 {
@@ -499,7 +501,12 @@ priv fn ca_status_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result
     match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => .Ok(.Some(ly_tab_panes(m.ws.tabs[ti])[0u64])), .None => .Ok(.None) }
 }
 
-priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes needs { NvSys, std.sys.Clock } {
+/// What a status plays: the sound its call names, or the user's own for a wait that begins. One reported again is quiet.
+priv fn ca_status_sound(named: str, was: TrStatus, status: TrStatus, own: str) -> str {
+    if named.is_empty() && status is .Blocked && !(was is .Blocked) { own.clone() } else { named.clone() }
+}
+
+priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes needs { NvSys, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let .Some(word) = ca_str(args, "status") else { return .Fail("session.status requires a status") }
     let .Some(status) = tr_status_parse(word) else { return .Fail("invalid status: ${word}") }
     let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
@@ -519,7 +526,8 @@ priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes nee
     match ca_status_pane(app.wins[at.wi].model, at.i, args) { .Ok(p) => { mark.pane = p }, .Err(e) => return .Fail(e.clone()) }
     let sound: str = ca_str(args, "sound") ?? ""
     if !sound.is_empty() && NvSys.sound(nv(sound).view_of(), 0u64) == 0u64 { return .Fail("unknown sound: ${sound}") }
-    if ca_bool(args, "ifIdle") && !(app.wins[at.wi].model.tree.sessions[at.i].mark.status is .Idle) { return .Id(id) }
+    let was: TrStatus = app.wins[at.wi].model.tree.sessions[at.i].mark.status
+    if ca_bool(args, "ifIdle") && !(was is .Idle) { return .Id(id) }
     if (status is .Idle) && ca_str(args, "pane") is .None && ca_str(args, "paneID") is .None {
         // Clear Status, and anyone who names no pane, means the whole session.
         app.wins[at.wi].model.tree.sessions[at.i].working = Vec.new<TrMark>()
@@ -528,7 +536,9 @@ priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes nee
         // An idle session has no mark, so nothing of the report stays.
         let shown: TrMark = tr_report(mut app.wins[at.wi].model.tree.sessions[at.i], if status is .Idle { TrMark { pane: mark.pane } } else { mark })
         bt_set_mark(mut app, at.wi, at.i, if shown.status is .Idle { TrMark {} } else { shown })
+        dn_note(mut app, at.wi, at.i)
     }
+    sound = ca_status_sound(sound, was, status, app.cfg.blocked_sound)
     if !sound.is_empty() && !app.agent.hidden && !tr_snoozed(app.wins[at.wi].model.tree, at.i) { let _ = NvSys.sound(nv(sound).view_of(), 1u64) }
     .Id(id)
 }
@@ -861,8 +871,8 @@ priv fn ca_go(
         "prev" | "previous" => tr_neighbor(t, from ?? 0u64, -1i64),
         "first" => .Some(order[0u64]),
         "last" => .Some(order[order.len() - 1u64]),
-        "next-attention" => tr_step_attention(t, from, true),
-        "prev-attention" | "previous-attention" => tr_step_attention(t, from, false),
+        "next-attention" => tr_step_attention(t, from, true, app.cfg.attention_active),
+        "prev-attention" | "previous-attention" => tr_step_attention(t, from, false, app.cfg.attention_active),
         _ => {
             let n: u64 = try { std.num.parse_u64(to)? } catch { _ => 0u64 }
             if n == 0u64 || n > order.len() { return .Fail("session.go requires --to next|prev|next-visible|prev-visible|first|last|next-attention|prev-attention|back|forward|N") }
@@ -1581,7 +1591,7 @@ priv fn ca_run(
     match cmd {
         "version" => .Result("{\"app\":{\"version\":\"${CA_VERSION}\"}}"),
         "tree" => match ca_window(app, ca_str(args, "window")) {
-            .Ok(id) => .Result(ca_tree(app.wins[bt_find_win_idx(app.wins.view_of(), id) ?? 0u64].model)),
+            .Ok(id) => .Result(ca_tree(app.wins[bt_find_win_idx(app.wins.view_of(), id) ?? 0u64].model, now_ns)),
             .Err(e) => .Fail(e),
         },
         "dashboard" => ds_command(mut app, args, mux, now_ns),
