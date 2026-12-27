@@ -4,6 +4,26 @@ A clone of [agterm](https://github.com/umputun/agterm) written in Blood: a macOS
 workspaces, sessions and companion sessions, which scripts and agents control over a unix socket.
 The terminal itself is Blood's `bterm`; see `NOTICE.md`.
 
+## Requirements
+
+Blood 0.0.24 from its `dev` branch, commit
+[`e9efb957`](https://github.com/anomalyco/blood/commit/e9efb9577fbda03aaba94dcef6adea8b63aea8d2): the commit the
+libraries in `package.blood` are pinned to, and the one this version was built and tested with on macOS. Move the
+compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do not pass the
+0.0.24 checks. Released compilers have not been tried.
+
+`blood --version` prints `0.0.24` for the release too, so it does not tell the two apart. To build this one, take the
+Blood checkout at that commit and a 0.0.23 compiler (the one in its `.github/release/seed.json`):
+
+    sh tools/stage-bootstrap-ws.sh /tmp/blood-src && cd /tmp/blood-src
+    BLOOD_STD_STORE=0 blood load . && BLOOD_STD_STORE=0 blood build blood.drive.main -o /tmp/blood
+    BLOOD_STD_STORE=0 /tmp/blood build --std-store /tmp/std-store
+
+`blood` and `std-store` go side by side in one directory. On an x86-64 CPU without AVX2 set `BLOOD_CPU=generic`, both
+for building the compiler and for every program it builds.
+
+`make app` also needs Xcode 26 for the icon.
+
 ## Run
 
     make run      # development build
