@@ -171,15 +171,36 @@ priv fn fr_shell(command: str) -> std.sys.IoChild needs { std.sys.Process } fail
     })?
 }
 
-/// ssh's own complaint, its last line.
+priv const FR_REFUSED: str = "the SSH agent refused to sign the login"
+
+/// ssh's own complaint, its last line. For a login that failed because the ssh agent would not sign it: that.
 priv fn fr_reason(stderr: str) -> str {
+    if fr_refused(stderr) { return FR_REFUSED.clone() }
     let last: str = ""
-    for l in stderr.split("\n") { if !l.trim().is_empty() { last = l.trim().clone() } }
-    if last.is_empty() { "the connection closed" } else { ch_truncate_utf8(last, 300u64) }
+    for l in stderr.split("\n") {
+        let line: str = ch_sanitize_title(l)
+        if !line.is_empty() { last = line }
+    }
+    if last.is_empty() { "the connection closed" } else { ch_truncate_utf8(last, 200u64) }
 }
 
-priv fn fr_report(socket: str, cmd: str, id: str, ok: bool, text: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let answer: str = fr_ask(socket, mn_request(cmd, "", [("id", id.clone()), ("state", if ok { "ok" } else { "failed" }), ("text", text.clone())])) ?? ""
+/// Whether the agent refused, as after a declined Touch ID prompt, and no other key got in.
+priv fn fr_refused(stderr: str) -> bool { stderr.contains("agent refused operation") && stderr.contains("Permission denied (") }
+
+@derive(Copy, Eq, Show)
+priv enum FrSays {
+    Ok,
+    Failed,
+    /// The ssh agent refused, and the watcher ends here.
+    Paused,
+    /// About to connect again.
+    Trying,
+}
+
+/// `false` when the app is gone or no longer waits for this.
+priv fn fr_report(socket: str, cmd: str, id: str, says: FrSays, text: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let state: str = match says { .Ok => "ok", .Failed => "failed", .Paused => "paused", .Trying => "trying" }
+    let answer: str = fr_ask(socket, mn_request(cmd, "", [("id", id.clone()), ("state", state), ("text", text.clone())])) ?? ""
     answer.starts_with("{\"ok\":true")
 }
 
@@ -192,21 +213,24 @@ priv fn fr_fetch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
         let line: str = out.stdout.trim().clone()
         if line.starts_with("{") { (true, line) } else { (false, fr_reason(out.stderr)) }
     } catch { _ => (false, "cannot start ssh") }
-    if fr_report(words[0u64], "remote.done", words[1u64], ok, text) { 0u8 } else { 1u8 }
+    if fr_report(words[0u64], "remote.done", words[1u64], if ok { .Ok } else { .Failed }, text) { 0u8 } else { 1u8 }
 }
 
 /// `__watch SOCKET ID COMMAND`: reports each line of the host's `__follow`, and connects again when it
-/// drops. Ends when the app is gone or no longer wants this watcher.
+/// drops. Ends when the app is gone or no longer wants this watcher, and when the ssh agent refused the login:
+/// each try could put the same question on the screen again.
 priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     if words.len() < 3u64 { return 2u8 }
     let pause_ms: u64 = 1_000u64
     loop {
         let why: str = "cannot start ssh"
         let wanted: bool = true
+        let refused: bool = false
         try {
             let child: std.sys.IoChild = fr_shell(words[2u64])?
             let got: std.bytes.Bytes = std.bytes.Bytes.new()
             let open: bool = true
+            let said: bool = false
             while open && wanted {
                 let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, FR_BEAT_NS * 4u64)
                 match n {
@@ -220,7 +244,8 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
                     from = i + 1u64
                     if !line.starts_with("{") || !wanted { continue }
                     pause_ms = 1_000u64
-                    wanted = fr_report(words[0u64], "remote.state", words[1u64], true, line)
+                    said = true
+                    wanted = fr_report(words[0u64], "remote.state", words[1u64], .Ok, line)
                 }
                 if from > 0u64 {
                     let rem: u64 = got.len() - from
@@ -229,12 +254,19 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
                 }
             }
             let err: std.bytes.Bytes = std.bytes.Bytes.new()
-            let _: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut err, 200_000_000u64)
-            why = fr_reason(std.text.from_utf8_lossy(err.view_of()))
+            loop {
+                let more: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut err, 200_000_000u64)
+                match more { .Ok(n) => { if n == 0u64 { break } }, .Err(_) => break }
+            }
+            let heard: str = std.text.from_utf8_lossy(err.view_of())
+            why = fr_reason(heard)
+            refused = !said && fr_refused(heard)
             child.abort()
         } catch { _ => {} }
-        if !wanted || !fr_report(words[0u64], "remote.state", words[1u64], false, why) { return 0u8 }
+        if !wanted || !fr_report(words[0u64], "remote.state", words[1u64], if refused { .Paused } else { .Failed }, why) || refused { return 0u8 }
         dm_sleep_backoff_ms(pause_ms)
+        // Another watcher may have taken over meanwhile.
+        if !fr_report(words[0u64], "remote.state", words[1u64], .Trying, "") { return 0u8 }
         pause_ms = std.num.min(pause_ms * 2u64, 30_000u64)
     }
 }

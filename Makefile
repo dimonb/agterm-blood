@@ -1,29 +1,37 @@
 export PATH := $(HOME)/.blood/bin:$(PATH)
 
 APP := build/AgtermBlood.app
+BLOOD ?= blood
 
 # macOS ties privacy grants to the signature. An ad-hoc one changes with every build, so every build
 # would ask for everything again; a certificate keeps the grants. Override with `make app SIGN_ID=...`.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning | awk '/Developer ID Application|Apple Development/ {print $$2; exit}')
 
-.PHONY: check test lint build app icon sign run clean
+.PHONY: check test lint build linux app icon sign run clean
 
-check: ; blood check
-test: ; blood test
-lint: ; blood lint
+check: ; "$(BLOOD)" check
+test: ; "$(BLOOD)" test
+lint: ; "$(BLOOD)" lint
 
 # Shell holders run this very file: macOS kills them if it is overwritten in place, hence the `mv`.
 #
 # Fast development build. `make app` builds optimized, which takes minutes.
 build:
 	mkdir -p build
-	blood build --dev bterm.main -o build/agterm-blood.new
+	"$(BLOOD)" build --dev bterm.main -o build/agterm-blood.new
 	mv build/agterm-blood.new build/agterm-blood
+
+# Native Linux x86-64 build; keep baseline compatibility even without the wrapper.
+linux:
+	test "$$(uname -s):$$(uname -m)" = Linux:x86_64
+	mkdir -p build
+	BLOOD_CPU=generic "$(BLOOD)" build --dev bterm.main -o build/agterm-blood-linux-x86_64.new
+	mv build/agterm-blood-linux-x86_64.new build/agterm-blood-linux-x86_64
 
 # The link is the command other Macs run over ssh.
 app:
 	mkdir -p $(APP)/Contents/MacOS
-	blood build bterm.main -o build/AgtermBlood.new
+	"$(BLOOD)" build bterm.main -o build/AgtermBlood.new
 	mv build/AgtermBlood.new $(APP)/Contents/MacOS/AgtermBlood
 	ln -sf AgtermBlood $(APP)/Contents/MacOS/agterm-blood
 	cp packaging/Info.plist $(APP)/Contents/Info.plist
