@@ -1,6 +1,6 @@
 export PATH := $(HOME)/.blood/bin:$(PATH)
 
-APP := build/agterm-blood.app
+APP := build/AgtermBlood.app
 
 # macOS ties privacy grants to the signature. An ad-hoc one changes with every build, so every build
 # would ask for everything again; a certificate keeps the grants. Override with `make app SIGN_ID=...`.
@@ -20,10 +20,12 @@ build:
 	blood build --dev bterm.main -o build/agterm-blood.new
 	mv build/agterm-blood.new build/agterm-blood
 
+# The link is the command other Macs run over ssh.
 app:
 	mkdir -p $(APP)/Contents/MacOS
-	blood build bterm.main -o build/agterm-blood.app.new
-	mv build/agterm-blood.app.new $(APP)/Contents/MacOS/agterm-blood
+	blood build bterm.main -o build/AgtermBlood.new
+	mv build/AgtermBlood.new $(APP)/Contents/MacOS/AgtermBlood
+	ln -sf AgtermBlood $(APP)/Contents/MacOS/agterm-blood
 	cp packaging/Info.plist $(APP)/Contents/Info.plist
 	$(MAKE) icon
 	$(MAKE) sign

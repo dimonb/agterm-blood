@@ -7,7 +7,7 @@ The terminal itself is Blood's `bterm`; see `NOTICE.md`.
 ## Run
 
     make run      # development build
-    make app      # optimized build/agterm-blood.app
+    make app      # optimized build/AgtermBlood.app
     make test
 
 State and the socket live in `~/Library/Application Support/agterm-blood`; settings in
@@ -56,7 +56,7 @@ own link between Macs, which this app replaces: `zmx.present` `catalog.op` `cata
 
 A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. A click goes to the session it came
 from. The session on screen posts none, except through `notify`, and a snoozed one stays quiet. Coming to a session
-takes its notifications out of Notification Center. macOS has to allow them for agterm-blood in System Settings ▸
+takes its notifications out of Notification Center. macOS has to allow them for AgtermBlood in System Settings ▸
 Notifications; while it does not, they are dropped without a word.
 
 ## Agent status
@@ -100,7 +100,7 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
     agtermctl session new --remote studio.local
 
 - ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
-  `/opt/homebrew/bin`, or the app in `/Applications` or `~/Applications`.
+  `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status, context, badge and a split opened there show here too. The terminal takes the size of whoever
   typed last.
 - When the connection drops, the pane keeps its last screen and connects again by itself. Closing the row here
