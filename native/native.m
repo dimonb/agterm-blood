@@ -104,6 +104,7 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
+@property(nonatomic, copy) void (^onCancel)(void);
 @end
 
 @implementation AgbWebView
@@ -117,7 +118,8 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
     unichar code = key.length ? [key characterAtIndex:0] : 0;
     BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
         (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
-    if ((mods & NSEventModifierFlagCommand) && !line && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
+    BOOL cancel = mods == NSEventModifierFlagCommand && [key isEqualToString:@"."];
+    if ((mods & NSEventModifierFlagCommand) && !line && !cancel && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
             ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
         if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
@@ -125,6 +127,11 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
         return YES;
     }
     return [super performKeyEquivalent:event];
+}
+// An Esc the page has no use for comes back from WebKit as this. It stops here: up the responder chain the window would
+// leave full screen on it.
+- (void)cancelOperation:(id)sender {
+    if (self.onCancel) self.onCancel();
 }
 @end
 
@@ -330,6 +337,12 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.web = [[AgbWebView alloc] initWithFrame:p.box.bounds configuration:cfg];
         p.web.shell = shell_view(window);
         p.web.quiet = (flags & AgbPanel) != 0;
+        __weak AgbPage *weak = p;
+        p.web.onCancel = ^{
+            AgbPage *page = weak;
+            // The answer comes after a while, and the keyboard may have moved on.
+            if (page && page.web.window.firstResponder == page.web) emit(page, @"cancel", nil);
+        };
         p.web.navigationDelegate = p;
         p.web.UIDelegate = p;
         p.web.underPageBackgroundColor = ground;
@@ -420,7 +433,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     if (shown && focus && !had) [root.window makeFirstResponder:p.web];
 }
 
-/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder.
+/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard, 6 whether it has it.
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
@@ -435,6 +448,8 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ u ]];
             return 1;
         }
+        case 5: return [p.web.window makeFirstResponder:p.web];
+        case 6: return [p.web.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)p.web.window.firstResponder isDescendantOf:p.box];
     }
     return 0;
 }
@@ -531,6 +546,11 @@ size_t agb_page_read(uint64_t ident, uint64_t visible) {
 }
 
 size_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
+
+void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
+    AgbPage *p = g_pages[@(ident)];
+    [p.web callAsyncJavaScript:str(js, js_len) arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"] completionHandler:nil];
+}
 
 /// Changes whenever the file does; 0 while there is no such file.
 uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
