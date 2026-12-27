@@ -142,8 +142,8 @@ Mac can't be reached the last sidebar stays, with the reason on top.
 Files copied in Finder and pasted with ⌘V or `agtermctl session paste`, or dropped on a terminal, arrive as their paths,
 several ones with a space between, with a backslash before every character a shell would read as its own. Text pastes as
 text. A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the
-dashboard, a page's title strip and the find bar let no drop through. A name with a line end or a control character is
-asked about first, like any such paste.
+dashboard, a page's title strip and the find bar let no drop through. When a name has a line end or another control
+character in it, nothing is pasted and a message says so.
 
 A session of another Mac takes no files yet: they are on this one, and a message says so.
 
