@@ -13,3 +13,105 @@ test "a picture's address is read whole from its tag" {
     assert vw_attr("<img src=\"a&amp;b.png\" alt=\"x &quot;y&quot;\"", "alt") == "x \"y\""
     assert vw_attr("<img src=\"a.png\"", "alt") == ""
 }
+
+priv fn vwt_spec(args: str) -> Result<Option<PgPage>, str> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(args)
+    match move parsed { .Ok(doc) => pg_spec(doc.root()), .Err(_) => .Err("bad json") }
+}
+
+priv fn vwt_esc(kind: PgKind, esc: str) -> str { pg_on_esc(PgPage { view: 1u64, kind, source: "", grant: "", flags: 0u64, esc: esc.clone() }, .Overlay) }
+
+test "Esc closes the app's own viewers, and a web page only when asked to" {
+    for kind in [PgKind.Text, .Markdown, .Image, .Pdf] { assert vwt_esc(kind, "") == "close" }
+    assert vwt_esc(.Html, "") == "" && vwt_esc(.Url, "") == ""
+    assert vwt_esc(.Url, "close") == "close" && vwt_esc(.Url, "hide") == "hide"
+    assert pg_on_esc(PgPage { view: 1u64, kind: .Markdown, source: "", grant: "", flags: 0u64 }, .Page) == ""
+    // The view drops a held Esc where a fresh one closes the page.
+    assert pg_place_flags(PgPage { view: 1u64, kind: .Pdf, source: "", grant: "", flags: 0u64 }, .Overlay) == NV_ESC
+    assert pg_place_flags(PgPage { view: 1u64, kind: .Url, source: "", grant: "", flags: 0u64 }, .Overlay) == 0u64
+    assert pg_place_flags(PgPage { view: 1u64, kind: .Markdown, source: "", grant: "", flags: 0u64 }, .Page) == NV_ROW
+}
+
+test "--esc takes close or hide, and only with a web address" {
+    assert vwt_spec("{\"url\":\"https://example.com\",\"esc\":\"hide\"}") is .Ok(.Some(p)) && p.esc == "hide"
+    assert vwt_spec("{\"url\":\"https://example.com\"}") is .Ok(.Some(q)) && q.esc == ""
+    for (args, why) in [
+        ("{\"url\":\"https://example.com\",\"esc\":\"quit\"}", "session.overlay.open: --esc must be close or hide"),
+        ("{\"textFile\":\"/a.txt\",\"esc\":\"close\"}", "session.overlay.open: --esc requires --url"),
+        ("{\"command\":\"top\",\"esc\":\"close\"}", "session.overlay.open: --esc requires --url"),
+    ] { assert vwt_spec(args) is .Err(e) && e == why }
+}
+
+test "Command-F over a page does not search the terminal behind it" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+        let .Some(pane) = ly_active_pane(app.wins[0u64].model.ws) else { assert false; return }
+        pr_put(mut app.wins[0u64].model.tree, 0u64, pane, "page-1", PgPage { view: 0u64, kind: .Html, source: "/a.html", grant: "", flags: 0u64 })
+        bt_exec_action(mut app, 1u64, .OpenFind, mux, 0u64)
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.None
+        app.wins[0u64].model.tree.sessions[0u64].covers[0u64].page = .None
+        bt_exec_action(mut app, 1u64, .OpenFind, mux, 0u64)
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.Find(_)
+    }
+}
+
+/// Presses Esc in a page opened as an overlay, and says what became of it.
+priv fn vwt_cancel(kind: PgKind, esc: str, cover: TrCoverKind, shown: bool) -> str needs { BtHost, std.sys.Poll } {
+    let mux: BtMux = BtMux.None
+    defer bt_mux_release(move mux)
+    let .Some(app) = dmtm_bt_app() else { return "no app" }
+    defer bt_consume_app(move app)
+    bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+    let .Some(pane) = ly_new_tab(mut app.wins[0u64].model.ws) else { return "no pane" }
+    pr_put(mut app.wins[0u64].model.tree, 0u64, pane, "page-1", PgPage { view: 0u64, kind, source: "", grant: "", flags: 0u64, esc: esc.clone(), shown })
+    app.wins[0u64].model.tree.sessions[0u64].covers[0u64].kind = cover
+    app.wins[0u64].model.tree.sessions[0u64].covers[0u64].tab = app.wins[0u64].model.ws.tabs[1u64].id
+    pg_cancel(mut app, .Cover { wi: 0u64, i: 0u64, k: 0u64 }, mux, 0u64)
+    for s in app.wins[0u64].model.tree.sessions { for c in s.covers { return if c.hidden { "hidden" } else { "stays" } } }
+    "closed"
+}
+
+test "an Esc a page leaves unused closes or hides it, while it is on screen" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        assert vwt_cancel(.Markdown, "", .Overlay, true) == "closed"
+        assert vwt_cancel(.Url, "close", .Overlay, true) == "closed"
+        assert vwt_cancel(.Url, "hide", .Overlay, true) == "hidden"
+        assert vwt_cancel(.Url, "", .Overlay, true) == "stays"
+        assert vwt_cancel(.Html, "", .Overlay, true) == "stays"
+        assert vwt_cancel(.Markdown, "", .Overlay, false) == "stays"
+        assert vwt_cancel(.Markdown, "", .Page, true) == "stays"
+    }
+}
+
+test "the tree tells what Esc does to a web page, and a page session takes no --esc" {
+    for (esc, there) in [("hide", true), ("", false)] {
+        let w: std.json.Writer = std.json.Writer.new()
+        pg_node(mut w, PgPage { view: 1u64, kind: .Url, source: "https://example.com", grant: "", flags: 0u64, esc: esc.clone() }, "a", "", false)
+        assert w.finish().contains("\"esc\":\"hide\"") == there
+    }
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+        let said: str = agt_run(mut app, "{\"cmd\":\"session.page\",\"args\":{\"url\":\"https://example.com\",\"esc\":\"close\"}}", mux)
+        assert said.contains("a page session takes no --esc")
+    }
+}
