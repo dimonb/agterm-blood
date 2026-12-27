@@ -93,10 +93,29 @@ priv struct RhPanel {
 
 /// Whether the last thing on the screen is ssh's word that the agent refused, and not some program's of long ago.
 priv fn rh_login_refused(t: vt.Terminal) -> bool {
-    hd_plain(t, 0u64, .Some(1u64)).contains("Permission denied (") && fr_refused(hd_plain(t, 0u64, .Some(4u64)))
+    // Behind a jump host that refused, the outer ssh has a line of its own.
+    let last: str = hd_plain(t, 0u64, .Some(1u64))
+    (last.contains("Permission denied (") || last.starts_with("Connection closed by ")) && fr_refused(hd_plain(t, 0u64, .Some(8u64)))
 }
 
-/// The host itself is out of reach, so all its panes come back with it.
+/// The ssh of an attached pane has ended.
+priv fn rh_gone(mut app: BtApp, wi: u64, pi: u64) {
+    // A question about a paste has nobody to paste to.
+    if app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_) { app.wins[wi].model.panes[pi].state.overlay = ui.terminal.Overlay.None }
+    app.wins[wi].model.panes[pi].far_refused = app.wins[wi].model.panes[pi].far_end == .Some(.Lost) && rh_login_refused(app.wins[wi].model.panes[pi].state.term)
+}
+
+/// Whether the ssh agent refused a notice to `host` or the login of a pane from there: until the user asks, nothing
+/// may bring the agent's question back.
+priv fn rh_quiet(app: BtApp, host: str) -> bool {
+    for h in app.agent.remote.hosts { if h.host == host && h.quiet { return true } }
+    for w in app.wins {
+        for p in w.model.panes { if p.far_refused && (rm_pane(w.model.tree, p.id) is .Some((h, _))) && h == host { return true } }
+    }
+    false
+}
+
+/// The host is out of reach, or the user tries again: all its panes come back with it.
 priv fn rh_reset_refused(mut app: BtApp, host: str) {
     for wi in 0..app.wins.len() {
         for pi in 0..app.wins[wi].model.panes.len() {
@@ -140,7 +159,7 @@ priv fn rh_panel(m: BtWinModel, pi: u64, keys: bool) -> Option<RhPanel> {
                 .Ended => .Some(RhPanel { symbol: "xmark.circle", title: "${sb_session_label(m, s)} on ${f.host} ended", hint: closes, reason: "" }),
                 .Lost => {
                     // The host may be up, and only the pane's own login refused.
-                    let refused: bool = m.panes[pi].far_refused && f.link != .Connecting
+                    let refused: bool = m.panes[pi].far_refused
                     let paused: bool = refused || f.link == .Paused
                     let does: str = if paused { "Not retrying" } else { "Reconnecting…" }
                     let offer: str = if paused { "tries again" } else { "retries now" }
@@ -202,6 +221,7 @@ priv fn rh_retry(
     mut app: BtApp, wi: u64, pane: PaneId, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
     let .Some((host, _)) = rm_pane(app.wins[wi].model.tree, pane) else { return }
+    rh_reset_refused(mut app, host)
     match rh_link(app.agent, host) {
         .Some(.Connecting) => {}
         .Some(.Connected) => rm_revive(mut app, host, true, mux, now_ns),
@@ -219,8 +239,8 @@ priv fn rh_ask(mut app: BtApp, wi: u64, si: u64, reason: str, daemon: str) {
 priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped) {
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
     let daemon: str = tr_pane_far(app.wins[wi].model.tree.sessions[si], pane)
-    // A status set on this row is this Mac's own.
-    if daemon.is_empty() || far.link != .Connected || !rh_shown(app.wins[wi].model.tree.sessions[si]) { return }
+    // The host's status counts also while the row shows one set on this Mac.
+    if daemon.is_empty() || far.link != .Connected || (far.said is .Idle) || far.hushed || rh_quiet(app, far.host) { return }
     let running: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) => app.wins[wi].model.panes[pi].running, .None => false }
     if !running { return }
     if typed == .Interrupt {
@@ -230,6 +250,10 @@ priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped)
         if far.typed_told || far.said_pane != daemon || !tr_typed_ends(far.said, typed) { return }
         far.typed_told = true
     }
+    // One login at a time, however often the host reports meanwhile.
+    for j in app.agent.remote.jobs {
+        if (j.kind is .Told) && j.host == far.host && j.session == far.session && j.daemon == daemon && (if typed == .Interrupt { j.row == "interrupt" } else { j.row == "key" || j.row == "submit" }) { return }
+    }
     app.wins[wi].model.tree.sessions[si].far = .Some(move far)
     rh_ask(mut app, wi, si, match typed { .Other => "key", .Submit => "submit", .Interrupt => "interrupt" }, daemon)
 }
@@ -237,7 +261,7 @@ priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped)
 /// The user looks at the row: its badge on the host has been seen too.
 priv fn rh_seen(mut app: BtApp, wi: u64, si: u64) {
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
-    if far.link != .Connected || far.unseen <= far.seen_told { return }
+    if far.link != .Connected || far.unseen <= far.seen_told || rh_quiet(app, far.host) { return }
     // One at a time; the next one brings the latest count.
     for j in app.agent.remote.jobs { if (j.kind is .Told) && j.row == "viewed" && j.host == far.host && j.session == far.session { return } }
     far.seen_told = far.unseen
@@ -247,6 +271,13 @@ priv fn rh_seen(mut app: BtApp, wi: u64, si: u64) {
 
 /// The row shows its host's status, which names no pane here, and not one set on this Mac.
 priv fn rh_shown(s: TrSession) -> bool { (s.far is .Some(_)) && !(s.mark.status is .Idle) && s.mark.pane is .None }
+
+/// Whether the host's status is from that pane. An older host does not name it.
+priv fn rh_owns(s: TrSession, pane: PaneId) -> bool {
+    let .Some(far) = s.far else { return false }
+    let daemon: str = tr_pane_far(s, pane)
+    !daemon.is_empty() && (far.said_pane.is_empty() || far.said_pane == daemon)
+}
 
 /// The host's status goes off the row, by `reason`, before the host itself ends it.
 priv fn rh_hush(mut app: BtApp, wi: u64, si: u64, reason: str) {
@@ -272,24 +303,23 @@ priv fn rh_clear(
     let reason: str = ca_str(args, "reason") ?? ""
     let daemon: str = ca_str(args, "daemon") ?? ""
     if app.wins[at.wi].model.tree.sessions[at.i].far.clone() is .Some(far) {
-        let quiet: bool = false
-        for h in app.agent.remote.hosts { if h.host == far.host && h.quiet { quiet = true } }
-        if far.link != .Connected || (quiet && reason != "manual") {
-            rh_told(mut app, far.host, far.session)
+        if far.link != .Connected || (reason != "manual" && rh_quiet(app, far.host)) {
+            rh_told(mut app, far.host, far.session, reason)
             return .Done
         }
         let line: str = match reason {
             "manual" => mn_request("session.status", far.session, [("status", "idle")]),
             "viewed" => mn_request("session.seen", far.session, []),
-            _ => mn_request("remote.clear", far.session, [("reason", reason.clone()), ("daemon", daemon)]),
+            _ => mn_request("remote.clear", far.session, [("reason", reason.clone()), ("daemon", daemon.clone())]),
         }
         let win_id: u64 = app.wins[at.wi].model.win_id
         let job: RmJob = rm_job(mut app.agent, .Told, win_id, far.host, far.session)
         // Nobody waits for it.
         job.conn = 0u64
         job.row = reason.clone()
+        job.daemon = daemon.clone()
         let res: CaRes = rm_send(mut app.agent, move job, line)
-        if res is .Fail(_) { rh_told(mut app, far.host, far.session) }
+        if res is .Fail(_) { rh_told(mut app, far.host, far.session, reason) }
         return res
     }
     let typed: TrTyped = match reason {
@@ -308,8 +338,9 @@ priv fn rh_clear(
     .Fail("no such pane")
 }
 
-/// The host answered, or nobody will: a status it still has may show on its rows again.
-priv fn rh_told(mut app: BtApp, host: str, session: str) {
+/// The host answered what took its status off the row, or nobody will: one it still has may show there again.
+priv fn rh_told(mut app: BtApp, host: str, session: str, reason: str) {
+    if reason != "manual" && reason != "select" { return }
     for wi in 0..app.wins.len() {
         for si in 0..app.wins[wi].model.tree.sessions.len() {
             let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
