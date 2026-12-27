@@ -127,8 +127,8 @@ A split session shows how it is split, also while the split is hidden; a workspa
 icon. A folded parent keeps its own status, and a stack beside it takes the color of the most urgent companion inside.
 In the flagged view, the session palette and the dashboard a companion is called `parent › companion`.
 
-The two buttons at the right of the footer turn the filter of focused workspaces and the flagged view on and off. Each is
-dimmed while there is nothing it could show.
+The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
+while there is nothing it could show.
 
 ## Notifications
 
