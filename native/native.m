@@ -105,7 +105,7 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
 @property(nonatomic) uint64_t host;
-/// Called when the user gives the page the keyboard, not when the app does.
+/// Called when the page gets the keyboard other than from the app.
 @property(nonatomic, copy) void (^onFocus)(void);
 @property(nonatomic) BOOL placing;
 @end
@@ -435,8 +435,8 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.web.frame = NSMakeRect(0, 0, w, MAX(0, h - bar));
     p.strip.frame = NSMakeRect(0, h - bar, w, bar);
     BOOL had = [root.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)root.window.firstResponder isDescendantOf:p.box];
-    p.box.hidden = !shown;
     if ((!shown || focus == 2) && had) [root.window makeFirstResponder:p.web.shell];
+    p.box.hidden = !shown;
     p.web.placing = YES;
     if (shown && focus == 1 && !had) [root.window makeFirstResponder:p.web];
     p.web.placing = NO;
