@@ -159,9 +159,9 @@ size of their cells.
 ## Keys, commands and hooks
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
-too; Return goes to one, and the same key closes the list. The shell gets ⌃P only in the quick
-terminal, or after `map ctrl+p unbind`. ⇧⌘P opens the
-commands and themes. Every palette finds letters in order, not only side by side: `nwsp` is New Workspace.
+too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
+after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
+finds letters in order, not only side by side: `nwsp` is New Workspace.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
