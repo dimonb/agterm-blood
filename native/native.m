@@ -125,8 +125,18 @@ static __weak NSWindow *g_used;
     return YES;
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return self.quiet || [super acceptsFirstMouse:event]; }
+// Control-Tab opens the switcher of recent sessions from a page too.
+- (BOOL)switches:(NSEvent *)event {
+    if (event.keyCode != kVK_Tab || !(event.modifierFlags & NSEventModifierFlagControl)) return NO;
+    if (![self.window.firstResponder isKindOfClass:NSView.class] ||
+        ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
+    uint64_t held = 8 | (event.modifierFlags & NSEventModifierFlagShift ? 2 : 0) | (event.isARepeat ? 16 : 0);
+    blood_ui_post_event(self.host, 7, held, NSTabCharacter, event.keyCode);
+    return YES;
+}
 // The app's own shortcuts keep working while the page has the keyboard; editing ones stay with the page.
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ([self switches:event]) return YES;
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     unichar code = key.length ? [key characterAtIndex:0] : 0;
@@ -159,6 +169,7 @@ static __weak NSWindow *g_used;
 }
 - (void)keyDown:(NSEvent *)event {
     g_used = self.window;
+    if ([self switches:event]) return;
     if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
     [super keyDown:event];
 }
