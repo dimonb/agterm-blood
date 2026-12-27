@@ -9,9 +9,9 @@ here: `UPSTREAM.md`.
 
 Blood 0.0.24 from its `dev` branch, commit
 [`e9efb957`](https://github.com/anomalyco/blood/commit/e9efb9577fbda03aaba94dcef6adea8b63aea8d2): the commit the
-libraries in `package.blood` are pinned to, and the one this version was built and tested with on macOS. Move the
-compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do not pass the
-0.0.24 checks. Released compilers have not been tried.
+libraries in `package.blood` and `ctl/package.blood` are pinned to, and the one this version was built and tested with on
+macOS. Move the compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do
+not pass the 0.0.24 checks. Released compilers have not been tried.
 
 `blood --version` prints `0.0.24` for the release too, so it does not tell the two apart. To build this one:
 
@@ -57,14 +57,36 @@ with a local Blood shader fix, which is not included here.
 
 ## Control
 
-It speaks agterm's protocol, so agterm's own CLI drives it:
+It speaks agterm's protocol. Its command line is `agbloodctl`, a Blood program of its own in `ctl/`, inside the app
+beside the main binary. It takes the commands, options and exit codes of agterm's `agtermctl`, and without `--socket` it
+finds this app by itself:
 
-    agtermctl tree --socket ~/Library/Application\ Support/agterm-blood/agterm.sock
+    agbloodctl tree
 
-Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included, so `agtermctl` there needs no
-`--socket` and never reaches a real agterm running beside it. The CLI of an agterm in `/Applications` or
-`~/Applications` is on their PATH. So agterm's agent skill and agent status hooks, installed from agterm's Help menu,
-work here unchanged.
+In the shells of this app `agtermctl` is a second name of the same program, and first on their PATH, before the one of an
+installed agterm: the agent skill, the status hooks and your scripts call it so. The PATH is put in order after your
+startup files have run, by the shell integration for zsh, bash and fish; with `shell_integration = false`, or in another
+shell, your startup files have the last word. These shells get their own `AGTERM_*` variables, `AGTERM_STATE_DIR`
+included, so the command never reaches a real agterm running beside this app. agterm itself is not needed.
+
+The **Help** menu, and the command palette, install three things and say in a dialog what was done or what stood in the
+way. The same from a shell:
+
+    agbloodctl install cli      # a link in ~/.local/bin, or --dir DIR; an agtermctl there is not touched
+    agbloodctl install skill    # the agterm skill for Claude Code and Codex
+    agbloodctl install hooks    # agent status for Claude Code, Codex, Pi, OpenCode, Antigravity, Copilot and the shells
+    agbloodctl install all
+
+All can be repeated, and should be after the app has moved: the hooks remember where its command line is. Skill and hooks
+take the place of the ones agterm installed. A configuration file they change is kept beside it as `.bak`, save the
+shells' own, which get one marked block at the end; one they cannot parse, or that has other hooks in their place, is
+left alone and named. From the menu the installs see the PATH and the variables of your login shell, `CODEX_HOME` and the
+like. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
+
+agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
+internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`. `clipboard` and `paste`
+([#163](https://github.com/dimonb/agterm-blood/issues/163)) and `sidebar panel attach`
+([#94](https://github.com/dimonb/agterm-blood/issues/94)) are not built yet.
 
 | Area | Commands |
 |---|---|
@@ -87,7 +109,8 @@ work here unchanged.
 
 Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), and drops files on it. Such a window keeps web logins apart from the normal ones.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), drops files on it, chooses from the menu bar and reads the dialog of an install.
+Such a window keeps web logins apart from the normal ones.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
@@ -205,10 +228,27 @@ a web address gets no such bridge. Links leaving the page open in the browser af
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
 
-Text and markdown pages have a viewer of their own (`src/viewer.blood`). In a page `/` or ⌘F finds, `n` and `N` step
-through the matches, `w` wraps long lines, `e` lays out JSON Lines, CSV and TSV records, `[` and `]` step through a
-diff's changes, `F` follows a log. A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg,
-gif and webp pictures from the file's own folder; any other picture is its description.
+Text and markdown pages have a viewer of their own (`src/viewer.blood`), with a bar of buttons on top. Its keys:
+
+| Key | Does |
+|---|---|
+| ⌘F, `/` | open Find, which searches as you type; ⌘F again closes it |
+| Return, ⇧Return, `n`, `N` | next and previous match |
+| `f` | the list of a diff's files or of a markdown page's headings; typing narrows it, arrows or ⌃J and ⌃K move, Return goes |
+| `[`, `]` | previous and next change of a diff, or heading of a markdown page |
+| `w` | wrap long lines |
+| `e` | lay out JSON Lines, CSV and TSV records, or show them as written |
+| `F` | follow a log, or pause |
+| `G` or End, `g` or Home | in a log: go to the end and follow, go to the top and pause |
+| Esc, ⌘. | close the list, else Find, else the page |
+
+Esc closes picture and PDF pages too. HTML pages, web addresses and page sessions keep it, but a page opened with
+`--url` and `--esc close` or `--esc hide` closes or hides on an Esc the site leaves unused. Where Esc closes or hides a
+page, ⌘. does the same, ahead of any `keymap.conf` line for it; a markdown page session keeps ⌘. for its list and Find.
+⌘F over any page never searches the terminal behind it.
+
+A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp pictures from the file's
+own folder; any other picture is its description.
 
 ## Dashboard
 
@@ -255,8 +295,14 @@ default key.
 - Files pasted into or dropped on a session of another Mac; an image pasted as a file; text, links and pictures dropped on
   a terminal.
 - Folders dropped on the sidebar.
-- Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
-  `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
+- Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
+  `--text`), syntax colors; markdown in a HUD or an info line.
+- Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new, `workspace
+  new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close --undoable`,
+  `font` with a target, window or pane, `theme set NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when
+  it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`,
+  `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
+  lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
   `delete_window`, `open_directory`, `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.

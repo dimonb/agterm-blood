@@ -73,7 +73,7 @@ uint64_t agb_typed_key(uint64_t scalar) {
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128, AgbViewer = 256,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512,
 };
 
 void agb_insert_track(WKUserContentController *ucc);
@@ -104,6 +104,9 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
+@property(nonatomic, copy) void (^onCancel)(void);
+// The page has a use for Esc, and so for Command and a period.
+@property(nonatomic) BOOL cancels;
 @property(nonatomic) uint64_t host;
 /// Called when the page gets the keyboard other than from the app.
 @property(nonatomic, copy) void (^onFocus)(void);
@@ -114,7 +117,6 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 static __weak NSWindow *g_used;
 
 @implementation AgbWebView
-- (void)keyDown:(NSEvent *)event { g_used = self.window; [super keyDown:event]; }
 - (void)mouseDown:(NSEvent *)event { g_used = self.window; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
 - (BOOL)becomeFirstResponder {
@@ -130,10 +132,17 @@ static __weak NSWindow *g_used;
     unichar code = key.length ? [key characterAtIndex:0] : 0;
     BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
         (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
-    // In a layout without Latin letters only `characters` has the one that Cmd makes of the key.
+    // In a layout without Latin letters only `characters` has the one that Cmd makes of the key, a period too.
     NSArray *edits = @[ @"c", @"v", @"x", @"a", @"z" ];
     BOOL edit = [edits containsObject:key] || [edits containsObject:event.characters.lowercaseString ?: @""];
-    if ((mods & NSEventModifierFlagCommand) && !line && !edit) {
+    BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [event.characters isEqualToString:@"."];
+    if (cancel) g_used = self.window;
+    if (cancel && event.isARepeat) return YES;
+    // AppKit knows Cmd-period only by the letter without Cmd, so the page gets the event of a Latin layout.
+    if (cancel && ![key isEqualToString:@"."])
+        event = [NSEvent keyEventWithType:event.type location:event.locationInWindow modifierFlags:event.modifierFlags timestamp:event.timestamp
+                             windowNumber:event.windowNumber context:nil characters:@"." charactersIgnoringModifiers:@"." isARepeat:NO keyCode:event.keyCode];
+    if ((mods & NSEventModifierFlagCommand) && !line && !edit && !cancel) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
             ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
         if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
@@ -147,6 +156,16 @@ static __weak NSWindow *g_used;
         return YES;
     }
     return [super performKeyEquivalent:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    g_used = self.window;
+    if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
+    [super keyDown:event];
+}
+// An Esc the page has no use for comes back from WebKit as this. It stops here: up the responder chain the window would
+// leave full screen on it.
+- (void)cancelOperation:(id)sender {
+    if (self.onCancel) self.onCancel();
 }
 @end
 
@@ -258,7 +277,7 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     }
     NSMutableDictionary *req = [m.body mutableCopy];
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
-    if ([@[ @"session.overlay.page", @"window.input", @"job.done" ] containsObject:cmd]) {
+    if ([@[ @"session.overlay.page", @"window.input", @"job.done", @"install.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
     }
     NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};
@@ -360,6 +379,12 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         __weak AgbPage *page = p;
         p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
         p.web.quiet = (flags & AgbPanel) != 0;
+        p.web.cancels = (flags & (AgbEsc | AgbViewer)) != 0;
+        p.web.onCancel = ^{
+            AgbPage *open = page;
+            // The answer comes after a while, and the keyboard may have moved on.
+            if (open && open.web.window.firstResponder == open.web) emit(open, @"cancel", nil);
+        };
         p.web.navigationDelegate = p;
         p.web.UIDelegate = p;
         p.web.underPageBackgroundColor = ground;
@@ -452,7 +477,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.web.placing = NO;
 }
 
-/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder.
+/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
@@ -471,6 +496,7 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ u ]];
             return 1;
         }
+        case 5: return [p.web.window makeFirstResponder:p.web];
     }
     return 0;
 }
@@ -569,6 +595,11 @@ size_t agb_page_read(uint64_t ident, uint64_t visible) {
 }
 
 size_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
+
+void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
+    AgbPage *p = g_pages[@(ident)];
+    [p.web callAsyncJavaScript:str(js, js_len) arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"] completionHandler:nil];
+}
 
 /// Changes whenever the file does; 0 while there is no such file.
 uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
@@ -893,6 +924,92 @@ uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *paths, s
     BOOL took = [view draggingEntered:info] == NSDragOperationCopy && [view performDragOperation:info];
     [drag.draggingPasteboard releaseGlobally];
     return took;
+}
+
+// MARK: - menu bar and dialogs
+
+/// The window through which a choice wakes the app.
+static uint64_t g_menu_host, g_menu_wake;
+
+/// The target of a menu's items, kept by each of them.
+@interface AgbMenu : NSObject
+@property(copy) NSString *title;
+- (void)chosen:(NSMenuItem *)item;
+@end
+
+@implementation AgbMenu
+- (void)chosen:(NSMenuItem *)item {
+    post(g_menu_host, g_menu_wake, @{ @"kind" : @"menu", @"menu" : self.title, @"row" : @(item.tag) });
+}
+@end
+
+void agb_menu(const uint8_t *title, size_t title_len, uint64_t host, uint64_t wake, const uint8_t *rows, size_t rows_len) {
+    g_menu_host = host;
+    g_menu_wake = wake;
+    AgbMenu *target = [AgbMenu new];
+    target.title = str(title, title_len);
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:target.title];
+    NSArray<NSString *> *names = [str(rows, rows_len) componentsSeparatedByString:@"\n"];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        if (names[i].length == 0) { [menu addItem:NSMenuItem.separatorItem]; continue; }
+        NSMenuItem *item = [menu addItemWithTitle:names[i] action:@selector(chosen:) keyEquivalent:@""];
+        item.tag = (NSInteger)i;
+        item.target = target;
+        item.representedObject = target;
+    }
+    NSMenu *bar = NSApp.mainMenu;
+    NSMenuItem *top = nil;
+    for (NSMenuItem *item in bar.itemArray) if ([item.submenu.title isEqualToString:target.title]) top = item;
+    if (!top) {
+        top = [NSMenuItem new];
+        [bar addItem:top];
+    }
+    top.submenu = menu;
+    // AppKit puts its search field into this one.
+    if ([target.title isEqualToString:@"Help"]) NSApp.helpMenu = menu;
+}
+
+uint64_t agb_menu_test(const uint8_t *menu, size_t menu_len, const uint8_t *item, size_t item_len) {
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+        if (![top.submenu.title isEqualToString:str(menu, menu_len)]) continue;
+        NSInteger at = [top.submenu indexOfItemWithTitle:str(item, item_len)];
+        if (at < 0) return 0;
+        [top.submenu performActionForItemAtIndex:at];
+        return 1;
+    }
+    return 0;
+}
+
+/// A dialog whose text can be selected, and scrolls when it is long: AppKit's own one grows past the screen.
+static NSAlert *alert_with(BOOL warning, NSString *title, NSString *text, NSArray<NSString *> *more) {
+    static const CGFloat kWidth = 460, kMaxHeight = 340;
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = warning ? NSAlertStyleWarning : NSAlertStyleInformational;
+    alert.messageText = title;
+    NSScrollView *scroll = [NSTextView scrollableTextView];
+    NSTextView *view = scroll.documentView;
+    view.editable = NO;
+    view.drawsBackground = scroll.drawsBackground = NO;
+    view.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    view.textColor = NSColor.labelColor;
+    view.string = text;
+    scroll.frame = NSMakeRect(0, 0, kWidth, kMaxHeight);
+    [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    CGFloat height = [view.layoutManager usedRectForTextContainer:view.textContainer].size.height + 2 * view.textContainerInset.height;
+    scroll.frame = NSMakeRect(0, 0, kWidth, MIN(ceil(height), kMaxHeight));
+    alert.accessoryView = scroll;
+    [alert addButtonWithTitle:@"OK"];
+    for (NSString *button in more) if (button.length) [alert addButtonWithTitle:button];
+    return alert;
+}
+
+void agb_alert(uint64_t win, uint64_t warning, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len, const uint8_t *more, size_t more_len) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return;
+    NSAlert *alert = alert_with(warning, str(title, title_len), str(text, text_len), [str(more, more_len) componentsSeparatedByString:@"\n"]);
+    [alert beginSheetModalForWindow:w completionHandler:^(NSModalResponse pressed) {
+        if (pressed > NSAlertFirstButtonReturn) post(g_menu_host, g_menu_wake, @{ @"kind" : @"alert", @"button" : @(pressed - NSAlertFirstButtonReturn) });
+    }];
 }
 
 // MARK: - notifications and sounds
