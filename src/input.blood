@@ -37,12 +37,6 @@ priv fn bt_button_bit(mods: u32) -> u8 {
 
 priv const bt_PALETTE_MAX_QUERY_BYTES: u64 = 128u64
 
-priv fn bt_clear_pending_clipboard_if_overlay(mut app: BtApp, wi: u64) {
-    if bt_overlay_is_confirm_kind(app.wins[wi].model.overlay, BtConfirmKind.ClipboardWrite) {
-        app.wins[wi].pending_clipboard = ""
-    }
-}
-
 priv fn bt_reset_win_capture(mut win: BtWin) needs { ui.WindowHost } {
     win.dragging = false
     win.drag_split = .None
@@ -232,23 +226,34 @@ priv fn bt_sanitize_single_line(s: str, max_bytes: u64) -> str {
     out.into_str_lossy()
 }
 
+/// Characters that draw nothing or only a blank, which a reader takes for a space or does not see at all.
+priv const BT_BLANKS: [(u32, u32); 24] = [
+    (0xA0u32, 0xA0u32), (0xADu32, 0xADu32), (0x34Fu32, 0x34Fu32), (0x115Fu32, 0x1160u32), (0x1680u32, 0x1680u32), (0x17B4u32, 0x17B5u32),
+    (0x180Bu32, 0x180Fu32), (0x2000u32, 0x200Fu32), (0x2028u32, 0x202Fu32), (0x205Fu32, 0x206Fu32), (0x2800u32, 0x2800u32), (0x3000u32, 0x3000u32),
+    (0x3164u32, 0x3164u32), (0xFE00u32, 0xFE0Fu32), (0xFEFFu32, 0xFEFFu32), (0xFFA0u32, 0xFFA0u32), (0xFFF0u32, 0xFFFDu32), (0x13430u32, 0x1343Fu32),
+    (0x1BCA0u32, 0x1BCA3u32), (0x1D159u32, 0x1D159u32), (0x1D173u32, 0x1D17Au32), (0xE000u32, 0xF8FFu32), (0xE0000u32, 0xE0FFFu32), (0xF0000u32, 0x10FFFFu32),
+]
+
+/// The text as the question before a clipboard write shows it. It must not look whole when it is not: whatever the user
+/// can't see there as it is, be it the rest of a long line, other lines, blanks at an end or a character without a shape,
+/// is told by the length.
 priv fn bt_clipboard_preview(text: str) -> str {
-    let line: str = bt_sanitize_single_line(text, 256u64)
-    let has_nl: bool = false
+    let end: u64 = 0u64
+    let chars: u64 = 0u64
+    let hidden: bool = false
     let i: u64 = 0u64
     while i < text.len() {
-        let b: u8 = text.byte(i)
-        if b == '\r' || b == '\n' {
-            has_nl = true
-            break
-        }
-        i += 1u64
+        let d = std.text.decode_char(text, i)
+        if d.len == 0u64 { break }
+        let c: u32 = d.c
+        if BT_BLANKS.any(|r| c >= r.0 && c <= r.1) { hidden = true }
+        if end == i && c != 0x0Du32 && c != 0x0Au32 { end = i + d.len }
+        chars += 1u64
+        i += d.len
     }
-    if has_nl {
-        std.text.concat(ch_truncate_utf8(line, 82u64), " (+more lines)")
-    } else {
-        line
-    }
+    let line: str = ch_sanitize_title_bounded(text[0u64..end], text.len()).replace("“", "\"").replace("”", "\"")
+    let shown: str = ch_truncate_utf8(line, 60u64)
+    if shown == text && !hidden { shown } else { "${shown} (${chars} characters in all)" }
 }
 
 /// Shows the palette with the rows for its text, from the first one.
@@ -549,13 +554,11 @@ priv fn bt_exec_action(
         }
         .OpenSettings => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 bt_open_settings(mut app.wins[wi], app.keymap)
             }
         }
         .OpenPalette => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 // Esc and this key can come in one batch, before the list closed by Esc is answered for.
                 if !bt_field_shown(app.wins[wi].model) { bt_cancel_pick(mut app, wi) }
                 bt_open_palette(mut app, wi, .Commands, now_ns)
@@ -563,14 +566,12 @@ priv fn bt_exec_action(
         }
         .OpenSessions => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) && !app.wins[wi].model.is_quick {
-                bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 if !bt_field_shown(app.wins[wi].model) { bt_cancel_pick(mut app, wi) }
                 bt_open_palette(mut app, wi, .Sessions, now_ns)
             }
         }
         .OpenFind => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 bt_clear_win_pointer_state(mut app.wins[wi])
                 app.wins[wi].model.overlay = BtOverlay.None
                 app.wins[wi].model.dirty = true
@@ -597,7 +598,7 @@ priv fn bt_exec_action(
                         return
                     }
                     match dr_pasted(app.wins[wi], pi) {
-                        .Ok(clip) => if !clip.is_empty() { bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(clip), mux, now_ns) },
+                        .Ok(clip) => if clip.is_empty() { dr_paste_picture(mut app, win_id, pid, mux, now_ns) } else { dr_input(mut app, win_id, pid, clip, mux, now_ns) },
                         .Err(why) => bt_set_toast(mut app, win_id, why, now_ns),
                     }
                 }
@@ -787,21 +788,19 @@ priv fn bt_handle_msg(
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
         .CloseOverlay => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 app.wins[wi].model.overlay = BtOverlay.None
                 app.wins[wi].model.dirty = true
             }
         }
         .SettingsTab(tab) => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 app.wins[wi].model.overlay = BtOverlay.Settings { tab }
                 app.wins[wi].model.dirty = true
             }
         }
         .PickTheme(_) | .StepFontSize(_) | .StepLineHeight(_) | .StepCellWidth(_) | .StepPadX(_) | .StepPadY(_) | .StepOpacity(_)
         | .StepUnfocusedOpacity(_) | .ToggleGlass | .ToggleCursorBlink | .StepScrollback(_) | .ToggleShellIntegration
-        | .CycleOptionAsAlt | .ToggleCopyOnSelect | .CycleClipboardWrite | .ToggleConfirmClose | .ToggleBellVisual
+        | .CycleOptionAsAlt | .ToggleCopyOnSelect | .ToggleRightClickPaste | .CycleClipboardWrite | .ToggleConfirmClose | .ToggleBellVisual
         | .ToggleBellHaptic | .PickFontPreset(_) | .PickHotkeyPreset(_) | .PickStatusColor { .. } | .PickStatusShape { .. }
         | .PickBlockedSound(_) | .PickStatusReset(_) | .ToggleAttentionActive | .ToggleAttentionWindows | .PickAutoFollow(_)
         | .ToggleFollowFromActive | .ResetStatusLook => bt_change_setting(mut app, win_id, msg, mux, now_ns),
@@ -816,7 +815,11 @@ priv fn bt_handle_msg(
         }
         .PalettePick(row) => bt_palette_pick(mut app, win_id, row, mux, now_ns),
         .ConfirmAccept => bt_confirm_accept(mut app, win_id, mux, now_ns),
-        .ConfirmCancel => bt_confirm_cancel(mut app, win_id),
+        .ConfirmCancel => bt_confirm_cancel(mut app, win_id, mux, now_ns),
+        .ConfirmAlways => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            app.wins[wi].model.clip_always = !app.wins[wi].model.clip_always
+            app.wins[wi].model.dirty = true
+        },
     }
 }
 
@@ -875,6 +878,7 @@ priv fn bt_pick_session(mut app: BtApp, win_id: u64, row: u64, mux: view BtMux, 
 
 /// Does what the open question asked about.
 priv fn bt_confirm_accept(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if cp_shown(app, win_id) { return cp_answer(mut app, win_id, true, mux, now_ns) }
     let kind_opt: Option<BtConfirmKind> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
         let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
         app.wins[wi].model.dirty = true
@@ -927,18 +931,13 @@ priv fn bt_confirm_accept(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: 
                     }
                 }
             }
-            .ClipboardWrite => {
-                if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                    let clip: str = std.mem.replace(mut app.wins[wi].pending_clipboard, "")
-                    let _ = app.wins[wi].sh.clipboard_write(clip)
-                    bt_set_toast(mut app, win_id, "Copied to clipboard", now_ns)
-                }
-            }
+            .ClipboardRead | .ClipboardWrite => {}
         }
     }
 }
 
-priv fn bt_confirm_cancel(mut app: BtApp, win_id: u64) {
+priv fn bt_confirm_cancel(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    if cp_shown(app, win_id) { return cp_answer(mut app, win_id, false, mux, now_ns) }
     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
         let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
         if move prev is .Confirm { kind, .. } {
@@ -946,10 +945,7 @@ priv fn bt_confirm_cancel(mut app: BtApp, win_id: u64) {
                 .ImportGhostty => {
                     app.wins[wi].model.overlay = .Settings { tab: .Behavior }
                 }
-                .ClipboardWrite => {
-                    app.wins[wi].pending_clipboard = ""
-                }
-                .ClosePane(_) | .CloseTab(_) | .DeleteWorkspace(_) | .ClearFlagged | .CloseWindow | .QuitApp => {}
+                .ClosePane(_) | .CloseTab(_) | .DeleteWorkspace(_) | .ClearFlagged | .CloseWindow | .QuitApp | .ClipboardRead | .ClipboardWrite => {}
             }
         }
         app.wins[wi].model.dirty = true
@@ -1207,8 +1203,8 @@ priv fn bt_handle_overlay_event(
                 app.wins[wi].model.dirty = true
             },
             .Confirm { .. } => if ev.a == ui.engine.HOST_KEY_ESCAPE {
-                bt_confirm_cancel(mut app, win_id)
-            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                bt_confirm_cancel(mut app, win_id, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 && !cp_shown(app, win_id) {
                 bt_confirm_accept(mut app, win_id, mux, now_ns)
             },
             .None => if app.wins[wi].model.dash is .Some(_) { ds_key(mut app, win_id, ev.a, mux, now_ns) },
@@ -1777,6 +1773,13 @@ priv fn bt_press_pane(
         app.wins[wi2].chrome_buttons_down = app.wins[wi2].chrome_buttons_down & inv_bit
         app.wins[wi2].pane_buttons_down = app.wins[wi2].pane_buttons_down | btn_bit
         app.wins[wi2].pane_capture_id = .Some(pr.pane)
+        // A program that follows the mouse gets the click, unless Shift keeps it here.
+        if btn_bit == 2u8 && app.cfg.right_click_paste && bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pr.pane) is .Some(pi) {
+            let state: view ui.terminal.PaneState = app.wins[wi2].model.panes[pi].state
+            if state.overlay is ui.terminal.Overlay.None && (state.term.modes().mouse_tracking is .None || ui.terminal.mods_from_host_for(ev.mods, app.platform).shift) {
+                return bt_exec_action(mut app, win_id, .Paste, mux, now_ns)
+            }
+        }
     }
     bt_forward_mouse(mut app, win_id, pr, ev, ime_text, mux, now_ns)
 }

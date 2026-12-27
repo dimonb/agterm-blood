@@ -251,6 +251,8 @@ priv enum BtMuxCmd {
 priv enum BtMuxEvent {
     Output { mux_id: u64, bytes: std.bytes.Bytes },
     Password { mux_id: u64, enabled: bool },
+    /// Text for the clipboard, from `clipboard.set` and not from the program.
+    Copied { mux_id: u64, text: str },
     Exited { mux_id: u64, exit_status: pty.ExitStatus, status: str },
     StreamClosed { mux_id: u64 },
 }
@@ -641,6 +643,19 @@ priv fn bt_mux_push_event(mut out: Vec<BtMuxEvent>, move ev: BtMuxEvent) {
     }
 }
 
+priv fn bt_mux_send(mut slots: Vec<BtMuxSlot>, mux_id: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc, std.Log } {
+    if bytes.len() == 0u64 { return }
+    if bt_mux_find_slot(slots, mux_id) is .Some(idx) && !slots[idx].draining { bt_mux_send_tx_slot(mut slots[idx], bytes) }
+}
+
+priv fn bt_mux_unsent(shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>) -> Vec<(u64, std.bytes.Bytes)> {
+    std.sync.Shared.with_mutex<Vec<BtMuxShared>, Vec<(u64, std.bytes.Bytes)>>(shared, |mut stb: Vec<BtMuxShared>| -> Vec<(u64, std.bytes.Bytes)> {
+        let out: Vec<(u64, std.bytes.Bytes)> = Vec.new<(u64, std.bytes.Bytes)>()
+        for cmd in stb[0u64].cmds { if cmd is .Send { mux_id, bytes } { out.push((mux_id, bytes.clone())) } }
+        out
+    })
+}
+
 /// Entry point for the single-thread multiplexed PTY worker.
 ///
 /// On the UI thread, where a fork runs inline, it leaves `poller_init` intact, sets
@@ -685,6 +700,8 @@ priv fn bt_mux_worker_main(
             }
         })
         let .Some(cmds) = move step_opt else {
+            // What was sent before the end still goes out: a shell in a holder lives on, and may wait for an answer.
+            for (mux_id, bytes) in bt_mux_unsent(shared) { bt_mux_send(mut slots, mux_id, bytes.view_of()) }
             break
         }
         for cmd in move cmds {
@@ -708,15 +725,7 @@ priv fn bt_mux_worker_main(
                 .Remove { mux_id } => {
                     bt_mux_remove_slot(mut slots, mut poller, mux_id)
                 }
-                .Send { mux_id, bytes } => {
-                    if bytes.len() > 0u64 {
-                        if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
-                            if !slots[idx].draining {
-                                bt_mux_send_tx_slot(mut slots[idx], bytes.view_of())
-                            }
-                        }
-                    }
-                }
+                .Send { mux_id, bytes } => bt_mux_send(mut slots, mux_id, bytes.view_of())
                 .Resize { mux_id, size, pixels } => {
                     if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
                         if !slots[idx].draining {
@@ -796,6 +805,7 @@ priv fn bt_mux_worker_main(
                         hit_read_cap = true
                     }
                 }
+                if io_take_copied(mut slots[i].local) is .Some(text) { out_events.push(BtMuxEvent.Copied { mux_id: slot_id, text }) }
                 if !slots[i].draining {
                     let last_pw_ns: u64 = slots[i].last_pw_check_ns
                     if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= dm_LINE_MODE_CHECK_INTERVAL_NS {
