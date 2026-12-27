@@ -83,11 +83,13 @@ work here unchanged.
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
 | Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` `.density` `.workspace-weight` `.flagged-layout` `.projection.set` `.projection.show` `.projection.delete` |
 | Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
+| Clipboard | `clipboard.set` with `text`; there is no command that reads the clipboard |
 | App | `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
 
 Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), and drops files on it. Such a window keeps web logins apart from the normal ones.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), and drops things on it. Such an instance keeps web logins apart from the normal
+ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
@@ -133,8 +135,8 @@ shells and starts the programs again, `none` does neither.
 
 A session of another Mac that runs agterm-blood opens here as a row with a cloud: the same shell, shown in both
 places. List the hosts in `remotes.conf` in the config directory, one ssh destination per line with an optional
-label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` or `new_remote_session` in
-`keymap.conf`, or use the CLI:
+label, then press ⇧⌘R or right-click a workspace ▸ Attach Remote…, pick New Remote Session… in the command
+palette, or use the CLI:
 
     agtermctl zmx tree studio.local
     agtermctl zmx attach studio.local SESSION --companions
@@ -163,7 +165,7 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
 
 A remote window shows a whole window of another Mac: `agtermctl window remote open studio.local`, right-click a
-workspace ▸ Open Remote Window…, or bind `open_remote_window`. Creating, renaming, moving, flagging and closing
+workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, renaming, moving, flagging and closing
 sessions and workspaces there act on that Mac, and its own changes show up here. ⌘W and Detach only hide a session
 here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
 Mac can't be reached the last sidebar stays, with the reason on top.
@@ -171,39 +173,34 @@ Mac can't be reached the last sidebar stays, with the reason on top.
 ## Paste and drop
 
 Files copied in Finder and pasted with ⌘V or `agtermctl session paste`, or dropped on a terminal, arrive as their paths,
-several ones with a space between, with a backslash before every character a shell would read as its own. Text pastes as
-text. A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the
-dashboard, a page's title strip and the find bar let no drop through. When a name has a line end or another control
-character in it, nothing is pasted and a message says so.
+several ones with a space between, with a backslash before every character a shell would read as its own. When a name has
+a line end or another control character in it, nothing is pasted and a message says so. Links dropped from a browser
+arrive as their addresses, escaped the same way. Text comes as text. A picture with neither is saved as a PNG, and the
+path of that file is pasted; the files are in `~/Library/Caches/agterm-blood/paste`, readable only by you, and go a day
+later, at the next such paste.
 
-A session of another Mac takes no files yet: they are on this one, and a message says so.
+A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the dashboard, a
+page's title strip and the find bar let no drop through.
 
-## Pages
+Text of several lines, or with control characters, is pasted only after a question when the program has no bracketed
+paste, since it would run at once. `session.paste` refuses such text instead. `session.paste.text` sends the text of its
+caller as it is.
 
-A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
-reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
-a web address gets no such bridge. Links leaving the page open in the browser after a question.
+A right click pastes too, unless the program follows the mouse; Shift makes it paste there as well. "Right-click pastes"
+in Settings, or `right_click_paste = false`, turns that off.
 
-A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
-relaunch loads them again from their file or address.
+A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
 
-Text and markdown pages have a viewer of their own (`src/viewer.blood`). In a page `/` finds, `n` and `N` step through
-the matches, `w` wraps long lines, `e` lays out JSON Lines, CSV and TSV records, `[` and `]` step through a diff's
-changes, `F` follows a log. A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp
-pictures from the file's own folder; any other picture is its description.
+## Programs and the clipboard
 
-## Dashboard
+A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
+`ask` or `deny`. A program that wants to read the clipboard always gets a question first, and an empty answer after a
+no. The question names the session, also when that is in the background, and waits while something else is open. Only a
+click allows; Esc refuses. "Don’t ask again this session" keeps the answer, for reads or for writes, until the app quits.
 
-⌘⇧G, or `agtermctl dashboard`, lays a grid of up to nine live terminals over the window. Arrows move the
-highlight, Enter or a click goes to that session and pane, Esc leaves. While it is open its terminals have the
-size of their cells.
-
-## Keys, commands and hooks
-
-⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
-too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
-after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
-finds letters in order, not only side by side: `nwsp` is New Workspace.
+`clipboard.set` puts its `text` on the clipboard of every window that shows the session's pane, here and on other Macs,
+each by its own setting. A window attached over ssh takes up to 12 KB. A shell started by an older build of this app
+cannot pass the text on, so only the window here gets it.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -213,14 +210,14 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 `--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
 `keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
-gets them, and `keymap list` names both. A `map` line that binds nothing leaves the default key.
+gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
+default key.
 
 ## Not there yet
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
-- Files pasted into or dropped on a session of another Mac; an image pasted as a file; text, links and pictures dropped on
-  a terminal.
+- Files and pictures pasted into or dropped on a session of another Mac.
 - Folders dropped on the sidebar.
 - Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
   `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
@@ -232,7 +229,6 @@ gets them, and `keymap list` names both. A `map` line that binds nothing leaves 
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
-- `--serve` on Linux is written but has not been built there yet.
 - `session.duplicate`, `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
