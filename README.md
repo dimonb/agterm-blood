@@ -265,9 +265,11 @@ after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P ope
 side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too.
 
 ⌃⇧I (`show_attention`) lists the sessions of every window that have a status and are not snoozed: blocked ones first,
-then those at work, then completed ones, the latest change first in each group. `go_to_snoozed`, which has no key of its
-own, lists the snoozed sessions of every window by their return. Return goes to the session in its window and ends the
-snooze that hides it; ⌥Return opens what else can be done: unsnooze, another time, or another way to wake.
+then those at work, then completed ones, the latest change first in each group. Return there brings the waiting pane
+back from under the scratch terminal or a zoomed pane, and opens a split that was put away. `go_to_snoozed`, which has
+no key of its own, lists the snoozed sessions of every window by their return. Return goes to the session in its
+window and ends the snooze that hides it; ⌥Return opens what else can be done: unsnooze, another time, or another way
+to wake.
 
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
@@ -313,6 +315,7 @@ default key.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
-- `session.duplicate`, `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac.
+- `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac, and
+  `session.duplicate` opens a shell of this Mac beside it.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
