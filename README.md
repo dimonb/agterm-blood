@@ -157,11 +157,12 @@ Text and markdown pages have a viewer of their own (`src/viewer.blood`), with a 
 | `w` | wrap long lines |
 | `e` | lay out JSON Lines, CSV and TSV records, or show them as written |
 | `F` | follow a log, or pause |
+| `G` or End, `g` or Home | in a log: go to the end and follow, go to the top and pause |
 | Esc, ⌘. | close the list, else Find, else the page |
 
 Esc closes picture and PDF pages too. HTML pages, web addresses and page sessions keep it, but a page opened with
-`--url` and `--esc close` or `--esc hide` closes or hides on an Esc the site leaves unused. ⌘F over any page never
-searches the terminal behind it.
+`--url` and `--esc close` or `--esc hide` closes or hides on an Esc the site leaves unused. Where Esc closes or hides a
+page, ⌘. does the same, ahead of any `keymap.conf` line for it. ⌘F over any page never searches the terminal behind it.
 
 A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp pictures from the file's
 own folder; any other picture is its description.
@@ -193,8 +194,8 @@ gets them, and `keymap list` names both. A `map` line that binds nothing leaves 
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
-- Files dropped on a page, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
-  `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
+- Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
+  `--text`), syntax colors; markdown in a HUD or an info line.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
   `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`, `edit_flagged_sessions` and
   `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.

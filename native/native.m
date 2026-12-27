@@ -73,7 +73,7 @@ uint64_t agb_typed_key(uint64_t scalar) {
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128, AgbViewer = 256,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512,
 };
 
 void agb_insert_track(WKUserContentController *ucc);
@@ -105,6 +105,8 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
 @property(nonatomic, copy) void (^onCancel)(void);
+// The page has a use for Esc, and so for Command and a period.
+@property(nonatomic) BOOL cancels;
 @end
 
 @implementation AgbWebView
@@ -118,7 +120,8 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
     unichar code = key.length ? [key characterAtIndex:0] : 0;
     BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
         (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
-    BOOL cancel = mods == NSEventModifierFlagCommand && [key isEqualToString:@"."];
+    BOOL cancel = self.cancels && self.window.firstResponder == self && mods == NSEventModifierFlagCommand && [key isEqualToString:@"."];
+    if (cancel && event.isARepeat) return YES;
     if ((mods & NSEventModifierFlagCommand) && !line && !cancel && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
             ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
@@ -127,6 +130,10 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
         return YES;
     }
     return [super performKeyEquivalent:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
+    [super keyDown:event];
 }
 // An Esc the page has no use for comes back from WebKit as this. It stops here: up the responder chain the window would
 // leave full screen on it.
@@ -337,6 +344,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.web = [[AgbWebView alloc] initWithFrame:p.box.bounds configuration:cfg];
         p.web.shell = shell_view(window);
         p.web.quiet = (flags & AgbPanel) != 0;
+        p.web.cancels = (flags & (AgbEsc | AgbViewer)) != 0;
         __weak AgbPage *weak = p;
         p.web.onCancel = ^{
             AgbPage *page = weak;
