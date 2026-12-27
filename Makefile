@@ -7,10 +7,20 @@ BLOOD ?= blood
 # would ask for everything again; a certificate keeps the grants. Override with `make app SIGN_ID=...`.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning | awk '/Developer ID Application|Apple Development/ {print $$2; exit}')
 
-.PHONY: check test lint build linux app icon sign run clean
+.PHONY: check test test-deep test-guard test-asan test-ubsan test-seeds test-tsan lint build linux app icon sign run clean
 
 check: ; "$(BLOOD)" check
 test: ; "$(BLOOD)" test
+
+# The same tests with run-time checks on, two runs at a time, and the seeded ones over more seeds: `--seeds` skips
+# all the others.
+test-deep: ; $(MAKE) -j2 test-guard test-asan test-ubsan test-seeds
+test-guard: ; "$(BLOOD)" test --guard
+test-seeds: ; "$(BLOOD)" test --seeds 8:64
+test-asan: ; "$(BLOOD)" test --asan
+test-ubsan: ; "$(BLOOD)" test --ubsan
+# Not in test-deep: it reports races inside `ui_metal_render_frame`, a block handed over to Metal.
+test-tsan: ; "$(BLOOD)" test --tsan
 lint: ; "$(BLOOD)" lint
 
 # Shell holders run this very file: macOS kills them if it is overwritten in place, hence the `mv`.
