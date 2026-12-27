@@ -1,0 +1,417 @@
+/// The connection behind sessions attached from another Mac: what a row and a pane say while it is down,
+/// trying again, and what is asked of the other Mac: a new name, the end of a session, and that its status or
+/// badge was seen here.
+namespace bterm
+
+/// How the connection of an attached pane ended.
+@derive(Copy, Eq, Show)
+priv enum RmEnd {
+    /// Its shell is gone, and the pane goes with it.
+    Gone,
+    /// ssh itself failed; the pane waits for its host.
+    Lost,
+    /// No agterm-blood on the host.
+    Missing,
+    Ended,
+}
+
+/// A `session.terminate` on its way to one or more hosts.
+priv struct RmEnding {
+    priv id: u64,
+    /// The control connection waiting for the answer, 0 when the UI asked.
+    priv conn: u64,
+    priv win_id: u64,
+    /// Hosts that have not answered yet.
+    priv waits: u64,
+    priv closed: Vec<str>,
+    priv failures: Vec<str>,
+}
+
+priv fn rh_link(agent: BtAgent, host: str) -> Option<TrLink> {
+    for h in agent.remote.hosts { if h.host == host { return .Some(h.state) } }
+    .None
+}
+
+/// The next `rm_tick` starts a new watcher, and the old one ends at its next report.
+priv fn rh_forget_host(mut agent: BtAgent, host: str) {
+    let k: u64 = 0u64
+    while k < agent.remote.hosts.len() { if agent.remote.hosts[k].host == host { let _ = agent.remote.hosts.try_remove(k) } else { k += 1u64 } }
+}
+
+/// Copies the state of each host's connection to the rows attached from it, which are drawn without the app at hand.
+priv fn rh_share(mut app: BtApp) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            for h in app.agent.remote.hosts {
+                if h.host != far.host || (h.state == far.link && h.error == far.why) { continue }
+                far.link = h.state
+                far.why = h.error.clone()
+                app.wins[wi].model.tree.sessions[si].far = .Some(far.clone())
+                app.wins[wi].model.dirty = true
+                tr_touch(mut app.wins[wi].model.tree)
+            }
+        }
+    }
+}
+
+/// What is wrong with a row's connection, "" when nothing is.
+priv fn rh_notice(s: TrSession) -> str {
+    let .Some(f) = s.far else { return "" }
+    match f.link {
+        .Connected => "",
+        .Connecting => "Connecting to ${f.host}",
+        .Failed => "Connection lost, retrying: ${f.why}",
+        .Paused => "SSH agent refused; Retry Connection tries again",
+    }
+}
+
+/// The link as `tree` tells it, in agterm's words.
+priv fn rh_node(mut w: std.json.Writer, f: TrFar) {
+    w.key("presentation")
+    w.begin_object()
+    w.field_str("state", match f.link { .Connecting => "connecting", .Connected => "connected", .Failed | .Paused => "failed" })
+    w.field_str("mode", "mirror")
+    if !f.why.is_empty() { w.field_str("error", f.why) }
+    if f.link == .Paused { w.field_bool("paused", true) }
+    w.end_object()
+}
+
+priv const RH_PANEL_W_PT: f32 = 460.0
+priv const RH_PANEL_EDGE_PT: f32 = 16.0
+priv const RH_PANEL_LINE_PT: f32 = 18.0
+
+/// The panel over a pane with no program to show.
+@derive(Eq, Show)
+priv struct RhPanel {
+    priv symbol: str,
+    priv title: str,
+    priv hint: str,
+    /// ssh's own message.
+    priv reason: str,
+}
+
+/// `keys` is false where neither a key nor a click would reach the pane.
+priv fn rh_panel(m: BtWinModel, pi: u64, keys: bool) -> Option<RhPanel> {
+    let .Some(end) = m.panes[pi].far_end else { return .None }
+    for s in m.tree.sessions {
+        let .Some(f) = s.far else { continue }
+        for p in s.panes {
+            if p.pane != m.panes[pi].id { continue }
+            let closes: str = if keys { "Any key closes" } else { "" }
+            return match end {
+                .Gone => .None,
+                .Missing => .Some(RhPanel { symbol: "xmark.circle", title: "agterm-blood is not installed on ${f.host}", hint: closes, reason: "" }),
+                .Ended => .Some(RhPanel { symbol: "xmark.circle", title: "${sb_session_label(m, s)} on ${f.host} ended", hint: closes, reason: "" }),
+                .Lost => {
+                    let paused: bool = f.link == .Paused
+                    let does: str = if paused { "Not retrying" } else { "Reconnecting…" }
+                    let offer: str = if paused { "tries again" } else { "retries now" }
+                    let why: str = if f.why.is_empty() || f.why.starts_with("ssh: ") { f.why.clone() } else { "ssh: ${f.why}" }
+                    .Some(RhPanel { symbol: "wifi.exclamationmark", title: "Connection to ${f.host} lost", hint: if keys { "${does} · any key or click ${offer}" } else { does }, reason: why })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Where the panel stands in a pane at `at`.
+priv fn rh_panel_rect(p: RhPanel, at: LyRect) -> LyRect {
+    let lines: f32 = 1.0 + (if p.hint.is_empty() { 0.0 } else { 1.0 }) + (if p.reason.is_empty() { 0.0 } else { 1.0 })
+    let (w, h): (f32, f32) = (std.f32.max(1.0, std.f32.min(RH_PANEL_W_PT, at.w - 2.0 * RH_PANEL_EDGE_PT)), 20.0 + lines * RH_PANEL_LINE_PT)
+    LyRect { x: at.x + (at.w - w) * 0.5, y: at.y + at.h - RH_PANEL_EDGE_PT - h, w, h }
+}
+
+/// Whether a click at that point asks to connect again. Beside the panel it selects text of the last screen.
+priv fn rh_panel_hit(m: BtWinModel, at: LyPaneRect, px: f32, py: f32) -> bool {
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), at.pane) else { return false }
+    if m.panes[pi].far_end != .Some(.Lost) { return false }
+    let .Some(p) = rh_panel(m, pi, true) else { return false }
+    let r: LyRect = rh_panel_rect(p, at.rect)
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+priv fn rh_draw_panel(m: BtWinModel, pal: ChPalette, pi: u64, width: f32, keys: bool, mut v: ui.View<BtMsg>) {
+    let .Some(p) = rh_panel(m, pi, keys) else { return }
+    let at: LyRect = rh_panel_rect(p, LyRect { x: 0.0, y: 0.0, w: width, h: 0.0 })
+    let room: f32 = ch_clamp_f32(at.w - 62.0, 12.0, 2000.0)
+    v.col("far_end", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: RH_PANEL_EDGE_PT } }) { mut v =>
+        v.row("panel", ui.Box {
+            w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0),
+            style: v.style(ui.Style { radius: 10.0, ..chip_style(pal) }),
+        }) { mut v =>
+            v.describe(0u8, "${p.title}. ${p.hint}. ${p.reason}")
+            ch_symbol(mut v, p.symbol, 24.0, 18.0, ch_ink(pal))
+            v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.decorative()
+                rh_draw_line(mut v, "title", p.title, room / SB_CHAR_PT, ch_ink(pal), 13.0, ui.FACE_MEDIUM)
+                rh_draw_line(mut v, "hint", p.hint, room / 6.2, ch_quiet(pal), 12.0, ui.FACE_REGULAR)
+                rh_draw_line(mut v, "reason", p.reason, room / 6.8, ch_quiet(pal), 11.0, ui.FACE_MONO)
+            }
+        }
+    }
+}
+
+priv fn rh_draw_line(mut v: ui.View<BtMsg>, key: str, line: str, chars: f32, ink: ui.Color, size: f32, face: u8) {
+    if line.is_empty() { return }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: RH_PANEL_LINE_PT }, align: .Center }) { mut v =>
+        v.text("t", ch_truncate_utf8(ch_sanitize_title(line), chars.to_u64()), ch_text_style(mut v, ink, size, face))
+    }
+}
+
+/// A key or a click on a pane that waits for its host: try now. One try at a time.
+priv fn rh_retry(
+    mut app: BtApp, wi: u64, pane: PaneId, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let .Some((host, _)) = rm_pane(app.wins[wi].model.tree, pane) else { return }
+    match rh_link(app.agent, host) {
+        .Some(.Connecting) => {}
+        .Some(.Connected) => rm_revive(mut app, host, mux, now_ns),
+        _ => rh_forget_host(mut app.agent, host),
+    }
+}
+
+/// Leaves a request about a row for `rm_tick`, where it goes to the row's host.
+priv fn rh_ask(mut app: BtApp, wi: u64, si: u64, reason: str, daemon: str) {
+    app.agent.todo.push((app.wins[wi].model.win_id, mn_request("remote.clear", app.wins[wi].model.tree.sessions[si].id, [("reason", reason.clone()), ("daemon", daemon.clone())])))
+}
+
+/// Typing in an attached pane, told to the host when it may end the status there. Once until the host answers.
+priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped) {
+    let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
+    let daemon: str = tr_pane_far(app.wins[wi].model.tree.sessions[si], pane)
+    // A status set on this row is this Mac's own, and typing leaves it alone as it does the host's work.
+    if daemon.is_empty() || far.link != .Connected || !far.shown { return }
+    let running: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) => app.wins[wi].model.panes[pi].running, .None => false }
+    if !running { return }
+    if typed == .Interrupt {
+        if far.cut_told { return }
+        far.cut_told = true
+    } else {
+        if far.typed_told || far.said_pane != daemon || !tr_typed_ends(far.said, typed) { return }
+        far.typed_told = true
+    }
+    app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+    rh_ask(mut app, wi, si, match typed { .Other => "key", .Submit => "submit", .Interrupt => "interrupt" }, daemon)
+}
+
+/// The user looks at the row: its badge on the host has been seen too.
+priv fn rh_seen(mut app: BtApp, wi: u64, si: u64) {
+    let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
+    if far.link != .Connected || far.unseen <= far.seen_told { return }
+    far.seen_told = far.unseen
+    app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+    rh_ask(mut app, wi, si, "viewed", "")
+}
+
+/// Selecting the row ended a status that goes when it is seen.
+priv fn rh_visited(mut app: BtApp, wi: u64, si: u64) {
+    let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
+    if far.shown { rh_ask(mut app, wi, si, "select", "") }
+    far.shown = false
+    app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+}
+
+/// A status is set on the row by hand or by a script. One it got from its host is cleared there as well.
+priv fn rh_own_status(mut app: BtApp, at: CaAt, clears: bool) {
+    let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { return }
+    if clears && far.shown && far.link == .Connected { rh_ask(mut app, at.wi, at.i, "manual", "") }
+    far.shown = false
+    app.wins[at.wi].model.tree.sessions[at.i].far = .Some(move far)
+}
+
+/// `remote.clear`: on an attached row it goes on to the host, and there the reason ends what it ends by that
+/// Mac's own rules, since the status may be another one by now.
+priv fn rh_clear(
+    mut app: BtApp, target: str, args: std.json.DocNode,
+) -> CaRes needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let at: CaAt = match ca_resolve(app, false, target, .None) { .Ok(a) => a, .Err(e) => return .Fail(e.clone()) }
+    let reason: str = ca_str(args, "reason") ?? ""
+    let daemon: str = ca_str(args, "daemon") ?? ""
+    if app.wins[at.wi].model.tree.sessions[at.i].far.clone() is .Some(far) {
+        if far.link != .Connected { return .Done }
+        let line: str = match reason {
+            "manual" => mn_request("session.status", far.session, [("status", "idle")]),
+            "viewed" => mn_request("session.seen", far.session, []),
+            _ => mn_request("remote.clear", far.session, [("reason", reason), ("daemon", daemon)]),
+        }
+        let win_id: u64 = app.wins[at.wi].model.win_id
+        let job: RmJob = rm_job(mut app.agent, .Told, win_id, far.host, far.session)
+        // Nobody waits for it.
+        job.conn = 0u64
+        return rm_send(mut app.agent, move job, line)
+    }
+    let typed: TrTyped = match reason {
+        "select" => {
+            if app.wins[at.wi].model.tree.sessions[at.i].mark.auto_reset { bt_end_mark(mut app, at.wi, at.i) }
+            return .Done
+        }
+        "key" => .Other,
+        "submit" => .Submit,
+        "interrupt" => .Interrupt,
+        _ => return .Fail("invalid reason: ${reason}"),
+    }
+    for p in app.wins[at.wi].model.tree.sessions[at.i].panes {
+        if kp_name(p.id) == daemon && !daemon.is_empty() { bt_typed(mut app, at.wi, p.pane, typed); return .Done }
+    }
+    .Fail("no such pane")
+}
+
+/// The host answered `remote.clear`, or did not. A status it still has then shows on its row again.
+priv fn rh_told(mut app: BtApp, job: RmJob, done: bool) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host != job.host || far.session != job.session { continue }
+            far.typed_told = false
+            far.cut_told = false
+            if !done { far.said = .Idle }
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+        }
+    }
+}
+
+/// agterm's own limit.
+priv const RH_NAME_CHARS: u64 = 1024u64
+
+/// Renames an attached session where it runs. An empty name brings back the automatic one.
+priv fn rh_rename(mut app: BtApp, at: CaAt, name: str) -> CaRes needs { std.sys.Env, std.sys.Process } {
+    let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { return .Fail("not an attached session") }
+    if far.link != .Connected { return .Fail("the origin of this session is not connected") }
+    if name.char_count() > RH_NAME_CHARS { return .Fail("a session name sent to its origin is limited to ${RH_NAME_CHARS} Unicode code points") }
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    let job: RmJob = rm_job(mut app.agent, .Rename, win_id, far.host, far.session)
+    job.select = false
+    job.row = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    rm_send(mut app.agent, move job, mn_request("session.rename", far.session, [("name", name.clone())]))
+}
+
+/// The host took the new name, so a name given only here gives way to it.
+priv fn rh_renamed(mut app: BtApp, job: RmJob) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host == job.host && far.session == job.session { app.wins[wi].model.tree.sessions[si].name = far.name.clone() }
+        }
+    }
+}
+
+/// `session.terminate`: ends sessions where they run, one request per host, and closes the local ones.
+priv fn rh_terminate(
+    mut app: BtApp, ids: [str], mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } {
+    let own: Vec<str> = Vec.new<str>()
+    let hosts: Vec<(str, Vec<str>)> = Vec.new<(str, Vec<str>)>()
+    for id in ids {
+        let .Ok(at) = ca_resolve(app, false, id, .None) else { continue }
+        let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { own.push(id.clone()); continue }
+        let k: Option<u64> = .None
+        for i in 0..hosts.len() { if hosts[i].0 == far.host { k = .Some(i) } }
+        match k {
+            .Some(i) => { if !hosts[i].1.contains(far.session) { hosts[i].1.push(far.session.clone()) } }
+            .None => hosts.push((far.host.clone(), [far.session.clone()])),
+        }
+    }
+    if hosts.is_empty() { return ca_close(mut app, ids, mux, now_ns) }
+    let id: u64 = app.agent.remote.next
+    app.agent.remote.next += 1u64
+    let ending: RmEnding = RmEnding { id, conn: app.agent.asking, win_id: ca_front_window(app) ?? 0u64, waits: 0u64, closed: Vec.new<str>(), failures: Vec.new<str>() }
+    if !own.is_empty() { ending.closed = ca_close_all(mut app, own.view_of(), mux, now_ns) }
+    for h in hosts {
+        let job: RmJob = rm_job(mut app.agent, .Terminate, ending.win_id, h.0, std.text.join(h.1, " "))
+        job.conn = 0u64
+        job.row = "${id}"
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("cmd", "session.terminate")
+        w.key("args")
+        w.begin_object()
+        ms_write_strings(mut w, "targets", h.1.view_of())
+        w.end_object()
+        w.end_object()
+        if rm_send(mut app.agent, move job, std.json.Writer.finish(move w)) is .Fail(e) { ending.failures.push(e.clone()) } else { ending.waits += 1u64 }
+    }
+    if ending.waits == 0u64 { return rh_ending_result(ending) }
+    let waited: bool = ending.conn != 0u64
+    app.agent.remote.endings.push(move ending)
+    if waited { .Later } else { .Done }
+}
+
+priv fn rh_ending_result(e: RmEnding) -> CaRes {
+    if !e.failures.is_empty() {
+        let done: str = if e.closed.is_empty() { "" } else { "; closed ${std.text.join(e.closed, ", ")}" }
+        return .Fail("${std.text.join(e.failures, "; ")}${done}")
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("affected", e.closed.len())
+    ms_write_strings(mut w, "closed", e.closed.view_of())
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}
+
+/// One host answered `session.terminate`. `sure` when it was the host that said `why`: without its answer
+/// nobody knows whether the sessions ended, so nothing closes here and nothing is sent again.
+priv fn rh_ended(
+    mut app: BtApp, job: RmJob, root: std.json.DocNode, why: str, sure: bool, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let k: Option<u64> = .None
+    for i in 0..app.agent.remote.endings.len() { if "${app.agent.remote.endings[i].id}" == job.row { k = .Some(i) } }
+    let .Some(i) = k else { return }
+    if why.is_empty() {
+        let ended: Vec<str> = if root.get("result") is .Some(r) { ca_strings(r, "closed") } else { Vec.new<str>() }
+        for id in rh_close_rows(mut app, job.host, ended.view_of(), mux, now_ns) { app.agent.remote.endings[i].closed.push(id.clone()) }
+    } else {
+        app.agent.remote.endings[i].failures.push(if sure { "${job.host}: ${why}" } else { "${job.host} did not confirm the terminate: ${why}" })
+    }
+    app.agent.remote.endings[i].waits -= 1u64
+    if app.agent.remote.endings[i].waits > 0u64 { return }
+    let .Some(all) = app.agent.remote.endings.try_remove(i) else { return }
+    let res: CaRes = rh_ending_result(all)
+    if all.conn != 0u64 { app.agent.remote.replies.push((all.conn, ca_line(res))) }
+    else if res is .Fail(e) { bt_set_toast(mut app, all.win_id, e, now_ns) }
+}
+
+/// Closes the rows of sessions their host ended, and no others. A remote window follows its host's listing instead.
+/// They do not go to the closed sessions: there is nothing left to attach.
+priv fn rh_close_rows(
+    mut app: BtApp, host: str, ended: [str], mux: view BtMux, now_ns: u64,
+) -> Vec<str> needs { BtHost } {
+    let out: Vec<str> = Vec.new<str>()
+    let rows: Vec<(u64, TabId, str)> = Vec.new<(u64, TabId, str)>()
+    for w in app.wins {
+        if w.model.tree.mirror is .Some(_) { continue }
+        for s in w.model.tree.sessions {
+            let .Some(f) = s.far else { continue }
+            for e in ended { if f.host == host && f.session == e { rows.push((w.model.win_id, s.tab, s.id.clone())) } }
+        }
+    }
+    for r in rows {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), r.0) else { continue }
+        let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, r.1) else { continue }
+        bt_close_tab_only(mut app, r.0, ti, mux, now_ns)
+        if bt_find_win_idx(app.wins.view_of(), r.0) is .Some(left) { bt_drop_closed(mut app, left) }
+        out.push(r.2.clone())
+    }
+    out
+}
+
+priv fn rh_has(args: std.json.DocNode, keys: [str]) -> bool {
+    for key in keys { if args.get(key) is .Some(_) { return true } }
+    false
+}
+
+/// What `session.remote.new` cannot do, in agterm's words; "" when there is no such thing in the request.
+priv fn rh_new_refusal(target: Option<str>, args: std.json.DocNode) -> str {
+    if target is .Some(_) || rh_has(args, ["targets", "createWorkspace", "after", "before", "parent"]) {
+        return "a remote session takes no target or placement: it lands in the window's current workspace"
+    }
+    if rh_has(args, ["wait", "name", "tint", "tintOn"]) { return "a remote session takes no --wait, --name or tint" }
+    if rh_has(args, ["opID"]) { return "a remote session takes no operation id" }
+    if ca_str(args, "workspaceName") is .Some(name) {
+        if name.trim().is_empty() { return "workspace name must not be blank" }
+        if rh_has(args, ["workspace"]) { return "use either --workspace or --workspace-name, not both" }
+    }
+    ""
+}

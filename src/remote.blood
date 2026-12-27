@@ -18,6 +18,12 @@ priv enum RmKind {
     Open,
     /// A remote window's request; its answer waits for the listing that shows its effect.
     Forward,
+    /// A new name for the session. The listing after it brings the name.
+    Rename,
+    /// The end of the sessions, by id with blanks between.
+    Terminate,
+    /// The session's status or badge was seen here. Nobody waits for the answer.
+    Told,
     /// That listing. The session it is about is then selected.
     Shown,
 }
@@ -36,13 +42,15 @@ priv struct RmJob {
     priv group: bool,
     /// With `Shown`, the answer already in hand.
     priv reply: str = "",
+    /// With `Rename` the row's id here, with `Terminate` the number of the `RmEnding`.
+    priv row: str = "",
 }
 
 priv struct RmHost {
     priv host: str,
     /// Names the watcher whose reports count; an older one is refused and ends itself.
     priv watch: u64,
-    priv state: str,
+    priv state: TrLink,
     priv error: str,
 }
 
@@ -54,6 +62,7 @@ priv struct RmState {
     priv replies: Vec<(u64, str)>,
     /// Names of what was detached, for the menu.
     priv names: Vec<(str, str)> = Vec.new<(str, str)>(),
+    priv endings: Vec<RmEnding> = Vec.new<RmEnding>(),
 }
 
 priv fn rm_new() -> RmState {
@@ -159,7 +168,11 @@ priv fn rm_own_tree(app: BtApp) -> str {
             if !s.context.is_empty() { w.field_str("context", s.context) }
             w.field_str("cwd", if s.panes.len() > 0u64 { s.panes[0u64].cwd.clone() } else { "" })
             if panes.len() > 1u64 { w.field_str("splitAxis", if rm_stacked(m.ws.tabs[ti]) { "horizontal" } else { "vertical" }) }
-            if !(s.mark.status is .Idle) { w.field_str("status", tr_status_name(s.mark.status)) }
+            if !(s.mark.status is .Idle) {
+                w.field_str("status", tr_status_name(s.mark.status))
+                if s.mark.auto_reset { w.field_bool("statusAutoReset", true) }
+                if s.mark.pane is .Some(p) { w.field_str("statusDaemon", kp_name(tr_pane_id(m.tree, p))) }
+            }
             if s.unseen > 0u64 { w.field_u64("unseen", s.unseen) }
             if s.flagged { w.field_bool("flagged", true) }
             if !s.tint.is_empty() {
@@ -249,6 +262,7 @@ priv fn rm_command(
             return .Result(std.json.Writer.finish(move w))
         }
         "remote.done" | "remote.state" => return rm_report(mut app, cmd == "remote.done", args, mux, now_ns),
+        "remote.clear" => return rh_clear(mut app, target ?? "", args),
         "zmx.tree" if host.is_empty() => return .Result(rm_own_tree(app)),
         _ => {}
     }
@@ -262,6 +276,8 @@ priv fn rm_command(
     if host.is_empty() { return .Fail("${cmd} requires a host") }
     let place: str = app.wins[wi].model.tree.active_workspace.clone()
     if cmd == "session.remote.new" {
+        let barred: str = rh_new_refusal(target, args)
+        if !barred.is_empty() { return .Fail(barred) }
         let job: RmJob = rm_job(mut app.agent, .New, win_id, host, "")
         job.select = !ca_bool(args, "noSelect")
         job.workspace = place.clone()
@@ -399,11 +415,13 @@ priv fn rm_report(
     let root: std.json.DocNode = doc.root()
     if ok && !ca_bool(root, "ok") { why = ca_str(root, "error") ?? "the host refused" }
     if !done {
+        let word: str = ca_str(args, "state") ?? ""
         let k: Option<u64> = .None
         for i in 0..app.agent.remote.hosts.len() { if app.agent.remote.hosts[i].watch == id { k = .Some(i) } }
         let .Some(h) = k else { return .Fail("not watched") }
+        if word == "trying" { return .Done }
         let host: str = app.agent.remote.hosts[h].host.clone()
-        app.agent.remote.hosts[h].state = if why.is_empty() { "connected" } else { "disconnected" }
+        app.agent.remote.hosts[h].state = if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }
         app.agent.remote.hosts[h].error = why.clone()
         rm_mirror(mut app, host, root, why.is_empty(), mux, now_ns)
         // Our own ssh came through, so panes that lost theirs can have it back, whatever the app there says.
@@ -414,6 +432,13 @@ priv fn rm_report(
     for i in 0..app.agent.remote.jobs.len() { if app.agent.remote.jobs[i].id == id { at = .Some(i) } }
     let .Some(i) = at else { return .Fail("no such request") }
     let .Some(job) = app.agent.remote.jobs.try_remove(i) else { return .Fail("no such request") }
+    // A login that works again ends the wait for the next try, and one that is not tried at all.
+    if ok && (rh_link(app.agent, job.host) is .Some(link)) && (link == .Failed || link == .Paused) { rh_forget_host(mut app.agent, job.host) }
+    match job.kind {
+        .Told => { rh_told(mut app, job, why.is_empty()); return .Done }
+        .Terminate => { rh_ended(mut app, job, root, why, ok, mux, now_ns); return .Done }
+        _ => {}
+    }
     let conn: u64 = job.conn
     let win_id: u64 = job.win_id
     // What the request did stands, even if the listing after it did not come.
@@ -430,6 +455,15 @@ priv fn rm_report(
 priv fn rm_finish(
     mut app: BtApp, move job: RmJob, root: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
+    if job.kind is .Rename {
+        rh_renamed(mut app, job)
+        let next: RmJob = RmJob {
+            id: app.agent.remote.next, conn: job.conn, win_id: job.win_id, kind: .Shown, host: job.host.clone(), session: "",
+            workspace: "", select: false, group: false, reply: "{\"id\":\"${job.row}\"}",
+        }
+        app.agent.remote.next += 1u64
+        return match rm_send(mut app.agent, move next, RM_LIST) { .Fail(e) => .Fail(e.clone()), _ => .Later }
+    }
     if job.kind is .Forward {
         let said: Option<std.json.DocNode> = root.get("result")
         let made: str = if said is .Some(r) && job.select { ca_str(r, "id") ?? "" } else { "" }
@@ -599,7 +633,7 @@ priv fn rm_name_ok(name: str) -> bool {
 }
 
 /// Copies what `host` says about its sessions onto the rows attached from it. When it can't be reached,
-/// a status nobody can vouch for goes away.
+/// a status nobody can vouch for goes away. One set on the row here stays until the host has another.
 priv fn rm_mirror(
     mut app: BtApp, host: str, root: std.json.DocNode, up: bool, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
@@ -614,11 +648,23 @@ priv fn rm_mirror(
             let entry: Option<std.json.DocNode> = if list is .Some(l) { rm_entry(l, far.session) } else { .None }
             let status: TrStatus = if entry is .Some(e) { tr_status_parse(ca_str(e, "status") ?? "idle") ?? .Idle } else { .Idle }
             let context: str = if entry is .Some(e) { ca_str(e, "context") ?? "" } else { "" }
-            if app.wins[wi].model.tree.sessions[si].mark.status != status { bt_set_mark(mut app, wi, si, TrMark { status }) }
+            let auto: bool = if entry is .Some(e) { ca_bool(e, "statusAutoReset") } else { false }
+            let owner: str = if entry is .Some(e) { ca_str(e, "statusDaemon") ?? "" } else { "" }
+            if status != far.said || auto != far.said_auto || owner != far.said_pane {
+                let idle: bool = status is .Idle
+                if !idle || far.shown { bt_set_mark(mut app, wi, si, TrMark { status, auto_reset: auto }) }
+                far.said = status
+                far.said_auto = auto
+                far.said_pane = owner
+                far.shown = !idle
+                far.typed_told = false
+                far.cut_told = false
+            }
             if app.wins[wi].model.tree.sessions[si].context != context {
                 app.wins[wi].model.tree.sessions[si].context = context
                 app.wins[wi].model.dirty = true
             }
+            app.wins[wi].model.tree.sessions[si].far = .Some(far.clone())
             let .Some(e) = entry else { continue }
             let name: str = ca_str(e, "name") ?? ""
             let unseen: u64 = ca_u64(e, "unseen") ?? 0u64
@@ -630,6 +676,7 @@ priv fn rm_mirror(
             }
             if unseen > far.unseen { app.wins[wi].model.tree.sessions[si].unseen += unseen - far.unseen }
             far.unseen = unseen
+            far.seen_told = std.num.min(far.seen_told, unseen)
             if e.get("panes") is .Some(panes) {
                 for k in 0..panes.len() {
                     let .Some(p) = panes.at(k) else { continue }
@@ -677,16 +724,15 @@ priv fn rm_pane(t: TrTree, pane: PaneId) -> Option<(str, str)> {
     .None
 }
 
-/// What to do about an attached pane whose ssh ended: `.Some("")` closes it, text stays on its screen.
-/// `.None` for any other pane.
-priv fn rm_exit_note(t: TrTree, pane: PaneId, status: pty.ExitStatus) -> Option<str> {
-    let .Some((host, _)) = rm_pane(t, pane) else { return .None }
-    match status {
-        .Exited(c) if c == 0u32 || c == RM_EXIT_GONE => .Some(""),
-        .Exited(c) if c == RM_EXIT_LOST => .Some("\r\n\x1b[0m[connection to ${host} lost, connecting again; Enter closes the pane]"),
-        .Exited(c) if c == 127u32 => .Some("\r\n\x1b[0m[agterm-blood is not installed on ${host}; Enter closes the pane]"),
-        _ => .Some("\r\n\x1b[0m[the connection to ${host} ended; Enter closes the pane]"),
-    }
+/// What the end of its ssh means for an attached pane. `.None` for any other pane.
+priv fn rm_exit(t: TrTree, pane: PaneId, status: pty.ExitStatus) -> Option<RmEnd> {
+    if rm_pane(t, pane) is .None { return .None }
+    .Some(match status {
+        .Exited(c) if c == 0u32 || c == RM_EXIT_GONE => .Gone,
+        .Exited(c) if c == RM_EXIT_LOST => .Lost,
+        .Exited(c) if c == 127u32 => .Missing,
+        _ => .Ended,
+    })
 }
 
 /// Connects again every pane from `host` whose ssh has ended.
@@ -729,13 +775,7 @@ priv fn rm_session(
         let job: RmJob = rm_job(mut app.agent, .Split, win_id, host, session)
         return rm_send(mut app.agent, move job, mn_request("session.split", session, [("mode", "on"), ("axis", axis.clone())]))
     }
-    for h in app.agent.remote.hosts { if h.host == far.host && h.state == "connected" { return .Id(app.wins[at.wi].model.tree.sessions[at.i].id.clone()) } }
-    for k in 0..app.agent.remote.hosts.len() {
-        if app.agent.remote.hosts[k].host == far.host {
-            let _ = app.agent.remote.hosts.try_remove(k)
-            break
-        }
-    }
+    if rh_link(app.agent, far.host) != .Some(.Connected) { rh_forget_host(mut app.agent, far.host) }
     rm_revive(mut app, far.host, mux, now_ns)
     .Id(app.wins[at.wi].model.tree.sessions[at.i].id.clone())
 }
@@ -759,8 +799,9 @@ priv fn rm_tick(
         if has || !fr_host_ok(host) { continue }
         let id: u64 = app.agent.remote.next
         app.agent.remote.next += 1u64
-        app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, state: "connecting", error: "" })
+        app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, state: .Connecting, error: "" })
         let words: Vec<str> = [app.agent.jobs.exe.clone(), "__watch", ct_socket_path(app.agent.state_dir), "${id}", fr_ssh(host, false, ["__follow"])]
         let _ = kp_detach([], words.view_of())
     }
+    rh_share(mut app)
 }

@@ -124,8 +124,15 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status, context, badge and a split opened there show here too. The terminal takes the size of whoever
   typed last.
-- When the connection drops, the pane keeps its last screen and connects again by itself. Closing the row here
-  ends nothing there; closing the session there closes the row, once its undo time is over.
+- A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
+  its status when that would end it there. A rename needs the connection; an empty name brings back the automatic one.
+- When the connection drops, the row's cloud is slashed, the line under it says why, and the pane keeps its last
+  screen under a panel with ssh's own message. It connects again by itself; any key, a click on the panel or
+  right-click ▸ Retry Connection does it at once. `tree` has the same under `presentation`.
+- When the ssh agent refuses to sign, as after a declined Touch ID prompt, nothing is tried again until you ask.
+- Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
+  `agtermctl session close --terminate` ends it there at once, with no undo, and closes the row when that Mac confirms.
+- `session new --remote` takes `--cwd`, `--no-select` and a workspace. It refuses `--name`, `--wait`, a tint and a place.
 - A new companion or scratch of such a row is a local shell.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
   state, socket and commands, so its sessions show up in `agtermctl zmx tree HOST`.
