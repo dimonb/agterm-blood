@@ -50,6 +50,10 @@ priv struct BtAgent {
     priv restore_mode: str = "live",
     priv restore_launch: str = "live",
     priv look: TrLook = TrLook {},
+    /// Names of the notifications posted in this run, and the session the user looked at last.
+    priv notified: Vec<str> = Vec.new<str>(),
+    priv looked: str = "",
+    priv clicks_ns: u64 = 0u64,
     /// Links clicked in a terminal while they open over the session: window, pane and address.
     priv clicked: Vec<(u64, PaneId, str)> = Vec.new<(u64, PaneId, str)>(),
     /// The saved web store is being cleared, and the connection that waits for it.
@@ -529,13 +533,94 @@ priv fn bt_finish_pick(mut app: BtApp, wi: u64, move answer: AgAnswer) {
     app.wins[wi].model.dirty = true
 }
 
-/// Counts a notification against the pane's session, unless the user is looking at it.
-priv fn bt_note_unseen(mut win: BtWin, pane: PaneId) {
-    if bt_find_pane_session(win.model, pane) is .Some((si, ti)) {
-        if (win.model.is_focused && ti == win.model.ws.active) || tr_snoozed(win.model.tree, si) { return }
-        win.model.tree.sessions[si].unseen = win.model.tree.sessions[si].unseen.saturating_add(1u64)
-        win.model.dirty = true
+priv const BT_NOTIFIED_CAP: u64 = 256u64
+/// How often the app asks macOS for clicked notifications.
+priv const BT_CLICKS_NS: u64 = 100_000_000u64
+
+/// The name of `notify`'s notifications, apart from those of the session's programs.
+priv const BT_NOTIFY_OWN: str = "notify"
+
+/// Whether the user has session `si` in front of them.
+priv fn bt_looks_at(m: BtWinModel, si: u64) -> bool { m.is_focused && tr_active_session(m.tree, m.ws) == .Some(si) }
+
+/// Counts a notification of session `si`. One the user is looking at, or a snoozed one, counts none.
+priv fn bt_note_unseen(mut win: BtWin, si: u64) {
+    if bt_looks_at(win.model, si) || tr_snoozed(win.model.tree, si) { return }
+    win.model.tree.sessions[si].unseen = win.model.tree.sessions[si].unseen.saturating_add(1u64)
+    win.model.dirty = true
+}
+
+/// Posts a notification of session `si` under its name, so that a click finds the session.
+priv fn bt_post_notif(mut app: BtApp, wi: u64, si: u64, own: str, move title: str, move body: str) needs { ui.desktop.Host, std.Log } {
+    if tr_snoozed(app.wins[wi].model.tree, si) { return }
+    let name: str = dm_notif_name(app.wins[wi].model.tree.sessions[si].id, own)
+    app.agent.notified.retain(|n| n != name)
+    if app.agent.notified.len() >= BT_NOTIFIED_CAP { let _ = app.agent.notified.try_remove(0u64) }
+    app.agent.notified.push(name.clone())
+    dm_run_notif(.Post(DmReadyNotif { title, body, identifier: .Some(name) }))
+}
+
+/// What a program in pane `pi` asks to do with a notification. The session on screen needs none.
+priv fn bt_pane_notif(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent) needs { ui.desktop.Host, std.Log } {
+    let action: DmNotifAction = dm_osc_notif(ext, mut app.wins[wi].model.panes[pi].notif_buf)
+    let pane: PaneId = app.wins[wi].model.panes[pi].id
+    let .Some((si, _)) = bt_find_pane_session(app.wins[wi].model, pane) else { dm_run_notif(move action); return }
+    let from: str = tr_pane_id(app.wins[wi].model.tree, pane)
+    match move action {
+        .None => {}
+        .Dismiss(id) => dm_run_notif(.Dismiss(dm_notif_name(app.wins[wi].model.tree.sessions[si].id, "${from}/${id}"))),
+        .Post(ready) => {
+            let DmReadyNotif { title, body, identifier } = move ready
+            if bt_looks_at(app.wins[wi].model, si) { return }
+            bt_note_unseen(mut app.wins[wi], si)
+            bt_post_notif(mut app, wi, si, if identifier is .Some(id) { "${from}/${id}" } else { from }, title, body)
+        }
     }
+}
+
+/// The next clicked notification. A build outside an app bundle has none, and fails here on every call.
+priv fn bt_next_click() -> Option<str> needs { ui.desktop.Host } {
+    try { ui.desktop.poll_notification_click()? } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.Failed { .. } => .None
+    }
+}
+
+/// Goes to the sessions whose notifications were clicked.
+priv fn bt_notif_clicks(
+    mut app: BtApp, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    if app.agent.clicks_ns > 0u64 && dm_elapsed_ns(app.agent.clicks_ns, now_ns) < BT_CLICKS_NS { return }
+    app.agent.clicks_ns = now_ns
+    while bt_next_click() is .Some(name) {
+        let session: str = dm_notif_session(name)
+        for wi in 0..app.wins.len() {
+            if app.wins[wi].model.is_quick { continue }
+            let .Some(si) = tr_find_session(app.wins[wi].model.tree, session) else { continue }
+            let win_id: u64 = app.wins[wi].model.win_id
+            let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
+            bt_show_window(mut app.wins[wi])
+            app.focused_win_id = win_id
+            bt_show_tab(mut app, win_id, tab, mux, now_ns)
+            break
+        }
+    }
+}
+
+/// Takes a session's notifications out of Notification Center once the user comes to it.
+priv fn bt_notif_seen(mut app: BtApp) needs { ui.desktop.Host, std.Log } {
+    let at: str = ""
+    for w in app.wins {
+        if !w.model.is_focused || w.model.is_quick { continue }
+        if tr_active_session(w.model.tree, w.model.ws) is .Some(si) { at = w.model.tree.sessions[si].id.clone() }
+    }
+    if at == app.agent.looked { return }
+    app.agent.looked = at.clone()
+    if at.is_empty() { return }
+    let keep: Vec<str> = Vec.new<str>()
+    for name in std.mem.replace(mut app.agent.notified, Vec.new<str>()) {
+        if dm_notif_session(name) == at { dm_run_notif(.Dismiss(name.clone())) } else { keep.push(name.clone()) }
+    }
+    app.agent.notified = move keep
 }
 
 priv fn bt_handle_side_msg(
@@ -724,6 +809,7 @@ priv fn bt_sync_tree(
         }
         for si in 0..app.wins[wi].model.tree.sessions.len() { bt_note_panes(mut app, wi, si, win) }
     }
+    bt_notif_seen(mut app)
     bt_run_hooks(mut app, now_ns)
     rm_tick(mut app, mux, now_ns)
 }
