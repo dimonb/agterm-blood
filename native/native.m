@@ -6,6 +6,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#include <stdatomic.h>
 #include <signal.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -1114,6 +1115,100 @@ void agb_banners(void) {
         done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
     });
     class_addMethod(c, sel, imp, "v@:@@@?");
+}
+
+static _Atomic uint64_t g_allowed;
+static uint64_t g_badge;
+/// Notifications that wait for the user's answer to macOS's question, by name.
+static NSMutableDictionary<NSString *, UNNotificationRequest *> *g_waiting;
+static BOOL g_asking;
+
+/// Only an app bundle has a notification center: asking for one elsewhere raises.
+static UNUserNotificationCenter *note_center(void) {
+    NSBundle *b = NSBundle.mainBundle;
+    if (!b.bundleIdentifier.length || [b.bundleURL.pathExtension caseInsensitiveCompare:@"app"] != NSOrderedSame) return nil;
+    return UNUserNotificationCenter.currentNotificationCenter;
+}
+
+/// Keeps what macOS allows. A count from before it did shows once it does.
+static void note_answer(UNUserNotificationCenter *center, UNNotificationSettings *settings) {
+    UNAuthorizationStatus s = settings.authorizationStatus;
+    uint64_t now = s == UNAuthorizationStatusDenied ? 2 : s == UNAuthorizationStatusNotDetermined ? 0 : 1;
+    if (atomic_exchange(&g_allowed, now) == now || now != 1) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_badge) [center setBadgeCount:(NSInteger)g_badge withCompletionHandler:nil]; });
+}
+
+/// Asks the user once, and posts what waited for the answer. macOS answers by itself every time after that.
+static void note_ask(UNUserNotificationCenter *center) {
+    if (g_asking) return;
+    g_asking = YES;
+    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionBadge | UNAuthorizationOptionSound completionHandler:^(BOOL granted, NSError *error) {
+        [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+            note_answer(center, settings);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                g_asking = NO;
+                if (granted) for (UNNotificationRequest *r in g_waiting.allValues) [center addNotificationRequest:r withCompletionHandler:nil];
+                [g_waiting removeAllObjects];
+            });
+        }];
+    }];
+}
+
+/// What macOS says about this app's notifications: 0 it was not asked yet, 1 allowed, 2 refused. The answer is asked
+/// for each time and waited for up to `wait_ms`; without a wait it is the last one.
+uint64_t agb_notes_allowed(uint64_t wait_ms) {
+    UNUserNotificationCenter *center = note_center();
+    if (!center) return 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        note_answer(center, settings);
+        dispatch_semaphore_signal(done);
+    }];
+    if (wait_ms) dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait_ms * NSEC_PER_MSEC)));
+    return atomic_load(&g_allowed);
+}
+
+/// Posts a notification with a system sound, or with none. Returns 0 outside an app bundle.
+uint64_t agb_note(const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len, const uint8_t *name, size_t name_len, const uint8_t *sound, size_t sound_len) {
+    UNUserNotificationCenter *center = note_center();
+    if (!center) return 0;
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = str(title, title_len);
+    content.body = str(body, body_len);
+    NSString *play = str(sound, sound_len), *key = str(name, name_len);
+    if ([play isEqualToString:@"default"] || [play isEqualToString:@"beep"]) content.sound = UNNotificationSound.defaultSound;
+    else if (play.length) content.sound = [UNNotificationSound soundNamed:[play containsString:@"."] ? play : [play stringByAppendingString:@".aiff"]];
+    if (!key.length) key = NSUUID.UUID.UUIDString;
+    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:key content:content trigger:nil];
+    if (atomic_load(&g_allowed) == 1) { [center addNotificationRequest:request withCompletionHandler:nil]; return 1; }
+    if (!g_waiting) g_waiting = [NSMutableDictionary new];
+    if (g_waiting.count < 64 || g_waiting[key]) g_waiting[key] = request;
+    note_ask(center);
+    return 1;
+}
+
+/// Takes back a notification that still waits for the user's answer.
+void agb_note_drop(const uint8_t *name, size_t name_len) { [g_waiting removeObjectForKey:str(name, name_len)]; }
+
+/// The number on the Dock icon. It outlives the process, so with `quitting` the call waits until macOS has it.
+void agb_badge(uint64_t count, uint64_t quitting) {
+    UNUserNotificationCenter *center = note_center();
+    if (!center) return;
+    g_badge = count;
+    if (count && atomic_load(&g_allowed) != 1) { note_ask(center); return; }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [center setBadgeCount:(NSInteger)count withCompletionHandler:^(NSError *error) { dispatch_semaphore_signal(done); }];
+    if (quitting) dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC));
+}
+
+/// Bounces the Dock icon once, or with `on` until the app is in front. In front it does nothing.
+void agb_bounce(uint64_t on) { [NSApp requestUserAttention:on ? NSCriticalRequest : NSInformationalRequest]; }
+
+/// Opens this app's page in System Settings ▸ Notifications.
+void agb_notes_settings(void) {
+    NSString *at = [@"x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=" stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @""];
+    NSURL *url = [NSURL URLWithString:at];
+    if (url) [NSWorkspace.sharedWorkspace openURL:url];
 }
 
 /// The menu bar takes its keys before the app sees them. Full screen is the app's own action, whose key can be another
