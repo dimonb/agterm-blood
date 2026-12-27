@@ -9,9 +9,9 @@ here: `UPSTREAM.md`.
 
 Blood 0.0.24 from its `dev` branch, commit
 [`e9efb957`](https://github.com/anomalyco/blood/commit/e9efb9577fbda03aaba94dcef6adea8b63aea8d2): the commit the
-libraries in `package.blood` and `ctl/package.blood` are pinned to, and the one this version was built and tested with on macOS. Move the
-compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do not pass the
-0.0.24 checks. Released compilers have not been tried.
+libraries in `package.blood` and `ctl/package.blood` are pinned to, and the one this version was built and tested with on
+macOS. Move the compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do
+not pass the 0.0.24 checks. Released compilers have not been tried.
 
 `blood --version` prints `0.0.24` for the release too, so it does not tell the two apart. To build this one:
 
@@ -84,8 +84,9 @@ left alone and named. From the menu the installs see the PATH and the variables 
 like. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
 
 agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
-internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`; `clipboard` and `paste` are
-[not built yet](https://github.com/dimonb/agterm-blood/issues/163).
+internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`. `clipboard` and `paste`
+([#163](https://github.com/dimonb/agterm-blood/issues/163)) and `sidebar panel attach`
+([#94](https://github.com/dimonb/agterm-blood/issues/94)) are not built yet.
 
 | Area | Commands |
 |---|---|
@@ -108,7 +109,8 @@ internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach
 
 Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), drops files on it, chooses from the menu bar and reads the dialog of an install. Such a window keeps web logins apart from the normal ones.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), drops files on it, chooses from the menu bar and reads the dialog of an install.
+Such a window keeps web logins apart from the normal ones.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
@@ -245,6 +247,12 @@ gets them, and `keymap list` names both. A `map` line that binds nothing leaves 
 - Folders dropped on the sidebar.
 - Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
   `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
+- Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new, `workspace
+  new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close --undoable`,
+  `font` with a target, window or pane, `pick open --session`, `--follow`, and `--timeout` when it comes with
+  `--no-block`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame` or `--pane`. It refuses
+  `theme set` with `--light`, `--dark` or no name, `session lead`, `session flag move`, `root` as a workspace, `--op-id`
+  and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
   `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`, `edit_flagged_sessions` and
   `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.

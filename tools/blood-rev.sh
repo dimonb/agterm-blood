@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Prints the Blood commit that package.blood and ctl/package.blood pin their libraries to. The compiler has to be built from the same one.
+# Prints the Blood commit that package.blood and ctl/package.blood pin their libraries to. The compiler
+# has to be built from the same one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

@@ -7,6 +7,8 @@ priv const IN_SKILL_MARK: str = "<!-- agterm-skill -->"
 priv struct InReport {
     priv lines: Vec<str>,
     priv trouble: bool,
+    /// The skill was asked for and went nowhere.
+    priv nothing: bool = false,
     /// OpenCode is here, but which version of it could not be told: `--opencode` has to say.
     priv which_opencode: bool,
 }
@@ -15,7 +17,7 @@ priv fn in_ok(mut r: InReport, line: str) { r.lines.push(line.clone()) }
 
 priv fn in_bad(mut r: InReport, line: str) { r.lines.push(line.clone()); r.trouble = true }
 
-priv fn in_dir_of(path: str) -> str { let at: u64 = path.rfind("/") catch { _ => { return "." } }; path[0u64..at].clone() }
+priv fn in_dir_of(path: str) -> str { std.path.parent(path) catch { _ => "." } }
 
 priv fn in_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
 
@@ -34,7 +36,8 @@ priv fn in_read(path: str) -> Option<str> needs { std.sys.Fs } {
 /// The permissions of a file, those of the file a link leads to included: `stat` itself describes the link.
 priv fn in_mode(path: str, other: u32) -> u32 needs { std.sys.Fs } { try { (std.sys.Fs.stat(in_real(path))?.mode & 0o777u16).to_u32() } catch { _ => other } }
 
-/// Replaces a file in one step, through a link and with its permissions kept.
+/// Replaces a file in one step, through a link. The new one has the permissions `mode`, less the umask, from the start:
+/// std's `write_atomic` would open a private file to others.
 priv fn in_put(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } {
     let real: str = in_real(path)
     let temp: str = "${real}.agterm-new"
@@ -42,11 +45,11 @@ priv fn in_put(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } {
         std.sys.Fs.make_dir_all(in_dir_of(real))?
         let _ = try std.sys.Fs.remove(temp)
         let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
-        let whole: bool = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { _ => false }
+        let whole: bool = try { std.sys.Fs.write_all(fd, bytes)?; std.sys.Fs.sync(fd, .Ordered)?; true } catch { _ => false }
         std.sys.Fs.close_quiet(move fd)
-        if !whole { let _ = try std.sys.Fs.remove(temp); return false }
-        std.sys.Fs.rename(temp, real)?
-        true
+        if whole && try { std.sys.Fs.rename(temp, real)?; true } catch { _ => false } { return true }
+        let _ = try std.sys.Fs.remove(temp)
+        false
     } catch { _ => false }
 }
 
@@ -125,7 +128,10 @@ priv fn in_run(l: CtLine) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     if what == "cli" || what == "all" { in_cli(mut r, val(l, "dir") ?? "${home}/.local/bin") }
     if what == "skill" || what == "all" { in_skill(mut r, home, in_resources("skill")?) }
     if what == "hooks" || what == "all" { in_hooks(mut r, home, val(l, "opencode") ?? "")? }
-    if has(l, "json") { say(in_json(r))? } else { for line in r.lines { say(line)? } }
+    if has(l, "json") { say(in_json(r))? } else {
+        for line in r.lines { say(line)? }
+        if r.which_opencode { say("Name the OpenCode version you use: `agbloodctl install hooks --opencode v1`, or v2.")? }
+    }
     if r.trouble { 1u8 } else { 0u8 }
 }
 
@@ -138,6 +144,7 @@ priv fn in_json(r: InReport) -> str {
     for line in r.lines { w.str(line) }
     w.end_array()
     w.field_bool("trouble", r.trouble)
+    w.field_bool("nothing", r.nothing)
     w.field_bool("whichOpenCode", r.which_opencode)
     w.end_object()
     std.json.Writer.finish(move w)
@@ -162,7 +169,7 @@ priv fn in_cli(mut r: InReport, dir: str) needs { std.sys.Fs, std.sys.Env, std.s
         std.sys.Fs.rename(fresh, link)?
         true
     } catch { _ => false }
-    if !done { in_bad(mut r, "${link} could not be written. Check the permissions of ${dir}, or name another directory with --dir."); return }
+    if !done { in_bad(mut r, "${link} could not be written. Check the permissions of ${dir}, or name another directory: `agbloodctl install cli --dir DIR`."); return }
     in_ok(mut r, "${IN_NAME} linked at ${link}. Open a new terminal and run `${IN_NAME} --help`.")
     let path: str = std.sys.Env.var("PATH") ?? ""
     if !":${path}:".contains(":${dir}:") { in_ok(mut r, "${dir} is not on your PATH, so only shells inside agterm-blood find it by name.") }
@@ -188,6 +195,7 @@ priv fn in_skill(mut r: InReport, home: str, from: str) needs { std.sys.Fs, std.
         } else { in_bad(mut r, "agterm skill not installed for ${t.0}: ${t.1} could not be written.") }
     }
     if fresh { in_ok(mut r, "A skills directory was created for the first time: restart the agents that are running, so that they see it.") }
+    r.nothing = !done
     if done { in_ok(mut r, "The agent uses it by itself when asked to control the terminal.") }
 }
 
@@ -198,7 +206,9 @@ priv fn in_hooks(mut r: InReport, home: str, opencode: str) needs { std.sys.Fs, 
     let from: str = in_resources("agent-status")?
     let me: str = in_self()
     if !in_replace(from, dir) { fail .Failed("${dir} could not be written; no hook was changed") }
-    for name in [HK_GENERIC, HK_CODEX, HK_QUESTION] {
+    // agterm-claude-question.sh stays without a path and takes `agtermctl` from PATH: in the shells of a real agterm that
+    // is agterm's own, which can ask on a paired phone.
+    for name in [HK_GENERIC, HK_CODEX] {
         let path: str = "${dir}/${name}"
         let .Some(text) = in_read(path) else { fail .Failed("${path} could not be read") }
         if !in_write(path, hk_bake(text, me)) { fail .Failed("${path} could not be written") }
@@ -277,7 +287,9 @@ priv fn in_agy(mut r: InReport, home: str, dir: str) needs { std.sys.Fs } {
     if !in_exists(cli) { in_ok(mut r, "Antigravity: no ${cli}, so approval prompts do not show as blocked."); return }
     let settings: str = "${cli}/settings.json"
     let .Some(before) = in_config(mut r, "Antigravity", settings) else { return }
-    let _ = in_apply(mut r, "Antigravity", settings, before, hk_agy_line(before, dir), "status line set in ${settings}, so approval prompts show as blocked.")
+    let line: HkMerge = hk_agy_line(before, dir)
+    if line is .Taken { in_bad(mut r, "Antigravity: the status line in ${settings} is turned off, is no command or was edited, so it was left alone and approval prompts may not show as blocked."); return }
+    let _ = in_apply(mut r, "Antigravity", settings, before, line, "status line set in ${settings}, so approval prompts show as blocked.")
 }
 
 priv fn in_copilot(mut r: InReport, home: str, dir: str) needs { std.sys.Fs, std.sys.Env } {
@@ -317,7 +329,7 @@ priv fn in_opencode(mut r: InReport, home: str, dir: str, asked: str) needs { st
         }
         .None => {
             r.which_opencode = true
-            in_ok(mut r, "OpenCode: `opencode --version` gave no version 1 or 2, so its plugin was skipped. Name the version you use with `--opencode v1` or `--opencode v2`.")
+            in_ok(mut r, "OpenCode: `opencode --version` gave no version 1 or 2, so its plugin was skipped.")
         }
     }
 }

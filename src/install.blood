@@ -2,7 +2,7 @@
 namespace bterm
 
 priv const IS_DOCS: str = "https://github.com/dimonb/agterm-blood#readme"
-/// How long the login shell has to start, and the install to end. After the third the app stops waiting for a report.
+/// How long the login shell has to start, and the install to end. After the third the app gives up on a report.
 priv const IS_SHELL_NS: u64 = 10_000_000_000u64
 priv const IS_RUN_NS: u64 = 60_000_000_000u64
 priv const IS_LOST_NS: u64 = 90_000_000_000u64
@@ -25,6 +25,12 @@ priv struct IsDialog {
 /// One run of the installer: what for, and the version of OpenCode the user named.
 priv struct IsRun { priv what: BtSetup, priv opencode: str }
 
+/// The program and the command line beside it, as `is_next` starts them.
+priv fn is_tools(exe: str) -> (str, str) {
+    let at: u64 = exe.rfind("/") catch { _ => 0u64 }
+    (exe.clone(), "${exe[0u64..at]}/agbloodctl")
+}
+
 /// The installs, which run one after another, so that their dialogs do not cover each other.
 priv struct IsState {
     priv queue: Vec<IsRun> = Vec.new<IsRun>(),
@@ -38,23 +44,37 @@ priv struct IsState {
 
 priv fn is_name(what: BtSetup) -> str { match what { .Cli => "cli", .Hooks => "hooks", .Skill => "skill" } }
 
-priv fn is_ask(mut app: BtApp, what: BtSetup, opencode: str, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random } {
+priv fn is_ask(mut app: BtApp, what: BtSetup, opencode: str, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
     if app.agent.installs.queue.any(|r| r.what == what) { return }
     app.agent.installs.queue.push(IsRun { what, opencode: opencode.clone() })
-    if !(app.agent.installs.now is .None) && now_ns.saturating_sub(app.agent.installs.since_ns) < IS_LOST_NS { return }
+    if app.agent.installs.now is .None { is_next(mut app, now_ns) }
+}
+
+/// Gives up on an install that sent no report, and starts the one after it.
+priv fn is_expire(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
+    let .Some(run) = app.agent.installs.now else { return }
+    if now_ns.saturating_sub(app.agent.installs.since_ns) < IS_LOST_NS { return }
+    is_say(mut app, is_report(run.what, "", ""))
     is_next(mut app, now_ns)
 }
 
 /// Starts the next install. One that cannot start says so and lets the one after it try.
-priv fn is_next(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random } {
+priv fn is_next(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
     app.agent.installs.now = .None
     app.agent.installs.secret = ""
     while app.agent.installs.queue.try_remove(0u64) is .Some(run) {
         let secret: str = bt_fresh_id()
-        let exe: str = app.agent.jobs.exe.clone()
-        let words: Vec<str> = [exe.clone(), "__install", ct_socket_path(app.agent.state_dir), secret.clone(), "${jb_bin(exe)}/agbloodctl", is_name(run.what)]
+        let (exe, cli): (str, str) = is_tools(app.agent.jobs.exe)
+        // Its start in the background tells nothing, so what it needs is looked for here.
+        let there: bool = !exe.is_empty()
+        for p in [exe.clone(), cli.clone()] { if !(std.sys.Fs.exists(p) catch { _ => false }) { there = false } }
+        if !there {
+            is_say(mut app, IsDialog { title: "Install Failed", text: "${cli} or the app itself is not there. If the app was moved, start it again from its new place.", warning: true })
+            continue
+        }
+        let words: Vec<str> = [exe, "__install", ct_socket_path(app.agent.state_dir), secret.clone(), cli, is_name(run.what)]
         if !run.opencode.is_empty() { words.push("--opencode"); words.push(run.opencode.clone()) }
-        if !exe.is_empty() && !app.agent.state_dir.is_empty() && kp_detach([], words.view_of()) {
+        if !app.agent.state_dir.is_empty() && kp_detach([], words.view_of()) {
             app.agent.installs.now = .Some(run)
             app.agent.installs.secret = secret
             app.agent.installs.since_ns = now_ns
@@ -73,12 +93,12 @@ priv fn is_say(mut app: BtApp, move d: IsDialog) needs { NvSys } {
 }
 
 /// The dialog's second or third button: the hooks once more, for the version of OpenCode it names.
-priv fn is_picked(mut app: BtApp, button: u64, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random } {
+priv fn is_picked(mut app: BtApp, button: u64, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
     if button == 1u64 || button == 2u64 { is_ask(mut app, .Hooks, "v${button}", now_ns) }
 }
 
 /// `install.done`, sent by `is_main`.
-priv fn is_done(mut app: BtApp, args: std.json.DocNode, now_ns: u64) -> CaRes needs { NvSys, std.sys.Process, std.sys.Random } {
+priv fn is_done(mut app: BtApp, args: std.json.DocNode, now_ns: u64) -> CaRes needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
     let secret: str = ca_str(args, "id") ?? ""
     if secret.is_empty() || secret != app.agent.installs.secret { return .Fail("no such install") }
     let what: BtSetup = match app.agent.installs.now { .Some(run) => run.what, .None => return .Fail("no such install") }
@@ -99,7 +119,7 @@ priv fn is_report(what: BtSetup, out: str, error: str) -> IsDialog {
     let title: str = match what {
         .Cli => if trouble { "Install Failed" } else { "Command Line Tool Installed" },
         .Hooks => if trouble { "Agent Status Hooks Installed — with a warning" } else { "Agent Status Hooks Installed" },
-        .Skill => if trouble { "Agent Skill Not Installed Everywhere" } else { "Agent Skill Installed" },
+        .Skill => if ca_bool(doc.root(), "nothing") { "Agent Skill Not Installed" } else if trouble { "Agent Skill Not Installed Everywhere" } else { "Agent Skill Installed" },
     }
     IsDialog { title, text: "${std.text.join(lines, "\n")}${if which { "\n\nWhich version of OpenCode do you use?" } else { "" }}", warning: trouble, which }
 }

@@ -236,7 +236,7 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     }
     NSMutableDictionary *req = [m.body mutableCopy];
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
-    if ([@[ @"session.overlay.page", @"window.input", @"job.done" ] containsObject:cmd]) {
+    if ([@[ @"session.overlay.page", @"window.input", @"job.done", @"install.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
     }
     NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};

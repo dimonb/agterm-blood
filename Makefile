@@ -9,10 +9,12 @@ SIGN_ID ?= $(shell security find-identity -v -p codesigning | awk '/Developer ID
 
 .PHONY: check test lint build linux app icon sign run clean
 
-# ctl/ is a package of its own: agbloodctl, the command line.
-check: ; "$(BLOOD)" check && cd ctl && "$(BLOOD)" check
-test: ; "$(BLOOD)" test && cd ctl && "$(BLOOD)" test
-lint: ; @a=0; "$(BLOOD)" lint || a=1; (cd ctl && "$(BLOOD)" lint) || a=1; exit $$a
+# ctl/ is a package of its own: agbloodctl, the command line. A store that BLOOD_DB names, as in CI, belongs to one
+# package: with it Blood would go back to the root package there and check that twice.
+CTL := cd ctl && env -u BLOOD_DB "$(BLOOD)"
+check: ; "$(BLOOD)" check && $(CTL) check
+test: ; "$(BLOOD)" test && $(CTL) test
+lint: ; @a=0; "$(BLOOD)" lint || a=1; ($(CTL) lint) || a=1; exit $$a
 
 # Shell holders run this very file: macOS kills them if it is overwritten in place, hence the `mv`.
 #
@@ -21,7 +23,7 @@ build:
 	mkdir -p build
 	"$(BLOOD)" build --dev bterm.main -o build/agterm-blood.new
 	mv build/agterm-blood.new build/agterm-blood
-	cd ctl && "$(BLOOD)" build --dev agbloodctl.main -o ../build/agbloodctl.new
+	$(CTL) build --dev agbloodctl.main -o ../build/agbloodctl.new
 	mv build/agbloodctl.new build/agbloodctl
 	ln -sf agbloodctl build/agtermctl
 
@@ -31,6 +33,8 @@ linux:
 	mkdir -p build
 	BLOOD_CPU=generic "$(BLOOD)" build --dev bterm.main -o build/agterm-blood-linux-x86_64.new
 	mv build/agterm-blood-linux-x86_64.new build/agterm-blood-linux-x86_64
+	BLOOD_CPU=generic; export BLOOD_CPU; $(CTL) build --dev agbloodctl.main -o ../build/agbloodctl-linux-x86_64.new
+	mv build/agbloodctl-linux-x86_64.new build/agbloodctl-linux-x86_64
 
 # The first link is the command other Macs run over ssh, the second what the agent skill, the hooks and scripts written
 # for agterm call.
@@ -39,7 +43,7 @@ app:
 	"$(BLOOD)" build bterm.main -o build/AgtermBlood.new
 	mv build/AgtermBlood.new $(APP)/Contents/MacOS/AgtermBlood
 	ln -sf AgtermBlood $(APP)/Contents/MacOS/agterm-blood
-	cd ctl && "$(BLOOD)" build agbloodctl.main -o ../build/agbloodctl.app.new
+	$(CTL) build agbloodctl.main -o ../build/agbloodctl.app.new
 	mv build/agbloodctl.app.new $(APP)/Contents/MacOS/agbloodctl
 	ln -sf agbloodctl $(APP)/Contents/MacOS/agtermctl
 	mkdir -p $(APP)/Contents/Resources
