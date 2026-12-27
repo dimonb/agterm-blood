@@ -26,6 +26,9 @@ priv struct BtAgent {
     priv seq: u64,
     priv restore: Vec<SsWindow>,
     priv saved: str,
+    /// The state file could not be read, so nobody knows which shells still have a pane; and it is still in place.
+    priv unread: bool = false,
+    priv frozen: bool = false,
     priv checked_ns: u64,
     priv answers: Vec<AgAnswer>,
     /// Finished `ask.open` dialogs: id and `ask.result` object.
@@ -38,6 +41,7 @@ priv struct BtAgent {
     /// `AGTERM_BLOOD_HIDDEN=1`, for tests: no window appears and nothing takes the focus.
     priv hidden: bool,
     priv jobs: JbState,
+    priv installs: IsState = IsState {},
     /// Web views that exist, each with its page's id, and the last answers of closed pages.
     priv remote: RmState = rm_new(),
     /// The control connection whose request is running, 0 for the app's own.
@@ -69,6 +73,10 @@ priv struct BtAgent {
     priv page_next: u64 = 1u64,
     priv page_live: Vec<(u64, str)> = Vec.new<(u64, str)>(),
     priv page_done: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>(),
+    /// The saved statuses were looked at.
+    priv done_settled: bool = false,
+    /// The standard window that had the focus last.
+    priv behind: u64 = 0u64,
 }
 
 /// A finished picker, kept for `pick.result`. `row` is the item's index; `.None` with `custom` empty
@@ -100,12 +108,13 @@ priv fn bt_agent_new(state_dir: str, demo_sidebar: bool) -> BtAgent needs { std.
     }
 }
 
-/// Reads the saved windows. A file this build cannot read is set aside, never overwritten.
+/// Reads the saved windows. A file this build cannot read is set aside, never overwritten: when it cannot be moved,
+/// this run saves nothing.
 priv fn bt_agent_load(mut agent: BtAgent) needs { std.sys.Fs, std.Log } {
     let path: str = "${agent.state_dir}/${AG_STATE_NAME}"
     let there: bool = try { std.sys.Fs.exists(path)? } catch { _ => true }
     if !there { return }
-    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let text: str = dm_read_text(path, "cannot read the state file") ?? ""
     let parsed: Result<SsFile, std.json.Bad> = try std.json.decode<SsFile>(text)
     match move parsed {
         .Ok(file) if file.version == SS_VERSION => {
@@ -118,7 +127,14 @@ priv fn bt_agent_load(mut agent: BtAgent) needs { std.sys.Fs, std.Log } {
         }
         _ => {
             std.Log.log(.Warn, "agterm", "unreadable state file set aside", [.Str("path", path)])
-            try { std.sys.Fs.rename(path, "${path}.bad")? } catch { _ => {} }
+            agent.unread = true
+            try { std.sys.Fs.rename(path, "${path}.bad")? } catch {
+                err => {
+                    dm_report_io("cannot set the state file aside, so nothing is saved until the next start", err)
+                    agent.frozen = true
+                    agent.unsaved = true
+                }
+            }
         }
     }
 }
@@ -191,9 +207,18 @@ priv fn bt_set_mark(mut app: BtApp, wi: u64, si: u64, mark: TrMark) needs { std.
     let was: TrMark = app.wins[wi].model.tree.sessions[si].mark
     let now_ms: u64 = bt_wall_ms()
     app.wins[wi].model.tree.sessions[si].status_changed_ms = now_ms
+    app.wins[wi].model.tree.sessions[si].mark = mark
+    app.wins[wi].model.tree.sessions[si].done_by = .None
+    app.wins[wi].model.tree.sessions[si].done_saved = .None
+    if mark.status is .Blocked {
+        if !(was.status is .Blocked) { app.wins[wi].model.tree.sessions[si].followed = false }
+        // The snooze that waited for this ends now, not at the next pass: whether a sound plays is decided right after.
+        if app.wins[wi].model.tree.sessions[si].snooze_ms > 0u64 && app.wins[wi].model.tree.sessions[si].snooze_wake == "on-blocked" { sn_wake(mut app.wins[wi].model.tree, si) }
+        // One that comes while the session is put away was never offered, so waking it moves nobody there.
+        if tr_snoozed(app.wins[wi].model.tree, si) { app.wins[wi].model.tree.sessions[si].followed = true }
+    }
     if was == mark { return }
     if was.status != mark.status { app.wins[wi].model.tree.sessions[si].status_since_ms = now_ms }
-    app.wins[wi].model.tree.sessions[si].mark = mark
     app.wins[wi].model.dirty = true
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -224,7 +249,7 @@ priv fn bt_typed(mut app: BtApp, wi: u64, pane: PaneId, typed: TrTyped) needs { 
         rh_typed(mut app, wi, si, pane, typed)
     }
     let mark: TrMark = app.wins[wi].model.tree.sessions[si].mark
-    if mark.pane == .Some(pane) && tr_typed_ends(mark.status, typed) {
+    if mark.pane == .Some(pane) && tr_typed_ends(mark.status, typed, app.cfg.status_reset) {
         bt_end_mark(mut app, wi, si)
     } else if typed == .Interrupt {
         let _ = tr_rest(mut app.wins[wi].model.tree.sessions[si], .Some(pane))
@@ -297,7 +322,9 @@ priv fn bt_agent_env(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> needs
         ("AGTERM_PANE", role),
         ("AGTERM_PANE_ID", tr_pane_id(m.tree, pane)),
         ("TERM_PROGRAM", "agterm"),
-        ("PATH", jb_path("")),
+        ("PATH", jb_path(app.agent.jobs.exe, "")),
+        // The startup files of the shell may put other directories in front; see `bt_prepare_shell_env`.
+        ("AGTERM_BLOOD_BIN", jb_bin(app.agent.jobs.exe)),
     ]
 }
 
@@ -546,6 +573,7 @@ priv fn bt_exec_session_action(
     mut app: BtApp, win_id: u64, action: BtAction, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if action == .NextAttention || action == .PrevAttention { fw_step(mut app, win_id, action == .NextAttention, mux, now_ns); return }
     if app.wins[wi].model.is_quick { return }
     app.wins[wi].model.dirty = true
     match action {
@@ -587,12 +615,6 @@ priv fn bt_exec_session_action(
             } else {
                 let cwd: str = bt_focused_cwd(app, win_id)
                 let _ = bt_open_cover(mut app, win_id, si, .Scratch, cwd, "", false, 0u64, mux, now_ns)
-            }
-        }
-        .NextAttention => {
-            if tr_step_attention(app.wins[wi].model.tree, .Some(si), true) is .Some(to) {
-                let tab: TabId = app.wins[wi].model.tree.sessions[to].tab
-                bt_show_tab(mut app, win_id, tab, mux, now_ns)
             }
         }
         _ => {}
@@ -700,11 +722,7 @@ priv fn bt_notif_clicks(
         for wi in 0..app.wins.len() {
             if app.wins[wi].model.is_quick { continue }
             let .Some(si) = tr_find_session(app.wins[wi].model.tree, session) else { continue }
-            let win_id: u64 = app.wins[wi].model.win_id
-            let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
-            bt_show_window(mut app.wins[wi])
-            app.focused_win_id = win_id
-            bt_show_tab(mut app, win_id, tab, mux, now_ns)
+            fw_raise(mut app, wi, si, mux, now_ns)
             break
         }
     }
@@ -850,6 +868,8 @@ priv fn bt_sync_tree(
     bt_ask_expire(mut app, now_ns)
     bt_notes_expire(mut app, now_ns)
     for win_id in ids {
+        let composing: bool = match bt_find_win_idx(app.wins.view_of(), win_id) { .Some(w) => fw_composing(app.wins[w].sh), .None => false }
+        fw_tick(mut app, win_id, composing, mux, now_ns)
         bt_settle_covers(mut app, win_id, mux, now_ns)
         bt_realize_active(mut app, win_id, mux, now_ns)
         let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
@@ -885,16 +905,18 @@ priv fn bt_sync_tree(
             }
             // Showing a snoozed session ends its snooze.
             if id != app.wins[wi].model.tree.seen_active && tr_snoozed(app.wins[wi].model.tree, a) { sn_wake(mut app.wins[wi].model.tree, a) }
+            // A move of auto-follow leaves the way back to where the user was, and the focus too while the user is elsewhere.
+            let itself: bool = app.wins[wi].model.follow.jumped
             if id != app.wins[wi].model.tree.seen_active {
                 let place: str = app.wins[wi].model.tree.sessions[a].workspace.clone()
                 let previous: str = app.wins[wi].model.tree.seen_active.clone()
                 let name: str = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[a])
                 app.wins[wi].model.tree.seen_active = id.clone()
-                xt_visit(mut app.wins[wi].model, id)
+                xt_visit(mut app.wins[wi].model, previous, id)
                 app.wins[wi].model.side_reveal = true
                 app.wins[wi].model.tree.active_workspace = place.clone()
                 app.wins[wi].model.tree.sessions[a].selected_ms = bt_wall_ms()
-                if bt_face_asker(mut app, wi, a) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
+                if (!itself || app.wins[wi].model.is_focused) && bt_face_asker(mut app, wi, a) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
                 if app.wins[wi].model.tree.sessions[a].mark.auto_reset {
                     rh_visited(mut app, wi, a)
                     bt_end_mark(mut app, wi, a)
@@ -902,6 +924,8 @@ priv fn bt_sync_tree(
                 app.wins[wi].model.dirty = true
                 bt_emit(mut app, "session.selected", win, place, id, bt_payload([("name", name), ("previous", previous)]))
             }
+            app.wins[wi].model.follow.jumped = false
+            app.wins[wi].model.stepped = false
         }
         if app.wins[wi].model.tree.rev != app.wins[wi].model.tree.seen_rev {
             app.wins[wi].model.tree.seen_rev = app.wins[wi].model.tree.rev
@@ -941,7 +965,7 @@ priv fn bt_note_panes(mut app: BtApp, wi: u64, si: u64, win: str) needs { std.sy
 /// Writes the windows' state when it differs from the file. A run whose last window just closed keeps
 /// what it saved before, so closing the window and quitting restore the same thing.
 priv fn bt_save_state(mut app: BtApp, now_ns: u64, force: bool) needs { NvSys, ui.WindowHost, std.sys.Fs, std.Log } {
-    if app.agent.state_dir.is_empty() || (!force && dm_elapsed_ns(app.agent.checked_ns, now_ns) < AG_SAVE_EVERY_NS) { return }
+    if app.agent.state_dir.is_empty() || app.agent.frozen || (!force && dm_elapsed_ns(app.agent.checked_ns, now_ns) < AG_SAVE_EVERY_NS) { return }
     app.agent.checked_ns = now_ns
     let windows: Vec<SsWindow> = Vec.new<SsWindow>()
     for wi in 0..app.wins.len() {

@@ -113,7 +113,11 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @property(nonatomic) BOOL placing;
 @end
 
+/// The window of the page the user pressed a key or the mouse in last, until `agb_page_used` is asked about it.
+static __weak NSWindow *g_used;
+
 @implementation AgbWebView
+- (void)mouseDown:(NSEvent *)event { g_used = self.window; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
 - (BOOL)becomeFirstResponder {
     if (self.quiet || ![super becomeFirstResponder]) return NO;
@@ -153,6 +157,7 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
     return [super performKeyEquivalent:event];
 }
 - (void)keyDown:(NSEvent *)event {
+    g_used = self.window;
     if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
     [super keyDown:event];
 }
@@ -271,7 +276,7 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     }
     NSMutableDictionary *req = [m.body mutableCopy];
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
-    if ([@[ @"session.overlay.page", @"window.input", @"job.done" ] containsObject:cmd]) {
+    if ([@[ @"session.overlay.page", @"window.input", @"job.done", @"install.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
     }
     NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};
@@ -920,6 +925,92 @@ uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *paths, s
     return took;
 }
 
+// MARK: - menu bar and dialogs
+
+/// The window through which a choice wakes the app.
+static uint64_t g_menu_host, g_menu_wake;
+
+/// The target of a menu's items, kept by each of them.
+@interface AgbMenu : NSObject
+@property(copy) NSString *title;
+- (void)chosen:(NSMenuItem *)item;
+@end
+
+@implementation AgbMenu
+- (void)chosen:(NSMenuItem *)item {
+    post(g_menu_host, g_menu_wake, @{ @"kind" : @"menu", @"menu" : self.title, @"row" : @(item.tag) });
+}
+@end
+
+void agb_menu(const uint8_t *title, size_t title_len, uint64_t host, uint64_t wake, const uint8_t *rows, size_t rows_len) {
+    g_menu_host = host;
+    g_menu_wake = wake;
+    AgbMenu *target = [AgbMenu new];
+    target.title = str(title, title_len);
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:target.title];
+    NSArray<NSString *> *names = [str(rows, rows_len) componentsSeparatedByString:@"\n"];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        if (names[i].length == 0) { [menu addItem:NSMenuItem.separatorItem]; continue; }
+        NSMenuItem *item = [menu addItemWithTitle:names[i] action:@selector(chosen:) keyEquivalent:@""];
+        item.tag = (NSInteger)i;
+        item.target = target;
+        item.representedObject = target;
+    }
+    NSMenu *bar = NSApp.mainMenu;
+    NSMenuItem *top = nil;
+    for (NSMenuItem *item in bar.itemArray) if ([item.submenu.title isEqualToString:target.title]) top = item;
+    if (!top) {
+        top = [NSMenuItem new];
+        [bar addItem:top];
+    }
+    top.submenu = menu;
+    // AppKit puts its search field into this one.
+    if ([target.title isEqualToString:@"Help"]) NSApp.helpMenu = menu;
+}
+
+uint64_t agb_menu_test(const uint8_t *menu, size_t menu_len, const uint8_t *item, size_t item_len) {
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+        if (![top.submenu.title isEqualToString:str(menu, menu_len)]) continue;
+        NSInteger at = [top.submenu indexOfItemWithTitle:str(item, item_len)];
+        if (at < 0) return 0;
+        [top.submenu performActionForItemAtIndex:at];
+        return 1;
+    }
+    return 0;
+}
+
+/// A dialog whose text can be selected, and scrolls when it is long: AppKit's own one grows past the screen.
+static NSAlert *alert_with(BOOL warning, NSString *title, NSString *text, NSArray<NSString *> *more) {
+    static const CGFloat kWidth = 460, kMaxHeight = 340;
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = warning ? NSAlertStyleWarning : NSAlertStyleInformational;
+    alert.messageText = title;
+    NSScrollView *scroll = [NSTextView scrollableTextView];
+    NSTextView *view = scroll.documentView;
+    view.editable = NO;
+    view.drawsBackground = scroll.drawsBackground = NO;
+    view.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    view.textColor = NSColor.labelColor;
+    view.string = text;
+    scroll.frame = NSMakeRect(0, 0, kWidth, kMaxHeight);
+    [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    CGFloat height = [view.layoutManager usedRectForTextContainer:view.textContainer].size.height + 2 * view.textContainerInset.height;
+    scroll.frame = NSMakeRect(0, 0, kWidth, MIN(ceil(height), kMaxHeight));
+    alert.accessoryView = scroll;
+    [alert addButtonWithTitle:@"OK"];
+    for (NSString *button in more) if (button.length) [alert addButtonWithTitle:button];
+    return alert;
+}
+
+void agb_alert(uint64_t win, uint64_t warning, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len, const uint8_t *more, size_t more_len) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return;
+    NSAlert *alert = alert_with(warning, str(title, title_len), str(text, text_len), [str(more, more_len) componentsSeparatedByString:@"\n"]);
+    [alert beginSheetModalForWindow:w completionHandler:^(NSModalResponse pressed) {
+        if (pressed > NSAlertFirstButtonReturn) post(g_menu_host, g_menu_wake, @{ @"kind" : @"alert", @"button" : @(pressed - NSAlertFirstButtonReturn) });
+    }];
+}
+
 // MARK: - notifications and sounds
 
 /// macOS shows no banner of the app in front unless the center's delegate asks for it. That delegate belongs to
@@ -962,6 +1053,14 @@ uint64_t agb_sound(const uint8_t *name, size_t name_len, uint64_t play) {
         [sound stop];
         [sound play];
     });
+    return 1;
+}
+
+/// Whether the user typed or clicked in a page of the window since the last call.
+uint64_t agb_page_used(uint64_t win) {
+    NSWindow *w = agb_window(win);
+    if (!w || g_used != w) return 0;
+    g_used = nil;
     return 1;
 }
 

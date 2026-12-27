@@ -23,6 +23,9 @@ uint64_t agb_events(void) { return 0; }
 void agb_drops(uint64_t a0, uint64_t a1, uint64_t a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; }
 uint64_t agb_drop_test(uint64_t a0, double a1, double a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
 uint64_t agb_event(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+void agb_menu(const void *a0, size_t a1, uint64_t a2, uint64_t a3, const void *a4, size_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; }
+uint64_t agb_menu_test(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+void agb_alert(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }
 void agb_reply(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
 uint64_t agb_file_check(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_picture_load(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, uint64_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
@@ -38,6 +41,8 @@ uint64_t agb_window_key(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_insert(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
 uint64_t agb_peer_pid(int32_t a0) { (void)a0; return 0; }
 uint64_t agb_child(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_started(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_page_used(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_proc_alive(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_front(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }

@@ -1,7 +1,8 @@
 # Following agterm
 
 agterm-blood repeats the behavior of [agterm](https://github.com/umputun/agterm) but shares no code with it, so there
-is nothing to merge: its changes are read, sorted and turned into issues here.
+is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm`: its changes are read,
+sorted and turned into issues here.
 
 ## Where we are
 
@@ -37,7 +38,8 @@ What agterm promises is written down, so start there and open the code only wher
     git diff $BASE $NEW -- CHANGELOG.md site/docs.html site/commands.html .claude/rules plugins/agterm/skills
 
 `CHANGELOG.md` may lag behind master, so go through the commits as well. Look at the control protocol first
-(`ControlProtocol.swift`, `agtermctlKit`): `agtermctl` comes from the installed agterm and may be newer than the base.
+(`ControlProtocol.swift`, `agtermctlKit`): `agbloodctl` in `ctl/` takes the same commands, options and exit codes, and an
+installed agterm's own `agtermctl` may drive this app too.
 
 ### 3. Sort every commit
 
@@ -45,7 +47,9 @@ What agterm promises is written down, so start there and open the code only wher
 |---|---|
 | New feature or changed behavior | Search the issues, closed ones too. Update the one that covers it, else open a new one |
 | Bug fix | Check whether we have the same bug, see below |
-| iPhone app, push relay, `agtermctl` itself | Skip |
+| Command, option, help or exit code of `agtermctl` | An issue for `ctl/`: its table is `ctl/src/table.blood` |
+| Agent skill or status scripts (`plugins/agterm/skills`, `agterm/Resources/agent-status`) | Take them into `packaging/agterm`, keep our changes, and update the commit in `NOTICE.md` |
+| iPhone app, push relay | Skip |
 | Refactoring, tests, CI, docs, site, release | Skip, unless behavior changed along the way |
 
 Write the outcome next to the commit in the tracking issue: an issue number, "works here", or "skipped" with the reason.

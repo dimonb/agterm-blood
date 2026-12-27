@@ -304,7 +304,7 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
     w.end_object()
 }
 
-priv fn ca_tree(m: BtWinModel) -> str {
+priv fn ca_tree(m: BtWinModel, now_ns: u64) -> str {
     let t: view TrTree = m.tree
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -332,6 +332,7 @@ priv fn ca_tree(m: BtWinModel) -> str {
     w.field_bool("workspaceFilter", t.focus_filter)
     if m.zoom is .Some(z) { w.field_str("zoomedSurface", z.id) }
     lk_node(mut w, t)
+    fw_node(mut w, m, now_ns)
     w.field_str("sidebarMode", if t.flagged_only { "flagged" } else { "tree" })
     pn_node(mut w, t)
     mi_node(mut w, t)
@@ -360,6 +361,7 @@ priv fn ca_windows(mut app: BtApp) -> str needs { NvSys, ui.WindowHost } {
         w.field_bool("open", true)
         w.field_bool("active", win.model.win_id == front)
         w.field_bool("sidebarVisible", win.model.tree.sidebar_visible)
+        fw_delay(mut w, win.model)
         mi_node(mut w, win.model.tree)
         let at: [i64; 8] = [0i64; 8]
         if NvSys.window_state(win.model.win_id, mut at) == 1u64 {
@@ -506,7 +508,12 @@ priv fn ca_status_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result
     match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => .Ok(.Some(ly_tab_panes(m.ws.tabs[ti])[0u64])), .None => .Ok(.None) }
 }
 
-priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes needs { NvSys, std.sys.Clock } {
+/// What a status plays: the sound its call names, or the user's own for a wait that begins. One reported again is quiet.
+priv fn ca_status_sound(named: str, was: TrStatus, status: TrStatus, own: str) -> str {
+    if named.is_empty() && status is .Blocked && !(was is .Blocked) { own.clone() } else { named.clone() }
+}
+
+priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes needs { NvSys, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let .Some(word) = ca_str(args, "status") else { return .Fail("session.status requires a status") }
     let .Some(status) = tr_status_parse(word) else { return .Fail("invalid status: ${word}") }
     let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
@@ -526,7 +533,8 @@ priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes nee
     match ca_status_pane(app.wins[at.wi].model, at.i, args) { .Ok(p) => { mark.pane = p }, .Err(e) => return .Fail(e.clone()) }
     let sound: str = ca_str(args, "sound") ?? ""
     if !sound.is_empty() && NvSys.sound(nv(sound).view_of(), 0u64) == 0u64 { return .Fail("unknown sound: ${sound}") }
-    if ca_bool(args, "ifIdle") && !(app.wins[at.wi].model.tree.sessions[at.i].mark.status is .Idle) { return .Id(id) }
+    let was: TrStatus = app.wins[at.wi].model.tree.sessions[at.i].mark.status
+    if ca_bool(args, "ifIdle") && !(was is .Idle) { return .Id(id) }
     let whole: bool = (status is .Idle) && ca_str(args, "pane") is .None && ca_str(args, "paneID") is .None
     if whole {
         rh_cleared(mut app, at)
@@ -539,7 +547,9 @@ priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes nee
         // An idle session has no mark, so nothing of the report stays.
         let shown: TrMark = tr_report(mut app.wins[at.wi].model.tree.sessions[at.i], if status is .Idle { TrMark { pane: mark.pane } } else { mark })
         bt_set_mark(mut app, at.wi, at.i, if shown.status is .Idle { TrMark {} } else { shown })
+        dn_note(mut app, at.wi, at.i)
     }
+    sound = ca_status_sound(sound, was, status, app.cfg.blocked_sound)
     if !sound.is_empty() && !app.agent.hidden && !tr_snoozed(app.wins[at.wi].model.tree, at.i) { let _ = NvSys.sound(nv(sound).view_of(), 1u64) }
     .Id(id)
 }
@@ -770,6 +780,7 @@ priv fn ca_regroup(
         let to: CaAt = match ca_resolve(app, false, target, .Some(app.wins[wi].model.uuid.clone())) { .Ok(a) => a, .Err(e) => return .Fail(e) }
         let parent: str = app.wins[to.wi].model.tree.sessions[to.i].id.clone()
         if tr_move_under(mut app.wins[wi].model.tree, id, parent, ca_u64(args, "index")) is .Err(e) { return .Fail(e.clone()) }
+        if tr_find_session(app.wins[wi].model.tree, parent) is .Some(p) && tr_snoozed(app.wins[wi].model.tree, p) { sn_hush(mut app.wins[wi].model.tree, parent) }
         return .Result("{\"id\":\"${id}\",\"parent\":\"${parent}\"}")
     }
     if cmd == "session.companion.promote" {
@@ -799,7 +810,8 @@ priv fn ca_regroup(
 
 /// `window.input`, for tests of a hidden window, which no real mouse reaches: `kind` is down, move, up,
 /// key or drop, with `x` and `y` in points, `button` right for a right click, `key` a host key code and `mods` its
-/// modifier bits. `drop` drags the files `paths` there, on a pasteboard of its own.
+/// modifier bits. `drop` drags the files `paths` there, on a pasteboard of its own; `menu` chooses `item` of `menu` in
+/// the menu bar; `dialog` presses `button` of the last install's dialog, or without one says what is in it.
 priv fn ca_input(
     mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
@@ -810,6 +822,21 @@ priv fn ca_input(
         for path in ca_strings(args, "paths") { list.push_str(path); list.push_byte(0u8) }
         let took: bool = NvSys.drop_test(win_id, ca_f64(args, "x") ?? 0.0f64, ca_f64(args, "y") ?? 0.0f64, list.view_of()) == 1u64
         return if took { .Done } else { .Fail("nothing takes files there") }
+    }
+    if ca_str(args, "kind") == .Some("menu") {
+        let took: bool = NvSys.menu_test(nv(ca_str(args, "menu") ?? "").view_of(), nv(ca_str(args, "item") ?? "").view_of()) == 1u64
+        return if took { .Done } else { .Fail("no such menu item") }
+    }
+    if ca_str(args, "kind") == .Some("dialog") {
+        if ca_u64(args, "button") is .Some(n) { is_picked(mut app, n, now_ns); return .Done }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("title", app.agent.installs.said.title)
+        w.field_str("text", app.agent.installs.said.text)
+        w.field_bool("warning", app.agent.installs.said.warning)
+        w.field_bool("which", app.agent.installs.said.which)
+        w.end_object()
+        return .Result(std.json.Writer.finish(move w))
     }
     let kind: u32 = match ca_str(args, "kind") ?? "" {
         "down" => ui.engine.EV_DOWN,
@@ -870,6 +897,7 @@ priv fn ca_go(
     if back || to == "forward" {
         let .Some((at, i)) = xt_step_back(app.wins[wi].model, back) else { return .Fail("no session to go ${to} to") }
         app.wins[wi].model.visit_at = at
+        app.wins[wi].model.stepped = true
         let (tab, id): (TabId, str) = (app.wins[wi].model.tree.sessions[i].tab, app.wins[wi].model.tree.sessions[i].id.clone())
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
         return .Id(id)
@@ -880,8 +908,8 @@ priv fn ca_go(
         "prev" | "previous" => tr_neighbor(t, from ?? 0u64, -1i64),
         "first" => .Some(order[0u64]),
         "last" => .Some(order[order.len() - 1u64]),
-        "next-attention" => tr_step_attention(t, from, true),
-        "prev-attention" | "previous-attention" => tr_step_attention(t, from, false),
+        "next-attention" => tr_step_attention(t, from, true, app.cfg.attention_active),
+        "prev-attention" | "previous-attention" => tr_step_attention(t, from, false, app.cfg.attention_active),
         _ => {
             let n: u64 = try { std.num.parse_u64(to)? } catch { _ => 0u64 }
             if n == 0u64 || n > order.len() { return .Fail("session.go requires --to next|prev|next-visible|prev-visible|first|last|next-attention|prev-attention|back|forward|N") }
@@ -977,8 +1005,8 @@ priv fn ca_workspace(
             if ids.len() == app.wins[at.wi].model.tree.sessions.len() { return .Fail("cannot delete the workspace holding every session") }
             let _ = ca_close(mut app, ids.view_of(), mux, now_ns)
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if tr_find_workspace(app.wins[wi].model.tree, id) is .Some(w) { let _ = app.wins[wi].model.tree.workspaces.try_remove(w) }
-                if app.wins[wi].model.tree.active_workspace == id { app.wins[wi].model.tree.active_workspace = app.wins[wi].model.tree.workspaces[0u64].id.clone() }
+                tr_remove_workspace(mut app.wins[wi].model.tree, id)
+                ca_keep_visible(mut app, wi, mux, now_ns)
             }
         }
         _ => return .Fail("unsupported command: ${cmd}"),
@@ -1609,13 +1637,14 @@ priv fn ca_run(
     match cmd {
         "version" => .Result("{\"app\":{\"version\":\"${CA_VERSION}\"}}"),
         "tree" => match ca_window(app, ca_str(args, "window")) {
-            .Ok(id) => .Result(ca_tree(app.wins[bt_find_win_idx(app.wins.view_of(), id) ?? 0u64].model)),
+            .Ok(id) => .Result(ca_tree(app.wins[bt_find_win_idx(app.wins.view_of(), id) ?? 0u64].model, now_ns)),
             .Err(e) => .Fail(e),
         },
         "dashboard" => ds_command(mut app, args, mux, now_ns),
         "window.input" => ca_input(mut app, args, mux, now_ns),
         "palette.open" => xt_palette(mut app, ca_str(args, "query") ?? "", now_ns),
         "job.done" => ca_job_done(mut app, args, mux, now_ns),
+        "install.done" => is_done(mut app, args, now_ns),
         "remote.list" | "remote.menu" | "remote.done" | "remote.state" | "remote.clear" | "session.remote.new" | "zmx.tree" | "zmx.attach" | "zmx.attach.group" => rm_command(mut app, cmd, target, args, mux, now_ns),
         "window.remote.open" | "window.remote.reconnect" | "window.remote.dismiss" | "window.remote.hidden" | "session.detach" | "session.reattach" | "workspace.detach" | "workspace.reattach" => mi_command(mut app, cmd, target, args, mux, now_ns),
         "update.check" => .Fail("update checks are off: this build has no update feed"),

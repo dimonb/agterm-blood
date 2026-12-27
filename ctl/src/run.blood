@@ -1,0 +1,428 @@
+/// Carries a command out: one request for most of them, a loop for those that wait.
+namespace agbloodctl
+
+priv const RN_POLL_NS: u64 = 250_000_000u64
+/// How long an event stream waits for an app that restarts.
+priv const RN_RETRY_NS: u64 = 30_000_000_000u64
+
+priv fn out(text: str) needs { std.sys.Stdio } fails { CtFail } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch { _ => { fail .Exit(1u8) } }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { CtFail } { out("${line}\n")? }
+
+priv fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn nap(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+
+/// Sends `r` and answers the reply, which may be a refusal.
+priv fn ask(w: CtWire, r: CtReq) -> CtReply needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CtFail } {
+    let got: Result<CtReply, CtLost> = try cl_send(w, r)
+    match move got { .Ok(a) => move a, .Err(e) => fail (if e.late { CtFail.Late } else { CtFail.Failed(e.text.clone()) }) }
+}
+
+/// What to say when the app is too old to know `cmd`; empty for commands every version has.
+priv fn rn_too_old(cmd: str) -> str {
+    let what: str = match cmd {
+        "session.companion.new" | "session.companion.duplicate" | "session.companion.page" => "companions",
+        "session.companion.move" => "companion moves",
+        "session.companion.promote" => "companion promotion",
+        "session.companion.convert" => "convert",
+        "session.page" => "page sessions",
+        "session.split.close.pane" => "closing a pane by its id",
+        "session.paste.text" => "text paste",
+        "session.terminate" => "terminate",
+        "session.close.checked" => "checked close",
+        "session.remote.new" => "remote sessions",
+        "session.undo" => "session undo",
+        "ask.agent" => "agent questions",
+        "insert.submit" => "--submit",
+        "zmx.attach.group" => "group attach",
+        "zmx.kill.pane" => "a pinned pane kill",
+        _ => return "",
+    }
+    "the running app is too old for ${what}"
+}
+
+/// Prints a reply the usual way and answers the exit code.
+priv fn rn_print(l: CtLine, r: CtReq, a: CtReply, echo: bool) -> u8 needs { std.sys.Stdio } fails { CtFail } {
+    if has(l, "json") { say(a.line)?; return if a.ok { 0u8 } else { 1u8 } }
+    if a.ok { say(fm_reply(a, echo))?; return 0u8 }
+    let old: str = rn_too_old(r.cmd)
+    if !old.is_empty() && a.error.starts_with("invalid request:") && a.error.contains(r.cmd) { complain("error: ${old}") } else { complain(fm_error(a)) }
+    1u8
+}
+
+/// Stops with the refusal printed, unless the app agreed.
+priv fn rn_agreed(l: CtLine, r: CtReq, a: CtReply) needs { std.sys.Stdio } fails { CtFail } { if !a.ok { fail .Exit(rn_print(l, r, a, false)?) } }
+
+priv fn rn_command(l: CtLine) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process } fails { CtFail } {
+    let path: str = l.row.path.clone()
+    if path.starts_with("install ") { return in_run(l)? }
+    if path == "keymap check" { return rn_keymap_check(l)? }
+    let w: CtWire = CtWire { path: cl_path(l), until_ns: 0u64 }
+    if path == "session wait" { return rn_wait(l, w)? }
+    if path == "pick open" { return rn_pick(l, w)? }
+    let r: CtReq = rq_build(l)?
+    match path {
+        "events" => return rn_events(l, w, r)?,
+        "msg read" => return rn_msg_read(l, w, r)?,
+        "msg send" => return rn_msg_send(l, w, r)?,
+        "ask open" => return rn_modal(l, w, r, "ask")?,
+        "ask result" => return rn_finish(l, r, ask(w, r)?, "ask")?,
+        "pick result" => return rn_finish(l, r, ask(w, r)?, "pick")?,
+        "insert" => return rn_insert(l, w, r)?,
+        "session overlay open" => if has(l, "block") { return if has(l, "html") { rn_page(l, w, r)? } else { rn_block(l, w, r)? } },
+        _ => {}
+    }
+    let a: CtReply = ask(w, r)?
+    if path == "session overlay result" && has(l, "page") { return rn_outcome(l, r, a)? }
+    if has(l, "json") || !a.ok {
+        let code: u8 = rn_print(l, r, a, false)?
+        if r.cmd == "zmx.attach.group" && !has(l, "json") { rn_group_note(l, a) }
+        return code
+    }
+    match path {
+        "msg ack" => say("acked ${nd_len(a.result, "acked")}")?,
+        "session convert" => if nd_str(a.result, "parent") is .Some(id) { say(id)? },
+        "session overlay page" => if nd(a.result, "document") is .Some(d) {
+            let text: str = fm_document(d)
+            say(if std.sys.Stdio.is_tty(1i32) { fm_harmless(text) } else { text })?
+        } else { say(fm_reply(a, false))? },
+        "zmx attach" => if r.cmd == "zmx.attach.group" {
+            say(nd_or(a.result, "id", "ok"))?
+            if nd(a.result, "remoteGroup") is .Some(g) { for row in nd_map(g, "companions", |c| "  ${nd_or(c, "origin", "")} -> ${nd_or(c, "id", "-")}") { say(row)? } }
+            rn_group_note(l, a)
+        } else { say(fm_reply(a, true))? },
+        "version" => {
+            say(fm_reply(a, false))?
+            if (try std.sys.Process.self_path()) is .Ok(exe) { say("client: ${exe}")? }
+        }
+        _ => say(fm_reply(a, (l.row.share & CT_ECHO) != 0u64 || r.cmd == "session.page" || r.cmd == "session.companion.page"))?,
+    }
+    0u8
+}
+
+priv fn rn_group_note(l: CtLine, a: CtReply) needs { std.sys.Stdio } {
+    if nd(a.result, "remoteGroup") is .Some(g) {
+        if nd_has(g, "membershipKnown") && !nd_bool(g, "membershipKnown") {
+            complain("note: ${val(l, "host") ?? ""} does not report group membership; unlisted companions cannot be detected")
+        }
+    }
+}
+
+/// The app's own parser reads the file, so this can never disagree with what the app will load.
+priv fn rn_keymap_check(l: CtLine) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { CtFail } {
+    let file: str = val(l, "file") ?? ""
+    let app: str = "${in_dir_of(in_self())}/agterm-blood"
+    let cmd: std.sys.Command = std.sys.command(app)
+    cmd.args = ["__keymap", file]
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move got {
+        .Ok(done) => {
+            out(done.stdout)?
+            if !done.stderr.is_empty() { complain(done.stderr.trim_end()) }
+            if done.status is .Code(c) { c } else { 1u8 }
+        }
+        .Err(_) => fail .Failed("cannot run ${app}, whose parser this uses"),
+    }
+}
+
+// ---------------------------------------------------------------- dialogs and pages
+
+/// The pause after the `n`th answer that said "not yet".
+priv fn rn_pause(n: u64) needs { std.sys.Clock } { nap(if n <= 10u64 { 100_000_000u64 } else { 500_000_000u64 }) }
+
+priv fn rn_pick(l: CtLine, w: CtWire) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { CtFail } {
+    let r: CtReq = rq_build(l)?
+    if val(l, "session") is .Some(id) { r.target = .Some(id) }
+    rn_modal(l, w, r, "pick")?
+}
+
+/// Opens a dialog and waits for its answer. One left without a reader is closed.
+priv fn rn_modal(l: CtLine, w: CtWire, r: CtReq, family: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let opened: CtReply = ask(w, r)?
+    rn_agreed(l, r, opened)?
+    let .Some(id) = nd_str(opened.result, "id") else { complain("error: ${family}.open result missing id"); return 1u8 }
+    if has(l, "no-block") {
+        say(match nd_str(opened.result, "token") { .Some(t) => "{\"id\":${js(id)},\"token\":${js(t)}}", .None => "{\"id\":${js(id)}}" })?
+        return 0u8
+    }
+    let poll: CtReq = rq_for("${family}.result", id)
+    let waited: u64 = 0u64
+    // The app ends a question by itself, but not a picker.
+    let until: u64 = if family == "pick" { rn_deadline(l)? } else { 0u64 }
+    loop {
+        if until > 0u64 && std.sys.Clock.now() >= until { let _ = try cl_send(w, rq_for("pick.cancel", id)); until = 0u64 }
+        let got: Result<CtReply, CtLost> = try cl_send(w, poll)
+        let a: CtReply = match move got {
+            .Ok(a) => move a,
+            .Err(e) => { let _ = try cl_send(w, rq_for("${family}.cancel", id)); fail .Failed(e.text.clone()) }
+        }
+        rn_agreed(l, poll, a)?
+        if !nd_has(a.result, family) { let _ = try cl_send(w, rq_for("${family}.cancel", id)) }
+        let pending: bool = match nd(a.result, family) { .Some(v) => nd_str(v, "result") == .Some("pending"), .None => false }
+        if !pending { return rn_finish(l, poll, a, family)? }
+        waited += 1u64
+        rn_pause(waited)
+    }
+}
+
+/// Prints a dialog's answer as JSON. Its kind is the exit code.
+priv fn rn_finish(l: CtLine, r: CtReq, a: CtReply, family: str) -> u8 needs { std.sys.Stdio } fails { CtFail } {
+    rn_agreed(l, r, a)?
+    let .Some(answer) = nd(a.result, family) else { complain("error: ${family}.result missing result"); return 1u8 }
+    say(answer.encode())?
+    match nd_or(answer, "result", "") { "answered" | "picked" | "custom" => 0u8, "cancelled" => 2u8, "escaped" => 3u8, _ => 1u8 }
+}
+
+/// Runs a program in an overlay and exits with its code.
+priv fn rn_block(l: CtLine, w: CtWire, r: CtReq) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let opened: CtReply = ask(w, r)?
+    rn_agreed(l, r, opened)?
+    let .Some(id) = nd_str(opened.result, "id") else { say(fm_reply(opened, false))?; return 1u8 }
+    let poll: CtReq = rq_for("session.overlay.result", id)
+    if val(l, "pane") is .Some(p) { rq_text(mut poll, "pane", p) }
+    loop {
+        let a: CtReply = ask(w, poll)?
+        if !a.ok && a.error == "overlay still running" { nap(100_000_000u64); continue }
+        rn_agreed(l, poll, a)?
+        if has(l, "json") { say(a.line)? }
+        let .Some(code) = nd_int(a.result, "exitCode") else { complain("error: result missing exit code"); return 1u8 }
+        return (code % 256i64).to_u8()
+    }
+}
+
+/// Opens a page and waits for what it answers.
+priv fn rn_page(l: CtLine, w: CtWire, r: CtReq) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let opened: CtReply = ask(w, r)?
+    rn_agreed(l, r, opened)?
+    let .Some(page) = nd_str(opened.result, "pageID") else { complain("error: session.overlay.open result missing pageID"); return 1u8 }
+    let poll: CtReq = rq_new("session.overlay.result")
+    rq_text(mut poll, "page", page)
+    let waited: u64 = 0u64
+    loop {
+        let a: CtReply = ask(w, poll)?
+        let pending: bool = match nd(a.result, "pageOutcome") { .Some(v) => nd_str(v, "outcome") == .Some("pending"), .None => false }
+        if !pending { return rn_outcome(l, poll, a)? }
+        waited += 1u64
+        rn_pause(waited)
+    }
+}
+
+priv fn rn_outcome(l: CtLine, r: CtReq, a: CtReply) -> u8 needs { std.sys.Stdio } fails { CtFail } {
+    rn_agreed(l, r, a)?
+    let .Some(outcome) = nd(a.result, "pageOutcome") else { complain("error: session.overlay.result missing the page outcome"); return 1u8 }
+    say(if has(l, "json") { a.line.clone() } else { outcome.encode() })?
+    match nd_or(outcome, "outcome", "") { "submitted" => 0u8, "dismissed" => 2u8, _ => 1u8 }
+}
+
+/// Exit 2 says the text may have arrived, so nobody types it a second time.
+priv fn rn_insert(l: CtLine, w: CtWire, r: CtReq) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let got: Result<CtReply, CtLost> = try cl_send(w, r)
+    let a: CtReply = match move got {
+        .Ok(a) => move a,
+        .Err(e) => { complain("Error: ${e.text}"); return if e.sent { 2u8 } else { 1u8 } }
+    }
+    let code: u8 = rn_print(l, r, a, false)?
+    if code == 0u8 { return 0u8 }
+    match nd_or(a.result, "insert", "") { "unconfirmed" => 2u8, "unsubmitted" => 3u8, _ => 1u8 }
+}
+
+// ---------------------------------------------------------------- messages
+
+priv fn rn_msg_send(l: CtLine, w: CtWire, r: CtReq) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let a: CtReply = ask(w, r)?
+    rn_agreed(l, r, a)?
+    let refused: Vec<str> = nd_map(a.result, "rejected", |x| "rejected ${nd_or(x, "address", "")}: ${nd_str(x, "detail") ?? nd_or(x, "reason", "")}")
+    say(if has(l, "json") { a.line.clone() } else { nd_or(a.result, "messageID", "") })?
+    if !has(l, "json") { for line in refused { complain(line) } }
+    if refused.is_empty() { 0u8 } else { 1u8 }
+}
+
+priv fn rn_deadline(l: CtLine) -> u64 needs { std.sys.Clock } fails { CtFail } {
+    match ck_num(l, "timeout")? { .Some(s) => std.sys.Clock.now() + (s * 1.0e9f64).to_u64(), .None => 0u64 }
+}
+
+priv fn rn_msg_read(l: CtLine, w: CtWire, r: CtReq) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let until: u64 = rn_deadline(l)?
+    let wire: CtWire = CtWire { path: w.path.clone(), until_ns: until }
+    loop {
+        let a: CtReply = ask(wire, r)?
+        rn_agreed(l, r, a)?
+        let ids: Vec<str> = nd_map(a.result, "messages", |m| nd_or(m, "id", ""))
+        // A batch that was not removed as printed would be read twice, or lost.
+        if has(l, "ack") && (!nd_has(a.result, "acked") || nd_strs(a.result, "acked") != ids) {
+            complain("error: the app did not confirm which messages it removed; nothing was printed")
+            return 1u8
+        }
+        if has(l, "wait") && ids.is_empty() {
+            let now: u64 = std.sys.Clock.now()
+            if until > 0u64 && now >= until { fail .Late }
+            nap(if until > 0u64 { std.num.min(RN_POLL_NS, until - now) } else { RN_POLL_NS })
+            continue
+        }
+        if has(l, "json") { say(a.line)?; return 0u8 }
+        for row in nd_map(a.result, "messages", |m| rn_message(m)) { out(row)? }
+        let left: i64 = nd_int(a.result, "remaining") ?? 0i64
+        if left > 0i64 { complain("${left} more pending") }
+        return 0u8
+    }
+}
+
+priv fn rn_message(m: std.json.Value) -> str {
+    let body: str = nd_or(m, "body", "")
+    "${nd_or(m, "id", "")} from ${nd_or(m, "from", "outside agterm")}\n${body}${if body.ends_with("\n") { "" } else { "\n" }}"
+}
+
+// ---------------------------------------------------------------- events
+
+/// A place in the app's event log, kept across restarts of the app.
+priv struct RnStream {
+    /// The request without a cursor.
+    priv first: CtReq,
+    priv run: str,
+    priv after: str,
+    priv delay_ns: u64,
+    priv retried_ns: u64,
+}
+
+priv fn rn_stream(first: CtReq) -> RnStream {
+    RnStream { first: first.clone(), run: "", after: "", delay_ns: RN_POLL_NS, retried_ns: 0u64 }
+}
+
+/// The next batch: its events, or nothing after a pause for an app that is restarting.
+priv fn rn_next(w: CtWire, mut s: RnStream) -> Option<std.json.Value> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CtFail } {
+    let r: CtReq = s.first.clone()
+    if !s.run.is_empty() { rq_text(mut r, "run", s.run); rq_text(mut r, "after", s.after) }
+    let got: Result<CtReply, CtLost> = try cl_send(w, r)
+    match move got {
+        .Ok(a) => {
+            s.delay_ns = RN_POLL_NS
+            s.retried_ns = 0u64
+            if !a.ok { fail .Failed(a.error.clone()) }
+            let .Some(batch) = nd(a.result, "events") else { fail .Failed("events.read response missing events") }
+            s.run = nd_or(batch, "run", "")
+            s.after = match nd(batch, "next") { .Some(n) => n.as_str() ?? n.encode(), .None => "0" }
+            .Some(nd_copy(batch, "items"))
+        }
+        .Err(e) => {
+            if s.run.is_empty() || !e.refused || s.retried_ns >= RN_RETRY_NS { fail (if e.late { CtFail.Late } else { CtFail.Failed(e.text.clone()) }) }
+            let now: u64 = std.sys.Clock.now()
+            nap(if w.until_ns > now { std.num.min(s.delay_ns, w.until_ns - now) } else { s.delay_ns })
+            s.retried_ns += s.delay_ns
+            s.delay_ns = std.num.min(s.delay_ns * 2u64, 4_000_000_000u64)
+            .None
+        }
+    }
+}
+
+priv fn rn_events(l: CtLine, w: CtWire, r: CtReq) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let first: CtReq = r.clone()
+    first.args.retain(|a| a.0 != "run" && a.0 != "after")
+    let s: RnStream = rn_stream(first)
+    if val(l, "run") is .Some(run) { s.run = run.upper(); s.after = val(l, "after") ?? "0" }
+    loop {
+        let .Some(items) = rn_next(w, mut s)? else { continue }
+        for i in 0..items.len() { if items.at_view(i) is .Some(e) { say(if has(l, "json") { e.encode() } else { fm_event(e) })? } }
+        if items.len() == 0u64 { nap(RN_POLL_NS) }
+    }
+}
+
+// ---------------------------------------------------------------- session wait
+
+priv struct RnSession { priv id: str, priv window: str, priv status: str }
+
+priv fn rn_tree(w: CtWire, window: str) -> CtReply needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CtFail } {
+    let r: CtReq = rq_new("tree")
+    rq_text(mut r, "window", window)
+    ask(w, r)?
+}
+
+/// Every session of a tree, as `id status active`.
+priv fn rn_sessions(a: CtReply) -> Vec<(str, str, bool)> {
+    let found: Vec<(str, str, bool)> = Vec.new<(str, str, bool)>()
+    let .Some(tree) = nd(a.result, "tree") else { return found }
+    let .Some(spaces) = nd(tree, "workspaces") else { return found }
+    for i in 0..spaces.len() {
+        let .Some(space) = spaces.at_view(i) else { continue }
+        let .Some(list) = nd(space, "sessions") else { continue }
+        for k in 0..list.len() { if list.at_view(k) is .Some(s) { found.push((nd_or(s, "id", ""), nd_or(s, "status", "idle"), nd_bool(s, "active"))) } }
+    }
+    found
+}
+
+/// Finds the session `target` names in any open window.
+priv fn rn_find(w: CtWire, target: str) -> RnSession needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CtFail } {
+    let list: CtReply = ask(w, rq_new("window.list"))?
+    if !list.ok { fail .Failed(list.error.clone()) }
+    let .Some(windows) = nd(list.result, "windows") else { fail .Failed("window.list response missing windows") }
+    let all: Vec<(RnSession, bool)> = Vec.new<(RnSession, bool)>()
+    for i in 0..windows.len() {
+        let .Some(win) = windows.at_view(i) else { continue }
+        if !nd_bool(win, "open") { continue }
+        let id: str = nd_or(win, "id", "")
+        let tree: CtReply = rn_tree(w, id)?
+        if !tree.ok { fail .Failed(tree.error.clone()) }
+        for s in rn_sessions(tree) { all.push((RnSession { id: s.0.clone(), window: id.clone(), status: s.1.clone() }, s.2 && nd_bool(win, "active"))) }
+    }
+    let want: str = target.ascii_lower_str()
+    let hits: Vec<RnSession> = Vec.new<RnSession>()
+    for s in all {
+        let id: str = s.0.id.ascii_lower_str()
+        if target == "active" { if s.1 { return s.0.clone() }; continue }
+        if id == want { return s.0.clone() }
+        if !want.is_empty() && id.starts_with(want) { hits.push(s.0.clone()) }
+    }
+    if hits.len() == 1u64 { return hits[0u64].clone() }
+    if hits.is_empty() { fail .Failed("no such session: ${target}") }
+    fail .Failed("ambiguous session prefix '${target}' → ${std.text.join(hits.map(|h| fm_short(h.id)), ", ")}")
+}
+
+priv fn rn_wait(l: CtLine, w: CtWire) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let wire: CtWire = CtWire { path: w.path.clone(), until_ns: rn_deadline(l)? }
+    let .Some((id, status)) = rn_match(l, wire)? else { complain("session closed"); return 2u8 }
+    say(if has(l, "json") { "{\"id\":${js(id)},\"status\":${js(status)}}" } else { status })?
+    0u8
+}
+
+/// Waits until the session's status is one of those asked for; nothing when it closes first.
+priv fn rn_match(l: CtLine, w: CtWire) -> Option<(str, str)> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CtFail } {
+    let wanted: Vec<str> = vals(l, "until")
+    let first: CtReq = rq_new("events.read")
+    rq_put_kinds(mut first, ["status", "session.closed", "tree.changed"])
+    let s: RnStream = rn_stream(first)
+    // The cursor comes before the look at the tree, so no change in between is missed.
+    let _ = rn_next(w, mut s)?
+    let me: RnSession = rn_find(w, val(l, "target") ?? "active")?
+    if wanted.any(|x| x == me.status) { return .Some((me.id, me.status)) }
+    let completes: bool = wanted.any(|x| x == "completed")
+    let restored: bool = false
+    loop {
+        if w.until_ns > 0u64 && std.sys.Clock.now() >= w.until_ns { fail .Late }
+        let .Some(items) = rn_next(w, mut s)? else { continue }
+        let changed: bool = false
+        for i in 0..items.len() {
+            let .Some(e) = items.at_view(i) else { continue }
+            let kind: str = nd_or(e, "kind", "")
+            if kind == "tree.changed" { if nd_or(e, "window", "") == me.window { changed = true }; continue }
+            if nd_or(e, "session", "").ascii_lower_str() != me.id.ascii_lower_str() { continue }
+            if kind == "session.closed" { return .None }
+            let .Some(p) = nd(e, "payload") else { continue }
+            // One that auto-reset cleared between two reads is still the one waited for.
+            if completes && nd_str(p, "previous") == .Some("completed") { return .Some((me.id, "completed")) }
+            let status: str = nd_or(p, "status", "")
+            if wanted.any(|x| x == status) { return .Some((me.id, status)) }
+        }
+        if restored && items.len() == 0u64 { return .Some((me.id, "completed")) }
+        // A status restored after a restart of the app sends no event, only a changed tree.
+        if changed && completes && !restored {
+            restored = rn_sessions(rn_tree(w, me.window)?).any(|x| x.0 == me.id && x.1 == "completed")
+            if restored { continue }
+        }
+        if items.len() == 0u64 {
+            let now: u64 = std.sys.Clock.now()
+            nap(if w.until_ns > now { std.num.min(RN_POLL_NS, w.until_ns - now) } else { RN_POLL_NS })
+        }
+    }
+}

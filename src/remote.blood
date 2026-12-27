@@ -179,6 +179,7 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 w.field_str("status", tr_status_name(s.mark.status))
                 if s.mark.auto_reset { w.field_bool("statusAutoReset", true) }
                 if s.mark.pane is .Some(p) { w.field_str("statusDaemon", kp_name(tr_pane_id(m.tree, p))) }
+                if s.status_since_ms > 0u64 { w.field_f64("statusSince", s.status_since_ms.to_f64() / 1000.0f64) }
             }
             if s.unseen > 0u64 { w.field_u64("unseen", s.unseen) }
             if s.flagged { w.field_bool("flagged", true) }
@@ -228,7 +229,7 @@ priv fn rm_send(mut agent: BtAgent, move job: RmJob, line: str) -> CaRes needs {
     if !fr_host_ok(job.host) { return .Fail("invalid host: ${job.host}") }
     if agent.jobs.exe.is_empty() { return .Fail("remote sessions are not available") }
     let words: Vec<str> = [agent.jobs.exe.clone(), "__fetch", ct_socket_path(agent.state_dir), "${job.id}", fr_ssh(job.host, false, ["__ctl", line.clone()])]
-    if !kp_detach([], words.view_of()) { return .Fail("cannot start ssh") }
+    if !kp_detach([], words.view_of(), "") { return .Fail("cannot start ssh") }
     let waits: bool = job.conn != 0u64
     agent.remote.jobs.push(move job)
     if waits { .Later } else { .Done }
@@ -451,10 +452,17 @@ priv fn rm_report(
     }
     for h in 0..app.agent.remote.hosts.len() {
         if app.agent.remote.hosts[h].host != job.host { continue }
+        // Another pane's refused login can have held a pane back just as well.
+        if ok { rh_release(mut app, job.host) }
         if ok && app.agent.remote.hosts[h].quiet { rh_rearm(mut app, job.host) } else if !ok && why == FR_REFUSED { app.agent.remote.hosts[h].quiet = true }
     }
     match job.kind {
-        .Told => { rh_told(mut app, job.host, job.session, job.row); return .Done }
+        .Told => {
+            rh_told(mut app, job.host, job.session, job.row)
+            // Not when the host itself refused: it would again.
+            if !ok { rh_untold(mut app, job.host, job.session) }
+            return .Done
+        }
         .Terminate => { rh_ended(mut app, job, root, why, ok, mux, now_ns); return .Done }
         _ => {}
     }
@@ -609,6 +617,11 @@ priv fn rm_open(mut app: BtApp, wi: u64, host: str, entry: std.json.DocNode, id:
     if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { return .Err("too many sessions") }
     let row: SsSession = match rm_row(host, entry, id, parent, workspace) { .Ok(r) => r.clone(), .Err(e) => return .Err(e.clone()) }
     let _ = ss_put_back(row, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
+    // The listing it is made from is its first report, and a wait that is there already makes no sound.
+    if ca_str(entry, "status") != .Some("blocked") && (tr_find_session(app.wins[wi].model.tree, id) is .Some(si)) && (app.wins[wi].model.tree.sessions[si].far.clone() is .Some(far)) {
+        far.heard = true
+        app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+    }
     tr_touch(mut app.wins[wi].model.tree)
     .Ok(id.clone())
 }
@@ -646,6 +659,12 @@ priv fn rm_name_ok(name: str) -> bool {
     true
 }
 
+/// Whether the user hears of a status the host reports: a wait that began while the row had its reports, not one that
+/// was there before. `now` is what the row showed; `anew` when the status ended and came back unseen.
+priv fn rm_rings(far: TrFar, status: TrStatus, now: TrStatus, anew: bool) -> bool {
+    far.heard && far.link == .Connected && status is .Blocked && (anew || (!(far.said is .Blocked) && !(now is .Blocked)))
+}
+
 /// Copies what `host` says about its sessions onto the rows attached from it. When it can't be reached,
 /// its status goes away, since nobody can vouch for it. The host's and those set here share the row as panes do.
 priv fn rm_mirror(
@@ -666,11 +685,15 @@ priv fn rm_mirror(
             let owner: str = if entry is .Some(e) { ca_str(e, "statusDaemon") ?? "" } else { "" }
             let shown: bool = rh_shown(app.wins[wi].model.tree.sessions[si])
             let idle: bool = status is .Idle
-            let news: bool = status != far.said || auto != far.said_auto || owner != far.said_pane
+            // A status can end and come back between two reports. An older host does not say since when it has it.
+            let since: f64 = if entry is .Some(e) { ca_f64(e, "statusSince") ?? 0.0f64 } else { 0.0f64 }
+            let anew: bool = status == far.said && since != far.said_since && since > 0.0f64 && far.said_since > 0.0f64
+            let news: bool = anew || status != far.said || auto != far.said_auto || owner != far.said_pane
             // A status the host still has comes back to a row that shows nothing, and its question to any other.
             let now: TrStatus = app.wins[wi].model.tree.sessions[si].mark.status
             let bare: bool = !idle && !far.hushed && ((now is .Idle) || (status == .Blocked && now != .Blocked))
             let had: bool = shown
+            let followed: bool = app.wins[wi].model.tree.sessions[si].followed
             if idle || !up {
                 if tr_rest(mut app.wins[wi].model.tree.sessions[si], .None) { had = true }
                 if shown { bt_set_mark(mut app, wi, si, tr_remaining(app.wins[wi].model.tree.sessions[si])) }
@@ -678,18 +701,35 @@ priv fn rm_mirror(
                 // The host counts as one more pane of the row.
                 let mark: TrMark = tr_report(mut app.wins[wi].model.tree.sessions[si], TrMark { status, auto_reset: auto })
                 bt_set_mark(mut app, wi, si, mark)
+                if anew && status is .Blocked {
+                    app.wins[wi].model.tree.sessions[si].followed = tr_snoozed(app.wins[wi].model.tree, si)
+                } else if !news && followed {
+                    // Auto-follow has been to the one that only shows again.
+                    app.wins[wi].model.tree.sessions[si].followed = true
+                }
+                if news && rm_rings(far, status, now, anew) && !app.agent.hidden && !app.cfg.blocked_sound.is_empty() && !tr_snoozed(app.wins[wi].model.tree, si) {
+                    let _ = NvSys.sound(nv(app.cfg.blocked_sound).view_of(), 1u64)
+                }
             }
             if up {
                 far.said = status
                 far.said_auto = auto
                 far.said_pane = owner
+                far.said_since = since
+                far.heard = entry is .Some(_)
             } else {
+                far.heard = false
                 far.seen_told = 0u64
                 // What was taken off here is news when the link is back.
                 if had { far.said = .Idle }
             }
             if news || !up { far.hushed = false }
-            far.typed_told = false
+            // The host may keep a status whatever is typed, and every word to it is a login.
+            if news || since == 0.0f64 || !up || far.tell_again {
+                far.typed_told = false
+                far.submit_told = false
+                far.tell_again = false
+            }
             far.cut_told = false
             if app.wins[wi].model.tree.sessions[si].context != context {
                 app.wins[wi].model.tree.sessions[si].context = context
@@ -834,7 +874,7 @@ priv fn rm_tick(
         app.agent.remote.next += 1u64
         app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, state: .Connecting, error: "" })
         let words: Vec<str> = [app.agent.jobs.exe.clone(), "__watch", ct_socket_path(app.agent.state_dir), "${id}", fr_ssh(host, false, ["__follow"])]
-        let _ = kp_detach([], words.view_of())
+        let _ = kp_detach([], words.view_of(), "")
     }
     rh_share(mut app)
 }

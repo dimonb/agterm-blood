@@ -1,0 +1,347 @@
+/// `agbloodctl install`: puts the command, the agent skill and the status hooks into the user's home.
+namespace agbloodctl
+
+priv const IN_SKILL_MARK: str = "<!-- agterm-skill -->"
+
+/// What a step has to say, and whether the user has something to do about it.
+priv struct InReport {
+    priv lines: Vec<str>,
+    priv trouble: bool,
+    /// The skill was asked for and went nowhere.
+    priv nothing: bool = false,
+    /// OpenCode is here, but which version of it could not be told: `--opencode` has to say.
+    priv which_opencode: bool,
+}
+
+priv fn in_ok(mut r: InReport, line: str) { r.lines.push(line.clone()) }
+
+priv fn in_bad(mut r: InReport, line: str) { r.lines.push(line.clone()); r.trouble = true }
+
+priv fn in_dir_of(path: str) -> str { std.path.parent(path) catch { _ => "." } }
+
+priv fn in_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+/// Whether anything is there, a link to nowhere included.
+priv fn in_present(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false } }
+
+/// Where a link at `path` leads, so that a write keeps the link.
+priv fn in_real(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) catch { _ => path.clone() } }
+
+/// A file's text, empty when there is none. Fails for one that cannot be read.
+priv fn in_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !in_present(path) { return .Some("") }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+/// The permissions of a file, those of the file a link leads to included: `stat` itself describes the link.
+priv fn in_mode(path: str, other: u32) -> u32 needs { std.sys.Fs } { try { (std.sys.Fs.stat(in_real(path))?.mode & 0o777u16).to_u32() } catch { _ => other } }
+
+/// Replaces a file in one step, through a link. The new one has the permissions `mode`, less the umask, from the start:
+/// std's `write_atomic` would open a private file to others.
+priv fn in_put(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } {
+    let real: str = in_real(path)
+    let temp: str = "${real}.agterm-new"
+    try {
+        std.sys.Fs.make_dir_all(in_dir_of(real))?
+        let _ = try std.sys.Fs.remove(temp)
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
+        let whole: bool = try { std.sys.Fs.write_all(fd, bytes)?; std.sys.Fs.sync(fd, .Ordered)?; true } catch { _ => false }
+        std.sys.Fs.close_quiet(move fd)
+        if whole && try { std.sys.Fs.rename(temp, real)?; true } catch { _ => false } { return true }
+        let _ = try std.sys.Fs.remove(temp)
+        false
+    } catch { _ => false }
+}
+
+priv fn in_write(path: str, text: str) -> bool needs { std.sys.Fs } { in_put(path, std.bytes.of_str(text).view_of(), in_mode(path, 0o644u32)) }
+
+/// Writes over a file of the user's, which is kept beside it as `.bak`.
+priv fn in_change(path: str, old: str, new: str) -> bool needs { std.sys.Fs } {
+    if !old.is_empty() && !in_put("${path}.bak", std.bytes.of_str(old).view_of(), in_mode(path, 0o600u32)) { return false }
+    in_write(path, new)
+}
+
+priv fn in_copy(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for e in std.sys.Fs.list(from)? {
+        let (a, b): (str, str) = ("${from}/${e.name}", "${to}/${e.name}")
+        if e.kind is .Dir { in_copy(a, b)?; continue }
+        if !in_put(b, std.sys.Fs.read(a)?.view_of(), in_mode(a, 0o644u32)) { fail std.sys.io_of(std.os.EIO, b) }
+    }
+}
+
+/// Puts a copy of `from` where `to` is. The old one goes only once the new one is complete.
+priv fn in_replace(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let fresh: str = "${to}.agterm-new"
+    try {
+        if in_present(fresh) { std.sys.Fs.remove_tree(fresh)? }
+        in_copy(from, fresh)?
+        if in_present(to) { if std.sys.Fs.lstat(to)?.kind is .Dir { std.sys.Fs.remove_tree(to)? } else { std.sys.Fs.remove(to)? } }
+        std.sys.Fs.rename(fresh, to)?
+        true
+    } catch { _ => false }
+}
+
+priv fn in_env(name: str) -> Option<str> needs { std.sys.Env } { match std.sys.Env.var(name) { .Some(v) => if v.is_empty() { .None } else { .Some(v) }, .None => .None } }
+
+/// The directory `name` gives, else `other`.
+priv fn in_place(name: str, other: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match in_env(name) { .Some(p) => if p.starts_with("/") { p } else { "${in_real(".")}/${p}" }, .None => other.clone() }
+}
+
+/// A directory in words: one that `name` gave says so.
+priv fn in_whose(name: str, dir: str) -> str needs { std.sys.Env } { if in_env(name) is .Some(_) { "${dir} (your ${name})" } else { dir.clone() } }
+
+/// This program, past any link.
+priv fn in_self() -> str needs { std.sys.Process, std.sys.Fs } { in_real(std.sys.Process.self_path() catch { _ => "agbloodctl" }) }
+
+/// The skill and the hook scripts: in the bundle beside the program, or in the source tree for a development build.
+priv fn in_resources(name: str) -> str needs { std.sys.Process, std.sys.Fs } fails { CtFail } {
+    let up: str = in_dir_of(in_dir_of(in_self()))
+    for dir in ["${up}/Resources/agterm", "${up}/packaging/agterm"] { if in_exists("${dir}/${name}") { return "${dir}/${name}" } }
+    fail .Failed("${name} is missing from ${up}/Resources/agterm; the app bundle is incomplete")
+}
+
+/// A tool on PATH, or where tools usually are: an app started from Finder has a PATH without them.
+priv fn in_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which(name, .AllowScripts) is .Some(exe) { return .Some(exe) }
+    for dir in ["${std.sys.Env.var("HOME") ?? ""}/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
+        if in_exists("${dir}/${name}") && in_mode("${dir}/${name}", 0u32) & 0o111u32 != 0u32 { return .Some("${dir}/${name}") }
+    }
+    .None
+}
+
+/// What `name --version` prints; nothing when it is missing, fails or takes over five seconds.
+priv fn in_version(name: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(exe) = in_tool(name) else { return "" }
+    let cmd: std.sys.Command = std.sys.command(exe)
+    cmd.args = ["--version"]
+    cmd.timeout_ns = 5_000_000_000u64
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move got { .Ok(o) => if o.status is .Code(0u8) { o.stdout.clone() } else { "" }, .Err(_) => "" }
+}
+
+priv fn in_run(l: CtLine) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CtFail } {
+    let .Some(home) = in_env("HOME") else { fail .Failed("HOME is not set") }
+    let what: str = l.row.path[8u64..l.row.path.len()].clone()
+    let r: InReport = InReport { lines: Vec.new<str>(), trouble: false, which_opencode: false }
+    if what == "cli" || what == "all" { in_cli(mut r, val(l, "dir") ?? "${home}/.local/bin") }
+    if what == "skill" || what == "all" { in_skill(mut r, home, in_resources("skill")?) }
+    if what == "hooks" || what == "all" { in_hooks(mut r, home, val(l, "opencode") ?? "")? }
+    if has(l, "json") { say(in_json(r))? } else {
+        for line in r.lines { say(line)? }
+        if r.which_opencode { say("Name the OpenCode version you use: `agbloodctl install hooks --opencode v1`, or v2.")? }
+    }
+    if r.trouble { 1u8 } else { 0u8 }
+}
+
+/// The report as one line, for the app, which shows it in a dialog.
+priv fn in_json(r: InReport) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("lines")
+    w.begin_array()
+    for line in r.lines { w.str(line) }
+    w.end_array()
+    w.field_bool("trouble", r.trouble)
+    w.field_bool("nothing", r.nothing)
+    w.field_bool("whichOpenCode", r.which_opencode)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+// ---------------------------------------------------------------- the command and the skill
+
+/// The name the command is linked under. It is not `agtermctl`, which belongs to a real agterm.
+priv const IN_NAME: str = "agbloodctl"
+
+priv fn in_cli(mut r: InReport, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (me, link): (str, str) = (in_self(), "${dir}/${IN_NAME}")
+    if in_present(link) {
+        let to: str = std.sys.Fs.read_link(link) catch { _ => "" }
+        if fm_base(to) != IN_NAME { in_bad(mut r, "${link} is not a link to an ${IN_NAME}, so it was left alone."); return }
+    }
+    let done: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fresh: str = "${link}.agterm-new"
+        if in_present(fresh) { std.sys.Fs.remove(fresh)? }
+        std.sys.Fs.symlink(me, fresh)?
+        std.sys.Fs.rename(fresh, link)?
+        true
+    } catch { _ => false }
+    if !done { in_bad(mut r, "${link} could not be written. Check the permissions of ${dir}, or name another directory: `agbloodctl install cli --dir DIR`."); return }
+    in_ok(mut r, "${IN_NAME} linked at ${link}. Open a new terminal and run `${IN_NAME} --help`.")
+    let path: str = std.sys.Env.var("PATH") ?? ""
+    if !":${path}:".contains(":${dir}:") { in_ok(mut r, "${dir} is not on your PATH, so only shells inside agterm-blood find it by name.") }
+}
+
+/// `from` is the skill this program came with.
+priv fn in_skill(mut r: InReport, home: str, from: str) needs { std.sys.Fs, std.sys.Env } {
+    let codex: str = in_place("CODEX_HOME", "${home}/.codex")
+    let to: Vec<(str, str)> = Vec.new<(str, str)>()
+    if in_exists("${home}/.claude") || !in_exists(codex) { to.push(("Claude Code", "${home}/.claude/skills/agterm")) }
+    if in_exists(codex) { to.push(("Codex", "${codex}/skills/agterm")) } else if in_env("CODEX_HOME") is .Some(_) { in_bad(mut r, "agterm skill not installed for Codex: there is no ${codex}, your CODEX_HOME.") }
+    let (done, fresh): (bool, bool) = (false, false)
+    for t in to {
+        if in_present(t.1) && !(in_read("${t.1}/SKILL.md") ?? "").contains(IN_SKILL_MARK) {
+            in_bad(mut r, "agterm skill not installed for ${t.0}: ${t.1} holds a different skill, which was left alone.")
+            continue
+        }
+        let first: bool = !in_exists(in_dir_of(t.1))
+        if in_replace(from, t.1) {
+            in_ok(mut r, "agterm skill installed for ${t.0} at ${t.1}.")
+            done = true
+            fresh = fresh || first
+        } else { in_bad(mut r, "agterm skill not installed for ${t.0}: ${t.1} could not be written.") }
+    }
+    if fresh { in_ok(mut r, "A skills directory was created for the first time: restart the agents that are running, so that they see it.") }
+    r.nothing = !done
+    if done { in_ok(mut r, "The agent uses it by itself when asked to control the terminal.") }
+}
+
+// ---------------------------------------------------------------- the hooks
+
+priv fn in_hooks(mut r: InReport, home: str, opencode: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CtFail } {
+    let dir: str = "${home}/.config/agterm/agent-status"
+    let from: str = in_resources("agent-status")?
+    let me: str = in_self()
+    if !in_replace(from, dir) { fail .Failed("${dir} could not be written; no hook was changed") }
+    // agterm-claude-question.sh stays without a path and takes `agtermctl` from PATH: in the shells of a real agterm that
+    // is agterm's own, which can ask on a paired phone.
+    for name in [HK_GENERIC, HK_CODEX] {
+        let path: str = "${dir}/${name}"
+        let .Some(text) = in_read(path) else { fail .Failed("${path} could not be read") }
+        if !in_write(path, hk_bake(text, me)) { fail .Failed("${path} could not be written") }
+    }
+    in_ok(mut r, "Scripts installed to ${dir}.")
+    in_claude(mut r, home, dir)
+    in_codex(mut r, home, dir)
+    in_pi(mut r, home, dir)
+    in_agy(mut r, home, dir)
+    in_copilot(mut r, home, dir)
+    in_opencode(mut r, home, dir, opencode)
+    in_shells(mut r, home, dir)
+}
+
+/// Carries out a merge into `path` and says how it went, `done` being the words for a change.
+priv fn in_apply(mut r: InReport, who: str, path: str, old: str, m: HkMerge, done: str) -> bool needs { std.sys.Fs } {
+    match m {
+        .Same => { in_ok(mut r, "${who}: already set up in ${path}."); true }
+        .New(text) => if in_change(path, old, text) { in_ok(mut r, "${who}: ${done}"); true } else { in_bad(mut r, "${who}: ${path} could not be written (check its permissions, or where its link leads)."); false },
+        .Taken => { in_bad(mut r, "${who}: ${path} already has hooks of its own there, so it was left alone."); false }
+        .Broken => { in_bad(mut r, "${who}: ${path} could not be parsed, or holds hooks in a shape this does not know, so it was left alone. Fix it and run this again."); false }
+    }
+}
+
+/// The text of a configuration file, or a word to the user that it cannot be read.
+priv fn in_config(mut r: InReport, who: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = in_read(path)
+    if text is .None { in_bad(mut r, "${who}: ${path} could not be read, so it was left alone.") }
+    text
+}
+
+priv fn in_claude(mut r: InReport, home: str, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path: str = "${home}/.claude/settings.json"
+    let .Some(old) = in_config(mut r, "Claude Code", path) else { return }
+    let interrupt: bool = hk_claude_reads_unknown(in_version("claude"))
+    if !in_apply(mut r, "Claude Code", path, old, hk_claude(old, dir, interrupt), "hooks merged into ${path}.") { return }
+    if !interrupt && !old.contains("\"Interrupt\"") { in_ok(mut r, "Claude Code: the interrupt hook was left out, as it needs Claude Code 2.1.101 or later on PATH.") }
+}
+
+priv fn in_codex(mut r: InReport, home: str, dir: str) needs { std.sys.Fs, std.sys.Env } {
+    let base: str = in_place("CODEX_HOME", "${home}/.codex")
+    if !in_exists(base) { in_ok(mut r, "Codex: no ${in_whose("CODEX_HOME", base)}, skipped."); return }
+    if in_tool("jq") is .None { in_bad(mut r, "Codex: skipped, because its hook needs jq. Install jq, then run this again."); return }
+    let path: str = "${base}/config.toml"
+    let .Some(old) = in_config(mut r, "Codex", path) else { return }
+    let m: HkMerge = hk_codex(old, dir)
+    let taken: bool = m is .Taken
+    if in_apply(mut r, "Codex", path, old, m, "hooks merged into ${path}.") { in_ok(mut r, "Codex: run /hooks in Codex to approve them; until then they do nothing.") }
+    if taken { in_ok(mut r, "Codex: to have both, add this to it by hand:\n${hk_codex_block(dir)}") }
+}
+
+/// Installs a plugin file that agterm owns whole. One without agterm's mark is the user's.
+priv fn in_plugin(mut r: InReport, who: str, from: str, to: str, mark: str) -> bool needs { std.sys.Fs } {
+    let .Some(new) = in_read(from) else { in_bad(mut r, "${who}: ${from} could not be read."); return false }
+    let .Some(old) = in_config(mut r, who, to) else { return false }
+    if in_present(to) && !old.contains(mark) { in_bad(mut r, "${who}: ${to} is not agterm's, so it was left alone."); return false }
+    if old == new { in_ok(mut r, "${who}: already set up in ${to}."); return true }
+    if !in_write(to, new) { in_bad(mut r, "${who}: ${to} could not be written."); return false }
+    in_ok(mut r, "${who}: plugin installed at ${to}. Restart ${who}.")
+    true
+}
+
+priv fn in_pi(mut r: InReport, home: str, dir: str) needs { std.sys.Fs } {
+    if !in_exists("${home}/.pi/agent") { in_ok(mut r, "Pi: no ${home}/.pi/agent, skipped."); return }
+    let _ = in_plugin(mut r, "Pi", "${dir}/pi/agterm-status.ts", "${home}/.pi/agent/extensions/agterm-status.ts", "// agterm-pi-status-extension")
+}
+
+priv fn in_agy(mut r: InReport, home: str, dir: str) needs { std.sys.Fs } {
+    let base: str = "${home}/.gemini/config"
+    if !in_exists(base) { in_ok(mut r, "Antigravity: no ${base}, skipped."); return }
+    let path: str = "${base}/hooks.json"
+    let .Some(old) = in_config(mut r, "Antigravity", path) else { return }
+    // Only the hooks end a turn that the status line has reported as running.
+    if !in_apply(mut r, "Antigravity", path, old, hk_agy(old, dir), "hooks merged into ${path}. Restart agy.") { return }
+    let cli: str = "${home}/.gemini/antigravity-cli"
+    if !in_exists(cli) { in_ok(mut r, "Antigravity: no ${cli}, so approval prompts do not show as blocked."); return }
+    let settings: str = "${cli}/settings.json"
+    let .Some(before) = in_config(mut r, "Antigravity", settings) else { return }
+    let line: HkMerge = hk_agy_line(before, dir)
+    if line is .Taken { in_bad(mut r, "Antigravity: the status line in ${settings} is turned off, is no command or was edited, so it was left alone and approval prompts may not show as blocked."); return }
+    let _ = in_apply(mut r, "Antigravity", settings, before, line, "status line set in ${settings}, so approval prompts show as blocked.")
+}
+
+priv fn in_copilot(mut r: InReport, home: str, dir: str) needs { std.sys.Fs, std.sys.Env } {
+    let base: str = in_place("COPILOT_HOME", "${home}/.copilot")
+    if !in_exists(base) { in_ok(mut r, "Copilot: no ${in_whose("COPILOT_HOME", base)}, skipped."); return }
+    let path: str = "${base}/hooks/agterm-status.json"
+    let .Some(old) = in_config(mut r, "Copilot", path) else { return }
+    if !in_apply(mut r, "Copilot", path, old, hk_copilot(old, dir), "hooks installed at ${path}. Restart Copilot.") { return }
+    // The cookbook's own file would report every status a second time.
+    let recipe: str = "${base}/hooks/copilot-status-hooks.json"
+    let text: str = in_read(recipe) ?? ""
+    if !text.contains(HK_GENERIC) && !text.contains(HK_COPILOT) { return }
+    if !hk_is_recipe(text) { in_bad(mut r, "Copilot: ${recipe} also runs agterm's hooks and has been edited; remove them from it."); return }
+    let moved: bool = try { std.sys.Fs.rename(recipe, "${recipe}.bak")?; true } catch { _ => false }
+    if moved { in_ok(mut r, "Copilot: ${recipe}, which these hooks replace, was renamed to .bak.") } else { in_bad(mut r, "Copilot: ${recipe} could not be moved away; remove it.") }
+}
+
+/// `asked` is the version the user named, `skip` for none, or empty to ask OpenCode itself.
+priv fn in_opencode(mut r: InReport, home: str, dir: str, asked: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let old: str = "${home}/.config/opencode"
+    let new: str = in_place("OPENCODE_CONFIG_DIR", "${in_place("XDG_CONFIG_HOME", "${home}/.config")}/opencode")
+    if !in_exists(old) && !in_exists(new) { in_ok(mut r, "OpenCode: no ${new}, skipped."); return }
+    if asked == "skip" { in_ok(mut r, "OpenCode: skipped."); return }
+    let version: Option<str> = if asked.is_empty() { hk_opencode_major(in_version("opencode")) } else { .Some(asked.clone()) }
+    let place: str = if version == .Some("v1") { old } else { new }
+    if !(version is .None) && !in_exists(place) { in_ok(mut r, "OpenCode: no ${place}, skipped. Start OpenCode once, then run this again."); return }
+    let first: str = "${old}/plugins/agterm-status.js"
+    match version {
+        .Some("v1") => { let _ = in_plugin(mut r, "OpenCode", "${dir}/opencode/agterm-status.js", first, "// agterm-opencode-status-plugin") }
+        .Some(_) => {
+            if !in_plugin(mut r, "OpenCode", "${dir}/opencode/agterm-v2/tui.js", "${new}/plugins/agterm-v2/tui.js", "// agterm-opencode-v2-status-plugin") { return }
+            // Version 2 would load the plugin for version 1 as well.
+            let v1: str = "${new}/plugins/agterm-status.js"
+            if !in_present(v1) { return }
+            let gone: bool = (in_read(v1) ?? "").contains("// agterm-opencode-status-plugin") && try { std.sys.Fs.remove(v1)?; true } catch { _ => false }
+            if !gone { in_bad(mut r, "OpenCode: ${v1}, the plugin for version 1, is not agterm's or could not be removed.") }
+        }
+        .None => {
+            r.which_opencode = true
+            in_ok(mut r, "OpenCode: `opencode --version` gave no version 1 or 2, so its plugin was skipped.")
+        }
+    }
+}
+
+priv fn in_shells(mut r: InReport, home: str, dir: str) needs { std.sys.Fs } {
+    for shell in [(".zshrc", "integration.sh"), (".bashrc", "integration.sh"), (".config/fish/config.fish", "integration.fish")] {
+        let path: str = "${home}/${shell.0}"
+        if shell.0.ends_with(".fish") && !in_exists(in_dir_of(path)) { continue }
+        let .Some(old) = in_config(mut r, "Shell", path) else { continue }
+        match hk_shell(old, "${dir}/shell/${shell.1}") {
+            .New(text) => if in_write(path, text) { in_ok(mut r, "Shell: source line added to ${path}. Open a new shell for it.") } else { in_bad(mut r, "Shell: ${path} could not be written.") },
+            _ => in_ok(mut r, "Shell: already set up in ${path}."),
+        }
+    }
+}
