@@ -10,6 +10,10 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 ## Checks
 - `blood check` (~30 s cold), `make test` (~1 min), `make build` (~40 s), `make app` (~25 s warm); test and build can run in parallel
 - `ctl/` is a package of its own, `agbloodctl`: `make check`, `make test` and `make lint` cover both; its installs write to `$HOME`, so try them only with a temporary one
+- `make test-deep` - the suite under guard, asan and ubsan, and the seeded tests on 64 more seeds; run it after changes to `hold`, `keep`, `layout`, `tree` or input
+- `blood test --seeds A:N` runs only tests with `(seed: u64)` and skips all others: never use it as the whole check
+- `make test-tsan` reports races in `ui_metal_render_frame` (library `ui`) in one window-drag test on `master` too; only other reports matter
+- Property tests use `pkg/verify`; `ctt_app` and `ctt_broken` in `src/control_tests.blood` give a whole app without processes and check that it is consistent
 - `make lint` fails on `master` too (~90 old findings): compare with the base commit, only new findings matter
 - Render tests: `cht_model()` + `cht_render_a11y(m)` in `src/chrome_tests.blood`; key and mouse tests: `bt_handle_overlay_event` in `src/main_tests.blood`
 

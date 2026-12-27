@@ -35,6 +35,8 @@ priv const HD_LAST_WORDS_NS: u64 = 2_000_000_000u64
 /// How long after traffic the password-prompt state is looked at again; an idle holder never wakes.
 priv const HD_SETTLE_NS: u64 = 100_000_000u64
 priv const HD_PTY_TOKEN: u64 = 3u64
+/// An escape that goes on for longer is no control sequence waiting for its end.
+priv const HD_MAX_CSI: u64 = 64u64
 
 priv struct HdWire {
     priv fd: std.os.Fd,
@@ -179,33 +181,66 @@ priv struct HdScreen {
     /// The ordinary screen as it was when a full-screen program covered it: the formatter writes only
     /// the screen on show.
     priv under: str,
+    /// The beginning of a control sequence the program's last output was cut in.
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
-/// Where a full-screen program takes the alternate screen in `data`, if it does.
-priv fn hd_alt_entry(data: [u8]) -> Option<u64> {
+/// What an escape in the program's output does to the alternate screen. `Cut` is a control sequence whose end
+/// is not here yet.
+@derive(Copy, Eq, Show)
+priv enum HdEsc { Other, Enter, Leave, Cut }
+
+/// The control sequence that starts with the escape at `data[at]`.
+priv fn hd_esc(data: [u8], at: u64) -> HdEsc {
+    let n: u64 = std.num.min(data.len(), at + HD_MAX_CSI)
+    let cut: HdEsc = if n == data.len() { .Cut } else { .Other }
+    if at + 1u64 >= n { return cut }
+    if data[at + 1u64] != '[' { return .Other }
+    if at + 2u64 >= n { return cut }
+    let private: bool = data[at + 2u64] == '?'
+    let (num, alt): (u64, bool) = (0u64, false)
+    for i in at + 2u64..n {
+        let c: u8 = data[i]
+        if c >= '0' && c <= '9' { num = std.num.min(num * 10u64 + (c - '0').to_u64(), 100_000u64); continue }
+        if num == 1049u64 || num == 1047u64 || num == 47u64 { alt = true }
+        num = 0u64
+        if c >= 0x20u8 && c <= 0x3Fu8 { continue }
+        if !private || !alt { return .Other }
+        return if c == 'h' { .Enter } else if c == 'l' { .Leave } else { .Other }
+    }
+    cut
+}
+
+/// Feeds all of `data` but a control sequence cut at its end, which waits in `tail` for the rest. The ordinary
+/// screen is written down each time a full-screen program that stays covers it.
+priv fn hd_feed(mut s: HdScreen, data: [u8]) {
+    let left: u64 = 0u64
+    for i in 0u64..data.len() { if data[i] == 0x1Bu8 && hd_esc(data, i) == .Leave { left = i } }
+    let from: u64 = 0u64
     for i in 0u64..data.len() {
         if data[i] != 0x1Bu8 { continue }
-        let rest: [u8] = data[i..data.len()]
-        for seq in ["\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"] {
-            let s: [u8] = std.bytes.of_str(seq)
-            if rest.len() >= s.len() && std.bytes.eq(rest[0u64..s.len()], s) { return .Some(i) }
+        let esc: HdEsc = hd_esc(data, i)
+        if esc == .Cut {
+            s.term.feed(data[from..i])
+            s.tail.push_bytes(data[i..data.len()])
+            return
         }
+        if esc != .Enter || i < left { continue }
+        s.term.feed(data[from..i])
+        from = i
+        if !s.term.is_alt_screen() { s.under = vt.format_terminal_vt(s.term, s.rows) }
     }
-    .None
+    s.term.feed(data[from..data.len()])
 }
 
 /// Takes the program's output and returns what its queries should be answered with.
 priv fn hd_screen_feed(mut s: HdScreen, data: [u8]) -> std.bytes.Bytes {
-    let from: u64 = 0u64
-    if !s.term.is_alt_screen() {
-        s.under = ""
-        if hd_alt_entry(data) is .Some(at) {
-            s.term.feed(data[0u64..at])
-            s.under = vt.format_terminal_vt(s.term, s.rows)
-            from = at
-        }
+    if s.tail.is_empty() { hd_feed(mut s, data) } else {
+        let whole: std.bytes.Bytes = std.mem.replace(mut s.tail, std.bytes.Bytes.new())
+        whole.push_bytes(data)
+        hd_feed(mut s, whole.view_of())
     }
-    s.term.feed(data[from..data.len()])
+    if !s.term.is_alt_screen() { s.under = "" }
     let events: Vec<vt.Event> = Vec.new<vt.Event>()
     s.term.drain_events(mut events)
     let replies: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -225,6 +260,8 @@ priv fn hd_replay(s: HdScreen) -> str {
     let (title, cwd) = (s.term.title(), s.term.cwd())
     if !title.is_empty() { out.push("\x1b]2;${title}\x1b\\") }
     if !cwd.is_empty() { out.push("\x1b]7;${cwd}\x1b\\") }
+    // The rest of a sequence cut in two is sent next.
+    out.push(std.text.from_utf8_lossy(s.tail.view_of()))
     out
 }
 
@@ -265,13 +302,13 @@ priv fn hd_is_reply(data: [u8]) -> bool {
 /// Makes peer `i` the leader. One that was already watching has a screen laid out for another size, so
 /// it gets the whole screen again.
 priv fn hd_lead(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: Vec<ui.terminal.LocalSession>, mut owner: u64, repaint: bool)
-    needs { pty.PtySys, std.os.Libc }
+    needs { pty.PtySys, std.os.Libc, std.Log }
 {
     owner = peers[i].id
     let .Some((size, px)) = peers[i].size else { return }
     let same: bool = screen.term.rows() == size.rows && screen.term.cols() == size.cols
     screen.term.resize_with_pixels(size, px)
-    if held.len() > 0u64 { try { held[0u64].resize(size, px)? } catch { _ => {} } }
+    if held.len() > 0u64 { try { held[0u64].resize(size, px)? } catch { err => dm_report_io("holder: cannot resize the terminal", err) } }
     if repaint && !same {
         hd_send_output(mut peers[i].wire, std.bytes.of_str("\x1b[?1049l\x1b[0m\x1b[H\x1b[2J\x1b[3J${hd_replay(screen)}"))
     }
@@ -295,12 +332,14 @@ priv fn hd_tell(mut peers: Vec<HdPeer>, kind: u8, payload: [u8]) {
     for k in 0..peers.len() { if peers[k].size is .Some(_) { hd_put(mut peers[k].wire.tx, kind, payload) } }
 }
 
-priv fn hd_accept(listener: std.os.Fd, mut peers: Vec<HdPeer>, mut next: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+priv fn hd_accept(listener: std.os.Fd, mut peers: Vec<HdPeer>, mut next: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.Log } {
     loop {
         let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
         match move got {
             .Ok(fd) => {
-                let ready: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+                let ready: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch {
+                    err => { dm_report_io("holder: cannot take a window", err); false }
+                }
                 if !ready || peers.len() >= 16u64 {
                     std.os.close_quiet(move fd)
                     continue
@@ -377,21 +416,34 @@ priv fn hd_main(words: [str]) -> u8
         std.os.close_quiet(move fd)
         return 0u8
     }
-    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    dm_unlink(path)
     let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(path, 8i32, 0o600u32)
-    let listener: std.os.Fd = match move bound { .Ok(l) => move l, .Err(_) => return 1u8 }
-    try { std.sys.Net.set_nonblocking(listener, true)? } catch { _ => {} }
+    let listener: std.os.Fd = match move bound {
+        .Ok(l) => move l,
+        .Err(e) => { dm_report_io("holder: cannot bind its socket", e); return 1u8 }
+    }
+    // Waiting for a second window would stop the shell of the first.
+    let ready: bool = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch {
+        err => { dm_report_io("holder: cannot listen without blocking", err); false }
+    }
+    if !ready {
+        dm_unlink(path)
+        std.os.close_quiet(move listener)
+        return 1u8
+    }
     let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let poller: std.sys.Poller = match move opened {
         .Ok(p) => move p,
-        .Err(_) => {
+        .Err(e) => {
+            dm_report_io("holder: cannot open a poller", e)
+            dm_unlink(path)
             std.os.close_quiet(move listener)
             return 1u8
         }
     }
     let rc: u8 = hd_serve(listener, mut poller, words, scrollback)
     // Unlinked before the listener closes: a window that finds no socket starts a new holder.
-    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    dm_unlink(path)
     let _ = dm_deregister_pty_watch(mut poller, listener.borrow().raw_fd())
     std.os.close_quiet(move listener)
     dm_close_poller(mut poller)
@@ -420,6 +472,8 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
     let secret: bool = false
     let settle_ns: u64 = 0u64
     let eof: bool = false
+    // A program that is gone refuses every key, and one line in the log says so.
+    let deaf: bool = false
     let rc: u8 = 0u8
     loop {
         let now_ns: u64 = std.sys.Clock.now()
@@ -450,7 +504,9 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                             }
                             HD_INPUT => if held.len() > 0u64 && !eof && (mine || !hd_is_reply(peers[i].wire.rx.view_of()[f.start..f.end])) {
                                 if !mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, true) }
-                                try { let _ = held[0u64].send(peers[i].wire.rx.view_of()[f.start..f.end])? } catch { _ => {} }
+                                try { let _ = held[0u64].send(peers[i].wire.rx.view_of()[f.start..f.end])? } catch {
+                                    err => if !deaf { deaf = true; dm_report_io("holder: input is lost", err) }
+                                }
                                 settle_ns = now_ns
                             },
                             HD_HELLO | HD_SIZE => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
@@ -463,7 +519,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                     if !running {
                                         let started: Option<ui.terminal.LocalSession> = try {
                                             .Some(ui.terminal.LocalSession.spawn_with_env(words[3u64], words[4u64..words.len()], words[2u64], size, [])?)
-                                        } catch { _ => .None }
+                                        } catch { err => { dm_report_io("holder: cannot start the program", err); .None } }
                                         match move started {
                                             .Some(l) => held.push(move l),
                                             .None => {
@@ -495,7 +551,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
             if held[0u64].has_pending_tx() { let _ = dm_flush_local_tx_status(mut held[0u64]) }
             if !eof && !blocked {
                 chunk.clear()
-                let status: ui.terminal.PollRead = try { held[0u64].poll_read(mut chunk)? } catch { _ => .Eof }
+                let status: ui.terminal.PollRead = try { held[0u64].poll_read(mut chunk)? } catch { err => { dm_report_io("holder: cannot read the program's output", err); .Eof } }
                 match status {
                     .Ready(_) => {
                         again = true
@@ -504,7 +560,9 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                         match to {
                             .Some(_) => hd_cast(mut peers, owner, chunk.view_of()),
                             .None => if replies.len() > 0u64 {
-                                try { let _ = held[0u64].send(replies.view_of())? } catch { _ => {} }
+                                try { let _ = held[0u64].send(replies.view_of())? } catch {
+                                    err => if !deaf { deaf = true; dm_report_io("holder: input is lost", err) }
+                                }
                             },
                         }
                     }
