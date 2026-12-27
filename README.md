@@ -220,6 +220,40 @@ click allows; Esc refuses. "Don’t ask again this session" keeps the answer, fo
 each by its own setting. A window attached over ssh takes up to 12 KB. A shell started by an older build of this app
 cannot pass the text on, so only the window here gets it.
 
+## Pages
+
+A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
+reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
+a web address gets no such bridge. Links leaving the page open in the browser after a question.
+
+A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
+relaunch loads them again from their file or address.
+
+Text and markdown pages have a viewer of their own (`src/viewer.blood`). In a page `/` or ⌘F finds, `n` and `N` step
+through the matches, `w` wraps long lines, `e` lays out JSON Lines, CSV and TSV records, `[` and `]` step through a
+diff's changes, `F` follows a log. A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg,
+gif and webp pictures from the file's own folder; any other picture is its description.
+
+## Dashboard
+
+⌘⇧G, or `agtermctl dashboard`, lays a grid of up to nine live terminals over the window. Arrows move the
+highlight, Enter or a click goes to that session and pane, Esc leaves. While it is open its terminals have the
+size of their cells.
+
+## Keys, commands and hooks
+
+⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
+too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
+after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
+finds letters in order, not only side by side: `nwsp` is New Workspace.
+
+The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
+still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
+step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
+screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
+close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
+leaves out some that have nothing to act on, such as Close Split without a split.
+
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
 
