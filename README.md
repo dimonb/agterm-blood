@@ -225,7 +225,7 @@ page's title strip and the find bar let no drop through.
 Text of several lines, or with control characters, is pasted with ⌘V or a right click only after a question. A drop asks
 only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then. Without
 bracketed paste a tab counts too: zsh completes at one, which can run a command in the text. `session.paste.text` asks and
-refuses nothing: control characters in the text of its caller become spaces.
+refuses nothing: tabs and line ends in the text of its caller go through, other control characters become spaces.
 
 A right click pastes too, unless the program follows the mouse; Shift makes it paste there as well. "Right-click pastes"
 in Settings, or `right_click_paste = false`, turns that off.

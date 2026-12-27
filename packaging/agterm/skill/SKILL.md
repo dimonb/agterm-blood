@@ -36,8 +36,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   works in every pane; without them it means the pane it runs in. The limit is about 1 MB, and 12 KB for a terminal attached
 >   over ssh. It fails when no terminal showing the pane may take the text.
 > - `session paste` refuses text of several lines or with control characters, a tab too, when the program has no bracketed
->   paste, and files and pictures for a pane of another Mac. `session paste --stdin` sends such text, with control
->   characters as spaces.
+>   paste, and files and pictures for a pane of another Mac. `session paste --stdin` sends such text, so its lines
+>   run at once there; tabs go through, and other control characters become spaces.
 > - Outside its shells there is only the name `agbloodctl`, once **Help ▸ Install Command Line Tool…** has linked it into
 >   `~/.local/bin`. The installers of the Help menu are commands too: `agbloodctl install cli|skill|hooks|all`.
 > - `keymap.conf`, `hooks.conf` and `remotes.conf` are in `~/.config/agterm-blood`, beside `config.toml`; it reads no
