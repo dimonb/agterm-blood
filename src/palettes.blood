@@ -175,8 +175,8 @@ priv fn pl_remotes(app: BtApp) -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-/// Whether a row of commands can act now. A request from the quick terminal goes to the window behind it, and what is
-/// about sessions does nothing there.
+/// Whether a row of commands can act now: its window still lists it, and it has what to act on. A request from the quick
+/// terminal goes to the window behind it, and what is about sessions does nothing there.
 priv fn pl_ready(app: BtApp, wi: u64, action: BtAction) -> bool {
     let at: u64 = wi
     if app.wins[wi].model.is_quick {
@@ -187,7 +187,8 @@ priv fn pl_ready(app: BtApp, wi: u64, action: BtAction) -> bool {
             _ => {}
         }
     }
-    km_row_ready(app.wins[at].model, app.wins[wi].model.around, action)
+    // What there is to reopen was looked up for the palette's own window.
+    km_row_shown(app.wins[at].model, app.wins[wi].model.closed, action) && km_row_ready(app.wins[at].model, app.wins[wi].model.around, action)
 }
 
 /// Where a row's session is now.
@@ -200,10 +201,11 @@ priv fn pl_find(app: BtApp, window: str, id: str) -> Option<(u64, u64)> {
 
 /// Looks again at what the rows of the open palette stand for: which can act, and the status and second line of a
 /// session. The rows keep their places.
-priv fn pl_refresh(mut app: BtApp, wi: u64) needs { NvSys, std.sys.Clock } {
+priv fn pl_refresh(mut app: BtApp, wi: u64, now_ns: u64) needs { NvSys, std.sys.Clock } {
     let .Some(list) = bt_list_shown(app.wins[wi].model) else { return }
     app.wins[wi].model.around.windows = pl_windows(app)
     app.wins[wi].model.around.snoozed = pl_any_snoozed(app)
+    if list == .Commands { app.wins[wi].model.closed = rc_closed(app, wi, now_ns) }
     let wall: u64 = bt_wall_ms()
     for k in 0..app.wins[wi].model.palette_entries.len() {
         let e: view BtPaletteEntry = app.wins[wi].model.palette_entries[k]
@@ -238,10 +240,11 @@ priv fn pl_refresh(mut app: BtApp, wi: u64) needs { NvSys, std.sys.Clock } {
 }
 
 /// Keeps the rows of every open palette true. What was typed lists the sessions of other windows anew: they come and go
-/// while the list is open.
-priv fn pl_tick(mut app: BtApp) needs { NvSys, std.sys.Clock } {
+/// while the list is open. Under a row's open actions they stay, so that these are of the row they hang from.
+priv fn pl_tick(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Clock } {
     for wi in 0..app.wins.len() {
         let .Some(list) = bt_list_shown(app.wins[wi].model) else { continue }
+        if pl_menu_shown(app.wins[wi].model) { pl_refresh(mut app, wi, now_ns); continue }
         if app.wins[wi].model.palette_typed && (list == .Attention || list == .Snoozed) {
             let rows: Vec<BtPaletteEntry> = pl_rows(app, wi, list)
             app.wins[wi].model.palette_entries = move rows
@@ -249,7 +252,7 @@ priv fn pl_tick(mut app: BtApp) needs { NvSys, std.sys.Clock } {
             app.wins[wi].model.dirty = true
         }
         app.wins[wi].model.palette_typed = false
-        pl_refresh(mut app, wi)
+        pl_refresh(mut app, wi, now_ns)
     }
 }
 
@@ -259,15 +262,33 @@ priv fn pl_entry(m: BtWinModel, row: u64) -> Option<u64> {
     .Some(m.palette_filtered[row])
 }
 
-/// Goes to a picked session in its window, and to the pane that waits there. A snooze that hides it ends, and one that
-/// lets it show while it is blocked stays.
+/// Brings back the pane that waits for the user from under the scratch terminal or a zoomed pane, and with a split that
+/// was put away. An overlay stays over it: its program is still at work.
+priv fn pl_reveal(mut m: BtWinModel, i: u64) {
+    let mark: TrMark = m.tree.sessions[i].mark
+    let .Some(pane) = mark.pane else { return }
+    if !(mark.status is .Blocked || mark.status is .Completed) { return }
+    if tr_cover_of(m.tree.sessions[i], .Scratch) is .Some(k) && m.tree.sessions[i].covers[k].pane != pane { m.tree.sessions[i].covers[k].hidden = true }
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[i].tab) else { return }
+    let base: PaneId = ly_base(m.ws.tabs[ti], pane)
+    let .Some(front) = m.ws.tabs[ti].zoomed else { return }
+    if ly_base(m.ws.tabs[ti], front) == base || !ly_tab_panes(m.ws.tabs[ti]).contains(base) { return }
+    m.ws.tabs[ti].zoomed = .None
+    m.tree.sessions[i].split_hidden = false
+    tr_touch(mut m.tree)
+}
+
+/// Goes to a picked session in its window, and to the pane that waits there, which `reveal` brings back on screen: who
+/// picks what needs attention wants to see it. A snooze that hides the session ends, and one that lets it show while it
+/// is blocked stays.
 priv fn pl_go(
-    mut app: BtApp, win_id: u64, window: str, id: str, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, win_id: u64, window: str, id: str, reveal: bool, mux: view BtMux, now_ns: u64,
 ) needs { BtPaneHost, std.sys.Clock } {
     // The dashboard would cover it.
     ds_close(mut app, win_id, mux, now_ns)
     let .Some((w, i)) = pl_find(app, window, id) else { return }
     if tr_snoozed(app.wins[w].model.tree, i) { sn_wake(mut app.wins[w].model.tree, i) }
+    if reveal { pl_reveal(mut app.wins[w].model, i) }
     fw_go(mut app, w, i, mux, now_ns)
 }
 
@@ -292,9 +313,9 @@ priv fn pl_menu_items(app: BtApp, window: str, id: str) -> Vec<MnItem> {
 }
 
 /// Opens the actions of row `row`. `false` when it has none: only snoozed sessions do.
-priv fn pl_menu_open(mut app: BtApp, wi: u64, row: u64) -> bool needs { NvSys, std.sys.Clock } {
+priv fn pl_menu_open(mut app: BtApp, wi: u64, row: u64, now_ns: u64) -> bool needs { NvSys, std.sys.Clock } {
     if bt_list_shown(app.wins[wi].model) != .Some(.Snoozed) { return false }
-    pl_refresh(mut app, wi)
+    pl_refresh(mut app, wi, now_ns)
     let .Some(k) = pl_entry(app.wins[wi].model, row) else { return false }
     if app.wins[wi].model.palette_entries[k].off { return true }
     let (window, id): (str, str) = (app.wins[wi].model.palette_entries[k].window.clone(), app.wins[wi].model.palette_entries[k].session.clone())

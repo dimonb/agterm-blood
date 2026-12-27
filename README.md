@@ -304,7 +304,10 @@ default key.
   `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
   lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window`, `open_directory`, `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+  `delete_window`, `open_directory`, `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds
+  `pane.focused`, `progress`, `remote.*` and `opener.run`.
+- A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
+  `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
