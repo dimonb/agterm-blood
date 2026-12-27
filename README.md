@@ -223,8 +223,8 @@ A drop goes to the pane under the pointer and leaves the keyboard where it was. 
 page's title strip and the find bar let no drop through.
 
 Text of several lines, or with control characters, is pasted with ⌘V or a right click only after a question. A drop asks
-only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then. `session.paste.text` sends the text of its
-caller as it is.
+only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then.
+`session.paste.text` sends the text of its caller as it is.
 
 A right click pastes too, unless the program follows the mouse; Shift makes it paste there as well. "Right-click pastes"
 in Settings, or `right_click_paste = false`, turns that off.
