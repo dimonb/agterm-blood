@@ -67,7 +67,7 @@ work here unchanged.
 
 Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only). Such a window keeps web logins apart from the normal ones.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), and drops files on it. Such a window keeps web logins apart from the normal ones.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
@@ -146,6 +146,16 @@ sessions and workspaces there act on that Mac, and its own changes show up here.
 here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
 Mac can't be reached the last sidebar stays, with the reason on top.
 
+## Paste and drop
+
+Files copied in Finder and pasted with ⌘V or `agtermctl session paste`, or dropped on a terminal, arrive as their paths,
+several ones with a space between, with a backslash before every character a shell would read as its own. Text pastes as
+text. A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the
+dashboard, a page's title strip and the find bar let no drop through. When a name has a line end or another control
+character in it, nothing is pasted and a message says so.
+
+A session of another Mac takes no files yet: they are on this one, and a message says so.
+
 ## Pages
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
@@ -187,6 +197,9 @@ gets them, and `keymap list` names both. A `map` line that binds nothing leaves 
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
+- Files pasted into or dropped on a session of another Mac; an image pasted as a file; text, links and pictures dropped on
+  a terminal.
+- Folders dropped on the sidebar.
 - Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
   `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
