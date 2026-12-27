@@ -91,6 +91,41 @@ priv struct RhPanel {
     priv reason: str,
 }
 
+/// Whether the last thing on the screen is ssh's word that the agent refused, and not some program's of long ago.
+priv fn rh_login_refused(t: vt.Terminal) -> bool {
+    hd_plain(t, 0u64, .Some(1u64)).contains("Permission denied (") && fr_refused(hd_plain(t, 0u64, .Some(4u64)))
+}
+
+/// The host itself is out of reach, so all its panes come back with it.
+priv fn rh_reset_refused(mut app: BtApp, host: str) {
+    for wi in 0..app.wins.len() {
+        for pi in 0..app.wins[wi].model.panes.len() {
+            if !app.wins[wi].model.panes[pi].far_refused { continue }
+            if rm_pane(app.wins[wi].model.tree, app.wins[wi].model.panes[pi].id) is .Some((h, _)) && h == host { app.wins[wi].model.panes[pi].far_refused = false }
+        }
+    }
+}
+
+/// The user tries again, or the link is new: what the host was not told while it was quiet can go to it now.
+priv fn rh_rearm(mut app: BtApp, host: str) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host != host { continue }
+            far.typed_told = false
+            far.cut_told = false
+            far.seen_told = 0u64
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+        }
+    }
+}
+
+/// Whether a pane of the row waits for its host, which one can while the host itself answers.
+priv fn rh_waits(m: BtWinModel, s: TrSession) -> bool {
+    for p in s.panes { if bt_find_pane_idx(m.panes.view_of(), p.pane) is .Some(pi) && m.panes[pi].far_end == .Some(.Lost) { return true } }
+    false
+}
+
 /// `keys` is false where neither a key nor a click would reach the pane.
 priv fn rh_panel(m: BtWinModel, pi: u64, keys: bool) -> Option<RhPanel> {
     let .Some(end) = m.panes[pi].far_end else { return .None }
@@ -104,10 +139,12 @@ priv fn rh_panel(m: BtWinModel, pi: u64, keys: bool) -> Option<RhPanel> {
                 .Missing => .Some(RhPanel { symbol: "xmark.circle", title: "agterm-blood is not installed on ${f.host}", hint: closes, reason: "" }),
                 .Ended => .Some(RhPanel { symbol: "xmark.circle", title: "${sb_session_label(m, s)} on ${f.host} ended", hint: closes, reason: "" }),
                 .Lost => {
-                    let paused: bool = f.link == .Paused
+                    // The host may be up, and only the pane's own login refused.
+                    let refused: bool = m.panes[pi].far_refused && f.link != .Connecting
+                    let paused: bool = refused || f.link == .Paused
                     let does: str = if paused { "Not retrying" } else { "Reconnecting…" }
                     let offer: str = if paused { "tries again" } else { "retries now" }
-                    let why: str = if f.why.is_empty() || f.why.starts_with("ssh: ") { f.why.clone() } else { "ssh: ${f.why}" }
+                    let why: str = if refused { "ssh: ${FR_REFUSED}" } else if f.why.is_empty() || f.why.starts_with("ssh: ") { f.why.clone() } else { "ssh: ${f.why}" }
                     .Some(RhPanel { symbol: "wifi.exclamationmark", title: "Connection to ${f.host} lost", hint: if keys { "${does} · any key or click ${offer}" } else { does }, reason: why })
                 }
             }
@@ -167,22 +204,23 @@ priv fn rh_retry(
     let .Some((host, _)) = rm_pane(app.wins[wi].model.tree, pane) else { return }
     match rh_link(app.agent, host) {
         .Some(.Connecting) => {}
-        .Some(.Connected) => rm_revive(mut app, host, mux, now_ns),
+        .Some(.Connected) => rm_revive(mut app, host, true, mux, now_ns),
         _ => rh_forget_host(mut app.agent, host),
     }
 }
 
 /// Leaves a request about a row for `rm_tick`, where it goes to the row's host.
 priv fn rh_ask(mut app: BtApp, wi: u64, si: u64, reason: str, daemon: str) {
-    app.agent.todo.push((app.wins[wi].model.win_id, mn_request("remote.clear", app.wins[wi].model.tree.sessions[si].id, [("reason", reason.clone()), ("daemon", daemon.clone())])))
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    mi_todo(mut app, wi, "remote.clear", id, [("reason", reason.clone()), ("daemon", daemon.clone())])
 }
 
-/// Typing in an attached pane, told to the host when it may end the status there. Once until the host answers.
+/// Typing in an attached pane, told to the host when it may end the status there. Once until its next report.
 priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped) {
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
     let daemon: str = tr_pane_far(app.wins[wi].model.tree.sessions[si], pane)
-    // A status set on this row is this Mac's own, and typing leaves it alone as it does the host's work.
-    if daemon.is_empty() || far.link != .Connected || !far.shown { return }
+    // A status set on this row is this Mac's own.
+    if daemon.is_empty() || far.link != .Connected || !rh_shown(app.wins[wi].model.tree.sessions[si]) { return }
     let running: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) => app.wins[wi].model.panes[pi].running, .None => false }
     if !running { return }
     if typed == .Interrupt {
@@ -200,26 +238,30 @@ priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped)
 priv fn rh_seen(mut app: BtApp, wi: u64, si: u64) {
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
     if far.link != .Connected || far.unseen <= far.seen_told { return }
+    // One at a time; the next one brings the latest count.
+    for j in app.agent.remote.jobs { if (j.kind is .Told) && j.row == "viewed" && j.host == far.host && j.session == far.session { return } }
     far.seen_told = far.unseen
     app.wins[wi].model.tree.sessions[si].far = .Some(move far)
     rh_ask(mut app, wi, si, "viewed", "")
 }
 
-/// Selecting the row ended a status that goes when it is seen.
-priv fn rh_visited(mut app: BtApp, wi: u64, si: u64) {
+/// The row shows its host's status, which names no pane here, and not one set on this Mac.
+priv fn rh_shown(s: TrSession) -> bool { (s.far is .Some(_)) && !(s.mark.status is .Idle) && s.mark.pane is .None }
+
+/// The host's status goes off the row, by `reason`, before the host itself ends it.
+priv fn rh_hush(mut app: BtApp, wi: u64, si: u64, reason: str) {
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
-    if far.shown { rh_ask(mut app, wi, si, "select", "") }
-    far.shown = false
+    if far.link != .Connected || !rh_shown(app.wins[wi].model.tree.sessions[si]) { return }
+    far.hushed = true
     app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+    rh_ask(mut app, wi, si, reason, "")
 }
 
-/// A status is set on the row by hand or by a script. One it got from its host is cleared there as well.
-priv fn rh_own_status(mut app: BtApp, at: CaAt, clears: bool) {
-    let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { return }
-    if clears && far.shown && far.link == .Connected { rh_ask(mut app, at.wi, at.i, "manual", "") }
-    far.shown = false
-    app.wins[at.wi].model.tree.sessions[at.i].far = .Some(move far)
-}
+/// Selecting the row is about to end a status that goes when it is seen.
+priv fn rh_visited(mut app: BtApp, wi: u64, si: u64) { rh_hush(mut app, wi, si, "select") }
+
+/// The row's status is about to be cleared by hand or by a script.
+priv fn rh_cleared(mut app: BtApp, at: CaAt) { rh_hush(mut app, at.wi, at.i, "manual") }
 
 /// `remote.clear`: on an attached row it goes on to the host, and there the reason ends what it ends by that
 /// Mac's own rules, since the status may be another one by now.
@@ -230,17 +272,25 @@ priv fn rh_clear(
     let reason: str = ca_str(args, "reason") ?? ""
     let daemon: str = ca_str(args, "daemon") ?? ""
     if app.wins[at.wi].model.tree.sessions[at.i].far.clone() is .Some(far) {
-        if far.link != .Connected { return .Done }
+        let quiet: bool = false
+        for h in app.agent.remote.hosts { if h.host == far.host && h.quiet { quiet = true } }
+        if far.link != .Connected || (quiet && reason != "manual") {
+            rh_told(mut app, far.host, far.session)
+            return .Done
+        }
         let line: str = match reason {
             "manual" => mn_request("session.status", far.session, [("status", "idle")]),
             "viewed" => mn_request("session.seen", far.session, []),
-            _ => mn_request("remote.clear", far.session, [("reason", reason), ("daemon", daemon)]),
+            _ => mn_request("remote.clear", far.session, [("reason", reason.clone()), ("daemon", daemon)]),
         }
         let win_id: u64 = app.wins[at.wi].model.win_id
         let job: RmJob = rm_job(mut app.agent, .Told, win_id, far.host, far.session)
         // Nobody waits for it.
         job.conn = 0u64
-        return rm_send(mut app.agent, move job, line)
+        job.row = reason.clone()
+        let res: CaRes = rm_send(mut app.agent, move job, line)
+        if res is .Fail(_) { rh_told(mut app, far.host, far.session) }
+        return res
     }
     let typed: TrTyped = match reason {
         "select" => {
@@ -258,15 +308,13 @@ priv fn rh_clear(
     .Fail("no such pane")
 }
 
-/// The host answered `remote.clear`, or did not. A status it still has then shows on its row again.
-priv fn rh_told(mut app: BtApp, job: RmJob, done: bool) {
+/// The host answered, or nobody will: a status it still has may show on its rows again.
+priv fn rh_told(mut app: BtApp, host: str, session: str) {
     for wi in 0..app.wins.len() {
         for si in 0..app.wins[wi].model.tree.sessions.len() {
             let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
-            if far.host != job.host || far.session != job.session { continue }
-            far.typed_told = false
-            far.cut_told = false
-            if !done { far.said = .Idle }
+            if far.host != host || far.session != session { continue }
+            far.hushed = false
             app.wins[wi].model.tree.sessions[si].far = .Some(move far)
         }
     }

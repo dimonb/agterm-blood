@@ -64,6 +64,15 @@ test "an agent that would not sign is told from a login that failed for another 
     assert !fr_refused(refused) && !fr_refused(denied)
     assert fr_reason(denied) == "me@studio: Permission denied (publickey)."
     assert fr_reason("") == "the connection closed" && fr_reason("one\n\x1b[31mtwo\n\n").contains("two") && !fr_reason("\x1b[31mtwo").contains("\x1b")
+    // On a pane's screen only the last words count.
+    let screen: fn(str) -> bool = { text =>
+        let state: ui.terminal.PaneState = ui.terminal.PaneState.new(24u64, 40u64, .Dark)
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        state.feed(text, 0u64, mut actions)
+        rh_login_refused(state.term)
+    }
+    assert screen("${refused}${denied}") && screen("${refused}${refused}${denied}\r\n")
+    assert !screen("${refused}${denied}$ make\r\nConnection to studio closed.\r\n") && !screen(denied)
     assert fr_reason(std.text.repeat("x", 900u64)).char_count() == 200u64
 }
 
@@ -90,6 +99,8 @@ test "a lost link shows on the row, in its menu, in the tree and over the pane, 
         let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
         assert rh_panel(app.wins[0u64].model, pi, true) is .None
 
+        app.wins[0u64].model.panes[pi].running = false
+        app.wins[0u64].model.panes[pi].exited_banner = true
         app.wins[0u64].model.panes[pi].far_end = rm_exit(app.wins[0u64].model.tree, pane, .Exited(255u32))
         assert app.wins[0u64].model.panes[pi].far_end == .Some(.Lost)
         assert rht_lost(mut app, "failed", "ssh: connect to host studio port 22: Connection refused", mux).contains("\"ok\":true")
@@ -114,11 +125,34 @@ test "a lost link shows on the row, in its menu, in the tree and over the pane, 
         assert q.hint == "Not retrying · any key or click tries again" && q.reason == "ssh: ${FR_REFUSED}"
         let .Some(quiet) = rh_panel(app.wins[0u64].model, pi, false) else { assert false; return }
         assert quiet.hint == "Not retrying"
+        let (_, still) = cht_render_a11y(app.wins[0u64].model)
+        assert still.contains("SSH agent refused") && still.contains("Not retrying")
 
         let _ = rht_state(mut app, "", mux)
         rh_share(mut app)
         assert rh_notice(app.wins[0u64].model.tree.sessions[0u64]) == "" && !menu(app.wins[0u64].model, id)
         assert agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"state\":\"connected\"")
+
+        // The host answers, and the agent refused only this pane's own login: the next report leaves it alone.
+        let .Some(now) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        app.wins[0u64].model.panes[now].running = false
+        app.wins[0u64].model.panes[now].exited_banner = true
+        app.wins[0u64].model.panes[now].far_end = .Some(.Lost)
+        app.wins[0u64].model.panes[now].far_refused = true
+        let _ = rht_state(mut app, "", mux)
+        let .Some(at) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        assert app.wins[0u64].model.panes[at].far_end == .Some(.Lost) && menu(app.wins[0u64].model, id)
+        let .Some(own) = rh_panel(app.wins[0u64].model, at, true) else { assert false; return }
+        assert own.hint == "Not retrying · any key or click tries again" && own.reason == "ssh: ${FR_REFUSED}"
+        // The app there quits, and nothing is tried for the pane all the same.
+        assert rht_lost(mut app, "ok", "{\"ok\":false,\"error\":\"not running\"}", mux).contains("\"ok\":true")
+        let .Some(idle) = rh_panel(app.wins[0u64].model, at, true) else { assert false; return }
+        assert idle.hint == own.hint
+        // One that ended for another reason is started again.
+        app.wins[0u64].model.panes[at].far_refused = false
+        let _ = rht_state(mut app, "", mux)
+        let .Some(back) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        assert app.wins[0u64].model.panes[back].far_end is .None
     }
 }
 
@@ -160,17 +194,26 @@ test "a key or a click on the panel tries a lost link again, and types nothing" 
         app.wins[0u64].model.panes[pi].far_end = .Some(.Lost)
         assert agt_run(mut app, "{\"cmd\":\"session.type\",\"args\":{\"text\":\"x\"}}", mux).contains("waiting for its host to answer")
 
-        // A shortcut of the app is no key for the pane.
+        // A shortcut of the app is no key for the pane, and a held key tries once.
         let key_a: i32 = 'a'
-        bt_key_to_pane(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, KMT_MOD_PRIMARY, key_a, 0i32), "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, KMT_MOD_PRIMARY, key_a, 0i32), "", mux, 0u64)
+        for kind in [ui.engine.EV_KEY, ui.engine.EV_TEXT, ui.engine.EV_COMMIT] {
+            assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(kind, ui.engine.MOD_REPEAT, key_a, 0i32), "", mux, 0u64)
+        }
         assert rh_link(app.agent, "studio") == .Some(.Paused)
-        bt_key_to_pane(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, key_a, 0i32), "a", mux, 0u64)
-        // Forgotten here, so the next tick starts a new watcher; the old one is refused when it reports.
-        assert rh_link(app.agent, "studio") is .None && app.leader_text
-        assert rht_lost(mut app, "failed", "late", mux).contains("not watched")
-
-        app.agent.remote.hosts.push(RmHost { host: "studio", watch: 8u64, state: .Connecting, error: "" })
-        bt_key_to_pane(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, key_a, 0i32), "a", mux, 0u64)
+        // A letter comes as text, or as a commit whose flag for a composed one is the bit of ⌘; Return comes as a key.
+        for (kind, mods, a, typed) in [
+            (ui.engine.EV_TEXT, 0u32, key_a, ""), (ui.engine.EV_COMMIT, 0u32, 1i32, "a"),
+            (ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, 2i32, "é"), (ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, ""),
+        ] {
+            assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(kind, mods, a, 0i32), typed, mux, 0u64)
+            // Forgotten here, so the next tick starts a new watcher; the old one is refused when it reports.
+            assert rh_link(app.agent, "studio") is .None
+            assert rht_lost(mut app, "failed", "late", mux).contains("not watched")
+            app.agent.remote.hosts.push(RmHost { host: "studio", watch: 8u64, state: .Paused, error: "" })
+        }
+        app.agent.remote.hosts[0u64].state = .Connecting
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_TEXT, 0u32, key_a, 0i32), "", mux, 0u64)
         assert rh_link(app.agent, "studio") == .Some(.Connecting)
 
         // Only the panel takes a click.
@@ -179,6 +222,11 @@ test "a key or a click on the panel tries a lost link again, and types nothing" 
         assert rh_panel_hit(app.wins[0u64].model, at, 350.0, 450.0) && !rh_panel_hit(app.wins[0u64].model, at, 350.0, 100.0)
         app.wins[0u64].model.panes[pi].far_end = .Some(.Ended)
         assert !rh_panel_hit(app.wins[0u64].model, at, 350.0, 450.0)
+        // A commit of 13 bytes is not Return: text closes no pane whose program just ended.
+        app.wins[0u64].model.panes[pi].far_end = .None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_COMMIT, 0u32, 13i32, 0i32), "thirteen byte", mux, 0u64)
+        assert bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) is .Some(_)
+        app.wins[0u64].model.panes[pi].far_end = .Some(.Ended)
         assert agt_run(mut app, "{\"cmd\":\"session.type\",\"args\":{\"text\":\"x\"}}", mux).contains("stopped on its host")
     }
 }
@@ -214,8 +262,7 @@ test "a status from the host shows once, one set here stays, and clearing it is 
         assert app.agent.todo.is_empty()
 
         // The host did not get the word, so what it still has shows again.
-        let job: RmJob = RmJob { id: 40u64, conn: 0u64, win_id: 1u64, kind: .Told, host: "studio", session: "S1", workspace: "", select: false, group: false }
-        rh_told(mut app, job, false)
+        rh_told(mut app, "studio", "S1")
         let _ = rht_state(mut app, blocked, mux)
         assert app.wins[0u64].model.tree.sessions[0u64].mark.status == TrStatus.Blocked
 
@@ -240,6 +287,111 @@ test "a status from the host shows once, one set here stays, and clearing it is 
         app.agent.todo.clear()
         assert app.wins[0u64].model.tree.sessions[0u64].mark.status is .Idle
         assert agt_run(mut app, agt_status("idle", ""), mux).contains("\"ok\":true") && app.agent.todo.is_empty()
+    }
+}
+
+test "a pane here and the host of the row each keep their own status" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        rht_attach(mut app, .Connected)
+        let shows: fn(BtApp) -> TrStatus = { app => app.wins[0u64].model.tree.sessions[0u64].mark.status }
+        let blocked: str = ",\"status\":\"blocked\",\"statusDaemon\":\"d1\""
+        let active: str = ",\"status\":\"active\",\"statusDaemon\":\"d1\""
+        let here: str = ",\"pane\":\"right\""
+
+        // The host's question stays while a pane here finishes, and goes when the host says so.
+        let _ = rht_state(mut app, blocked, mux)
+        let _ = agt_run(mut app, agt_status("completed", here), mux)
+        assert shows(app) == .Blocked
+        let _ = rht_state(mut app, "", mux)
+        assert shows(app) is .Idle
+
+        // Its work shows again when a pane here is done.
+        let _ = rht_state(mut app, active, mux)
+        let _ = agt_run(mut app, agt_status("active", here), mux)
+        let _ = agt_run(mut app, agt_status("idle", here), mux)
+        assert shows(app) == .Active && app.wins[0u64].model.tree.sessions[0u64].mark.pane is .None
+        let _ = rht_state(mut app, "", mux)
+        assert shows(app) is .Idle
+
+        // One set here takes the row, and when it is cleared the host's comes back with the next report.
+        let _ = agt_run(mut app, agt_status("blocked", here), mux)
+        let _ = rht_state(mut app, active, mux)
+        assert shows(app) == .Blocked
+        // A lost link takes nothing of this Mac's.
+        let _ = rht_lost(mut app, "failed", "gone", mux)
+        assert shows(app) == .Blocked
+        let _ = rht_state(mut app, active, mux)
+        assert shows(app) == .Blocked
+        app.agent.todo.clear()
+        let _ = agt_run(mut app, agt_status("idle", ""), mux)
+        assert shows(app) is .Idle && app.agent.todo.is_empty()
+        let _ = rht_state(mut app, active, mux)
+        assert shows(app) == .Active
+
+        // The host's question comes back with the link over whatever a pane here does.
+        let _ = agt_run(mut app, agt_status("active", here), mux)
+        let _ = rht_state(mut app, blocked, mux)
+        let _ = rht_lost(mut app, "failed", "gone", mux)
+        assert shows(app) == .Active
+        let _ = rht_state(mut app, blocked, mux)
+        assert shows(app) == .Blocked
+        let _ = agt_run(mut app, agt_status("idle", here), mux)
+        let _ = rht_state(mut app, "", mux)
+        assert shows(app) is .Idle
+
+        // An older host names no pane. A word it did not take leaves nothing behind when it goes idle.
+        let _ = rht_state(mut app, ",\"status\":\"active\"", mux)
+        rh_told(mut app, "studio", "S1")
+        let _ = rht_state(mut app, "", mux)
+        assert shows(app) is .Idle
+    }
+}
+
+test "after the ssh agent refused, only what the user asks for goes to the host" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        rht_attach(mut app, .Connected)
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        let submit: str = mn_request("remote.clear", id, [("reason", "submit"), ("daemon", "d1")])
+        let manual: str = mn_request("remote.clear", id, [("reason", "manual"), ("daemon", "")])
+        // Nothing can be started in a test, so a request that would go out fails.
+        assert agt_run(mut app, submit, mux).contains("not available")
+        app.agent.remote.jobs.push(RmJob { id: 60u64, conn: 0u64, win_id: 1u64, kind: .Told, host: "studio", session: "S1", workspace: "", select: false, group: false })
+        assert rht_answer(mut app, 60u64, "failed", FR_REFUSED, mux).contains("\"ok\":true")
+        assert app.agent.remote.hosts[0u64].quiet
+        assert agt_run(mut app, submit, mux).contains("\"ok\":true")
+        assert agt_run(mut app, manual, mux).contains("not available")
+        // Reports go on, and only the user ends the quiet.
+        let _ = rht_state(mut app, "", mux)
+        app.agent.remote.hosts[0u64].heard = true
+        app.agent.remote.hosts[0u64].quiet = true
+        let _ = rht_state(mut app, "", mux)
+        assert app.agent.remote.hosts[0u64].quiet
+        assert agt_run(mut app, mn_request("session.reconnect", id, []), mux).contains("\"ok\":true")
+        assert !app.agent.remote.hosts[0u64].quiet
+        // Out of reach altogether, the host takes its refused panes back with it.
+        app.wins[0u64].model.panes[0u64].far_refused = true
+        app.wins[0u64].model.panes[1u64].far_refused = true
+        let _ = rht_lost(mut app, "failed", "gone", mux)
+        let held: u64 = 0u64
+        for p in app.wins[0u64].model.panes { if p.far_refused { held += 1u64 } }
+        // The other pane is of this Mac.
+        assert held == 1u64
     }
 }
 

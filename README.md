@@ -131,8 +131,10 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
   right-click ▸ Retry Connection does it at once. `tree` has the same under `presentation`.
 - When the ssh agent refuses to sign, as after a declined Touch ID prompt, nothing is tried again until you ask.
 - Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
-  `agtermctl session close --terminate` ends it there at once, with no undo, and closes the row when that Mac confirms.
-- `session new --remote` takes `--cwd`, `--no-select` and a workspace. It refuses `--name`, `--wait`, a tint and a place.
+  `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
+  only there, within its undo time.
+- `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
+  `--name`, `--wait`, a tint and a place.
 - A new companion or scratch of such a row is a local shell.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
   state, socket and commands, so its sessions show up in `agtermctl zmx tree HOST`.
