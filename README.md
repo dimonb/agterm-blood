@@ -22,7 +22,7 @@ It takes the commit from `package.blood`, builds it with the released compiler n
 without AVX2 set `BLOOD_CPU=generic`, both for building the compiler and for every program it builds.
 
 CI (`.github/workflows/ci.yml`) does the same on Linux and caches the result until the pinned commit changes. It runs
-`make check`, `make test` and `make build` on every pull request. The macOS parts, `native/*.m` and `make app`, are not
+`make check`, `make test` and `make linux` on every pull request. The macOS parts, `native/*.m` and `make app`, are not
 built there.
 
 `make app` also needs Xcode 26 for the icon.
