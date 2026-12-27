@@ -140,8 +140,18 @@ priv fn ca_resolve(app: BtApp, workspace: bool, target: str, window: Option<str>
     match ca_find(what, ids.view_of(), target) { .Ok(i) => .Ok(at[i]), .Err(e) => .Err(e) }
 }
 
-/// The pane a command addresses: `paneID`, else `pane` by role, else the focused one.
-priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<PaneId, str> {
+/// The pane of a request that names none.
+@derive(Copy, Eq)
+priv enum CaBare {
+    /// The left or top one, wherever the focus is: a script's text never lands in the split by accident.
+    Main,
+    /// The scratch terminal while it covers the session, else the focused pane.
+    OnScreen,
+    Focused,
+}
+
+/// The pane a command addresses: `paneID`, else `pane` by role, else `bare`.
+priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode, bare: CaBare) -> Result<PaneId, str> {
     let s: view TrSession = m.tree.sessions[si]
     if ca_str(args, "paneID") is .Some(id) {
         for c in s.covers { if c.id == id && c.kind != .Page { return .Ok(c.pane) } }
@@ -154,11 +164,24 @@ priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<PaneId
     let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return .Err("session not realized") }
     let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
     match ca_str(args, "pane") ?? "" {
-        "" => .Ok(m.ws.tabs[ti].focused),
+        "" => match bare {
+            .Main => .Ok(panes[0u64]),
+            .Focused => .Ok(m.ws.tabs[ti].focused),
+            .OnScreen => match tr_cover_of(s, .Scratch) {
+                .Some(k) if !s.covers[k].hidden => .Ok(s.covers[k].pane),
+                _ => .Ok(m.ws.tabs[ti].focused),
+            },
+        },
         "left" | "top" | "primary" => .Ok(panes[0u64]),
         "right" | "bottom" | "split" => if panes.len() > 1u64 { .Ok(panes[1u64]) } else { .Err("session has no split") },
         other => .Err("invalid pane: ${other}"),
     }
+}
+
+/// The role `ca_pane` knows `pane` by.
+priv fn ca_role(m: BtWinModel, si: u64, pane: PaneId) -> str {
+    for c in m.tree.sessions[si].covers { if c.pane == pane { return if c.kind == .Scratch { "scratch" } else { "overlay" } } }
+    match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)), .None => "left" }
 }
 
 priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
@@ -799,7 +822,8 @@ priv fn ca_go(
         "prev" | "previous" => tr_neighbor(t, from ?? 0u64, -1i64),
         "first" => .Some(order[0u64]),
         "last" => .Some(order[order.len() - 1u64]),
-        "next-attention" | "prev-attention" => tr_next_attention(t, from),
+        "next-attention" => tr_step_attention(t, from, true),
+        "prev-attention" | "previous-attention" => tr_step_attention(t, from, false),
         _ => {
             let n: u64 = try { std.num.parse_u64(to)? } catch { _ => 0u64 }
             if n == 0u64 || n > order.len() { return .Fail("session.go requires --to next|prev|next-visible|prev-visible|first|last|next-attention|prev-attention|back|forward|N") }
@@ -948,6 +972,12 @@ priv fn ca_session(
             tr_touch(mut app.wins[wi].model.tree)
             .Id(id)
         }
+        "session.flag" if ca_str(args, "mode") == .Some("clear") => {
+            for i in 0..app.wins[wi].model.tree.sessions.len() { app.wins[wi].model.tree.sessions[i].flagged = false }
+            tr_touch(mut app.wins[wi].model.tree)
+            ca_keep_visible(mut app, wi, mux, now_ns)
+            .Id(id)
+        }
         "session.flag" => {
             let .Some(on) = ca_toggle(ca_str(args, "mode"), "on", "off", app.wins[wi].model.tree.sessions[at.i].flagged) else { return .Fail("invalid flag mode") }
             app.wins[wi].model.tree.sessions[at.i].flagged = on
@@ -970,23 +1000,34 @@ priv fn ca_session(
         "session.restart" => rp_restart(mut app, at, args, mux, now_ns),
         "session.type" => {
             let .Some(text) = ca_str(args, "text") else { return .Fail("session.type requires text") }
-            let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) }
-            if ca_bool(args, "select") {
+            let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, .Main) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            // Only a session whose shell has not started yet has to be shown for it.
+            if ca_bool(args, "select") && (bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .None) {
                 let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
                 bt_show_tab(mut app, win_id, tab, mux, now_ns)
                 bt_realize_active(mut app, win_id, mux, now_ns)
             }
-            match ca_type(mut app, wi, pane, text, mux) { .Done => .Id(id), other => other }
+            let role: str = ca_role(app.wins[wi].model, at.i, pane)
+            match ca_type(mut app, wi, pane, text, mux) { .Done => .Result("{\"id\":\"${id}\",\"pane\":\"${role}\"}"), other => other }
         }
         "session.text" | "session.copy" => {
-            let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            let bare: CaBare = if cmd == "session.text" { .OnScreen } else { .Main }
+            let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, bare) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
-            if cmd == "session.text" { return ca_one("text", ca_pane_text(app.wins[wi].model.panes[pi], args)) }
+            if cmd == "session.text" {
+                let w: std.json.Writer = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("text", ca_pane_text(app.wins[wi].model.panes[pi], args))
+                w.field_str("pane", ca_role(app.wins[wi].model, at.i, pane))
+                w.end_object()
+                return .Result(std.json.Writer.finish(move w))
+            }
             let picked: str = app.wins[wi].model.panes[pi].state.term.selected_text()
             if picked.is_empty() { .Fail("no selection") } else { ca_one("text", picked) }
         }
         "session.paste" | "session.paste.text" | "session.selectall" | "session.search" => {
-            let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            let bare: CaBare = if cmd == "session.search" { .OnScreen } else { .Main }
+            let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, bare) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             if cmd == "session.search" {
                 let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
                 bt_show_tab(mut app, win_id, tab, mux, now_ns)
@@ -1023,7 +1064,14 @@ priv fn ca_session(
         "session.companion.duplicate" => xt_copy(mut app, at, args, mux, now_ns),
         "session.resize" => ca_resize(mut app, at, args, mux, now_ns),
         "session.focus" => {
-            let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            let named: str = ca_str(args, "pane") ?? "other"
+            let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, app.wins[wi].model.tree.sessions[at.i].tab) else { return .Fail("session not realized") }
+            let panes: Vec<PaneId> = ly_tab_panes(app.wins[wi].model.ws.tabs[ti])
+            if panes.len() < 2u64 { return .Fail("session has no split") }
+            let other: bool = (named == "other" || named == "toggle") && ca_str(args, "paneID") is .None
+            let pane: PaneId = if other { panes[if app.wins[wi].model.ws.tabs[ti].focused == panes[0u64] { 1u64 } else { 0u64 }] } else {
+                match ca_pane(app.wins[wi].model, at.i, args, .Focused) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            }
             let _ = ly_focus_pane(mut app.wins[wi].model.ws, pane)
             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             .Id(id)
@@ -1377,6 +1425,7 @@ priv fn ca_window_cmd(
         let made: Option<u64> = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now_ns)
         let .Some(win_id) = made else { return .Fail("cannot open a window") }
         let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+        app.wins[wi].model.tree.title = (ca_str(args, "name") ?? "").trim().clone()
         return .Id(app.wins[wi].model.uuid.clone())
     }
     if cmd == "window.go" { return ca_window_go(mut app, ca_str(args, "to") ?? "") }
