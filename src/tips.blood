@@ -1,0 +1,134 @@
+/// Tips over the sidebar: what a row had to cut, what a mark means, what a button of the footer does. The library has
+/// none. One shows after the pointer has rested on a part for a while, and goes with a click, a key or a scroll.
+namespace bterm
+
+priv const TP_DELAY_NS: u64 = 1_000_000_000u64
+priv const TP_MAX_W_PT: f32 = 340.0
+/// Average advance of the 12 pt face, for keeping the tip inside the window.
+priv const TP_CHAR_PT: f32 = 6.6
+/// A mark is narrow: this much beside it counts too.
+priv const TP_SLOP_PT: f32 = 3.0
+/// The longest tip, in characters.
+priv const TP_MAX_CHARS: u64 = 600u64
+
+/// The part under the pointer and what there is to say about it.
+priv struct TpTip {
+    /// Which part it is: it stays the same while its text or its place changes.
+    priv key: str,
+    priv text: str,
+    priv at: ui.Rect,
+    /// When to show it. 0 for never, once a click or a key has put it away.
+    priv due_ns: u64 = 0u64,
+    priv shown: bool = false,
+}
+
+/// The footer's tip with the keys that do the same.
+priv fn tp_hint(text: str, action: BtAction, km: BtKeymap, platform: ui.terminal.HostPlatform) -> str {
+    let keys: str = if action is .Unbound { "" } else { km_find_action_shortcut(km, action, platform) }
+    if keys.is_empty() { text.clone() } else { "${text} (${keys})" }
+}
+
+/// `text` when a room of `fit` characters cuts it, else "". Wide characters take two.
+priv fn tp_cut(text: str, fit: u64) -> str {
+    if ch_truncate_utf8(text, fit) != text || ui.tokens.fit(text, fit, .Middle) != text { text.clone() } else { "" }
+}
+
+priv fn tp_over(at: Option<ui.Rect>, x: f32, slop: f32) -> bool {
+    if at is .Some(r) { x >= r.x - slop && x < r.x + r.w + slop } else { false }
+}
+
+priv fn tp_inside(at: ui.Rect, x: f32, y: f32) -> bool { x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h }
+
+/// The part of the sidebar under the pointer that has something to say.
+priv fn tp_find(win: BtWin, km: BtKeymap, platform: ui.terminal.HostPlatform) -> Option<TpTip> {
+    let m: view BtWinModel = win.model
+    let width: f32 = bt_sidebar_w(m)
+    let (x, y): (f32, f32) = (win.pointer_x, win.pointer_y)
+    if width <= 0.0 || !win.has_ptr || x < 0.0 || x >= width { return .None }
+    if !m.is_focused || bt_modal(m) || win.bar_press_active || win.dragging || win.pane_buttons_down != 0u8 { return .None }
+    let main: ui.Id = ui.Id.root().child("bt_root").child("bt_columns").child("bt_sidebar").child("side_main")
+    for b in sb_footer(m) {
+        let .Some(at) = win.scene.rect_of(main.child("side_footer").child(b.key)) else { continue }
+        if tp_inside(at, x, y) { return .Some(TpTip { key: b.key.clone(), text: tp_hint(b.tip, b.action, km, platform), at }) }
+    }
+    let list: ui.Id = main.child("side_scroll")
+    let .Some(area) = win.scene.rect_of(list) else { return .None }
+    if !tp_inside(area, x, y) { return .None }
+    let rows: Vec<TrRow> = tr_rows(m.tree)
+    for r in 0..rows.len() {
+        let .Some(at) = win.scene.rect_of(list.index(r)) else { continue }
+        if !tp_inside(at, x, y) { continue }
+        let cells: ui.Id = list.index(r).child("cells")
+        let (label, look): (str, SbRowLook) = sb_row(m, ch_palette(m), rows[r])
+        let id: str = match rows[r] { .Workspace(w) => m.tree.workspaces[w].id.clone(), .Session { idx, .. } => m.tree.sessions[idx].id.clone() }
+        let (part, text): (str, str) = if y >= at.y + look.line {
+            ("info", tp_cut(ch_sanitize_title(look.info), sb_info_fit(width, look)))
+        } else if tp_over(win.scene.rect_of(cells.child("status")), x, TP_SLOP_PT) {
+            ("status", "Agent status: ${sb_status_title(look.badge.mark.status)}")
+        } else if tp_over(win.scene.rect_of(cells.child("mates")), x, 0.0) {
+            ("mates", look.mates_say.clone())
+        } else if tp_over(win.scene.rect_of(cells.child("ic")), x, TP_SLOP_PT) {
+            ("icon", look.notice.clone())
+        } else if tp_over(win.scene.rect_of(cells.child("label")), x, 0.0) {
+            let plus: bool = win.scene.rect_of(cells.child("plus")) is .Some(_)
+            let full: str = tp_cut(label, sb_name_fit(width, look, plus))
+            ("name", if full.is_empty() { look.progress_says.clone() } else if look.progress_says.is_empty() { full } else { "${full}\n${look.progress_says}" })
+        } else {
+            ("", "")
+        }
+        if text.is_empty() { return .None }
+        return .Some(TpTip { key: "${id} ${part}", text: ch_truncate_utf8(text, TP_MAX_CHARS), at })
+    }
+    .None
+}
+
+/// Follows the pointer: a new part starts the wait, and the one it has rested on long enough gets its tip.
+priv fn tp_step(mut win: BtWin, km: BtKeymap, platform: ui.terminal.HostPlatform, now_ns: u64) {
+    let .Some(next) = tp_find(win, km, platform) else {
+        if win.model.tip is .Some(old) && old.shown { win.model.dirty = true }
+        win.model.tip = .None
+        return
+    }
+    let (due, was): (u64, bool) = match win.model.tip {
+        .Some(old) if old.key == next.key => (old.due_ns, old.shown),
+        .Some(old) => { if old.shown { win.model.dirty = true }; (now_ns + TP_DELAY_NS, false) }
+        .None => (now_ns + TP_DELAY_NS, false),
+    }
+    let shown: bool = was || (due > 0u64 && now_ns >= due)
+    if shown != was { win.model.dirty = true }
+    if was && win.model.tip is .Some(old) && (old.text != next.text || old.at != next.at) { win.model.dirty = true }
+    win.model.tip = .Some(TpTip { due_ns: due, shown, ..next })
+}
+
+/// Puts the tip away on what the user does, until the pointer is on another part.
+priv fn tp_input(mut m: BtWinModel, ev: ui.engine.HostEvent) {
+    let acts: bool = false
+    for kind in [ui.engine.EV_KEY, ui.engine.EV_TEXT, ui.engine.EV_COMMIT, ui.engine.EV_DOWN, ui.engine.EV_SCROLL] { if ev.kind == kind { acts = true } }
+    if !acts { return }
+    let .Some(tip) = m.tip.clone() else { return }
+    if tip.shown { m.dirty = true }
+    m.tip = .Some(TpTip { due_ns: 0u64, shown: false, ..tip })
+}
+
+/// The tip under its part, or above it in the lower half of the window.
+priv fn tp_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let .Some(tip) = m.tip else { return }
+    if !tip.shown { return }
+    let lines: Vec<str> = Vec.new<str>()
+    let longest: u64 = 0u64
+    for line in tip.text.split("\n") { lines.push(line.clone()); longest = std.num.max(longest, line.len()) }
+    let most: f32 = ch_clamp_f32(m.win_w - 8.0, 40.0, TP_MAX_W_PT)
+    let wide: f32 = std.f32.min(most, longest.to_f32() * TP_CHAR_PT + 16.0)
+    let left: f32 = ch_clamp_f32(tip.at.x + 12.0, 4.0, std.f32.max(4.0, m.win_w - wide - 4.0))
+    let above: bool = tip.at.y + tip.at.h * 0.5 > m.win_h * 0.5
+    v.col("bt_tip_wrap", ui.Box {
+        w: .Fill, h: if above { .Fixed { pt: std.f32.max(0.0, tip.at.y - 4.0) } } else { .Fill }, justify: if above { .End } else { .Start },
+        pad: ui.Insets { left, top: if above { 0.0 } else { tip.at.y + tip.at.h + 4.0 }, right: 0.0, bottom: 0.0 },
+    }) { mut v =>
+        v.col("bt_tip", ui.Box { w: .Hug, h: .Hug, max_w: most, gap: 3.0, pad: ui.Insets.xy(8.0, 5.0), style: v.style(ui.Style { radius: 6.0, ..chip_style(pal) }) }) { mut v =>
+            for i in 0..lines.len() {
+                v.row_ix(i, ui.Box { w: .Hug, h: .Hug, max_w: most - 16.0 }) { mut v => v.text("t", lines[i], ch_text_style(mut v, ch_ink(pal), 12.0, ui.FACE_REGULAR)) }
+            }
+        }
+    }
+}
