@@ -59,6 +59,10 @@ priv struct RmHost {
     priv heard: bool = false,
     /// The ssh agent refused a request, so nothing goes there that the user did not ask for. See `rh_quiet`.
     priv quiet: bool = false,
+    /// Its watcher is about to connect again, or does. When the Mac woke meanwhile and this try fails too, the schedule
+    /// starts over.
+    priv trying: bool = false,
+    priv woken: bool = false,
 }
 
 priv struct RmState {
@@ -159,10 +163,10 @@ priv fn rm_own_tree(app: BtApp) -> str {
         for s in m.tree.sessions {
             let .Some(ti) = tr_tab_index(m.ws, s.tab) else { continue }
             let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
-            let names: Vec<str> = Vec.new<str>()
+            let names: Vec<(str, Option<PaneProgress>)> = Vec.new<(str, Option<PaneProgress>)>()
             for p in panes {
                 let name: str = kp_name(tr_pane_id(m.tree, p))
-                if app.agent.kept.contains(name) { names.push(name) }
+                if app.agent.kept.contains(name) { names.push((name, match bt_find_pane_idx(m.panes.view_of(), p) { .Some(pi) => m.panes[pi].progress, .None => .None })) }
             }
             if names.len() != panes.len() || names.is_empty() || s.far is .Some(_) { continue }
             w.begin_object()
@@ -175,12 +179,14 @@ priv fn rm_own_tree(app: BtApp) -> str {
             if !s.context.is_empty() { w.field_str("context", s.context) }
             w.field_str("cwd", if s.panes.len() > 0u64 { s.panes[0u64].cwd.clone() } else { "" })
             if panes.len() > 1u64 { w.field_str("splitAxis", if rm_stacked(m.ws.tabs[ti]) { "horizontal" } else { "vertical" }) }
+            if tr_split_hidden(s, m.ws.tabs[ti]) { w.field_bool("splitHidden", true) }
             if !(s.mark.status is .Idle) {
                 w.field_str("status", tr_status_name(s.mark.status))
                 if s.mark.auto_reset { w.field_bool("statusAutoReset", true) }
                 if s.mark.pane is .Some(p) { w.field_str("statusDaemon", kp_name(tr_pane_id(m.tree, p))) }
                 if s.status_since_ms > 0u64 { w.field_f64("statusSince", s.status_since_ms.to_f64() / 1000.0f64) }
             }
+            ec_entry(mut w, s)
             if s.unseen > 0u64 { w.field_u64("unseen", s.unseen) }
             if s.flagged { w.field_bool("flagged", true) }
             if !s.tint.is_empty() {
@@ -206,7 +212,13 @@ priv fn rm_own_tree(app: BtApp) -> str {
             for k in 0..names.len() {
                 w.begin_object()
                 w.field_str("pane", if k == 0u64 { "left" } else { "right" })
-                w.field_str("daemon", names[k])
+                w.field_str("daemon", names[k].0)
+                if names[k].1 is .Some(bar) {
+                    w.key("progress")
+                    w.begin_object()
+                    ec_bar_node(mut w, bar)
+                    w.end_object()
+                }
                 w.end_object()
             }
             w.end_array()
@@ -427,18 +439,23 @@ priv fn rm_report(
         let k: Option<u64> = .None
         for i in 0..app.agent.remote.hosts.len() { if app.agent.remote.hosts[i].watch == id { k = .Some(i) } }
         let .Some(h) = k else { return .Fail("not watched") }
-        if word == "trying" { return .Done }
+        if word == "waiting" { return .Done }
+        if word == "trying" { app.agent.remote.hosts[h].trying = true; return .Done }
         let host: str = app.agent.remote.hosts[h].host.clone()
         app.agent.remote.hosts[h].state = if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }
         app.agent.remote.hosts[h].error = why.clone()
         let first: bool = ok && !app.agent.remote.hosts[h].heard
         app.agent.remote.hosts[h].heard = ok
+        app.agent.remote.hosts[h].trying = false
+        let anew: bool = app.agent.remote.hosts[h].woken && word == "failed"
+        app.agent.remote.hosts[h].woken = false
         if !ok { rh_reset_refused(mut app, host) }
         rm_mirror(mut app, host, root, why.is_empty(), mux, now_ns)
         // The link is new. A pane refused just now still waits.
         if first { rh_rearm(mut app, host) }
         // Our own ssh came through, so panes that lost theirs can have it back, whatever the app there says.
         if ok { rm_revive(mut app, host, false, mux, now_ns) }
+        if anew { rh_forget_host(mut app.agent, host) }
         return .Done
     }
     let at: Option<u64> = .None
@@ -458,6 +475,7 @@ priv fn rm_report(
     }
     match job.kind {
         .Told => {
+            if job.row == "split" { if why.is_empty() { ec_split_heard(mut app, job) }; return .Done }
             rh_told(mut app, job.host, job.session, job.row)
             // Not when the host itself refused: it would again.
             if !ok { rh_untold(mut app, job.host, job.session) }
@@ -466,6 +484,7 @@ priv fn rm_report(
         .Terminate => { rh_ended(mut app, job, root, why, ok, mux, now_ns); return .Done }
         _ => {}
     }
+    if (job.kind is .Split) && !why.is_empty() { rm_asked(mut app, job.host, job.session, false) }
     let conn: u64 = job.conn
     let win_id: u64 = job.win_id
     // What the request did stands, even if the listing after it did not come.
@@ -532,6 +551,7 @@ priv fn rm_finish(
         }
         .Refresh => {
             rm_mirror(mut app, job.host, root, true, mux, now_ns)
+            rm_asked(mut app, job.host, job.session, false)
             .Id(job.session.clone())
         }
         .Choose => {
@@ -549,7 +569,12 @@ priv fn rm_finish(
             if items.is_empty() { return .Fail("${job.host} has no sessions to attach") }
             rm_offer(mut app, job.win_id, "${RM_PICK_SESSION}${job.host}", "Attach from ${job.host}", items.view_of(), mux, now_ns)
         }
-        _ => rm_attach(mut app, job, list, mux, now_ns),
+        _ => {
+            let made: CaRes = rm_attach(mut app, job, list, mux, now_ns)
+            // The next report may be ten seconds away.
+            if !(made is .Fail(_)) { rm_mirror(mut app, job.host, root, true, mux, now_ns) }
+            made
+        }
     }
 }
 
@@ -622,6 +647,7 @@ priv fn rm_open(mut app: BtApp, wi: u64, host: str, entry: std.json.DocNode, id:
         far.heard = true
         app.wins[wi].model.tree.sessions[si].far = .Some(move far)
     }
+    if ca_str(entry, "parent") is .Some(up) { ec_handled(mut app, host, up, ca_str(entry, "id") ?? "") }
     tr_touch(mut app.wins[wi].model.tree)
     .Ok(id.clone())
 }
@@ -646,6 +672,7 @@ priv fn rm_row(host: str, entry: std.json.DocNode, id: str, parent: str, workspa
     .Ok(SsSession {
         id: id.clone(), workspace: workspace.clone(), parent: parent.clone(), name: name.clone(), context: ca_str(entry, "context") ?? "",
         flagged: false, collapsed: false, focused, root, nodes: move nodes, host: host.clone(), far: ca_str(entry, "id") ?? "", far_name: name,
+        split_hidden: ca_bool(entry, "splitHidden"), followed: ec_companions(entry),
     })
 }
 
@@ -673,22 +700,32 @@ priv fn rm_mirror(
     let result: Option<std.json.DocNode> = root.get("result")
     let remote: Option<std.json.DocNode> = if result is .Some(r) { r.get("remote") } else { .None }
     let list: Option<std.json.DocNode> = if remote is .Some(r) && up { r.get("sessions") } else { .None }
+    let why: str = ""
+    for h in app.agent.remote.hosts { if h.host == host { why = h.error.clone() } }
+    let mirrors: Vec<u64> = Vec.new<u64>()
+    for w in app.wins { if w.model.tree.mirror is .Some(m) && m.host == host { mirrors.push(w.model.win_id) } }
+    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, why, mux, now_ns) } }
+    if list is .Some(l) {
+        ec_follow(mut app, host, l)
+        ec_close_gone(mut app, host, l, mux, now_ns)
+    }
+    let clock: u64 = ca_u64(root, "now") ?? 0u64
     for wi in 0..app.wins.len() {
         let grew: bool = false
         for si in 0..app.wins[wi].model.tree.sessions.len() {
             let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
             if far.host != host { continue }
             let entry: Option<std.json.DocNode> = if list is .Some(l) { rm_entry(l, far.session) } else { .None }
-            let status: TrStatus = if entry is .Some(e) { tr_status_parse(ca_str(e, "status") ?? "idle") ?? .Idle } else { .Idle }
+            let look: TrMark = if entry is .Some(e) { ec_mark(e) } else { TrMark {} }
+            let status: TrStatus = look.status
             let context: str = if entry is .Some(e) { ca_str(e, "context") ?? "" } else { "" }
-            let auto: bool = if entry is .Some(e) { ca_bool(e, "statusAutoReset") } else { false }
             let owner: str = if entry is .Some(e) { ca_str(e, "statusDaemon") ?? "" } else { "" }
             let shown: bool = rh_shown(app.wins[wi].model.tree.sessions[si])
             let idle: bool = status is .Idle
             // A status can end and come back between two reports. An older host does not say since when it has it.
             let since: f64 = if entry is .Some(e) { ca_f64(e, "statusSince") ?? 0.0f64 } else { 0.0f64 }
             let anew: bool = status == far.said && since != far.said_since && since > 0.0f64 && far.said_since > 0.0f64
-            let news: bool = anew || status != far.said || auto != far.said_auto || owner != far.said_pane
+            let news: bool = anew || status != far.said || look != far.look || owner != far.said_pane
             // A status the host still has comes back to a row that shows nothing, and its question to any other.
             let now: TrStatus = app.wins[wi].model.tree.sessions[si].mark.status
             let bare: bool = !idle && !far.hushed && ((now is .Idle) || (status == .Blocked && now != .Blocked))
@@ -699,7 +736,7 @@ priv fn rm_mirror(
                 if shown { bt_set_mark(mut app, wi, si, tr_remaining(app.wins[wi].model.tree.sessions[si])) }
             } else if news || bare {
                 // The host counts as one more pane of the row.
-                let mark: TrMark = tr_report(mut app.wins[wi].model.tree.sessions[si], TrMark { status, auto_reset: auto })
+                let mark: TrMark = tr_report(mut app.wins[wi].model.tree.sessions[si], look)
                 bt_set_mark(mut app, wi, si, mark)
                 if anew && status is .Blocked {
                     app.wins[wi].model.tree.sessions[si].followed = tr_snoozed(app.wins[wi].model.tree, si)
@@ -713,7 +750,7 @@ priv fn rm_mirror(
             }
             if up {
                 far.said = status
-                far.said_auto = auto
+                far.look = look
                 far.said_pane = owner
                 far.said_since = since
                 far.heard = entry is .Some(_)
@@ -735,8 +772,14 @@ priv fn rm_mirror(
                 app.wins[wi].model.tree.sessions[si].context = context
                 app.wins[wi].model.dirty = true
             }
-            app.wins[wi].model.tree.sessions[si].far = .Some(far.clone())
-            let .Some(e) = entry else { continue }
+            let .Some(e) = entry else {
+                ec_withdraw(mut app.wins[wi].model, si, mut far)
+                app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+                continue
+            }
+            if ec_info(mut far, e) { tr_touch(mut app.wins[wi].model.tree) }
+            if ec_hud(mut app.wins[wi].model.tree.sessions[si], mut far, e, clock, now_ns) { app.wins[wi].model.dirty = true }
+            far.lists = e.get("companions") is .Some(_)
             let name: str = ca_str(e, "name") ?? ""
             let unseen: u64 = ca_u64(e, "unseen") ?? 0u64
             if name != far.name {
@@ -748,15 +791,24 @@ priv fn rm_mirror(
             if unseen > far.unseen { app.wins[wi].model.tree.sessions[si].unseen += unseen - far.unseen }
             far.unseen = unseen
             far.seen_told = std.num.min(far.seen_told, unseen)
-            if e.get("panes") is .Some(panes) {
-                for k in 0..panes.len() {
-                    let .Some(p) = panes.at(k) else { continue }
-                    let daemon: str = ca_str(p, "daemon") ?? ""
-                    if !rm_name_ok(daemon) || far.known.contains(daemon) { continue }
-                    if rm_grow(mut app.wins[wi].model, si, daemon, ca_str(e, "splitAxis") == .Some("horizontal")) { grew = true }
-                    far.known.push(daemon)
+            // What the user did to the split is on its way there, and this report is from before.
+            if !ec_split_told(app.agent, far) {
+                let (listed, stacked, hidden): (Vec<str>, bool, bool) = (ec_listed(e), ca_str(e, "splitAxis") == .Some("horizontal"), ca_bool(e, "splitHidden"))
+                let more: bool = false
+                for daemon in listed {
+                    if far.known.contains(daemon) || !rm_grow(mut app.wins[wi].model, si, daemon, stacked, far.asked) { continue }
+                    far.known.push(daemon.clone())
+                    far.asked = false
+                    more = true
+                }
+                // Once for each change there, so what is done to it here stays until the next one.
+                let layout: str = "${std.text.join(listed, " ")} ${stacked} ${hidden}"
+                if more || layout != far.layout {
+                    far.layout = layout
+                    if ec_arrange(mut app.wins[wi].model, si, listed.view_of(), stacked, hidden) || more { grew = true }
                 }
             }
+            if e.get("panes") is .Some(panes) { ec_bars(mut app.wins[wi].model, si, panes) }
             app.wins[wi].model.tree.sessions[si].far = .Some(move far)
         }
         if grew {
@@ -765,15 +817,22 @@ priv fn rm_mirror(
             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
         }
     }
-    let why: str = ""
-    for h in app.agent.remote.hosts { if h.host == host { why = h.error.clone() } }
-    let mirrors: Vec<u64> = Vec.new<u64>()
-    for w in app.wins { if w.model.tree.mirror is .Some(m) && m.host == host { mirrors.push(w.model.win_id) } }
-    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, why, mux, now_ns) } }
 }
 
-/// Adds the host's new split to a row with one pane.
-priv fn rm_grow(mut m: BtWinModel, si: u64, daemon: str, stacked: bool) -> bool needs { std.sys.Random } {
+/// Whether the split the host is about to make was asked for here.
+priv fn rm_asked(mut app: BtApp, host: str, session: str, asked: bool) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host != host || far.session != session || far.asked == asked { continue }
+            far.asked = asked
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+        }
+    }
+}
+
+/// Adds the host's new split to a row with one pane. It takes the focus with `focus` only.
+priv fn rm_grow(mut m: BtWinModel, si: u64, daemon: str, stacked: bool, focus: bool) -> bool needs { std.sys.Random } {
     let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return false }
     if ly_pane_count(m.ws.tabs[ti]) != 1u64 { return false }
     let before: u64 = m.ws.active
@@ -781,6 +840,8 @@ priv fn rm_grow(mut m: BtWinModel, si: u64, daemon: str, stacked: bool) -> bool 
     let added: Option<PaneId> = ly_split(mut m.ws, if stacked { .Vertical } else { .Horizontal })
     m.ws.active = before
     let .Some(pane) = added else { return false }
+    m.tree.sessions[si].split_hidden = false
+    if !focus { m.ws.tabs[ti].focused = ly_tab_panes(m.ws.tabs[ti])[0u64] }
     m.tree.sessions[si].panes.push(TrPane { pane, id: bt_fresh_id(), cwd: "", far: daemon.clone() })
     tr_touch(mut m.tree)
     true
@@ -811,12 +872,15 @@ priv fn rm_exit(t: TrTree, pane: PaneId, status: pty.ExitStatus) -> Option<RmEnd
 priv fn rm_revive(
     mut app: BtApp, host: str, all: bool, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
-    if all { rh_rearm(mut app, host) }
+    if all {
+        rh_rearm(mut app, host)
+        rh_due_now(mut app, host)
+    }
     for wi in 0..app.wins.len() {
         let win_id: u64 = app.wins[wi].model.win_id
         let dead: Vec<(PaneId, vt.GridSize)> = Vec.new<(PaneId, vt.GridSize)>()
         for p in app.wins[wi].model.panes {
-            if p.running || !p.exited_banner || (p.far_refused && !all) { continue }
+            if p.running || !p.exited_banner || (p.far_refused && !all) || rh_retry_of(app.wins[wi].model.tree, p.id).due_ns > now_ns { continue }
             if rm_pane(app.wins[wi].model.tree, p.id) is .Some((h, _)) && h == host { dead.push((p.id, p.state.term.size())) }
         }
         for d in dead {
@@ -828,6 +892,8 @@ priv fn rm_revive(
                 }
             }
             let _ = bt_spawn_pane(mut app, win_id, d.0, d.1, "", "", true, mux, now_ns)
+            let tries: u64 = rh_retry_of(app.wins[wi].model.tree, d.0).tries
+            rh_set_retry(mut app.wins[wi].model.tree, d.0, RhRetry { tries, up_ns: now_ns })
             app.wins[wi].model.dirty = true
         }
     }
@@ -842,11 +908,14 @@ priv fn rm_session(
         // Asking again brings back a split that was closed here only.
         far.known.clear()
         for p in app.wins[at.wi].model.tree.sessions[at.i].panes { if !p.far.is_empty() { far.known.push(p.far.clone()) } }
+        far.asked = true
         let (host, session) = (far.host.clone(), far.session.clone())
         app.wins[at.wi].model.tree.sessions[at.i].far = .Some(move far)
         let win_id: u64 = app.wins[at.wi].model.win_id
         let job: RmJob = rm_job(mut app.agent, .Split, win_id, host, session)
-        return rm_send(mut app.agent, move job, mn_request("session.split", session, [("mode", "on"), ("axis", axis.clone())]))
+        let sent: CaRes = rm_send(mut app.agent, move job, mn_request("session.split", session, [("mode", "on"), ("axis", axis.clone()), ("focus", "keep")]))
+        if sent is .Fail(_) { rm_asked(mut app, host, session, false) }
+        return sent
     }
     if rh_link(app.agent, far.host) != .Some(.Connected) { rh_forget_host(mut app.agent, far.host) }
     rm_revive(mut app, far.host, true, mux, now_ns)
@@ -866,10 +935,14 @@ priv fn rm_tick(
     while k < app.agent.remote.hosts.len() {
         if used.contains(app.agent.remote.hosts[k].host) { k += 1u64 } else { let _ = app.agent.remote.hosts.try_remove(k) }
     }
+    if !used.is_empty() && NvSys.woken() == 1u64 { rh_wake(mut app) }
     for host in used {
+        if rh_link(app.agent, host) == .Some(.Connected) && rh_due(app, host, now_ns) { rm_revive(mut app, host, false, mux, now_ns) }
         let has: bool = false
         for h in app.agent.remote.hosts { if h.host == host { has = true } }
         if has || !fr_host_ok(host) { continue }
+        // A watcher of the last run can be asleep still, and must not be taken for one of this.
+        app.agent.remote.next = std.num.max(app.agent.remote.next, bt_wall_ms())
         let id: u64 = app.agent.remote.next
         app.agent.remote.next += 1u64
         app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, state: .Connecting, error: "" })

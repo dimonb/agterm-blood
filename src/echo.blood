@@ -1,0 +1,345 @@
+/// What a session attached from another Mac shows of that Mac besides its shells: how its status looks, the info line,
+/// the HUD, progress bars, how its split is arranged, and companions made there later. `zmx.tree` carries it.
+namespace bterm
+
+/// A HUD's text from another Mac is no longer than this.
+priv const EC_TEXT_MAX: u64 = 4_096u64
+priv const EC_LINES_MAX: u64 = 24u64
+priv const EC_INFO_MAX: u64 = 512u64
+
+/// Text from outside, line by line without control characters.
+priv fn ec_text(raw: str) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    for line in ch_truncate_utf8(raw, EC_TEXT_MAX).split("\n") { if lines.len() < EC_LINES_MAX { lines.push(dm_sanitize_line_bounded(line, EC_TEXT_MAX, false)) } }
+    std.text.join(lines, "\n")
+}
+
+priv fn ec_hud_node(mut w: std.json.Writer, h: TrHud) {
+    w.field_str("message", h.message)
+    if !h.detail.is_empty() { w.field_str("detail", h.detail) }
+    w.field_str("spinner", if h.spinner.is_empty() { "none" } else { h.spinner.clone() })
+    if !h.background.is_empty() { w.field_str("backgroundColor", h.background) }
+    if !h.ink.is_empty() { w.field_str("textColor", h.ink) }
+    w.field_str("position", TR_HUD_POSITIONS[h.position])
+    w.field_f64("hideAfter", h.hide_after)
+}
+
+priv fn ec_bar_node(mut w: std.json.Writer, p: PaneProgress) {
+    w.field_str("state", match p.state { .Error => "error", .Paused => "pause", .Indeterminate => "indeterminate", _ => "set" })
+    if p.progress is .Some(n) { w.field_u64("percent", n.to_u64()) }
+}
+
+/// The part of a session's `zmx.tree` entry that this file reads on the other side, but for the panes.
+priv fn ec_entry(mut w: std.json.Writer, s: TrSession) {
+    if !(s.mark.status is .Idle) {
+        if s.mark.blink { w.field_bool("statusBlink", true) }
+        if s.mark.color is .Some(c) { w.field_str("statusColor", sb_hex(c)) }
+        if s.mark.shape is .Some(k) { w.field_str("statusShape", TR_SHAPES[k].0) }
+    }
+    if !s.info.is_empty() {
+        w.field_str("info", s.info)
+        if s.info_after > 0.0f64 { w.field_f64("infoHideAfter", s.info_after) }
+    }
+    if s.hud is .Some(h) {
+        w.key("hud")
+        w.begin_object()
+        ec_hud_node(mut w, h)
+        // By the clock of this Mac, which goes along as `now`. It also tells a HUD from the same one put up again.
+        if h.until_ns > 0u64 { w.field_u64("until", h.until_ns) }
+        w.end_object()
+    }
+}
+
+/// The status of an entry, as a mark that names no pane here.
+priv fn ec_mark(e: std.json.DocNode) -> TrMark {
+    let status: TrStatus = tr_status_parse(ca_str(e, "status") ?? "idle") ?? .Idle
+    if status is .Idle { return TrMark {} }
+    let shape: Option<u64> = .None
+    let named: str = ca_str(e, "statusShape") ?? ""
+    for k in 0..TR_SHAPES.len() { if TR_SHAPES[k].0 == named { shape = .Some(k) } }
+    TrMark { status, blink: ca_bool(e, "statusBlink"), auto_reset: ca_bool(e, "statusAutoReset"), color: sb_parse_hex(ca_str(e, "statusColor") ?? ""), shape }
+}
+
+priv fn ec_color(h: std.json.DocNode, key: str) -> str {
+    let c: str = ca_str(h, key) ?? ""
+    if sb_parse_hex(c) is .Some(_) { c } else { "" }
+}
+
+/// The HUD of an entry. `clock` is the time there, by which it says when it goes; from then on this Mac counts alone.
+priv fn ec_parse_hud(h: std.json.DocNode, clock: u64, now_ns: u64) -> Option<TrHud> {
+    let message: str = ec_text(ca_str(h, "message") ?? "")
+    let hide: f64 = ca_f64(h, "hideAfter") ?? 0.0f64
+    if message.trim().is_empty() || !(hide >= 0.0f64 && hide <= 86_400.0f64) { return .None }
+    let place: u64 = 4u64
+    for i in 0..TR_HUD_POSITIONS.len() { if ca_str(h, "position") == .Some(TR_HUD_POSITIONS[i].clone()) { place = i } }
+    let left: u64 = 0u64
+    if hide > 0.0f64 {
+        left = std.num.min((ca_u64(h, "until") ?? 0u64).saturating_sub(clock), (hide * 1_000.0f64).to_u64() * 1_000_000u64)
+        if left == 0u64 { return .None }
+    }
+    .Some(TrHud {
+        message, detail: ec_text(ca_str(h, "detail") ?? ""), position: place, background: ec_color(h, "backgroundColor"), ink: ec_color(h, "textColor"),
+        spinner: dm_sanitize_line_bounded(ca_str(h, "spinner") ?? "", 32u64, true), hide_after: hide, until_ns: if left > 0u64 { now_ns + left } else { 0u64 }, far: true,
+    })
+}
+
+/// Shows the host's HUD on its row, or takes it down. One of this Mac, and an overlay, are left alone.
+priv fn ec_hud(mut s: TrSession, mut far: TrFar, e: std.json.DocNode, clock: u64, now_ns: u64) -> bool {
+    let said: str = match e.get("hud") { .Some(h) => h.encode(), .None => "" }
+    if said == far.hud { return false }
+    far.hud = said
+    let (own, mine): (bool, bool) = match s.hud { .Some(h) => (!h.far, h.far), .None => (false, false) }
+    if own { return false }
+    let next: Option<TrHud> = if e.get("hud") is .Some(h) && tr_cover_of(s, .Overlay) is .None { ec_parse_hud(h, clock, now_ns) } else { .None }
+    let changed: bool = mine || next is .Some(_)
+    s.hud = move next
+    changed
+}
+
+/// The host's HUD gives way to what the user opens here in its place.
+priv fn ec_yield(mut s: TrSession) { if s.hud is .Some(h) && h.far { s.hud = .None } }
+
+/// Takes the host's info line. One set here hides it.
+priv fn ec_info(mut far: TrFar, e: std.json.DocNode) -> bool {
+    let line: str = dm_sanitize_line_bounded(ca_str(e, "info") ?? "", EC_INFO_MAX, true)
+    let after: f64 = ca_f64(e, "infoHideAfter") ?? 0.0f64
+    if !(after >= 0.0f64 && after <= 86_400.0f64) { after = 0.0f64 }
+    if line == far.info && after == far.info_after { return false }
+    far.info = line
+    far.info_after = after
+    true
+}
+
+priv fn ec_parse_bar(p: std.json.DocNode) -> Option<PaneProgress> {
+    let .Some(bar) = p.get("progress") else { return .None }
+    let state: vt.ProgressState = match ca_str(bar, "state") ?? "" { "set" => .Normal, "pause" => .Paused, "error" => .Error, "indeterminate" => .Indeterminate, _ => return .None }
+    apply_progress(.None, state, match ca_u64(bar, "percent") { .Some(n) => .Some(std.num.min(n, 100u64).to_u8()), .None => .None })
+}
+
+/// Shows the progress bars of the host's panes. The last word counts, the host's or one set on the pane here.
+priv fn ec_bars(mut m: BtWinModel, si: u64, panes: std.json.DocNode) {
+    for k in 0..panes.len() {
+        let .Some(p) = panes.at(k) else { continue }
+        let daemon: str = ca_str(p, "daemon") ?? ""
+        let bar: Option<PaneProgress> = ec_parse_bar(p)
+        for i in 0..m.tree.sessions[si].panes.len() {
+            if daemon.is_empty() || m.tree.sessions[si].panes[i].far != daemon || m.tree.sessions[si].panes[i].bar_said == bar { continue }
+            m.tree.sessions[si].panes[i].bar_said = bar
+            m.tree.sessions[si].panes[i].bar = bar
+            if bt_find_pane_idx(m.panes.view_of(), m.tree.sessions[si].panes[i].pane) is .Some(pi) {
+                m.panes[pi].progress = .None
+                m.panes[pi].progress_until_ns = 0u64
+            }
+            m.dirty = true
+        }
+    }
+}
+
+/// A bar set or taken away in the pane here, which the host's gives way to.
+priv fn ec_drop_bar(mut t: TrTree, pane: PaneId) {
+    for i in 0..t.sessions.len() {
+        for k in 0..t.sessions[i].panes.len() { if t.sessions[i].panes[k].pane == pane { t.sessions[i].panes[k].bar = .None } }
+    }
+}
+
+/// The bar of a row: one of its panes here, else the host's for the focused pane, else the first of the host's.
+priv fn ec_row_bar(own: Option<PaneProgress>, s: TrSession, focused: PaneId) -> Option<PaneProgress> {
+    if own is .Some(_) { return own }
+    let first: Option<PaneProgress> = .None
+    for p in s.panes {
+        if p.bar is .None { continue }
+        if p.pane == focused { return p.bar }
+        if first is .None { first = p.bar }
+    }
+    first
+}
+
+/// The host is out of reach or has the session no more, so nobody can vouch for what it said. The next report says it anew.
+priv fn ec_withdraw(mut m: BtWinModel, si: u64, mut far: TrFar) {
+    if m.tree.sessions[si].hud is .Some(h) && h.far { m.tree.sessions[si].hud = .None }
+    for k in 0..m.tree.sessions[si].panes.len() {
+        m.tree.sessions[si].panes[k].bar = .None
+        m.tree.sessions[si].panes[k].bar_said = .None
+    }
+    far.hud = ""
+    far.info = ""
+    far.info_after = 0.0f64
+    far.layout = ""
+    far.lists = false
+    far.asked = false
+    m.dirty = true
+}
+
+/// Puts the two panes of a split in each other's place, each with the size it has.
+priv fn ec_swap(mut m: BtWinModel, si: u64) -> bool {
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return false }
+    let root: u64 = m.ws.tabs[ti].root
+    let turned: Option<LyNode> = match m.ws.tabs[ti].nodes[root] {
+        .Split { id, dir, ratio, first, second } => .Some(LyNode.Split { id, dir, ratio: 1.0 - ratio, first: second, second: first }),
+        .Leaf { .. } => .None,
+    }
+    let .Some(node) = turned else { return false }
+    m.ws.tabs[ti].nodes[root] = node
+    m.tree.sessions[si].panes.reverse()
+    true
+}
+
+/// Hides or shows a split. What is hidden is always the second pane, and the focus goes where the caller wants it.
+priv fn ec_put_away(mut m: BtWinModel, si: u64, ti: u64, hide: bool, focus_second: bool) {
+    let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
+    if panes.len() < 2u64 { return }
+    m.tree.sessions[si].split_hidden = hide
+    m.ws.tabs[ti].zoomed = if hide { .Some(panes[0u64]) } else { .None }
+    if hide { m.ws.tabs[ti].focused = panes[0u64] } else if focus_second { m.ws.tabs[ti].focused = panes[1u64] }
+    tr_touch(mut m.tree)
+}
+
+/// Arranges a row's split as the host has it: which pane comes first, the direction, and whether it shows. Only when the
+/// row has the very panes the host lists. The divider and the focus stay this Mac's.
+priv fn ec_arrange(mut m: BtWinModel, si: u64, listed: [str], stacked: bool, hidden: bool) -> bool {
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return false }
+    let have: Vec<str> = Vec.new<str>()
+    for p in ly_tab_panes(m.ws.tabs[ti]) { have.push(tr_pane_far(m.tree.sessions[si], p)) }
+    if have.len() != 2u64 || listed.len() != 2u64 || listed[0u64] == listed[1u64] { return false }
+    for name in listed { if !have.contains(name) { return false } }
+    let away: bool = tr_split_hidden(m.tree.sessions[si], m.ws.tabs[ti])
+    let changed: bool = false
+    if have[0u64] != listed[0u64] && ec_swap(mut m, si) {
+        // What was hidden comes forward for the other one.
+        if away { ec_put_away(mut m, si, ti, true, false) }
+        changed = true
+    }
+    let root: u64 = m.ws.tabs[ti].root
+    let want: SplitDir = if stacked { .Vertical } else { .Horizontal }
+    if m.ws.tabs[ti].nodes[root] is .Split { id, dir, ratio, first, second } && dir != want {
+        m.ws.tabs[ti].nodes[root] = LyNode.Split { id, dir: want, ratio, first, second }
+        changed = true
+    }
+    if away != hidden { ec_put_away(mut m, si, ti, hidden, false); changed = true }
+    if changed { tr_touch(mut m.tree) }
+    changed
+}
+
+/// The holders an entry lists, first pane first.
+priv fn ec_listed(e: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(panes) = e.get("panes") else { return out }
+    for k in 0..panes.len() { if panes.at(k) is .Some(p) && ca_str(p, "daemon") is .Some(name) && rm_name_ok(name) { out.push(name) } }
+    out
+}
+
+/// Closes the panes of rows from `host` that it has no more, while it has the row's other one: the end of a last pane
+/// ends the row by itself.
+priv fn ec_close_gone(
+    mut app: BtApp, host: str, list: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let gone: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host != host || app.wins[wi].model.tree.sessions[si].panes.len() < 2u64 { continue }
+            let .Some(e) = rm_entry(list, far.session) else { continue }
+            let listed: Vec<str> = ec_listed(e)
+            let lost: Vec<(PaneId, str)> = Vec.new<(PaneId, str)>()
+            let kept: bool = false
+            for p in app.wins[wi].model.tree.sessions[si].panes { if listed.contains(p.far) { kept = true } else if !p.far.is_empty() { lost.push((p.pane, p.far.clone())) } }
+            if !kept || lost.is_empty() { continue }
+            for l in lost {
+                gone.push((app.wins[wi].model.win_id, l.0))
+                // A listing can be late. Should the host still have the pane, the next one brings it back.
+                for k in 0..far.known.len() { if far.known[k] == l.1 { let _ = far.known.try_remove(k); break } }
+            }
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+        }
+    }
+    for g in gone { bt_close_pane_force(mut app, g.0, g.1, mux, now_ns) }
+}
+
+/// The word about a row's split is on its way to the host, whose reports are older until it is there.
+priv fn ec_split_told(agent: BtAgent, far: TrFar) -> bool {
+    for j in agent.remote.jobs { if (j.kind is .Told) && j.row == "split" && j.host == far.host && j.session == far.session { return true } }
+    false
+}
+
+/// The user hid or showed a row's split here, and the host follows. One word at a time, so that they arrive in order.
+priv fn ec_tell_split(mut app: BtApp, wi: u64, si: u64) needs { std.sys.Env, std.sys.Process } {
+    let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
+    if far.link != .Connected || rh_quiet(app, far.host) || ec_split_told(app.agent, far) { return }
+    let mode: str = if app.wins[wi].model.tree.sessions[si].split_hidden { "off" } else { "on" }
+    let win_id: u64 = app.wins[wi].model.win_id
+    let job: RmJob = rm_job(mut app.agent, .Told, win_id, far.host, far.session)
+    job.conn = 0u64
+    job.row = "split"
+    job.daemon = mode.clone()
+    let _ = rm_send(mut app.agent, move job, mn_request("session.split", far.session, [("mode", mode), ("focus", "keep")]))
+}
+
+/// The host has the word about a split. What the user did meanwhile goes after it.
+priv fn ec_split_heard(mut app: BtApp, job: RmJob) needs { std.sys.Env, std.sys.Process } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return }
+    for si in 0..app.wins[wi].model.tree.sessions.len() {
+        let same: bool = if app.wins[wi].model.tree.sessions[si].far is .Some(f) { f.host == job.host && f.session == job.session } else { false }
+        if same && app.wins[wi].model.tree.sessions[si].panes.len() > 1u64 && app.wins[wi].model.tree.sessions[si].split_hidden != (job.daemon == "off") { ec_tell_split(mut app, wi, si); return }
+    }
+}
+
+/// The ids of an entry's companions, `.None` for a companion's own entry.
+priv fn ec_companions(e: std.json.DocNode) -> Option<Vec<str>> {
+    let .Some(all) = e.get("companions") else { return .None }
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..all.len() { if all.at(i) is .Some(c) && ca_str(c, "id") is .Some(id) && !id.is_empty() { out.push(id) } }
+    .Some(move out)
+}
+
+/// Notes that this Mac showed the companion `id` of `parent`, at every row of that session.
+priv fn ec_handled(mut app: BtApp, host: str, parent: str, id: str) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host != host || far.session != parent { continue }
+            let .Some(seen) = far.followed.clone() else { continue }
+            if seen.contains(id) { continue }
+            seen.push(id.clone())
+            far.followed = .Some(move seen)
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+            tr_touch(mut app.wins[wi].model.tree)
+        }
+    }
+}
+
+priv fn ec_shows(app: BtApp, host: str, session: str) -> bool {
+    for w in app.wins { for s in w.model.tree.sessions { if s.far is .Some(f) && f.host == host && f.session == session { return true } } }
+    false
+}
+
+/// Adds the companions the host has made since under the rows attached from their parents. The selection stays. One this
+/// Mac shows already is left where it is, and one closed here does not come back. A remote window has all by itself.
+priv fn ec_follow(mut app: BtApp, host: str, list: std.json.DocNode) needs { std.sys.Random } {
+    // An attach on its way may be of the very one, as may a session being made there for a row here.
+    for j in app.agent.remote.jobs { if (j.kind is .Attach || j.kind is .New) && j.host == host { return } }
+    for wi in 0..app.wins.len() {
+        if app.wins[wi].model.tree.mirror is .Some(_) { continue }
+        let rows: Vec<(str, str)> = Vec.new<(str, str)>()
+        for s in app.wins[wi].model.tree.sessions { if s.parent.is_empty() && s.far is .Some(f) && f.host == host { rows.push((s.id.clone(), f.session.clone())) } }
+        for r in rows {
+            let .Some(e) = rm_entry(list, r.1) else { continue }
+            let .Some(ids) = ec_companions(e) else { continue }
+            let .Some(si) = tr_find_session(app.wins[wi].model.tree, r.0) else { continue }
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            let .Some(seen) = far.followed.clone() else {
+                // A row saved before rows followed anything: what is there now was left out.
+                far.followed = .Some(move ids)
+                app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+                tr_touch(mut app.wins[wi].model.tree)
+                continue
+            }
+            let place: str = app.wins[wi].model.tree.sessions[si].workspace.clone()
+            for id in ids {
+                if seen.contains(id) { continue }
+                if ec_shows(app, host, id) { ec_handled(mut app, host, r.1, id); continue }
+                // One that has no shell to attach yet waits for a later report.
+                if rm_entry(list, id) is .Some(c) { let _ = rm_open(mut app, wi, host, c, bt_fresh_id(), r.0, place) }
+            }
+        }
+    }
+}

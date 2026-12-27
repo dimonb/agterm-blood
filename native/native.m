@@ -3,10 +3,12 @@
 #include <sys/stat.h>
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <Network/Network.h>
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #include <signal.h>
+#include <stdatomic.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
@@ -37,6 +39,30 @@ static NSColor *ns_color(NSString *hex, NSColor *fallback) {
     unsigned v = 0;
     [[NSScanner scannerWithString:[hex substringFromIndex:1]] scanHexInt:&v];
     return [NSColor colorWithSRGBRed:((v >> 16) & 255) / 255.0 green:((v >> 8) & 255) / 255.0 blue:(v & 255) / 255.0 alpha:1];
+}
+
+// MARK: - waking
+
+static _Atomic uint64_t g_woken;
+
+/// 1 when the display woke or the network came or changed since the last call. The first call starts the watch.
+uint64_t agb_woken(void) {
+    static dispatch_once_t once;
+    static nw_path_monitor_t monitor;
+    dispatch_once(&once, ^{
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil
+                                                                usingBlock:^(NSNotification *n) { (void)n; g_woken = 1; }];
+        monitor = nw_path_monitor_create();
+        nw_path_monitor_set_queue(monitor, dispatch_queue_create("agterm-blood.network", DISPATCH_QUEUE_SERIAL));
+        __block BOOL first = YES;
+        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+            // The first report says how the network is, not that it changed.
+            if (!first && nw_path_get_status(path) == nw_path_status_satisfied) g_woken = 1;
+            first = NO;
+        });
+        nw_path_monitor_start(monitor);
+    });
+    return atomic_exchange(&g_woken, 0);
 }
 
 // MARK: - leaving

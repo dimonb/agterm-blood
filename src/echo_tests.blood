@@ -1,0 +1,445 @@
+/// What a row shows of the session of another Mac it is attached from. The other Mac is a line of text here.
+namespace bterm
+
+priv const ECT_A: str = "aaaaaaaaaaaaaaaa"
+priv const ECT_B: str = "bbbbbbbbbbbbbbbb"
+
+/// A row attached from `S1` on `studio`, whose pane there is `ECT_A`.
+priv fn ect_attach(mut app: BtApp) needs { std.sys.Random } {
+    // The app of the tests starts with a split.
+    let second: PaneId = ly_tab_panes(app.wins[0u64].model.ws.tabs[0u64])[1u64]
+    let _ = ly_close_pane(mut app.wins[0u64].model.ws, second)
+    let _ = app.wins[0u64].model.panes.try_pop()
+    rht_attach(mut app, .Connected)
+    app.wins[0u64].model.tree.sessions[0u64].panes[0u64].far = ECT_A.clone()
+    app.wins[0u64].model.tree.sessions[0u64].far = .Some(TrFar { host: "studio", session: "S1", name: "build", link: .Connected, known: [ECT_A.clone()], followed: .Some(Vec.new<str>()) })
+}
+
+/// Sets what the row remembers of its host.
+priv fn ect_far(mut app: BtApp, followed: Option<Vec<str>>, asked: bool) {
+    if app.wins[0u64].model.tree.sessions[0u64].far.clone() is .Some(f) {
+        f.followed = followed.clone()
+        f.asked = asked
+        app.wins[0u64].model.tree.sessions[0u64].far = .Some(move f)
+    }
+}
+
+/// A report whose clock says `now`. `more` goes into the entry of `S1`, `rest` after it into the list.
+priv fn ect_say(mut app: BtApp, now: u64, more: str, panes: str, rest: str, mux: view BtMux) needs { BtHost } {
+    let list: str = "{\"now\":${now},\"ok\":true,\"result\":{\"remote\":{\"sessions\":[{\"id\":\"S1\",\"name\":\"build\"${more},\"panes\":[${panes}]}${rest}]}}}"
+    assert agt_run(mut app, mn_request("remote.state", "", [("id", "7"), ("state", "ok"), ("text", list)]), mux).contains("\"ok\":true")
+}
+
+priv fn ect_pane(name: str) -> str { "{\"pane\":\"left\",\"daemon\":\"${name}\"}" }
+
+/// The holders of the row's panes in the order of the layout.
+priv fn ect_order(app: BtApp) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    let si: u64 = 0u64
+    let .Some(ti) = tr_tab_index(app.wins[0u64].model.ws, app.wins[0u64].model.tree.sessions[si].tab) else { return "" }
+    for p in ly_tab_panes(app.wins[0u64].model.ws.tabs[ti]) { out.push(tr_pane_far(app.wins[0u64].model.tree.sessions[si], p)[0u64..1u64].clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn ect_kinds(app: BtApp, from: u64) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for i in from..app.agent.events.len() { if app.agent.events[i].kind.starts_with("remote.") || app.agent.events[i].kind.starts_with("session.c") { out.push(app.agent.events[i].kind.clone()) } }
+    std.text.join(out, " ")
+}
+
+test "the wait between two tries doubles up to thirty seconds, and to five minutes after the eighth" {
+    let waits: Vec<str> = Vec.new<str>()
+    for n in 1u64..12u64 { waits.push("${fr_delay_ms(n) / 1_000u64}") }
+    assert std.text.join(waits, " ") == "1 2 4 8 16 30 30 30 256 300 300"
+    assert fr_delay_ms(0u64) == 1_000u64 && fr_delay_ms(1_000_000u64) == 300_000u64
+}
+
+test "a pane that loses its link soon after it came back waits longer each time" {
+    let s: u64 = 1_000_000_000u64
+    // The first loss is tried again at once.
+    let r: RhRetry = rh_lost_again(RhRetry {}, 5u64 * s)
+    assert r == RhRetry {}
+    r = rh_lost_again(RhRetry { up_ns: 10u64 * s }, 11u64 * s)
+    assert r.tries == 1u64 && r.due_ns == 12u64 * s
+    r = rh_lost_again(RhRetry { tries: r.tries, up_ns: 12u64 * s }, 13u64 * s)
+    assert r.tries == 2u64 && r.due_ns == 15u64 * s
+    // One that held for a minute starts over.
+    assert rh_lost_again(RhRetry { tries: 5u64, up_ns: 20u64 * s }, 80u64 * s) == RhRetry {}
+}
+
+test "an answer goes to the other Mac with the time here in front" {
+    provide { std.sys.Clock.Fixed } {
+        assert fr_dated("{\"ok\":true}\n") == "{\"now\":${std.sys.Clock.now()},\"ok\":true}"
+        assert fr_dated("oops") == "oops" && fr_dated("{}") == "{}"
+    }
+}
+
+test "text of another Mac is shown without control characters and only so much of it" {
+    assert ec_text("one\ntwo") == "one\ntwo" && !ec_text("a\x1b[31mb\nc").contains("\x1b")
+    let lines: u64 = 0u64
+    for _ in ec_text(std.text.repeat("x\n", 100u64)).split("\n") { lines += 1u64 }
+    assert lines == EC_LINES_MAX
+    assert ec_text(std.text.repeat("x", 9_000u64)).len() <= EC_TEXT_MAX
+}
+
+test "a row from another Mac comes and goes with events of its own" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let before: u64 = app.agent.events.len()
+        app.wins[0u64].model.tree.sessions[0u64].announced = false
+        bt_sync_tree(mut app, mux, 0u64)
+        assert ect_kinds(app, before) == "session.created remote.opened"
+        let opened: str = app.agent.events[app.agent.events.len() - 1u64].payload.clone()
+        for e in app.agent.events { if e.kind == "remote.opened" { opened = e.payload.clone() } }
+        assert opened == "{\"name\":\"build\",\"host\":\"studio\",\"remoteSessionID\":\"S1\"}"
+        // A lost link is no end of the row.
+        let lost: u64 = app.agent.events.len()
+        let _ = rht_lost(mut app, "failed", "no route", mux)
+        bt_sync_tree(mut app, mux, 0u64)
+        assert ect_kinds(app, lost) == ""
+        // A row of this Mac beside it, so that the window stays.
+        let .Some(_) = ly_new_tab(mut app.wins[0u64].model.ws) else { assert false; return }
+        bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+        app.wins[0u64].model.tree.sessions[1u64].announced = true
+        let tab: TabId = app.wins[0u64].model.tree.sessions[0u64].tab
+        let .Some(ti) = tr_tab_index(app.wins[0u64].model.ws, tab) else { assert false; return }
+        let closed: u64 = app.agent.events.len()
+        bt_close_tab_force(mut app, app.wins[0u64].model.win_id, ti, mux, 0u64)
+        bt_sync_tree(mut app, mux, 0u64)
+        assert ect_kinds(app, closed) == "session.closed remote.closed"
+    }
+}
+
+test "the look of a status, the info line and the progress of the host show on the row" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let bar: str = "{\"pane\":\"left\",\"daemon\":\"${ECT_A}\",\"progress\":{\"state\":\"set\",\"percent\":40}}"
+        ect_say(mut app, 1u64, ",\"status\":\"active\",\"statusBlink\":true,\"statusColor\":\"#ff0000\",\"statusShape\":\"${TR_SHAPES[1u64].0}\",\"info\":\"step 1\\u001b\"", bar, "", mux)
+        let mark: TrMark = app.wins[0u64].model.tree.sessions[0u64].mark
+        assert mark.status is .Active && mark.blink && mark.color == .Some(0xFF0000u32) && mark.shape == .Some(1u64)
+        assert sb_info(app.wins[0u64].model.tree, app.wins[0u64].model.tree.sessions[0u64]) == "step 1"
+        let tree: str = agt_run(mut app, "{\"cmd\":\"tree\"}", mux)
+        assert tree.contains("\"info\":\"step 1\"") && tree.contains("\"percent\":40")
+        // Only the look changes.
+        ect_say(mut app, 1u64, ",\"status\":\"active\"", ect_pane(ECT_A), "", mux)
+        let plain: TrMark = app.wins[0u64].model.tree.sessions[0u64].mark
+        assert plain.status is .Active && !plain.blink && plain.color is .None && plain.shape is .None
+        assert app.wins[0u64].model.tree.sessions[0u64].panes[0u64].bar is .None && tr_info(app.wins[0u64].model.tree.sessions[0u64]).0 == ""
+        // A line and a bar set here win, until the host has news of the bar.
+        app.wins[0u64].model.tree.sessions[0u64].info = "mine"
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        ect_say(mut app, 1u64, ",\"info\":\"theirs\"", bar, "", mux)
+        assert tr_info(app.wins[0u64].model.tree.sessions[0u64]).0 == "mine"
+        assert agt_run(mut app, "{\"cmd\":\"session.progress\",\"target\":\"${id}\",\"args\":{\"mode\":\"set\",\"percent\":70}}", mux).contains("\"ok\":true")
+        ect_say(mut app, 1u64, ",\"info\":\"theirs\"", bar, "", mux)
+        assert agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"percent\":70")
+        ect_say(mut app, 1u64, ",\"info\":\"theirs\"", bar.replace("40", "41"), "", mux)
+        assert agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"percent\":41")
+        // Nobody vouches for any of it without a link.
+        let _ = rht_lost(mut app, "failed", "no route", mux)
+        app.wins[0u64].model.tree.sessions[0u64].info = ""
+        assert tr_info(app.wins[0u64].model.tree.sessions[0u64]).0 == "" && app.wins[0u64].model.tree.sessions[0u64].panes[0u64].bar is .None
+    }
+}
+
+test "the HUD of the host shows for as long as it has left there, and never over one of this Mac" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let s: u64 = 1_000_000_000u64
+        let hud: str = ",\"hud\":{\"message\":\"Deploying\",\"position\":\"top-left\",\"textColor\":\"red\",\"hideAfter\":30,\"until\":${100u64 * s}}"
+        let entry: std.json.Doc = match try std.json.Doc.parse("{\"id\":\"S1\"${hud}}") { .Ok(d) => move d, .Err(_) => { assert false; return } }
+        let .Some(node) = entry.root().get("hud") else { assert false; return }
+        let .Some(seen) = ec_parse_hud(node, 80u64 * s, 5u64 * s) else { assert false; return }
+        assert seen.until_ns == 25u64 * s && seen.position == 0u64 && seen.ink == "" && seen.far
+        // One that is over there is not shown at all, and none stays longer than it was made for.
+        assert ec_parse_hud(node, 100u64 * s, 5u64 * s) is .None
+        let .Some(long) = ec_parse_hud(node, 0u64, 5u64 * s) else { assert false; return }
+        assert long.until_ns == 35u64 * s
+
+        ect_say(mut app, 80u64 * s, hud, ect_pane(ECT_A), "", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .Some(_)
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        // Closed here it stays closed until the host has another.
+        assert agt_run(mut app, "{\"cmd\":\"session.hud.close\",\"target\":\"${id}\"}", mux).contains("\"ok\":true")
+        ect_say(mut app, 81u64 * s, hud, ect_pane(ECT_A), "", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .None
+        ect_say(mut app, 82u64 * s, hud.replace("Deploying", "Done"), ect_pane(ECT_A), "", mux)
+        let .Some(next) = app.wins[0u64].model.tree.sessions[0u64].hud else { assert false; return }
+        assert next.message == "Done" && next.far
+        ect_say(mut app, 83u64 * s, "", ect_pane(ECT_A), "", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .None
+        // One of this Mac stays whatever the host says.
+        assert agt_run(mut app, "{\"cmd\":\"session.hud.open\",\"target\":\"${id}\",\"args\":{\"message\":\"mine\"}}", mux).contains("\"ok\":true")
+        ect_say(mut app, 84u64 * s, hud, ect_pane(ECT_A), "", mux)
+        ect_say(mut app, 84u64 * s, "", ect_pane(ECT_A), "", mux)
+        let .Some(own) = app.wins[0u64].model.tree.sessions[0u64].hud else { assert false; return }
+        assert own.message == "mine"
+        app.wins[0u64].model.tree.sessions[0u64].hud = .None
+        ect_say(mut app, 85u64 * s, hud, ect_pane(ECT_A), "", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .Some(_)
+        let _ = rht_lost(mut app, "failed", "no route", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .None
+    }
+}
+
+test "a split follows the host when it is made, turned, swapped, hidden and closed there" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let both: str = "${ect_pane(ECT_A)},${ect_pane(ECT_B)}"
+        let turned: str = "${ect_pane(ECT_B)},${ect_pane(ECT_A)}"
+        let at: fn(BtApp) -> LyTab = { app => app.wins[0u64].model.ws.tabs[0u64].clone() }
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"vertical\"", both, "", mux)
+        assert ect_order(app) == "a b" && !rm_stacked(at(app))
+        // The focus stays with the user, who did not ask for it.
+        assert at(app).focused == app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\"", both, "", mux)
+        assert rm_stacked(at(app))
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\"", turned, "", mux)
+        assert ect_order(app) == "b a"
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\",\"splitHidden\":true", turned, "", mux)
+        assert tr_split_hidden(app.wins[0u64].model.tree.sessions[0u64], at(app)) && at(app).zoomed == .Some(app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane)
+        // Shown here meanwhile, it stays so until something changes there.
+        ec_put_away(mut app.wins[0u64].model, 0u64, 0u64, false, false)
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\",\"splitHidden\":true", turned, "", mux)
+        assert !tr_split_hidden(app.wins[0u64].model.tree.sessions[0u64], at(app))
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"vertical\"", both, "", mux)
+        assert ect_order(app) == "a b" && !rm_stacked(at(app)) && at(app).zoomed is .None
+        // The first pane there is gone, and the row lives on with the other.
+        ect_say(mut app, 1u64, "", ect_pane(ECT_B), "", mux)
+        bt_sync_tree(mut app, mux, 0u64)
+        assert ect_order(app) == "b" && app.wins[0u64].model.tree.sessions[0u64].panes.len() == 1u64
+        // A row whose panes are all gone waits for the end of its shells.
+        ect_say(mut app, 1u64, "", "", "", mux)
+        assert ect_order(app) == "b"
+    }
+}
+
+test "a split closed here comes back only when asked for, and then takes the focus" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let both: str = "${ect_pane(ECT_A)},${ect_pane(ECT_B)}"
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"vertical\"", both, "", mux)
+        let second: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[1u64].pane
+        bt_close_pane_force(mut app, app.wins[0u64].model.win_id, second, mux, 0u64)
+        bt_sync_tree(mut app, mux, 0u64)
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"vertical\"", both, "", mux)
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\"", both, "", mux)
+        assert ect_order(app) == "a"
+        // Nothing can be started in a test, so the request fails and nothing stays asked for.
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        assert agt_run(mut app, "{\"cmd\":\"session.split\",\"target\":\"${id}\",\"args\":{\"mode\":\"on\"}}", mux).contains("not available")
+        let .Some(far) = app.wins[0u64].model.tree.sessions[0u64].far else { assert false; return }
+        assert !far.asked && far.known.len() == 1u64
+        ect_far(mut app, .None, true)
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\"", both, "", mux)
+        assert ect_order(app) == "a b" && app.wins[0u64].model.ws.tabs[0u64].focused == app.wins[0u64].model.tree.sessions[0u64].panes[1u64].pane
+    }
+}
+
+test "a report from before the user hid the split here does not undo it" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let both: str = "${ect_pane(ECT_A)},${ect_pane(ECT_B)}"
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"vertical\",\"splitHidden\":true", both, "", mux)
+        ec_put_away(mut app.wins[0u64].model, 0u64, 0u64, false, false)
+        app.agent.remote.jobs.push(RmJob { id: 60u64, conn: 0u64, win_id: 1u64, kind: .Told, host: "studio", session: "S1", workspace: "", select: false, group: false, row: "split", daemon: "on" })
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\",\"splitHidden\":true", both, "", mux)
+        assert app.wins[0u64].model.ws.tabs[0u64].zoomed is .None && !rm_stacked(app.wins[0u64].model.ws.tabs[0u64])
+        assert rht_answer(mut app, 60u64, "ok", "{\"ok\":true}", mux).contains("\"ok\":true")
+        ect_say(mut app, 1u64, ",\"splitAxis\":\"horizontal\"", both, "", mux)
+        assert app.wins[0u64].model.ws.tabs[0u64].zoomed is .None && rm_stacked(app.wins[0u64].model.ws.tabs[0u64])
+    }
+}
+
+test "another Mac hides and shows a split and leaves the focus where it is" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        app.wins[0u64].model.tree.sessions[0u64].far = .None
+        let .Some(_) = ly_split(mut app.wins[0u64].model.ws, .Horizontal) else { assert false; return }
+        bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+        bt_sync_tree(mut app, mux, 0u64)
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        let first: PaneId = ly_tab_panes(app.wins[0u64].model.ws.tabs[0u64])[0u64]
+        app.wins[0u64].model.ws.tabs[0u64].focused = first
+        assert agt_run(mut app, "{\"cmd\":\"session.split\",\"target\":\"${id}\",\"args\":{\"mode\":\"off\",\"focus\":\"keep\"}}", mux).contains("\"ok\":true")
+        for p in app.wins[0u64].model.tree.sessions[0u64].panes { app.agent.kept.push(kp_name(tr_pane_id(app.wins[0u64].model.tree, p.pane))) }
+        assert rm_own_tree(app).contains("\"splitHidden\":true")
+        assert agt_run(mut app, "{\"cmd\":\"session.split\",\"target\":\"${id}\",\"args\":{\"mode\":\"on\",\"focus\":\"keep\"}}", mux).contains("\"ok\":true")
+        assert app.wins[0u64].model.ws.tabs[0u64].focused == first && !rm_own_tree(app).contains("splitHidden")
+        app.agent.kept.clear()
+    }
+}
+
+test "what the host lists of a session is what the other Mac shows" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        app.wins[0u64].model.tree.sessions[0u64].far = .None
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        app.agent.kept.push(kp_name(tr_pane_id(app.wins[0u64].model.tree, pane)))
+        let mark: TrMark = TrMark { status: .Blocked, blink: true, color: .Some(0x00FF00u32), shape: .Some(2u64) }
+        bt_set_mark(mut app, 0u64, 0u64, mark)
+        app.wins[0u64].model.tree.sessions[0u64].info = "step"
+        app.wins[0u64].model.tree.sessions[0u64].hud = .Some(TrHud { message: "Hi", detail: "there", position: 2u64, background: "#102030", ink: "", spinner: "", hide_after: 9.0f64, until_ns: 7_000_000_000u64 })
+        if bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) is .Some(pi) { app.wins[0u64].model.panes[pi].progress = .Some(PaneProgress { state: .Error, progress: .Some(12u8) }) }
+        let doc: std.json.Doc = match try std.json.Doc.parse(rm_own_tree(app)) { .Ok(d) => move d, .Err(_) => { assert false; return } }
+        let root: std.json.DocNode = doc.root()
+        let .Some(remote) = root.get("remote") else { assert false; return }
+        let .Some(list) = remote.get("sessions") else { assert false; return }
+        let .Some(e) = list.at(0u64) else { assert false; return }
+        assert ec_mark(e) == mark && ca_str(e, "info") == .Some("step") && ec_companions(e) == .Some(Vec.new<str>())
+        let .Some(h) = e.get("hud") else { assert false; return }
+        let .Some(hud) = ec_parse_hud(h, 4_000_000_000u64, 0u64) else { assert false; return }
+        assert hud.message == "Hi" && hud.detail == "there" && hud.position == 2u64 && hud.background == "#102030" && hud.until_ns == 3_000_000_000u64
+        let .Some(panes) = e.get("panes") else { assert false; return }
+        let .Some(p) = panes.at(0u64) else { assert false; return }
+        assert ec_parse_bar(p) == .Some(PaneProgress { state: .Error, progress: .Some(12u8) })
+        app.agent.kept.clear()
+    }
+}
+
+test "a companion made on the host later joins the row once, and one closed here stays away" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let listed: fn(str) -> str = { ids =>
+            let out: Vec<str> = Vec.new<str>()
+            for id in ids.split(" ") { if !id.is_empty() { out.push("{\"id\":\"${id}\"}") } }
+            ",\"companions\":[${std.text.join(out, ",")}]"
+        }
+        let c1: str = ",{\"id\":\"C1\",\"name\":\"one\",\"parent\":\"S1\",\"panes\":[${ect_pane(ECT_B)}]}"
+        let bare: str = ",{\"id\":\"C1\",\"name\":\"one\",\"parent\":\"S1\",\"panes\":[]}"
+        let active: u64 = app.wins[0u64].model.ws.active
+        ect_say(mut app, 1u64, listed(""), ect_pane(ECT_A), "", mux)
+        assert agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"followsCompanions\":true")
+        // It has no shell to attach yet, and then one that may be on its way already.
+        ect_say(mut app, 1u64, listed("C1"), ect_pane(ECT_A), bare, mux)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64
+        app.agent.remote.jobs.push(RmJob { id: 60u64, conn: 0u64, win_id: 1u64, kind: .New, host: "studio", session: "", workspace: "", select: false, group: false })
+        ect_say(mut app, 1u64, listed("C1"), ect_pane(ECT_A), c1, mux)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64
+        app.agent.remote.jobs.clear()
+        ect_say(mut app, 1u64, listed("C1"), ect_pane(ECT_A), c1, mux)
+        ect_say(mut app, 1u64, listed("C1"), ect_pane(ECT_A), c1, mux)
+        assert app.wins[0u64].model.tree.sessions.len() == 2u64 && app.wins[0u64].model.ws.active == active
+        assert app.wins[0u64].model.tree.sessions[1u64].parent == app.wins[0u64].model.tree.sessions[0u64].id && app.wins[0u64].model.tree.sessions[1u64].name == "one"
+        let .Some(ti) = tr_tab_index(app.wins[0u64].model.ws, app.wins[0u64].model.tree.sessions[1u64].tab) else { assert false; return }
+        bt_close_tab_force(mut app, app.wins[0u64].model.win_id, ti, mux, 0u64)
+        bt_sync_tree(mut app, mux, 0u64)
+        ect_say(mut app, 1u64, listed("C1"), ect_pane(ECT_A), c1, mux)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64
+        // A relaunch remembers it.
+        let saved: SsSession = ss_session(app.wins[0u64].model.tree.sessions[0u64], app.wins[0u64].model.ws.tabs[0u64])
+        assert saved.followed == .Some(["C1"])
+        // A row saved before rows followed anything takes what is there as known.
+        ect_far(mut app, .None, false)
+        ect_say(mut app, 1u64, listed("C1"), ect_pane(ECT_A), c1, mux)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64
+        let _ = rht_lost(mut app, "failed", "no route", mux)
+        assert !agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("followsCompanions")
+    }
+}
+
+test "a wake tries every lost link again at once, but none the ssh agent refused" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        app.agent.remote.hosts[0u64].state = .Failed
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].retry = RhRetry { tries: 9u64, due_ns: 900u64 }
+        rh_wake(mut app)
+        // Without its host the row gets a new watcher at the next pass.
+        assert app.agent.remote.hosts.is_empty() && app.wins[0u64].model.tree.sessions[0u64].panes[0u64].retry == RhRetry {}
+        for state in [TrLink.Paused, TrLink.Connected, TrLink.Connecting] {
+            app.agent.remote.hosts.clear()
+            app.agent.remote.hosts.push(RmHost { host: "studio", watch: 7u64, state, error: "" })
+            rh_wake(mut app)
+            assert app.agent.remote.hosts.len() == 1u64
+        }
+        // A try under way goes on, and only its failure starts a new one.
+        app.agent.remote.hosts[0u64].state = .Failed
+        assert rht_lost(mut app, "trying", "", mux).contains("\"ok\":true")
+        rh_wake(mut app)
+        assert app.agent.remote.hosts.len() == 1u64
+        assert rht_lost(mut app, "failed", "no route", mux).contains("\"ok\":true")
+        assert app.agent.remote.hosts.is_empty()
+        // The watcher from before asks whether it is still wanted, and is not.
+        assert !rht_lost(mut app, "waiting", "", mux).contains("\"ok\":true")
+    }
+}

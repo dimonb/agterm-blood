@@ -54,3 +54,4 @@ void agb_menu_keys(void) {}
 // Nobody sits at a server, so any sound is fine and none plays.
 uint64_t agb_sound(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 1; }
 uint64_t agb_still(void) { return 0; }
+uint64_t agb_woken(void) { return 0; }
