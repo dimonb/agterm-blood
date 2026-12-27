@@ -1,0 +1,189 @@
+/// The installs of the Help menu: `agbloodctl install`, run in the background, and its report in a dialog.
+namespace bterm
+
+priv const IS_DOCS: str = "https://github.com/dimonb/agterm-blood#readme"
+/// How long the login shell has to start, and the install to end. After the third the app gives up on a report.
+priv const IS_SHELL_NS: u64 = 10_000_000_000u64
+priv const IS_RUN_NS: u64 = 60_000_000_000u64
+priv const IS_LOST_NS: u64 = 90_000_000_000u64
+/// What the installer asks the login shell for: an app started from Finder has none of these.
+priv const IS_VARS: [str; 5] = ["PATH", "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME", "COPILOT_HOME"]
+
+/// What there is to install.
+@derive(Copy, Eq, Show)
+priv enum BtSetup { Cli, Hooks, Skill }
+
+/// A dialog that tells how an install went.
+priv struct IsDialog {
+    priv title: str = "",
+    priv text: str = "",
+    priv warning: bool = false,
+    /// Offers to go on with a version of OpenCode, as its own could not be told.
+    priv which: bool = false,
+}
+
+/// One run of the installer: what for, and the version of OpenCode the user named.
+priv struct IsRun { priv what: BtSetup, priv opencode: str }
+
+/// The program and the command line beside it, as `is_next` starts them.
+priv fn is_tools(exe: str) -> (str, str) {
+    let at: u64 = exe.rfind("/") catch { _ => 0u64 }
+    (exe.clone(), "${exe[0u64..at]}/agbloodctl")
+}
+
+/// The installs, which run one after another, so that their dialogs do not cover each other.
+priv struct IsState {
+    priv queue: Vec<IsRun> = Vec.new<IsRun>(),
+    /// The one that runs, and the secret its report has to name: anything may write to the control socket.
+    priv now: Option<IsRun> = .None,
+    priv secret: str = "",
+    priv since_ns: u64 = 0u64,
+    /// The last dialog, for the tests of a hidden window, which shows none.
+    priv said: IsDialog = IsDialog {},
+}
+
+priv fn is_name(what: BtSetup) -> str { match what { .Cli => "cli", .Hooks => "hooks", .Skill => "skill" } }
+
+priv fn is_ask(mut app: BtApp, what: BtSetup, opencode: str, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
+    if app.agent.installs.queue.any(|r| r.what == what) { return }
+    app.agent.installs.queue.push(IsRun { what, opencode: opencode.clone() })
+    if app.agent.installs.now is .None { is_next(mut app, now_ns) }
+}
+
+/// Gives up on an install that sent no report, and starts the one after it.
+priv fn is_expire(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
+    let .Some(run) = app.agent.installs.now else { return }
+    if now_ns.saturating_sub(app.agent.installs.since_ns) < IS_LOST_NS { return }
+    is_say(mut app, is_report(run.what, "", ""))
+    is_next(mut app, now_ns)
+}
+
+/// Starts the next install. One that cannot start says so and lets the one after it try.
+priv fn is_next(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
+    app.agent.installs.now = .None
+    app.agent.installs.secret = ""
+    while app.agent.installs.queue.try_remove(0u64) is .Some(run) {
+        let secret: str = bt_fresh_id()
+        let (exe, cli): (str, str) = is_tools(app.agent.jobs.exe)
+        // Its start in the background tells nothing, so what it needs is looked for here.
+        let there: bool = !exe.is_empty()
+        for p in [exe.clone(), cli.clone()] { if !(std.sys.Fs.exists(p) catch { _ => false }) { there = false } }
+        if !there {
+            is_say(mut app, IsDialog { title: "Install Failed", text: "${cli} or the app itself is not there. If the app was moved, start it again from its new place.", warning: true })
+            continue
+        }
+        let words: Vec<str> = [exe, "__install", ct_socket_path(app.agent.state_dir), secret.clone(), cli, is_name(run.what)]
+        if !run.opencode.is_empty() { words.push("--opencode"); words.push(run.opencode.clone()) }
+        if !app.agent.state_dir.is_empty() && kp_detach([], words.view_of(), "") {
+            app.agent.installs.now = .Some(run)
+            app.agent.installs.secret = secret
+            app.agent.installs.since_ns = now_ns
+            return
+        }
+        is_say(mut app, IsDialog { title: "Install Failed", text: "The installer could not be started.", warning: true })
+    }
+}
+
+priv fn is_say(mut app: BtApp, move d: IsDialog) needs { NvSys } {
+    if !app.agent.hidden && ca_front_window(app) is .Some(win_id) {
+        let more: str = if d.which { "OpenCode v1\nOpenCode v2" } else { "" }
+        NvSys.alert(win_id, if d.warning { 1u64 } else { 0u64 }, nv(d.title).view_of(), nv(d.text).view_of(), nv(more).view_of())
+    }
+    app.agent.installs.said = move d
+}
+
+/// The dialog's second or third button: the hooks once more, for the version of OpenCode it names.
+priv fn is_picked(mut app: BtApp, button: u64, now_ns: u64) needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
+    if button == 1u64 || button == 2u64 { is_ask(mut app, .Hooks, "v${button}", now_ns) }
+}
+
+/// `install.done`, sent by `is_main`.
+priv fn is_done(mut app: BtApp, args: std.json.DocNode, now_ns: u64) -> CaRes needs { NvSys, std.sys.Process, std.sys.Random, std.sys.Fs } {
+    let secret: str = ca_str(args, "id") ?? ""
+    if secret.is_empty() || secret != app.agent.installs.secret { return .Fail("no such install") }
+    let what: BtSetup = match app.agent.installs.now { .Some(run) => run.what, .None => return .Fail("no such install") }
+    is_say(mut app, is_report(what, ca_str(args, "out") ?? "", ca_str(args, "error") ?? ""))
+    is_next(mut app, now_ns)
+    .Done
+}
+
+/// The words for what the installer printed: `out` is its report in JSON, and `error` what kept it from making one.
+priv fn is_report(what: BtSetup, out: str, error: str) -> IsDialog {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(out)
+    let failed: str = if error.trim().is_empty() { "The installer ended without a report." } else { error.trim().clone() }
+    let .Ok(doc) = move parsed else { return IsDialog { title: "Install Failed", text: failed, warning: true } }
+    let lines: Vec<str> = ca_strings(doc.root(), "lines")
+    if lines.is_empty() { return IsDialog { title: "Install Failed", text: failed, warning: true } }
+    let trouble: bool = ca_bool(doc.root(), "trouble")
+    let which: bool = ca_bool(doc.root(), "whichOpenCode")
+    let title: str = match what {
+        .Cli => if trouble { "Install Failed" } else { "Command Line Tool Installed" },
+        .Hooks => if trouble { "Agent Status Hooks Installed — with a warning" } else { "Agent Status Hooks Installed" },
+        .Skill => if ca_bool(doc.root(), "nothing") { "Agent Skill Not Installed" } else if trouble { "Agent Skill Not Installed Everywhere" } else { "Agent Skill Installed" },
+    }
+    IsDialog { title, text: "${std.text.join(lines, "\n")}${if which { "\n\nWhich version of OpenCode do you use?" } else { "" }}", warning: trouble, which }
+}
+
+// ---------------------------------------------------------------- the process that waits for the installer
+
+/// What the login shell runs. It is POSIX, whatever shell carries it there, and has no single quote in it. The marker
+/// tells its words from what the shell's own startup files print.
+priv fn is_probe(marker: str) -> str {
+    let all: str = "/usr/bin/printf \"\\n${marker}\\n%s\\000"
+    for _ in IS_VARS { all = "${all}%s\\000" }
+    all = "${all}\" \"$$PWD\""
+    for name in IS_VARS { all = "${all} \"$${${name}-}\"" }
+    all
+}
+
+/// The directory and the variables in what the probe printed; nothing when it did not get to print all of them.
+priv fn is_probed(said: str, marker: str) -> Option<(str, Vec<(str, str)>)> {
+    let mark: str = "\n${marker}\n"
+    let at: u64 = said.find(mark) catch { _ => { return .None } }
+    let rest: str = said[at + mark.len()..said.len()].clone()
+    let parts: Vec<str> = Vec.new<str>()
+    for p in rest.split("\0") { parts.push(p.clone()) }
+    if parts.len() < IS_VARS.len() + 2u64 { return .None }
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0..IS_VARS.len() { if !parts[i + 1u64].is_empty() { out.push((IS_VARS[i].clone(), parts[i + 1u64].clone())) } }
+    .Some((parts[0u64].clone(), move out))
+}
+
+/// The environment a terminal of the user's has. Without the session's id, so that their startup files report no status.
+priv fn is_login_env() -> Option<(str, Vec<(str, str)>)> needs { std.sys.Process, std.sys.Env, std.sys.Random } {
+    let marker: str = "agterm-blood-${bt_fresh_id()}"
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    cmd.args = ["-u", "AGTERM_SESSION_ID", dm_resolve_local_shell(false), "-ilc", "exec /bin/sh -c '${is_probe(marker)}'"]
+    cmd.timeout_ns = IS_SHELL_NS
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move got { .Ok(o) => is_probed(o.stdout, marker), .Err(_) => .None }
+}
+
+/// `__install SOCKET SECRET CLI WHAT…`: runs the installer in the environment of the user's login shell and reports.
+priv fn is_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Unix, std.os.Libc } {
+    if words.len() < 4u64 { return 2u8 }
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    if is_login_env() is .Some((dir, vars)) {
+        cmd.cwd = dir
+        for v in vars { cmd.args.push("${v.0}=${v.1}") }
+    }
+    cmd.args.push(words[2u64].clone())
+    cmd.args.push("install")
+    for w in words[3u64..words.len()] { cmd.args.push(w.clone()) }
+    cmd.args.push("--json")
+    cmd.timeout_ns = IS_RUN_NS
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let (said, error): (str, str) = match move got { .Ok(o) => (o.stdout.clone(), o.stderr.clone()), .Err(e) => ("", "The installer failed: ${e.kind.message()}") }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "install.done")
+    w.key("args")
+    w.begin_object()
+    w.field_str("id", words[1u64])
+    w.field_str("out", said)
+    w.field_str("error", ch_truncate_utf8(error, 4096u64))
+    w.end_object()
+    w.end_object()
+    jb_send(words[0u64], "${std.json.Writer.finish(move w)}\n")
+    0u8
+}
