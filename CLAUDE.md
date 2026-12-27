@@ -1,6 +1,6 @@
 # agterm-blood
 
-A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makefile`; features and control socket: `README.md`.
+A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makefile`; features and control socket: `README.md`; the agterm version we follow and how to take its new changes: `UPSTREAM.md`.
 
 ## Blood
 - `blood guide list`, `blood guide <topic>` - language, stdlib and UI reference; read it before guessing syntax

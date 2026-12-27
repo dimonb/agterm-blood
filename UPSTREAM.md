@@ -1,0 +1,85 @@
+# Following agterm
+
+agterm-blood repeats the behavior of [agterm](https://github.com/umputun/agterm) but shares no code with it, so there
+is nothing to merge: its changes are read, sorted and turned into issues here.
+
+## Where we are
+
+**Base: [`4b799194`](https://github.com/umputun/agterm/commit/4b799194cabc7459658e5f584ca3aa2bdcb76530)**
+(2026-12-26, v0.49.1 and 43 commits after it)
+
+Everything in agterm up to the base has been looked at: it works here, has an issue, or was left out on purpose.
+It does not mean that everything up to the base is done; what is missing is in the open issues.
+
+**No new round for now** (decided 2026-12-27): first catch up on the issues of #302.
+
+| Base | agterm | Moved on | Tracking issue |
+|---|---|---|---|
+| `4b799194` | v0.49.1 + 43 | 2026-12-27 | [#302](https://github.com/dimonb/agterm-blood/issues/302), the first full comparison |
+
+## A round
+
+### 1. Fix the range
+
+In a clone of agterm, take the head of master as it is now and keep to it until the round ends:
+
+    git fetch --tags origin
+    BASE=4b799194 NEW=$(git rev-parse origin/master)
+    git describe --tags $NEW
+    git log --reverse --oneline $BASE..$NEW
+
+Open a tracking issue "agterm `BASE`..`NEW`" with every commit of that list as a checkbox.
+
+### 2. Read the changes
+
+What agterm promises is written down, so start there and open the code only where the text is not enough:
+
+    git diff $BASE $NEW -- CHANGELOG.md site/docs.html site/commands.html .claude/rules plugins/agterm/skills
+
+`CHANGELOG.md` may lag behind master, so go through the commits as well. Look at the control protocol first
+(`ControlProtocol.swift`, `agtermctlKit`): `agtermctl` comes from the installed agterm and may be newer than the base.
+
+### 3. Sort every commit
+
+| Change in agterm | What to do |
+|---|---|
+| New feature or changed behavior | Search the issues, closed ones too. Update the one that covers it, else open a new one |
+| Bug fix | Check whether we have the same bug, see below |
+| iPhone app, push relay, `agtermctl` itself | Skip |
+| Refactoring, tests, CI, docs, site, release | Skip, unless behavior changed along the way |
+
+Write the outcome next to the commit in the tracking issue: an issue number, "works here", or "skipped" with the reason.
+One commit may give several issues, one per thing that can be done on its own.
+
+### 4. Check bug fixes
+
+The code is different, so a fix in agterm says nothing about us until it is checked:
+
+1. Take from the commit and its tests how the bug shows itself.
+2. No such feature here yet: add the case to that feature's issue, so that it is not built with the same bug.
+3. The feature is here: reproduce the bug in a test, or in a hidden instance (see `CLAUDE.md`).
+4. It reproduces: open an issue labeled `bug`, with the steps. It does not: write "not affected" and why.
+5. It could not be checked (a real keyboard, a second Mac): open an issue labeled `needs check`.
+
+### 5. Write the issues
+
+The title says what to do. The body:
+
+    **In agterm:** what it does.
+
+    **Here:** what happens now.
+
+    Source: link to the line in agterm at NEW, by full commit hash, and to the commit or PR
+
+Labels: `enhancement` or `bug`, one `area: …`, and a size: `size: S` hours, `size: M` about a day, `size: L` several
+days. Add `needs check` if it was found by reading the code only.
+
+### 6. Move the base
+
+When every commit of the range has an outcome:
+
+1. Check `AGTERM-BUGS.md` against `NEW`: remove what agterm has fixed, update the commit named there.
+2. In this file, set the new base and add a row on top of the table.
+3. Commit it as "Follow agterm up to `NEW`" and close the tracking issue; the issues it led to stay open.
+
+The base moves once the changes are sorted, without waiting for them to be built.

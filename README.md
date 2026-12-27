@@ -2,7 +2,8 @@
 
 A clone of [agterm](https://github.com/umputun/agterm) written in Blood: a macOS terminal with a tree of
 workspaces, sessions and companion sessions, which scripts and agents control over a unix socket.
-The terminal itself is Blood's `bterm`; see `NOTICE.md`.
+The terminal itself is Blood's `bterm`; see `NOTICE.md`. Which version of agterm it follows, and how newer changes get
+here: `UPSTREAM.md`.
 
 ## Requirements
 
