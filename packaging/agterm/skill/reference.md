@@ -3073,7 +3073,8 @@ Nothing has to be set up beyond the `agtermctl` PATH precondition above. What to
 - A notification raised while the stream is down is never shown here; status, context, info line and HUD are restored.
 - A terminal notification (OSC 9/777) is not mirrored: it already arrives in the pane's bytes and is
   raised here once. A `notify` that runs on the origin raises the count here, without a banner or an event, and so
-  does a terminal notification from a pane that is not connected here.
+  does a terminal notification from a pane that is not connected here, or from a scratch terminal or an overlay
+  there.
 - A HUD with `--hide-after` closes here on this Mac's own countdown of the time the origin had left, so
   the two panels can close a moment apart.
 - A HUD or overlay opened by a program on THIS Mac wins: a mirrored HUD never replaces or closes it.
