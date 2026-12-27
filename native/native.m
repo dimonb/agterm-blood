@@ -104,11 +104,19 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
+@property(nonatomic) uint64_t host;
+/// Called when the page gets the keyboard other than from the app.
+@property(nonatomic, copy) void (^onFocus)(void);
+@property(nonatomic) BOOL placing;
 @end
 
 @implementation AgbWebView
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
-- (BOOL)becomeFirstResponder { return !self.quiet && [super becomeFirstResponder]; }
+- (BOOL)becomeFirstResponder {
+    if (self.quiet || ![super becomeFirstResponder]) return NO;
+    if (self.onFocus && !self.placing) self.onFocus();
+    return YES;
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return self.quiet || [super acceptsFirstMouse:event]; }
 // The app's own shortcuts keep working while the page has the keyboard; editing ones stay with the page.
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
@@ -117,11 +125,20 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
     unichar code = key.length ? [key characterAtIndex:0] : 0;
     BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
         (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
-    if ((mods & NSEventModifierFlagCommand) && !line && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
+    // In a layout without Latin letters only `characters` has the one that Cmd makes of the key.
+    NSArray *edits = @[ @"c", @"v", @"x", @"a", @"z" ];
+    BOOL edit = [edits containsObject:key] || [edits containsObject:event.characters.lowercaseString ?: @""];
+    if ((mods & NSEventModifierFlagCommand) && !line && !edit) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
             ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
         if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
-        if (![self.shell performKeyEquivalent:event]) [self.shell keyDown:event];
+        // The library reads its keys before AppKit does, so one that comes back from a page is put in its queue.
+        NSString *base = [event charactersByApplyingModifiers:0].lowercaseString;
+        BOOL named = code < 32 || code == NSDeleteCharacter || code >= 0xF700;
+        uint64_t held = 1 | (mods & NSEventModifierFlagShift ? 2 : 0) | (mods & NSEventModifierFlagOption ? 4 : 0) |
+            (mods & NSEventModifierFlagControl ? 8 : 0) | (event.isARepeat ? 16 : 0);
+        if (code == NSEnterCharacter) code = NSCarriageReturnCharacter;
+        blood_ui_post_event(self.host, 7, held, named || !base.length ? code : [base characterAtIndex:0], event.keyCode);
         return YES;
     }
     return [super performKeyEquivalent:event];
@@ -334,6 +351,9 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.box.hidden = YES;
         p.web = [[AgbWebView alloc] initWithFrame:p.box.bounds configuration:cfg];
         p.web.shell = shell_view(window);
+        p.web.host = host;
+        __weak AgbPage *page = p;
+        p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
         p.web.quiet = (flags & AgbPanel) != 0;
         p.web.navigationDelegate = p;
         p.web.UIDelegate = p;
@@ -408,7 +428,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t kind, const uint8_t *source, siz
     return 1;
 }
 
-/// Points from the top left of the window's content. Moves the keyboard with the page when `focus` is set.
+/// Points from the top left of the window's content. `focus`: 1 gives the page the keyboard, 2 takes it back.
 void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, uint64_t shown, uint64_t focus) {
     AgbPage *p = g_pages[@(ident)];
     NSView *root = p.box.superview;
@@ -420,9 +440,11 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.web.frame = NSMakeRect(0, 0, w, MAX(0, h - bar));
     p.strip.frame = NSMakeRect(0, h - bar, w, bar);
     BOOL had = [root.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)root.window.firstResponder isDescendantOf:p.box];
+    if ((!shown || focus == 2) && had) [root.window makeFirstResponder:p.web.shell];
     p.box.hidden = !shown;
-    if (!shown && had) [root.window makeFirstResponder:p.web.shell];
-    if (shown && focus && !had) [root.window makeFirstResponder:p.web];
+    p.web.placing = YES;
+    if (shown && focus == 1 && !had) [root.window makeFirstResponder:p.web];
+    p.web.placing = NO;
 }
 
 /// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder.
@@ -430,7 +452,11 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     switch (op) {
-        case 0: [p.web reload]; return 1;
+        case 0:
+            // There is nothing to reload until a first load has got through.
+            if (!p.web.backForwardList.currentItem) return 0;
+            [p.web reload];
+            return 1;
         case 1: return [p.web goBack] != nil;
         case 2: return [p.web goForward] != nil;
         case 3: return [NSWorkspace.sharedWorkspace openURL:p.web.URL ?: p.home];
@@ -962,6 +988,14 @@ void agb_banners(void) {
         done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
     });
     class_addMethod(c, sel, imp, "v@:@@@?");
+}
+
+/// The menu bar takes its keys before the app sees them. Full screen is the app's own action, whose key can be another
+/// one or stand for something else. Globe-F stays with the menu: no line of `keymap.conf` can name it.
+void agb_menu_keys(void) {
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray)
+        for (NSMenuItem *item in top.submenu.itemArray)
+            if (item.action == @selector(toggleFullScreen:) && (item.keyEquivalentModifierMask & NSEventModifierFlagCommand)) item.keyEquivalent = @"";
 }
 
 /// Playing the first sound of a process can take most of a second, so it never happens on the UI thread.
