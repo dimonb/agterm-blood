@@ -133,8 +133,8 @@ shells and starts the programs again, `none` does neither.
 
 A session of another Mac that runs agterm-blood opens here as a row with a cloud: the same shell, shown in both
 places. List the hosts in `remotes.conf` in the config directory, one ssh destination per line with an optional
-label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` or `new_remote_session` in
-`keymap.conf`, or use the CLI:
+label, then press ⇧⌘R or right-click a workspace ▸ Attach Remote…, pick New Remote Session… in the command
+palette, or use the CLI:
 
     agtermctl zmx tree studio.local
     agtermctl zmx attach studio.local SESSION --companions
@@ -163,7 +163,7 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
 
 A remote window shows a whole window of another Mac: `agtermctl window remote open studio.local`, right-click a
-workspace ▸ Open Remote Window…, or bind `open_remote_window`. Creating, renaming, moving, flagging and closing
+workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, renaming, moving, flagging and closing
 sessions and workspaces there act on that Mac, and its own changes show up here. ⌘W and Detach only hide a session
 here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
 Mac can't be reached the last sidebar stays, with the reason on top.
@@ -222,6 +222,13 @@ too; Return goes to one, and the same key closes the list. The shell gets ⌃P i
 after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
 finds letters in order, not only side by side: `nwsp` is New Workspace.
 
+The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
+still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
+step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
+screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
+close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
+leaves out some that have nothing to act on, such as Close Split without a split.
+
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
 
@@ -230,7 +237,8 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 `--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
 `keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
-gets them, and `keymap list` names both. A `map` line that binds nothing leaves the default key.
+gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
+default key.
 
 ## Not there yet
 
@@ -249,7 +257,6 @@ gets them, and `keymap list` names both. A `map` line that binds nothing leaves 
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
-- `--serve` on Linux is written but has not been built there yet.
 - `session.duplicate`, `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
