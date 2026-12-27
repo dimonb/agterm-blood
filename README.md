@@ -112,10 +112,28 @@ the focus into the pane that waits.
 Typing in a pane ends its `blocked` or `completed`; Esc and Ctrl+C also end its `active`. `session status idle` without
 `--pane` clears the whole session. A status set again with nothing new sends no event.
 
+Settings ▸ Status, or `config.toml`, changes how all this looks and works:
+
+| Key | Values | |
+|---|---|---|
+| `status_active_color`, `status_blocked_color`, `status_completed_color` | `"#rrggbb"`, `""` | What a status without `--color` looks like. Settings offers twelve colors, the file takes any |
+| `status_active_shape`, `status_blocked_shape`, `status_completed_shape` | the names of `--shape` | The same without `--shape` |
+| `blocked_sound` | a system sound, `""` | Played when a session becomes `blocked` and the call names no `--sound` |
+| `status_reset` | `first-key`, `enter`, `never` | Which key ends `blocked` and `completed`. With `enter`, Esc and Ctrl+C end `blocked` too |
+| `attention_includes_active` | `false`, `true` | The next and previous attention session may also be an `active` one |
+| `attention_across_windows` | `false`, `true` | `next_attention_session` and `previous_attention_session` go through all windows. `session go` stays in its own |
+| `auto_follow_seconds` | `0`, `5`, `10`, `30`, `60`, `300` | After so long without a key or a click the window goes to the session `blocked` longest, once per wait |
+| `auto_follow_from_active` | `true`, `false` | Whether it also leaves a session whose agent is at work |
+
+Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the dashboard or a zoomed
+pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is not followed. From the
+quick terminal the attention keys step in the window behind it.
+
 ## Shells outlive the app
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
 when the app quits, crashes or is replaced, and the next start finds it again with its history.
+A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
 Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app.
 `AGTERM_BLOOD_HOLD=0` turns this off.
 

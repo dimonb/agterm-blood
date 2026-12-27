@@ -34,6 +34,12 @@ uint64_t agb_child(uint64_t pid) {
     return best;
 }
 
+/// When `pid` started, 0 when there is no such process. With the pid it names one process for good.
+uint64_t agb_started(uint64_t pid) {
+    struct proc_bsdinfo b;
+    return pid < 2 || !info_of((pid_t)pid, &b) || b.pbi_status == SZOMB ? 0 : started(&b);
+}
+
 /// Whether `pid` is still the process that started at `start`. `end` kills its whole group.
 uint64_t agb_proc_alive(uint64_t pid, uint64_t start, uint64_t end) {
     struct proc_bsdinfo b;
