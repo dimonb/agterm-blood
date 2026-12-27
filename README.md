@@ -240,7 +240,7 @@ click allows; Esc refuses. "Don’t ask again, in any session, until I quit" kee
 or for writes; a change of the write setting in Settings forgets the one for writes.
 
 `agbloodctl clipboard set TEXT`, or with the text on stdin, puts it on the clipboard of every window that shows the pane
-it runs in, here and on other Macs, each by its own setting. The limit is 1 MB, and 12 KB for a window attached over ssh,
+it runs in, here and on other Macs, each by its own setting; one over ssh that denies it still counts as done. The limit is 1 MB, and 12 KB for a window attached over ssh,
 where the text can break an escape sequence that the program is just writing. A shell started by an older build of this app
 cannot pass the text on, so only the window here gets it.
 

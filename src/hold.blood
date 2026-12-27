@@ -291,8 +291,8 @@ priv struct HdPeer {
     /// Set by its hello.
     priv size: Option<(vt.GridSize, Option<vt.PixelSize>)>,
     priv takes: u8 = 0u8,
-    /// Inside a dropped answer that came in several frames.
-    priv dropping: bool = false,
+    /// Where a dropped answer was cut (see `hd_drops`).
+    priv cut: u8 = 0u8,
 }
 
 priv fn hd_drop_peer(mut peers: Vec<HdPeer>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.os.Libc } {
@@ -321,37 +321,63 @@ priv fn hd_is_reply(data: [u8]) -> bool {
     last == 0x63u8 || last == 0x52u8 || last == 0x6Eu8 || last == 0x74u8 || last == 0x49u8 || last == 0x4Fu8
 }
 
-/// Whether an answer that has no end of its own starts at `data[at]`: OSC with a number, DCS or APC. Alt with `]`, `P`
-/// or `_` starts the same way, so what a terminal would send next counts too.
-priv fn hd_opens(data: [u8], at: u64) -> bool {
-    if data[at] != 0x1Bu8 || at + 1u64 >= data.len() { return false }
-    let kind: u8 = data[at + 1u64]
-    if kind != ']' && kind != 'P' && kind != '_' { return false }
-    if at + 2u64 >= data.len() { return at > 0u64 }
-    let c: u8 = data[at + 2u64]
-    let digit: bool = c >= '0' && c <= '9'
-    match kind { ']' => digit, 'P' => digit || c == '>' || c == '!', _ => c == 'G' }
+/// Whether ESC, `kind` and `next` start an answer that has no end of its own: OSC with a number, DCS or APC. Alt with `]`,
+/// `P` or `_` starts the same way, so what a terminal would send next counts too.
+priv fn hd_opens(kind: u8, next: u8) -> bool {
+    let digit: bool = next >= '0' && next <= '9'
+    match kind { ']' => digit, 'P' => digit || next == '>' || next == '!', '_' => next == 'G', _ => false }
 }
 
+/// Whether a bracketed paste starts here, or may start at the end. Without that mark a shell would run its lines.
+priv fn hd_pastes(data: [u8]) -> bool {
+    let mark: str = "\x1b[200~"
+    for at in 0..data.len() {
+        let n: u64 = std.num.min(mark.len(), data.len() - at)
+        if n > 1u64 && std.bytes.eq(data[at..at + n], std.bytes.of_str(mark[0u64..n])) { return true }
+    }
+    false
+}
+
+/// Inside an answer.
+priv const HD_INSIDE: u8 = 1u8
+
 /// Whether to throw this input away: a terminal's answer from a window that does not lead. A long one, such as the
-/// clipboard, comes in several frames, and its rest would pass for typing. `dropping` says that one is still open.
-priv fn hd_drops(mut dropping: bool, data: [u8], leads: bool) -> bool {
-    if leads || data.len() == 0u64 { dropping = false; return false }
-    let rest: bool = dropping && (data[0u64] != 0x1Bu8 || data.len() == 1u64 || data[1u64] == '\\')
-    dropping = false
+/// clipboard, comes in several frames, and its rest would pass for typing. `cut` says where the last frame stopped:
+/// `HD_INSIDE`, or the last byte of a start that was cut itself, which only the next frame tells from a key.
+priv fn hd_drops(mut cut: u8, data: [u8], leads: bool) -> bool {
+    let was: u8 = cut
+    cut = 0u8
+    if leads || data.len() == 0u64 || hd_pastes(data) { return false }
+    let rest: bool = match was {
+        0u8 => false,
+        HD_INSIDE => data[0u64] != 0x1Bu8 || data.len() == 1u64 || data[1u64] == '\\',
+        0x1Bu8 => data.len() > 1u64 && hd_opens(data[0u64], data[1u64]),
+        _ => hd_opens(was, data[0u64]),
+    }
     if !rest && !hd_is_reply(data) { return false }
     let open: bool = rest
     let i: u64 = 0u64
     while i < data.len() {
         let c: u8 = data[i]
-        if !open { open = hd_opens(data, i); i += if open { 2u64 } else { 1u64 }; continue }
+        let left: u64 = data.len() - i
+        if !open {
+            if c == 0x1Bu8 {
+                if left == 1u64 || (left == 2u64 && (data[i + 1u64] == ']' || data[i + 1u64] == 'P' || data[i + 1u64] == '_')) {
+                    cut = data[data.len() - 1u64]
+                    return true
+                }
+                open = left > 2u64 && hd_opens(data[i + 1u64], data[i + 2u64])
+            }
+            i += if open { 2u64 } else { 1u64 }
+            continue
+        }
         if c == 0x07u8 || c == '\\' { open = false }
-        else if c == 0x1Bu8 && i + 1u64 < data.len() && data[i + 1u64] != '\\' { open = false; continue }
+        else if c == 0x1Bu8 && left > 1u64 && data[i + 1u64] != '\\' { open = false; continue }
         // No answer has another control character: its end was lost, and this is a key.
         else if c < 0x20u8 && c != 0x1Bu8 { return !rest }
         i += 1u64
     }
-    dropping = open
+    if open { cut = HD_INSIDE }
     true
 }
 
@@ -585,7 +611,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                 let took: u64 = hd_copy(mut peers, text.view_of())
                                 hd_told(mut peers[i].wire, took)
                             }
-                            HD_INPUT => if hd_drops(mut peers[i].dropping, peers[i].wire.rx.view_of()[f.start..f.end], mine) {} else if held.len() > 0u64 && !eof {
+                            HD_INPUT => if hd_drops(mut peers[i].cut, peers[i].wire.rx.view_of()[f.start..f.end], mine) {} else if held.len() > 0u64 && !eof {
                                 if !mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, true) }
                                 try { let _ = held[0u64].send(peers[i].wire.rx.view_of()[f.start..f.end])? } catch {
                                     err => if !deaf { deaf = true; dm_report_io("holder: input is lost", err) }

@@ -11,6 +11,8 @@ priv const CP_MAX_READS: u64 = 16u64
 /// A program waiting for the user's word. All it asks for in one direction shares one question.
 priv struct CpAsk {
     priv pane: PaneId,
+    /// Its shell, which outlives a closed pane.
+    priv mux_id: u64,
     priv read: bool,
     /// What a write puts on the clipboard: the last of several, but never another than the one on screen.
     priv text: str,
@@ -30,11 +32,16 @@ priv fn cp_decided(app: BtApp, read: bool) -> Option<bool> {
 }
 
 /// Queues what a pane asks for behind its question, if it has one in this direction. A write that is on screen stays as
-/// the user reads it, so a later one gets a question of its own.
+/// the user reads it, so a later one gets a question of its own; of two in the queue the last is the newer one.
 priv fn cp_ask(mut win: BtWin, pane: PaneId, read: bool) -> u64 {
     let from: u64 = if !read && cp_open(win.model) { 1u64 } else { 0u64 }
-    for i in from..win.clip_asks.len() { if win.clip_asks[i].pane == pane && win.clip_asks[i].read == read { return i } }
-    win.clip_asks.push(CpAsk { pane, read, text: "", reads: Vec.new<(str, vt.OscTerminator)>() })
+    let i: u64 = win.clip_asks.len()
+    while i > from {
+        i -= 1u64
+        if win.clip_asks[i].pane == pane && win.clip_asks[i].read == read { return i }
+    }
+    let mux_id: u64 = match bt_find_pane_idx(win.model.panes.view_of(), pane) { .Some(pi) => win.model.panes[pi].mux_id, .None => 0u64 }
+    win.clip_asks.push(CpAsk { pane, mux_id, read, text: "", reads: Vec.new<(str, vt.OscTerminator)>() })
     win.clip_asks.len() - 1u64
 }
 
@@ -43,9 +50,12 @@ priv fn cp_ask(mut win: BtWin, pane: PaneId, read: bool) -> u64 {
 priv fn cp_write(mut app: BtApp, win_id: u64, pane: PaneId, text: str) -> bool needs { ui.WindowHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
     if app.serving { return false }
+    let waits: bool = app.wins[wi].clip_asks.any(|a| a.pane == pane && !a.read)
     match cp_decided(app, false) {
-        .Some(yes) => yes && app.wins[wi].sh.clipboard_write(text),
-        .None => {
+        .Some(false) => false,
+        // One that still waits must not overtake this one.
+        .Some(true) if !waits => app.wins[wi].sh.clipboard_write(text),
+        _ => {
             let i: u64 = cp_ask(mut app.wins[wi], pane, false)
             app.wins[wi].clip_asks[i].text = text.clone()
             true
@@ -58,7 +68,9 @@ priv fn cp_read(
     mut app: BtApp, win_id: u64, pane: PaneId, selection: str, term: vt.OscTerminator, mux: view BtMux,
 ) needs { BtPaneHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
     if app.serving { return }
+    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
     let decided: Option<bool> = if selection.is_empty() || selection.contains("c") { cp_decided(app, true) } else { .Some(false) }
     if decided is .None {
         let i: u64 = cp_ask(mut app.wins[wi], pane, true)
@@ -67,7 +79,7 @@ priv fn cp_read(
             return
         }
     }
-    cp_settle(mut app, wi, CpAsk { pane, read: true, text: "", reads: [(selection.clone(), term)] }, decided ?? false, mux)
+    cp_settle(mut app, wi, CpAsk { pane, mux_id, read: true, text: "", reads: [(selection.clone(), term)] }, decided ?? false, mux)
 }
 
 /// The clipboard as a program gets it: files as their paths, which mean nothing on another Mac.
@@ -81,9 +93,7 @@ priv fn cp_settle(mut app: BtApp, wi: u64, move ask: CpAsk, yes: bool, mux: view
         if yes { let _ = app.wins[wi].sh.clipboard_write(ask.text) }
         return
     }
-    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ask.pane) else { return }
-    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
-    cp_reply(mut app, mux_id, ask.reads, if yes { cp_text(app.wins[wi], ask.pane) } else { "" }, mux)
+    cp_reply(mut app, ask.mux_id, ask.reads, if yes { cp_text(app.wins[wi], ask.pane) } else { "" }, mux)
 }
 
 priv fn cp_reply(mut app: BtApp, mux_id: u64, reads: Vec<(str, vt.OscTerminator)>, text: str, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
@@ -95,10 +105,13 @@ priv fn cp_reply(mut app: BtApp, mux_id: u64, reads: Vec<(str, vt.OscTerminator)
     }
 }
 
-/// Says no to all reads that wait in a window that closes: its programs may live on in their holders.
-priv fn cp_refuse(mut app: BtApp, wi: u64, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
-    for ask in std.mem.replace(mut app.wins[wi].clip_asks, Vec.new<CpAsk>()) {
-        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ask.pane) is .Some(pi) { cp_reply(mut app, app.wins[wi].model.panes[pi].mux_id, ask.reads, "", mux) }
+/// Says no to the reads that wait in a window: all, or those of one shell. It may live on in its holder without this app.
+priv fn cp_refuse(mut app: BtApp, wi: u64, only: Option<u64>, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
+    for i in 0..app.wins[wi].clip_asks.len() {
+        let mux_id: u64 = app.wins[wi].clip_asks[i].mux_id
+        if only is .Some(id) && id != mux_id { continue }
+        let reads: Vec<(str, vt.OscTerminator)> = std.mem.replace(mut app.wins[wi].clip_asks[i].reads, Vec.new<(str, vt.OscTerminator)>())
+        cp_reply(mut app, mux_id, reads, "", mux)
     }
 }
 
