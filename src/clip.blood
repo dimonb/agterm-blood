@@ -1,0 +1,189 @@
+/// Programs that read or set the clipboard with OSC 52, the question that comes first, and `clipboard.set`.
+namespace bterm
+
+/// A question takes no answer this soon after it came up: a click or a key may have been meant for what it covers.
+priv const CP_SETTLE_NS: u64 = 500_000_000u64
+/// A program that asks again without waiting gets at most this many answers from one question.
+priv const CP_MAX_READS: u64 = 16u64
+
+/// A program waiting for the user's word. All it asks for in one direction shares one question.
+priv struct CpAsk {
+    priv pane: PaneId,
+    priv read: bool,
+    /// What a write puts on the clipboard: the last of several.
+    priv text: str,
+    /// The selection and the ending of every read still to answer.
+    priv reads: Vec<(str, vt.OscTerminator)>,
+}
+
+/// An OSC 52 that carries `data`.
+priv fn cp_osc(selection: str, data: [u8], end: str) -> str {
+    "\x1b]52;${if selection.is_empty() { "c" } else { selection }};${std.enc.base64_str(data, .Standard)}${end}"
+}
+
+/// What the user decided for good: by the setting, or by an answer that was to hold until the app quits.
+priv fn cp_decided(app: BtApp, read: bool) -> Option<bool> {
+    if read { return app.clip_reads }
+    match app.cfg.clipboard_write { .Allow => .Some(true), .Deny => .Some(false), .Ask => app.clip_writes }
+}
+
+/// Queues what a pane asks for behind its question, if it has one in this direction.
+priv fn cp_ask(mut win: BtWin, pane: PaneId, read: bool) -> u64 {
+    for i in 0..win.clip_asks.len() { if win.clip_asks[i].pane == pane && win.clip_asks[i].read == read { return i } }
+    win.clip_asks.push(CpAsk { pane, read, text: "", reads: Vec.new<(str, vt.OscTerminator)>() })
+    win.clip_asks.len() - 1u64
+}
+
+/// A program in `pane`, or `clipboard.set`, puts text on the clipboard. A server has none; the windows that show its panes do.
+priv fn cp_write(mut app: BtApp, win_id: u64, pane: PaneId, text: str) needs { ui.WindowHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.serving { return }
+    match cp_decided(app, false) {
+        .Some(yes) => if yes { let _ = app.wins[wi].sh.clipboard_write(text) },
+        .None => {
+            let i: u64 = cp_ask(mut app.wins[wi], pane, false)
+            app.wins[wi].clip_asks[i].text = text.clone()
+            if i == 0u64 && cp_shown(app, win_id) { cp_show(mut app.wins[wi], app.wins[wi].clip_since_ns) }
+        }
+    }
+}
+
+/// A program asks for the clipboard. Only the ordinary one is there: any other is answered as empty.
+priv fn cp_read(
+    mut app: BtApp, win_id: u64, pane: PaneId, selection: str, term: vt.OscTerminator, mux: view BtMux,
+) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.serving { return }
+    let decided: Option<bool> = if selection.is_empty() || selection.contains("c") { cp_decided(app, true) } else { .Some(false) }
+    if decided is .None {
+        let i: u64 = cp_ask(mut app.wins[wi], pane, true)
+        if app.wins[wi].clip_asks[i].reads.len() < CP_MAX_READS {
+            app.wins[wi].clip_asks[i].reads.push((selection.clone(), term))
+            return
+        }
+    }
+    cp_settle(mut app, wi, CpAsk { pane, read: true, text: "", reads: [(selection.clone(), term)] }, decided ?? false, mux)
+}
+
+/// The clipboard as a program gets it: files as their paths, which mean nothing on another Mac.
+priv fn cp_text(win: BtWin, pane: PaneId) -> str needs { ui.WindowHost, ui.desktop.Host, std.Log } {
+    match dr_clipboard(win, pane) { .Ok(text) => text, .Err(_) => "" }
+}
+
+/// Does what was asked for, or tells the program there is nothing: one that waits for an answer must get it.
+priv fn cp_settle(mut app: BtApp, wi: u64, move ask: CpAsk, yes: bool, mux: view BtMux) needs { BtPaneHost } {
+    if !ask.read {
+        if yes { let _ = app.wins[wi].sh.clipboard_write(ask.text) }
+        return
+    }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ask.pane) else { return }
+    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+    let text: str = if yes { cp_text(app.wins[wi], ask.pane) } else { "" }
+    for r in ask.reads {
+        let reply: str = cp_osc(r.0, std.bytes.of_str(text), if r.1 is .Bel { "\x07" } else { "\x1b\\" })
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        bytes.push_str(reply)
+        bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+    }
+}
+
+/// Whether the clipboard question is on screen. It is always about the first of `clip_asks`.
+priv fn cp_shown(app: BtApp, win_id: u64) -> bool {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    cp_open(app.wins[wi].model)
+}
+
+priv fn cp_open(m: BtWinModel) -> bool {
+    bt_overlay_is_confirm_kind(m.overlay, .ClipboardRead) || bt_overlay_is_confirm_kind(m.overlay, .ClipboardWrite)
+}
+
+priv fn cp_show(mut win: BtWin, since_ns: u64) {
+    let (pane, read) = (win.clip_asks[0u64].pane, win.clip_asks[0u64].read)
+    let preview: str = bt_clipboard_preview(win.clip_asks[0u64].text)
+    win.model.clip_who = match bt_find_pane_session(win.model, pane) { .Some((si, _)) => sb_session_label(win.model, win.model.tree.sessions[si]), .None => "" }
+    win.model.overlay = .Confirm { kind: if read { .ClipboardRead } else { .ClipboardWrite }, running_count: 0u64, title: preview }
+    win.clip_since_ns = since_ns
+    win.model.dirty = true
+}
+
+/// The user's answer to the question on screen.
+priv fn cp_answer(mut app: BtApp, win_id: u64, yes: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if dm_elapsed_ns(app.wins[wi].clip_since_ns, now_ns) < CP_SETTLE_NS { return }
+    app.wins[wi].model.overlay = .None
+    app.wins[wi].model.dirty = true
+    let .Some(ask) = app.wins[wi].clip_asks.try_remove(0u64) else { return }
+    if app.wins[wi].model.clip_always { if ask.read { app.clip_reads = .Some(yes) } else { app.clip_writes = .Some(yes) } }
+    let wrote: bool = yes && !ask.read
+    cp_settle(mut app, wi, move ask, yes, mux)
+    if wrote { bt_set_toast(mut app, win_id, "Copied to clipboard", now_ns) }
+}
+
+/// Drops what panes that closed asked for, settles what the user decided for good meanwhile, and shows the next
+/// question once nothing else is open in the window.
+priv fn cp_sync(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    for wi in 0..app.wins.len() {
+        let i: u64 = 0u64
+        while i < app.wins[wi].clip_asks.len() {
+            let gone: bool = ly_find_pane(app.wins[wi].model.ws, app.wins[wi].clip_asks[i].pane) is .None
+            let decided: Option<bool> = cp_decided(app, app.wins[wi].clip_asks[i].read)
+            if !gone && decided is .None { i += 1u64; continue }
+            if i == 0u64 && cp_open(app.wins[wi].model) {
+                app.wins[wi].model.overlay = .None
+                app.wins[wi].model.dirty = true
+            }
+            if app.wins[wi].clip_asks.try_remove(i) is .Some(ask) && !gone { cp_settle(mut app, wi, move ask, decided ?? false, mux) }
+        }
+        if app.wins[wi].clip_asks.is_empty() || bt_modal(app.wins[wi].model) { continue }
+        bt_clear_win_pointer_state(mut app.wins[wi])
+        app.wins[wi].model.clip_always = false
+        cp_show(mut app.wins[wi], now_ns)
+    }
+}
+
+/// Gives the text to the windows that show the shell of this holder, here and on other Macs. Returns how many took
+/// it, `.None` from a holder too old to know the request.
+priv fn cp_hand_over(path: str, text: str) -> Option<u64> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let .Some(fd) = kp_connect(path) else { return .None }
+    let wire: HdWire = hd_wire(move fd)
+    hd_put(mut wire.tx, HD_COPY, std.bytes.of_str(text))
+    let since: u64 = std.sys.Clock.now()
+    let took: Option<u64> = .None
+    while took is .None && !wire.gone && dm_elapsed_ns(since, std.sys.Clock.now()) < ZX_ANSWER_NS {
+        hd_flush(mut wire)
+        if !hd_recv(mut wire) { dm_sleep_backoff_ms(2u64) }
+        while hd_frame(wire.rx.view_of(), wire.rx_off) is .Some(f) {
+            if f.kind == 0u8 { wire.gone = true; break }
+            if f.kind == HD_TOLD && f.end >= f.start + 4u64 { took = .Some(hd_u16(wire.rx.view_of(), f.start) | (hd_u16(wire.rx.view_of(), f.start + 2u64) << 16u64)) }
+            hd_take(mut wire, f.end)
+        }
+    }
+    let HdWire { fd: open, .. } = move wire
+    std.os.close_quiet(move open)
+    took
+}
+
+/// `clipboard.set`: `text` for the clipboard of every window that shows the pane, each of which allows, asks or refuses
+/// by its own setting. There is no command that reads one: it would answer any program without a question.
+priv fn cp_command(mut app: BtApp, to: str, args: std.json.DocNode) -> CaRes needs { BtHost } {
+    let text: str = ca_str(args, "text") ?? ""
+    if text.is_empty() { return .Fail("nothing to copy") }
+    if text.len() > HD_MAX_FRAME { return .Fail("the text is too long for the clipboard (max ${HD_MAX_FRAME} bytes)") }
+    let at: CaAt = match ca_resolve(app, false, to, ca_str(args, "window")) { .Ok(at) => at, .Err(e) => return .Fail(e) }
+    let (wi, win_id) = (at.wi, app.wins[at.wi].model.win_id)
+    let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, .Main) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+    let path: str = bt_keep_socket(app, wi, pane)
+    let shown: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) => app.wins[wi].model.panes[pi].running, .None => false }
+    let takes: bool = !app.serving && cp_decided(app, false) != .Some(false)
+    let told: Option<u64> = if path.is_empty() { .None } else { cp_hand_over(path, text) }
+    let took: u64 = told ?? 0u64
+    if told is .Some(_) && shown {
+        // This app's own window is one of them.
+        if !takes { took = took.saturating_sub(1u64) }
+    } else if takes {
+        cp_write(mut app, win_id, pane, text)
+        took += 1u64
+    }
+    if took > 0u64 { return .Result("{\"windows\":${took}}") }
+    .Fail(if app.serving { "no window that can take the text shows this pane" } else { "clipboard writes are denied in this app" })
+}

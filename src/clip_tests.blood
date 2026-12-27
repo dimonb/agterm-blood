@@ -1,0 +1,133 @@
+/// Programs that ask for the clipboard. The windows here have no host, so nothing reaches the user's own.
+namespace bterm
+
+priv fn cpt_ask(mut app: BtApp, pane: PaneId, bytes: str, mux: view BtMux) needs { BtPaneHost } {
+    let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { return }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    app.wins[0u64].model.panes[pi].state.feed(bytes, 0u64, mut actions)
+    bt_dispatch_pane_actions(mut app, 1u64, pane, mut actions, mux, 0u64, false, false)
+}
+
+test "a program gets the clipboard only after a yes, and an answer in any case" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let setup: Option<(std.sys.Poller, std.sys.Waker)> = try {
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: 1u64 })?
+            .Some((move poller, move waker))
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some((poller, waker)) = move setup else { assert false; return }
+        let mux: BtMux = BtMux.Active { shared: bt_mux_new_shared(move poller, 0u64), waker: move waker }
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let (p0, p1): (PaneId, PaneId) = (app.wins[0u64].model.panes[0u64].id, app.wins[0u64].model.panes[1u64].id)
+        for pi in 0u64..2u64 { app.wins[0u64].model.panes[pi].mux_id = pi + 1u64 }
+        drt_session(mut app.wins[0u64].model, "")
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["/a"])
+        let seen: u64 = 0u64
+        let at: u64 = 1_000_000_000u64
+
+        // Two reads of one pane share a question; the pane in the background gets its own after it.
+        cpt_ask(mut app, p0, "\x1b]52;c;?\x07\x1b]52;;?\x1b\\", mux)
+        cpt_ask(mut app, p1, "\x1b]52;c;?\x07", mux)
+        cp_sync(mut app, mux, at)
+        assert app.wins[0u64].model.overlay is .Confirm { kind: .ClipboardRead, .. }
+        assert app.wins[0u64].clip_asks.len() == 2u64 && drt_sent(mux, mut seen).is_empty()
+        // Not by a click meant for something else, nor by Return.
+        bt_confirm_accept(mut app, 1u64, mux, at + 1u64)
+        bt_handle_overlay_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0i32), "", mux, at * 2u64)
+        assert cp_shown(app, 1u64) && drt_sent(mux, mut seen).is_empty()
+        bt_confirm_accept(mut app, 1u64, mux, at * 2u64)
+        assert drt_sent(mux, mut seen) == "1:\x1b]52;c;L2E=\x071:\x1b]52;c;L2E=\x1b\\"
+        assert app.wins[0u64].model.overlay is .None
+        // Refused for good: an empty answer now, and later without a question. Writes are another matter.
+        cp_sync(mut app, mux, at * 3u64)
+        assert cp_shown(app, 1u64)
+        bt_handle_msg(mut app, 1u64, .ConfirmAlways, mux, at * 4u64)
+        bt_handle_msg(mut app, 1u64, .ConfirmCancel, mux, at * 4u64)
+        cpt_ask(mut app, p0, "\x1b]52;c;?\x07", mux)
+        assert drt_sent(mux, mut seen) == "2:\x1b]52;c;\x071:\x1b]52;c;\x07"
+        assert app.clip_reads == .Some(false) && app.clip_writes is .None && app.wins[0u64].clip_asks.is_empty()
+        app.clip_reads = .None
+
+        // macOS has no other selection.
+        cpt_ask(mut app, p0, "\x1b]52;p;?\x07", mux)
+        assert drt_sent(mux, mut seen) == "1:\x1b]52;p;\x07"
+
+        // A write from the background asks once some other overlay is gone, and shows the last text.
+        app.cfg.clipboard_write = .Ask
+        app.wins[0u64].model.overlay = .Palette { selected: 0u64 }
+        cpt_ask(mut app, p1, "\x1b]52;c;b25l\x07", mux)
+        cp_sync(mut app, mux, at * 5u64)
+        assert app.wins[0u64].model.overlay is .Palette { .. }
+        app.wins[0u64].model.overlay = .None
+        cp_sync(mut app, mux, at * 5u64)
+        assert app.wins[0u64].model.overlay is .Confirm { kind: .ClipboardWrite, title, .. } && title == "one"
+        cpt_ask(mut app, p1, "\x1b]52;c;dHdv\x07", mux)
+        assert app.wins[0u64].model.overlay is .Confirm { kind: .ClipboardWrite, title: later, .. } && later == "two"
+        assert app.wins[0u64].clip_asks.len() == 1u64 && app.wins[0u64].clip_asks[0u64].text == "two"
+        // The remembered answer settles what waits, and a new choice in Settings forgets it.
+        cpt_ask(mut app, p0, "\x1b]52;c;b25l\x07", mux)
+        bt_handle_msg(mut app, 1u64, .ConfirmAlways, mux, at * 6u64)
+        bt_handle_msg(mut app, 1u64, .ConfirmAccept, mux, at * 6u64)
+        cp_sync(mut app, mux, at * 6u64)
+        assert app.clip_writes == .Some(true) && app.wins[0u64].clip_asks.is_empty() && !cp_shown(app, 1u64)
+        app.clip_writes = .None
+
+        // The pane closed before the answer.
+        cpt_ask(mut app, p1, "\x1b]52;c;?\x07", mux)
+        cp_sync(mut app, mux, at * 7u64)
+        assert cp_shown(app, 1u64)
+        let _ = ly_close_pane(mut app.wins[0u64].model.ws, p1)
+        cp_sync(mut app, mux, at * 7u64)
+        assert !cp_shown(app, 1u64) && app.wins[0u64].clip_asks.is_empty() && drt_sent(mux, mut seen).is_empty()
+
+        // clipboard.set, without a holder.
+        for (policy, line, want) in [
+            (BtClipboardPolicy.Allow, "{\"cmd\":\"clipboard.set\",\"target\":\"s1\",\"args\":{\"text\":\"x\"}}", ""),
+            (.Deny, "{\"cmd\":\"clipboard.set\",\"target\":\"s1\",\"args\":{\"text\":\"x\"}}", "clipboard writes are denied in this app"),
+            (.Allow, "{\"cmd\":\"clipboard.set\",\"target\":\"s1\",\"args\":{}}", "nothing to copy"),
+        ] {
+            app.cfg.clipboard_write = policy
+            match ca_run(mut app, line, mux, 0u64) {
+                .Result(r) => { assert want.is_empty() && r == "{\"windows\":1}" }
+                .Fail(why) => { assert why == want }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "copied text goes to the windows that can take it, and an old window gets none" {
+    let hello: std.bytes.Bytes = hd_hello_payload(hd_size_payload(vt.GridSize { rows: 5u64, cols: 20u64 }, .None), HD_TAKES_OSC)
+    assert hd_parse_takes(hello.view_of()) == HD_TAKES_OSC && hd_parse_size(hello.view_of()) is .Some(_)
+    assert hd_parse_takes(hd_size_payload(vt.GridSize { rows: 5u64, cols: 20u64 }, .None).view_of()) == 0u8
+    let long: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..HD_OSC_TEXT { long.push_byte(97u8) }
+    let osc: str = cp_osc("c", long.view_of(), "\x07")
+    let t: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 5u64, cols: 20u64 }, scrollback: .Lines(10u64) })
+    let events: Vec<vt.Event> = Vec.new<vt.Event>()
+    t.feed_str(osc)
+    t.drain_events(mut events)
+    assert events.len() == 1u64
+    long.push_byte(97u8)
+    events.clear()
+    t.feed_str(cp_osc("c", long.view_of(), "\x07"))
+    t.drain_events(mut events)
+    assert events.is_empty()
+}
+
+test "the rest of a watching window's long answer is no typing either" {
+    let dropping: bool = false
+    for (part, dropped) in [("\x1b]52;c;AAAA", true), ("BBBB", true), ("CC\x1b", true), ("\\", true), ("ls", false), ("\x1b[?62;c", true), ("x", false),
+        ("\x1b]52;c;AAAA", true), ("\x1b[A", false), ("y", false), ("\x1b]52;c;AA\x07", true), ("z", false)] {
+        assert hd_drops(mut dropping, std.bytes.of_str(part), false) == dropped
+    }
+    assert !hd_drops(mut dropping, std.bytes.of_str("\x1b]52;c;AAAA"), true) && !hd_drops(mut dropping, std.bytes.of_str("BB"), false)
+}

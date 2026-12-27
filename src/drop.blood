@@ -1,4 +1,5 @@
-/// Files given to a terminal, dropped on it or copied in Finder: their paths are pasted, escaped for a shell.
+/// What a terminal is given by a paste or a drop: files and links, else text, else a picture, as in agterm. Files and
+/// links go in as shell arguments, and a picture as the path of the file it is saved to.
 namespace bterm
 
 /// Where the library draws a pane's find bar at its widest, from the pane's top right corner.
@@ -7,6 +8,17 @@ priv const DR_FIND_H_PT: f32 = 44.0
 /// The characters a shell reads as its own: agterm's, and `^`, a pattern in zsh with `extendedglob`. Names with a tab
 /// or a line end are refused.
 priv const DR_ESCAPED: str = "\\ ()[]{}<>\"'`!#$&;|*?^"
+
+/// How long a saved picture is kept.
+priv const DR_KEEP_NS: i64 = 86_400_000_000_000i64
+
+/// What a drop carries. A link is an absolute path or a web address.
+priv struct DrThings {
+    priv links: Vec<str>,
+    priv text: str,
+    /// PNG.
+    priv picture: Vec<u8>,
+}
 
 /// A part of a window during a drag. The first one that has the pointer decides.
 @derive(Copy, Eq, Show)
@@ -43,12 +55,14 @@ priv fn dr_controls(path: str) -> bool {
     false
 }
 
-/// What files put into a pane's shell, empty when there are none. An error is for the user. A program on another Mac
-/// cannot open a path of this one.
+/// What files and web addresses put into a pane's shell, empty when there are none. An error is for the user. A program
+/// on another Mac cannot open a path of this one.
 priv fn dr_paths(t: TrTree, pane: PaneId, files: [str]) -> Result<str, str> {
     let text: str = dr_text(files)
     if text.is_empty() { return .Ok(text) }
-    if rm_pane(t, pane) is .Some((host, _)) { return .Err("The files are on this Mac, not on ${host}") }
+    let paths: bool = false
+    for f in files { if f.starts_with("/") { paths = true } }
+    if paths && rm_pane(t, pane) is .Some((host, _)) { return .Err("The files are on this Mac, not on ${host}") }
     for path in files { if dr_controls(path) { return .Err("Not pasted: a file name has a line end or another control character in it") } }
     .Ok(text)
 }
@@ -124,20 +138,164 @@ priv fn dr_sync(mut app: BtApp) needs { NvSys, ui.WindowHost } {
     }
 }
 
-/// Files dropped at a point of a window. The keyboard stays where it was, and an open find bar is left alone.
+/// The caches folder of the user, or the state folder of an instance that has its own.
+priv fn dr_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("AGTERM_BLOOD_STATE_DIR") is .Some(dir) { return "${dir}/paste" }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let caches: str = if std.os.target_os() == 1u8 { "${home}/Library/Caches" } else { std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${home}/.cache" }
+    "${caches}/agterm-blood/paste"
+}
+
+/// Removes the pictures saved more than a day ago.
+priv fn dr_sweep(root: str, now: std.time.Timestamp) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(root)? {
+        let folder: str = "${root}/${e.name}"
+        if ms_is_uuid(e.name) && now.ns - std.sys.Fs.stat(folder)?.modified.ns > DR_KEEP_NS { std.sys.Fs.remove_tree(folder)? }
+    }
+}
+
+/// Saves a picture in a new folder under `root` and returns its path. Only this user can look into `root`.
+priv fn dr_save(root: str, png: [u8], name: str, id: str, now: std.time.Timestamp) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, std.Log } {
+    let folder: str = "${root}/${id}"
+    try {
+        std.sys.Fs.make_dir_all(root[0u64..(root.rfind("/") ?? 0u64)])?
+        if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 0o700u32)? }
+        let st: std.sys.Stat = std.sys.Fs.stat(root)?
+        if !(st.kind is .Dir) || (st.mode & 0o777u16) != 0o700u16 { return .Err("The picture was not saved: ${root} is not a private folder") }
+    } catch { e => return .Err("The picture was not saved: ${e}") }
+    try { dr_sweep(root, now)? } catch {
+        e => {
+            let why: str = "${e}"
+            std.Log.log(.Warn, "agterm", "old pictures were not removed", [.Str("error", why)])
+        }
+    }
+    try { std.sys.Fs.create_dir_mode(folder, 0o700u32)? } catch { e => return .Err("The picture was not saved: ${e}") }
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open("${folder}/${name}", .CreateNew)?
+        defer std.os.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, png)?
+        .Ok("${folder}/${name}")
+    } catch {
+        e => {
+            try { std.sys.Fs.remove_tree(folder)? } catch { _ => {} }
+            .Err("The picture was not saved: ${e}")
+        }
+    }
+}
+
+/// Saves a picture for the pane's program and returns the path as a shell argument.
+priv fn dr_picture(t: TrTree, pane: PaneId, png: [u8]) -> Result<str, str>
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+{
+    if rm_pane(t, pane) is .Some((host, _)) { return .Err("The picture is on this Mac, not on ${host}") }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let at: std.time.DateTime = try { std.time.local(now)? } catch { std.sys.IoError { .. } => std.time.utc(now) }
+    match dr_save(dr_folder(), png, "clipboard-${std.time.format_civil(at, "%Y%m%d-%H%M%S")}.png", bt_fresh_id(), now) {
+        .Ok(path) => .Ok(dr_text([path])),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// The same for the picture on the clipboard, empty when there is none.
+priv fn dr_clipboard_picture(win: BtWin, pane: PaneId) -> Result<str, str>
+    needs { ui.desktop.Host, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+{
+    let found: Option<Vec<u8>> = try { ui.desktop.clipboard_read_png()? } catch {
+        e => {
+            let why: str = "${e}"
+            std.Log.log(.Warn, "bterm", "failed to read the picture of the clipboard", [.Str("error", why)])
+            .None
+        }
+    }
+    match found { .Some(png) => dr_picture(win.model.tree, pane, png.view_of()), .None => .Ok("") }
+}
+
+/// Pastes the picture on the clipboard, which holds nothing else.
+priv fn dr_paste_picture(mut app: BtApp, win_id: u64, pane: PaneId, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    if app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.Find(_) { return }
+    match dr_clipboard_picture(app.wins[wi], pane) {
+        .Ok(path) => if !path.is_empty() { dr_input(mut app, win_id, pane, path, mux, now_ns) },
+        .Err(why) => bt_set_toast(mut app, win_id, why, now_ns),
+    }
+}
+
+/// The same for the panes whose own paste key found nothing else.
+priv fn dr_pasting(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    for (win_id, pane) in std.mem.replace(mut app.agent.pasting, Vec.new<(u64, PaneId)>()) { dr_paste_picture(mut app, win_id, pane, mux, now_ns) }
+}
+
+/// What `session.paste` pastes, empty for nothing. Nobody may be there to answer a question, so text that a program
+/// without bracketed paste would run at once is refused. A line end at the end is left out, as in a paste with a key.
+priv fn dr_command(win: BtWin, pane: PaneId, framed: bool) -> Result<str, str>
+    needs { ui.WindowHost, ui.desktop.Host, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+{
+    let clip: str = match dr_clipboard(win, pane) { .Ok(text) => text, .Err(why) => return .Err(why) }
+    if clip.is_empty() { return dr_clipboard_picture(win, pane) }
+    if framed { return .Ok(clip) }
+    let line: str = dr_line(clip)
+    if vt.check_paste(line) is .Safe { return .Ok(line) }
+    .Err("not pasted: the clipboard holds several lines or control characters, and the program in the pane would take them as typed (it has no bracketed paste). ⌘V asks first")
+}
+
+/// Text without the line ends at its end.
+priv fn dr_line(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0u64 && (text.byte(end - 1u64) == 10u8 || text.byte(end - 1u64) == 13u8) { end -= 1u64 }
+    text[0u64..end].clone()
+}
+
+/// Pastes text into a pane as a paste by the user: the terminal asks first when it is unsafe.
+priv fn dr_input(mut app: BtApp, win_id: u64, pane: PaneId, text: str, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    if app.wins[wi].model.panes[pi].state.has_pending_snapshot() { app.wins[wi].model.panes[pi].state.flush_snapshot() }
+    app.wins[wi].model.panes[pi].state.handle_input(ui.terminal.PaneInput.Paste(text.clone()), now_ns, mut actions)
+    if actions.len() > 0u64 { bt_dispatch_pane_actions(mut app, win_id, pane, mut actions, mux, now_ns, false, true) }
+}
+
+priv fn dr_dropped_picture() -> Vec<u8> needs { NvSys } {
+    let room: buf<u8> = std.buf.filled<u8>(1_048_576u64, 0u8)
+    loop {
+        let size: u64 = {
+            let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
+            NvSys.drop_picture(mut into)
+        }
+        if size <= room.len() {
+            let out: Vec<u8> = Vec.with_capacity<u8>(size)
+            for b in std.buf.slice_u8(room, 0u64, size) { out.push(b) }
+            return out
+        }
+        room = std.buf.filled<u8>(size, 0u8)
+    }
+}
+
+/// Something dropped at a point of a window. The keyboard stays where it was, and an open find bar is left alone, unless
+/// the text is unsafe: its question needs both.
 priv fn dr_drop(
-    mut app: BtApp, win_id: u64, x: f32, y: f32, paths: [str], mux: view BtMux, now_ns: u64,
-) needs { BtPaneHost } {
+    mut app: BtApp, win_id: u64, x: f32, y: f32, what: DrThings, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(pane) = dr_target(app.wins[wi].model, x, y) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
-    let text: str = match dr_paths(app.wins[wi].model.tree, pane, paths) {
+    let given: Result<str, str> = dr_paths(app.wins[wi].model.tree, pane, what.links.view_of())
+    if given == .Ok("") { given = if what.text.is_empty() && what.picture.len() > 0u64 { dr_picture(app.wins[wi].model.tree, pane, what.picture.view_of()) } else { .Ok(what.text.clone()) } }
+    let text: str = match given {
         .Ok(text) => text,
         .Err(why) => return bt_set_toast(mut app, win_id, why, now_ns),
     }
-    if text.is_empty() { return }
+    let framed: bool = app.wins[wi].model.panes[pi].state.term.modes().bracketed_paste
+    let safe: str = if framed { text.clone() } else { dr_line(text) }
+    if safe.is_empty() { return }
+    if !(vt.check_paste(safe) is .Safe) {
+        app.wins[wi].model.panes[pi].state.cancel_overlay()
+        if ly_focus_pane(mut app.wins[wi].model.ws, pane) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
+        return dr_input(mut app, win_id, pane, text, mux, now_ns)
+    }
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    vt.encode_paste_into(text, app.wins[wi].model.panes[pi].state.term.modes().bracketed_paste, mut bytes)
+    vt.encode_paste_into(safe, framed, mut bytes)
     let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
     bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
 }

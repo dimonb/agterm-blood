@@ -21,6 +21,9 @@ uint64_t agb_page_snapshot(uint64_t a0, const void *a1, size_t a2) { (void)a0; (
 uint64_t agb_events(void) { return 0; }
 void agb_drops(uint64_t a0, uint64_t a1, uint64_t a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; }
 uint64_t agb_drop_test(uint64_t a0, double a1, double a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+uint64_t agb_drop_picture(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+void agb_own_clipboard(void) { }
+uint64_t agb_clip_test(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_event(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 void agb_reply(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
 uint64_t agb_file_check(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }

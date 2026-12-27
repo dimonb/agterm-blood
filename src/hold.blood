@@ -18,12 +18,23 @@ priv const HD_KILL: u8 = 4u8
 /// Asks how many windows are attached and, by its first byte, for no text (0), the screen (1), the last
 /// lines (2, with a `u32` count) or everything (3). Whoever asks says no hello, so it is no window itself.
 priv const HD_ASK: u8 = 5u8
+/// Text for the clipboard of every window that can take it. Whoever sends it says no hello, and hears how many got
+/// it in a `HD_TOLD`. A holder from before this kind skips it and says nothing.
+priv const HD_COPY: u8 = 6u8
 priv const HD_OUTPUT: u8 = 17u8
 priv const HD_SECRET: u8 = 18u8
 priv const HD_EXIT: u8 = 19u8
 /// The answer: the text in as many pieces as it takes, then the number of attached windows as a `u32`.
 priv const HD_TEXT: u8 = 20u8
 priv const HD_TOLD: u8 = 21u8
+priv const HD_COPIED: u8 = 22u8
+
+/// What a window can do with `HD_COPIED`, the last byte of its hello. An older window sends none and is not given any.
+priv const HD_TAKES_ALL: u8 = 1u8
+/// It writes an OSC 52 for the terminal it runs in, and those take at most `HD_OSC_TEXT` bytes of text.
+priv const HD_TAKES_OSC: u8 = 2u8
+/// The library drops an OSC over 16384 bytes: `52;c;` and the text in base64.
+priv const HD_OSC_TEXT: u64 = 12_282u64
 
 priv const HD_HEAD: u64 = 5u64
 priv const HD_MAX_FRAME: u64 = 1_048_576u64
@@ -136,6 +147,14 @@ priv fn hd_size_payload(size: vt.GridSize, pixels: Option<vt.PixelSize>) -> std.
     b
 }
 
+/// The hello of a window: its size and what it does with copied text.
+priv fn hd_hello_payload(move size: std.bytes.Bytes, takes: u8) -> std.bytes.Bytes {
+    size.push_byte(takes)
+    size
+}
+
+priv fn hd_parse_takes(p: [u8]) -> u8 { if p.len() > 9u64 { p[9u64] } else { 0u8 } }
+
 priv fn hd_parse_size(p: [u8]) -> Option<(vt.GridSize, Option<vt.PixelSize>)> {
     if p.len() < 9u64 { return .None }
     let (rows, cols) = (hd_u16(p, 1u64), hd_u16(p, 3u64))
@@ -234,6 +253,9 @@ priv struct HdPeer {
     priv watch: u8,
     /// Set by its hello.
     priv size: Option<(vt.GridSize, Option<vt.PixelSize>)>,
+    priv takes: u8 = 0u8,
+    /// Inside a dropped answer that came in several frames.
+    priv dropping: bool = false,
 }
 
 priv fn hd_drop_peer(mut peers: Vec<HdPeer>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.os.Libc } {
@@ -260,6 +282,19 @@ priv fn hd_is_reply(data: [u8]) -> bool {
     let last: u8 = data[data.len() - 1u64]
     // c, R, n, t, I, O
     last == 0x63u8 || last == 0x52u8 || last == 0x6Eu8 || last == 0x74u8 || last == 0x49u8 || last == 0x4Fu8
+}
+
+/// Whether to throw this input away: a terminal's answer from a window that does not lead. A long one, such as the
+/// clipboard, comes in several frames, and its rest would pass for typing.
+priv fn hd_drops(mut dropping: bool, data: [u8], leads: bool) -> bool {
+    if leads || data.len() == 0u64 { dropping = false; return false }
+    let rest: bool = dropping && (data[0u64] != 0x1Bu8 || data.len() == 1u64 || data[1u64] == 0x5Cu8)
+    if !rest && !hd_is_reply(data) { dropping = false; return false }
+    // A BEL, or the backslash of `ESC \`.
+    let ends: bool = false
+    for b in data { if b == 0x07u8 || b == 0x5Cu8 { ends = true } }
+    dropping = !ends && (rest || data[1u64] != 0x5Bu8)
+    true
 }
 
 /// Makes peer `i` the leader. One that was already watching has a screen laid out for another size, so
@@ -293,6 +328,25 @@ priv fn hd_cast(mut peers: Vec<HdPeer>, owner: u64, data: [u8]) {
 /// The same frame for every window that said hello.
 priv fn hd_tell(mut peers: Vec<HdPeer>, kind: u8, payload: [u8]) {
     for k in 0..peers.len() { if peers[k].size is .Some(_) { hd_put(mut peers[k].wire.tx, kind, payload) } }
+}
+
+/// Gives the text to every window that can take it, and says how many did.
+priv fn hd_copy(mut peers: Vec<HdPeer>, text: [u8]) -> u64 {
+    let took: u64 = 0u64
+    for k in 0..peers.len() {
+        let fits: bool = peers[k].takes == HD_TAKES_ALL || (peers[k].takes == HD_TAKES_OSC && text.len() <= HD_OSC_TEXT)
+        if peers[k].size is .None || peers[k].wire.gone || !fits { continue }
+        hd_put(mut peers[k].wire.tx, HD_COPIED, text)
+        took += 1u64
+    }
+    took
+}
+
+/// `HD_TOLD` with this number.
+priv fn hd_told(mut w: HdWire, n: u64) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(n.to_u32())
+    hd_put(mut w.tx, HD_TOLD, b.view_of())
 }
 
 priv fn hd_accept(listener: std.os.Fd, mut peers: Vec<HdPeer>, mut next: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
@@ -345,9 +399,7 @@ priv fn hd_answer(mut peers: Vec<HdPeer>, i: u64, screen: HdScreen, what: u8, li
         _ => "",
     }
     hd_send(mut peers[i].wire, HD_TEXT, std.bytes.of_str(text))
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
-    b.push_u32_le(clients.to_u32())
-    hd_put(mut peers[i].wire.tx, HD_TOLD, b.view_of())
+    hd_told(mut peers[i].wire, clients)
 }
 
 priv fn hd_exit_payload(st: pty.ExitStatus) -> std.bytes.Bytes {
@@ -448,13 +500,20 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                 }
                                 hd_answer(mut peers, i, screen, what, lines)
                             }
-                            HD_INPUT => if held.len() > 0u64 && !eof && (mine || !hd_is_reply(peers[i].wire.rx.view_of()[f.start..f.end])) {
+                            HD_COPY => {
+                                let text: std.bytes.Bytes = std.bytes.Bytes.new()
+                                text.push_bytes(peers[i].wire.rx.view_of()[f.start..f.end])
+                                let took: u64 = hd_copy(mut peers, text.view_of())
+                                hd_told(mut peers[i].wire, took)
+                            }
+                            HD_INPUT => if hd_drops(mut peers[i].dropping, peers[i].wire.rx.view_of()[f.start..f.end], mine) {} else if held.len() > 0u64 && !eof {
                                 if !mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, true) }
                                 try { let _ = held[0u64].send(peers[i].wire.rx.view_of()[f.start..f.end])? } catch { _ => {} }
                                 settle_ns = now_ns
                             },
                             HD_HELLO | HD_SIZE => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
                                 peers[i].size = .Some((size, px))
+                                if f.kind == HD_HELLO { peers[i].takes = hd_parse_takes(peers[i].wire.rx.view_of()[f.start..f.end]) }
                                 if f.kind == HD_SIZE {
                                     if mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, false) }
                                 } else {
