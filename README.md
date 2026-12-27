@@ -59,6 +59,16 @@ from. The session on screen posts none, except through `notify`, and a snoozed o
 takes its notifications out of Notification Center. macOS has to allow them for agterm-blood in System Settings ▸
 Notifications; while it does not, they are dropped without a word.
 
+## Agent status
+
+`agtermctl session status` marks a session `active`, `completed` or `blocked`, with `--color '#rrggbb'`, `--shape` and
+`--blink` if wanted. Under Reduce Motion nothing blinks. Each pane has its own status: the row shows the one that is
+blocked, else the last report, and goes back to a pane still at work when another is done. Selecting the session puts
+the focus into the pane that waits.
+
+Typing in a pane ends its `blocked` or `completed`; Esc and Ctrl+C also end its `active`. `session status idle` without
+`--pane` clears the whole session. A status set again with nothing new sends no event.
+
 ## Shells outlive the app
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
