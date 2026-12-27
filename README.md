@@ -104,7 +104,8 @@ Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 | `auto_follow_from_active` | `true`, `false` | Whether it also leaves a session whose agent is at work |
 
 Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the dashboard or a zoomed
-pane is open.
+pane is open, or while an input method has unfinished text. A block you snoozed is not followed. From the quick terminal
+the attention keys step in the window behind it.
 
 ## Shells outlive the app
 

@@ -23,10 +23,23 @@ priv fn fw_act(mut m: BtWinModel, now_ns: u64) {
     m.follow.due_ns = if m.cfg.auto_follow > 0u64 { now_ns + m.cfg.auto_follow * 1_000_000_000u64 } else { 0u64 }
 }
 
-/// Notes what the user does in a window. Typing in the quick terminal counts for the window behind it.
+/// The window the user works in, or the one behind the quick terminal.
+priv fn fw_behind(app: BtApp) -> Option<u64> {
+    for id in [app.focused_win_id, app.agent.behind] {
+        if bt_find_win_idx(app.wins.view_of(), id) is .Some(i) && !app.wins[i].model.is_quick { return .Some(id) }
+    }
+    ca_front_window(app)
+}
+
+/// Notes what the user does in a window. Typing in the quick terminal counts for the window behind it. An input method
+/// takes the keys it needs for itself, and then only the text being composed or the release of the key gets here.
 priv fn fw_input(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, now_ns: u64) {
-    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT && ev.kind != ui.engine.EV_COMMIT && ev.kind != ui.engine.EV_DOWN { return }
-    let at: Option<u64> = if !app.wins[wi].model.is_quick { .Some(wi) } else if ca_front_window(app) is .Some(id) { bt_find_win_idx(app.wins.view_of(), id) } else { .None }
+    let acts: bool = false
+    for kind in [ui.engine.EV_KEY, ui.engine.EV_KEY_UP, ui.engine.EV_TEXT, ui.engine.EV_PREEDIT, ui.engine.EV_COMMIT, ui.engine.EV_DOWN] {
+        if ev.kind == kind { acts = true }
+    }
+    if !acts { return }
+    let at: Option<u64> = if !app.wins[wi].model.is_quick { .Some(wi) } else if fw_behind(app) is .Some(id) { bt_find_win_idx(app.wins.view_of(), id) } else { .None }
     if at is .Some(i) { fw_act(mut app.wins[i].model, now_ns) }
 }
 
@@ -56,9 +69,14 @@ priv fn fw_target(t: TrTree, here: Option<u64>, from_active: bool) -> Option<u64
     best
 }
 
-/// Whether something in the window would be lost or covered by another session.
-priv fn fw_held(w: BtWin) -> bool {
-    !(w.model.overlay is BtOverlay.None) || w.model.dash is .Some(_) || w.model.zoom is .Some(_) || w.dragging
+/// Whether something is open over the window's sessions, which going to another one would close or leave on top.
+priv fn fw_covered(m: BtWinModel) -> bool { !(m.overlay is BtOverlay.None) || m.dash is .Some(_) || m.zoom is .Some(_) }
+
+/// Whether an input method has unfinished text in the window: it would go to the session on screen when it is done.
+priv fn fw_composing(m: BtWinModel) -> bool {
+    let .Some(pane) = ly_active_pane(m.ws) else { return false }
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pane) else { return false }
+    !(m.panes[pi].state.ime is ui.terminal.ImeState.Inactive)
 }
 
 /// Starts the wait over when a status or a setting changed, and goes to a blocked session when it is over. Without
@@ -69,6 +87,7 @@ priv fn fw_tick(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs
         app.wins[wi].model.follow.due_ns = 0u64
         return
     }
+    if app.focused_win_id == win_id { app.agent.behind = win_id }
     if NvSys.page_used(win_id) == 1u64 { fw_act(mut app.wins[wi].model, now_ns) }
     let (secs, from_active): (u64, bool) = (app.cfg.auto_follow, app.cfg.follow_from_active)
     let seen: u64 = if secs == 0u64 { 0u64 } else { fw_sum(app.wins[wi].model.tree) }
@@ -81,8 +100,12 @@ priv fn fw_tick(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs
         return
     }
     if f.due_ns == 0u64 || now_ns < f.due_ns { return }
+    if fw_composing(app.wins[wi].model) {
+        app.wins[wi].model.follow.due_ns = now_ns + secs * 1_000_000_000u64
+        return
+    }
     app.wins[wi].model.follow.due_ns = 0u64
-    if fw_held(app.wins[wi]) { return }
+    if fw_covered(app.wins[wi].model) || app.wins[wi].dragging { return }
     let here: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
     let .Some(to) = fw_target(app.wins[wi].model.tree, here, from_active) else { return }
     app.wins[wi].model.tree.sessions[to].followed = true
@@ -112,7 +135,7 @@ priv fn fw_across(app: BtApp, wi: u64, forward: bool) -> Option<(u64, u64)> {
     let here: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
     for w in 0..app.wins.len() {
         let m: view BtWinModel = app.wins[w].model
-        if m.is_quick || (w != wi && (!(m.overlay is BtOverlay.None) || m.dash is .Some(_))) { continue }
+        if m.is_quick || (w != wi && fw_covered(m)) { continue }
         for i in tr_order(m.tree) {
             if w == wi && here == .Some(i) { at = .Some(all.len()) }
             all.push((w, i))
@@ -122,21 +145,48 @@ priv fn fw_across(app: BtApp, wi: u64, forward: bool) -> Option<(u64, u64)> {
     match fw_ring(stops.view_of(), at, forward) { .Some(k) => .Some(all[k]), .None => .None }
 }
 
+/// Why a step from window `wi` went nowhere.
+priv fn fw_nowhere(app: BtApp, wi: u64, across: bool) -> str {
+    for w in 0..app.wins.len() {
+        if !across || w == wi || app.wins[w].model.is_quick || !fw_covered(app.wins[w].model) { continue }
+        for i in tr_order(app.wins[w].model.tree) {
+            if tr_attends(app.wins[w].model.tree, i, app.cfg.attention_active) { return "the window that needs attention has something open" }
+        }
+    }
+    "no other session needs attention"
+}
+
 /// Goes to the next session that needs attention, or the previous one. With no other, the focus still goes to the
-/// pane that waits in this one.
-priv fn fw_step(mut app: BtApp, win_id: u64, forward: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+/// pane that waits in this one. The quick terminal has no sessions, so its keys step in the window behind it, and only
+/// there: raising another one would take the focus from the terminal, which hides itself and the app then.
+priv fn fw_step(mut app: BtApp, from: u64, forward: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost, std.sys.Clock } {
+    let .Some(fi) = bt_find_win_idx(app.wins.view_of(), from) else { return }
+    let own: Option<u64> = if app.wins[fi].model.is_quick { fw_behind(app) } else { .Some(from) }
+    let .Some(win_id) = own else { bt_set_toast(mut app, from, "no open window", now_ns); return }
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if win_id != from && fw_covered(app.wins[wi].model) { bt_set_toast(mut app, from, "the window behind has something open", now_ns); return }
+    let across: bool = app.cfg.attention_windows && win_id == from
     let here: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
-    let hit: Option<(u64, u64)> = if app.cfg.attention_windows { fw_across(app, wi, forward) } else {
+    let hit: Option<(u64, u64)> = if across { fw_across(app, wi, forward) } else {
         match tr_step_attention(app.wins[wi].model.tree, here, forward, app.cfg.attention_active) { .Some(i) => .Some((wi, i)), .None => .None }
     }
     match hit {
-        .Some((w, i)) if w != wi => fw_raise(mut app, w, i, mux, now_ns),
+        .Some((w, i)) if w != wi => {
+            // A session that window shows already is not a new choice there, so what follows one is done here.
+            let shown: bool = tr_active_session(app.wins[w].model.tree, app.wins[w].model.ws) == .Some(i)
+            fw_raise(mut app, w, i, mux, now_ns)
+            if shown && bt_face_asker(mut app, w, i) { bt_sync_window_layout(mut app, app.wins[w].model.win_id, mux, now_ns, false) }
+            if shown && app.wins[w].model.tree.sessions[i].mark.auto_reset { bt_end_mark(mut app, w, i) }
+        }
         .Some((_, i)) => {
             let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
             bt_show_tab(mut app, win_id, tab, mux, now_ns)
         }
-        .None => if here is .Some(si) && bt_face_asker(mut app, wi, si) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) },
+        .None => {
+            let faced: bool = match here { .Some(si) => bt_face_asker(mut app, wi, si), .None => false }
+            let why: str = fw_nowhere(app, wi, across)
+            if faced { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) } else { bt_set_toast(mut app, from, why, now_ns) }
+        }
     }
 }
 
