@@ -13,15 +13,17 @@ libraries in `package.blood` are pinned to, and the one this version was built a
 compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do not pass the
 0.0.24 checks. Released compilers have not been tried.
 
-`blood --version` prints `0.0.24` for the release too, so it does not tell the two apart. To build this one, take the
-Blood checkout at that commit and a 0.0.23 compiler (the one in its `.github/release/seed.json`):
+`blood --version` prints `0.0.24` for the release too, so it does not tell the two apart. To build this one:
 
-    sh tools/stage-bootstrap-ws.sh /tmp/blood-src && cd /tmp/blood-src
-    BLOOD_STD_STORE=0 blood load . && BLOOD_STD_STORE=0 blood build blood.drive.main -o /tmp/blood
-    BLOOD_STD_STORE=0 /tmp/blood build --std-store /tmp/std-store
+    tools/build-blood.sh DIR
 
-`blood` and `std-store` go side by side in one directory. On an x86-64 CPU without AVX2 set `BLOOD_CPU=generic`, both
-for building the compiler and for every program it builds.
+It takes the commit from `package.blood`, builds it with the released compiler named in that commit's
+`.github/release/seed.json`, and leaves `blood` and `std-store` in `DIR`; keep them side by side. On an x86-64 CPU
+without AVX2 set `BLOOD_CPU=generic`, both for building the compiler and for every program it builds.
+
+CI (`.github/workflows/ci.yml`) does the same on Linux and caches the result until the pinned commit changes. It runs
+`make check`, `make test` and `make linux` on every pull request. The macOS parts, `native/*.m` and `make app`, are not
+built there.
 
 `make app` also needs Xcode 26 for the icon.
 
@@ -34,6 +36,24 @@ for building the compiler and for every program it builds.
 State and the socket live in `~/Library/Application Support/agterm-blood`; settings in
 `~/.config/agterm-blood/config.toml`. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
 socket paths stop at 104 bytes). A second instance on the same directory refuses to start.
+
+## Linux x86-64 (experimental)
+
+With the pinned Blood compiler and matching standard library described above:
+
+    blood pkg fetch
+    make linux                  # use BLOOD=/path/to/blood if needed
+    ./build/agterm-blood-linux-x86_64 --serve
+
+`make linux` targets baseline x86-64 (`BLOOD_CPU=generic`, no AVX required).
+`--serve` starts the control socket without opening a window. Set
+`AGTERM_BLOOD_STATE_DIR` to use a separate state directory.
+
+The windowed host needs development headers and libraries for Wayland, XCB
+(with RandR), xkbcommon, wgpu-native, FreeType, HarfBuzz and Fontconfig, plus a
+working Vulkan driver at runtime. The pinned Blood UI shader is rejected by
+wgpu-native on the tested lavapipe setup. Windowed rendering was verified only
+with a local Blood shader fix, which is not included here.
 
 ## Control
 
@@ -142,8 +162,19 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status, context, badge and a split opened there show here too. The terminal takes the size of whoever
   typed last.
-- When the connection drops, the pane keeps its last screen and connects again by itself. Closing the row here
-  ends nothing there; closing the session there closes the row, once its undo time is over.
+- A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
+  its status when that would end it there. A rename needs the connection; an empty name brings back the automatic one.
+- When the connection drops, the row's cloud is slashed, the line under it says why, and the pane keeps its last
+  screen under a panel with ssh's own message. It connects again by itself; any key, a click on the panel or
+  right-click ▸ Retry Connection does it at once. `tree` has the same under `presentation`.
+- When the ssh agent refuses to sign, as after a declined Touch ID prompt, nothing is tried again until you ask.
+  When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
+  here until you ask or the connection is made anew.
+- Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
+  `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
+  only there, within its undo time.
+- `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
+  `--name`, `--wait`, a tint and a place.
 - A new companion or scratch of such a row is a local shell.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
   state, socket and commands, so its sessions show up in `agtermctl zmx tree HOST`.
