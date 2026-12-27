@@ -9,7 +9,7 @@ here: `UPSTREAM.md`.
 
 Blood 0.0.24 from its `dev` branch, commit
 [`e9efb957`](https://github.com/anomalyco/blood/commit/e9efb9577fbda03aaba94dcef6adea8b63aea8d2): the commit the
-libraries in `package.blood` are pinned to, and the one this version was built and tested with on macOS. Move the
+libraries in `package.blood` and `ctl/package.blood` are pinned to, and the one this version was built and tested with on macOS. Move the
 compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do not pass the
 0.0.24 checks. Released compilers have not been tried.
 
@@ -57,14 +57,35 @@ with a local Blood shader fix, which is not included here.
 
 ## Control
 
-It speaks agterm's protocol, so agterm's own CLI drives it:
+It speaks agterm's protocol. Its command line is `agbloodctl`, a Blood program of its own in `ctl/`, inside the app
+beside the main binary. It takes the commands, options and exit codes of agterm's `agtermctl`, and without `--socket` it
+finds this app by itself:
 
-    agtermctl tree --socket ~/Library/Application\ Support/agterm-blood/agterm.sock
+    agbloodctl tree
 
-Shells inside it get their own `AGTERM_*` variables, `AGTERM_STATE_DIR` included, so `agtermctl` there needs no
-`--socket` and never reaches a real agterm running beside it. The CLI of an agterm in `/Applications` or
-`~/Applications` is on their PATH. So agterm's agent skill and agent status hooks, installed from agterm's Help menu,
-work here unchanged.
+In the shells of this app `agtermctl` is a second name of the same program, and first on their PATH, before the one of an
+installed agterm: the agent skill, the status hooks and your scripts call it so. The PATH is put in order after your
+startup files have run, by the shell integration for zsh, bash and fish; with `shell_integration = false`, or in another
+shell, your startup files have the last word. These shells get their own `AGTERM_*` variables, `AGTERM_STATE_DIR`
+included, so the command never reaches a real agterm running beside this app. agterm itself is not needed.
+
+The **Help** menu, and the command palette, install three things and say in a dialog what was done or what stood in the
+way. The same from a shell:
+
+    agbloodctl install cli      # a link in ~/.local/bin, or --dir DIR; an agtermctl there is not touched
+    agbloodctl install skill    # the agterm skill for Claude Code and Codex
+    agbloodctl install hooks    # agent status for Claude Code, Codex, Pi, OpenCode, Antigravity, Copilot and the shells
+    agbloodctl install all
+
+All can be repeated, and should be after the app has moved: the hooks remember where its command line is. Skill and hooks
+take the place of the ones agterm installed. A configuration file they change is kept beside it as `.bak`, save the
+shells' own, which get one marked block at the end; one they cannot parse, or that has other hooks in their place, is
+left alone and named. From the menu the installs see the PATH and the variables of your login shell, `CODEX_HOME` and the
+like. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
+
+agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
+internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`; `clipboard` and `paste` are
+[not built yet](https://github.com/dimonb/agterm-blood/issues/163).
 
 | Area | Commands |
 |---|---|
@@ -87,7 +108,7 @@ work here unchanged.
 
 Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), and drops files on it. Such a window keeps web logins apart from the normal ones.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), drops files on it, chooses from the menu bar and reads the dialog of an install. Such a window keeps web logins apart from the normal ones.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
