@@ -133,6 +133,10 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
     BOOL edit = [edits containsObject:key] || [edits containsObject:event.characters.lowercaseString ?: @""];
     BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [event.characters isEqualToString:@"."];
     if (cancel && event.isARepeat) return YES;
+    // AppKit knows Cmd-period only by the letter without Cmd, so the page gets the event of a Latin layout.
+    if (cancel && ![key isEqualToString:@"."])
+        event = [NSEvent keyEventWithType:event.type location:event.locationInWindow modifierFlags:event.modifierFlags timestamp:event.timestamp
+                             windowNumber:event.windowNumber context:nil characters:@"." charactersIgnoringModifiers:@"." isARepeat:NO keyCode:event.keyCode];
     if ((mods & NSEventModifierFlagCommand) && !line && !edit && !cancel) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
             ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
