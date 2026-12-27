@@ -52,6 +52,23 @@ Refused with the reason: `update.check`, since a build from source has no update
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
 `session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`.
 
+## Notifications
+
+A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. A click goes to the session it came
+from. The session on screen posts none, except through `notify`, and a snoozed one stays quiet. Coming to a session
+takes its notifications out of Notification Center. macOS has to allow them for agterm-blood in System Settings ▸
+Notifications; while it does not, they are dropped without a word.
+
+## Agent status
+
+`agtermctl session status` marks a session `active`, `completed` or `blocked`, with `--color '#rrggbb'`, `--shape` and
+`--blink` if wanted. Under Reduce Motion nothing blinks. Each pane has its own status: the row shows the one that is
+blocked, else the last report, and goes back to a pane still at work when another is done. Selecting the session puts
+the focus into the pane that waits.
+
+Typing in a pane ends its `blocked` or `completed`; Esc and Ctrl+C also end its `active`. `session status idle` without
+`--pane` clears the whole session. A status set again with nothing new sends no event.
+
 ## Shells outlive the app
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
@@ -128,6 +145,8 @@ do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.
 set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
 `--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
 `keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
+In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
+gets them, and `keymap list` names both. A `map` line that binds nothing leaves the default key.
 
 ## Not there yet
 

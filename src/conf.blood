@@ -15,6 +15,7 @@ priv struct KfCommand {
     priv keys: str,
     priv error_hud: bool,
     priv position: str,
+    priv repeat: bool,
 }
 
 /// Keys pressed one after another.
@@ -24,10 +25,16 @@ priv struct KfSeq {
     priv repeat: bool,
 }
 
-/// What `keymap.conf` made of one built-in action.
+/// One alternative a line of `keymap.conf` bound, as long as no later line takes its keys.
 priv struct KfBound {
+    /// The action's or the command's name.
     priv name: str,
-    priv keys: str,
+    priv command: bool,
+    /// As written.
+    priv raw: str,
+    priv chords: Vec<BtChord>,
+    priv repeat: bool,
+    priv line: u64,
 }
 
 priv struct KfHook {
@@ -76,11 +83,15 @@ priv const KF_MISSING: str = " rename_window delete_window open_directory go_to_
 
 priv const KF_HOOK_KINDS: str = " status notify session.created session.closed session.selected pane.split pane.scratch tree.changed app.launched message "
 
+priv fn kf_request(r: (str, str, str, str)) -> str {
+    if r.2.is_empty() { "{\"cmd\":\"${r.1}\",\"args\":{}}" } else { "{\"cmd\":\"${r.1}\",\"args\":{\"${r.2}\":\"${r.3}\"}}" }
+}
+
 priv fn kf_action(name: str, mut requests: Vec<str>) -> Result<BtAction, str> {
     for a in KF_NAMED { if a.0 == name { return .Ok(a.1) } }
     for r in KF_REQUESTS {
         if r.0 != name { continue }
-        requests.push(if r.2.is_empty() { "{\"cmd\":\"${r.1}\",\"args\":{}}" } else { "{\"cmd\":\"${r.1}\",\"args\":{\"${r.2}\":\"${r.3}\"}}" })
+        requests.push(kf_request(r))
         return .Ok(BtAction.Request(requests.len() - 1u64))
     }
     if !name.is_empty() && KF_MISSING.contains(" ${name} ") { return .Err("${name} is not available in this app") }
@@ -95,43 +106,109 @@ priv fn kf_word(s: str) -> (str, str) {
     (t[0u64..n].clone(), t[n..t.len()].trim_start().clone())
 }
 
+/// The line without its comment: a `#` after a blank, outside quotes and not escaped. The quoted name of a
+/// `command` is taken as it is, and an apostrophe in it opens nothing.
+priv fn kf_uncomment(line: str) -> str {
+    let i: u64 = 0u64
+    let (verb, rest) = kf_word(line)
+    if verb == "command" && rest.starts_with("\"") {
+        let from: u64 = line.len() - rest.len() + 1u64
+        let end: u64 = std.text.find_byte_in(line, from, line.len(), '"')
+        if end < line.len() { i = end + 1u64 }
+    }
+    let quote: u8 = 0u8
+    let blank: bool = true
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        if c == '\\' && quote != '\'' { i += 2u64; blank = false; continue }
+        if c == '#' && quote == 0u8 && blank { return line[0u64..i].trim_end().clone() }
+        if c == '"' || c == '\'' { if quote == c { quote = 0u8 } else if quote == 0u8 { quote = c } }
+        blank = c == ' ' || c == '\t'
+        i += 1u64
+    }
+    line.clone()
+}
+
+/// One alternative of a chord list: `cmd+t`, or keys one after another as in `ctrl+a>g`.
+priv fn kf_chords(raw: str, platform: ui.terminal.HostPlatform) -> Option<Vec<BtChord>> {
+    let chords: Vec<BtChord> = Vec.new<BtChord>()
+    for part in raw.split(">") {
+        let .Some(c) = km_parse_chord(part, platform) else { return .None }
+        chords.push(c)
+    }
+    .Some(move chords)
+}
+
 /// A chord list such as `cmd+t|ctrl+a>g`. A typo in one alternative refuses them all.
 priv fn kf_keys(raw: str, platform: ui.terminal.HostPlatform) -> Option<Vec<Vec<BtChord>>> {
     let out: Vec<Vec<BtChord>> = Vec.new<Vec<BtChord>>()
     for alt in raw.split("|") {
-        let chords: Vec<BtChord> = Vec.new<BtChord>()
-        for part in alt.split(">") {
-            let .Some(c) = km_parse_chord(part, platform) else { return .None }
-            chords.push(c)
-        }
+        let .Some(chords) = kf_chords(alt, platform) else { return .None }
         out.push(move chords)
     }
     .Some(move out)
 }
 
+/// Whether a refused chord list has an alternative that is one, so it was meant as keys and not as a pipe.
+priv fn kf_typo(raw: str, platform: ui.terminal.HostPlatform) -> bool {
+    if !raw.contains("|") { return false }
+    for alt in raw.split("|") { if kf_chords(alt, platform) is .Some(_) { return true } }
+    false
+}
+
 priv fn kf_modified(c: BtChord) -> bool { c.ctrl || c.alt || c.super_key || km_is_function_key(c.key) }
 
-/// Binds every alternative of `keys` to the action, reporting the ones that cannot be.
-priv fn kf_bind(mut km: BtKeymap, keys: str, action: BtAction, repeat: bool, line: u64, platform: ui.terminal.HostPlatform) -> bool {
-    let .Some(alts) = kf_keys(keys, platform) else {
-        km.notes.push(KfNote { line, message: "invalid chord: ${keys}" })
-        return false
+/// Whether one of two key sequences is the beginning of the other, so only one of them can ever fire.
+priv fn kf_same_start(a: [BtChord], b: [BtChord]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Takes the keys of `bound[at]` away again.
+priv fn kf_release(mut km: BtKeymap, at: u64) {
+    let .Some(old) = km.bound.try_remove(at) else { return }
+    if old.chords.len() == 1u64 { km_remove_chord(mut km.bindings, old.chords[0u64]); return }
+    let k: u64 = km.seqs.len()
+    while k > 0u64 {
+        k -= 1u64
+        if km.seqs[k].chords.len() == old.chords.len() && kf_same_start(km.seqs[k].chords.view_of(), old.chords.view_of()) { let _ = km.seqs.try_remove(k) }
     }
-    let any: bool = false
-    for chords in alts {
-        if !kf_modified(chords[0u64]) {
-            km.notes.push(KfNote { line, message: "a chord must start with a modifier or a function key: ${keys}" })
-            continue
+}
+
+/// Binds every alternative of `keys` that starts with a modifier or a function key. The last line wins the keys
+/// two lines ask for, and says so.
+priv fn kf_bind(
+    mut km: BtKeymap, keys: str, action: BtAction, name: str, command: bool, repeat: bool, line: u64, platform: ui.terminal.HostPlatform,
+) {
+    for raw in keys.split("|") {
+        let .Some(chords) = kf_chords(raw, platform) else { continue }
+        if !kf_modified(chords[0u64]) { continue }
+        let k: u64 = km.bound.len()
+        while k > 0u64 {
+            k -= 1u64
+            if !kf_same_start(km.bound[k].chords.view_of(), chords.view_of()) { continue }
+            if km.bound[k].line != line { km.notes.push(KfNote { line, message: "${raw} takes ${km.bound[k].raw} from ${km.bound[k].name} on line ${km.bound[k].line}" }) }
+            kf_release(mut km, k)
         }
+        // A direct binding of the first key would never let a sequence start.
+        km_remove_chord(mut km.bindings, chords[0u64])
         if chords.len() == 1u64 {
-            km_remove_chord(mut km.bindings, chords[0u64])
             km.bindings.push(BtBinding { chord: chords[0u64], action, raw_chord: km_format_chord_display(chords[0u64], platform) })
         } else {
-            // A direct binding of the first key would never let the sequence start.
-            km_remove_chord(mut km.bindings, chords[0u64])
             km.seqs.push(KfSeq { chords: chords.clone(), action, repeat })
         }
-        any = true
+        km.bound.push(KfBound { name: name.clone(), command, raw: raw.clone(), chords: move chords, repeat, line })
+    }
+}
+
+/// Reports the alternatives that cannot be bound. `false` when none is left.
+priv fn kf_usable(mut km: BtKeymap, keys: str, what: str, line: u64, platform: ui.terminal.HostPlatform) -> bool {
+    let any: bool = false
+    for raw in keys.split("|") {
+        let .Some(chords) = kf_chords(raw, platform) else { return false }
+        if kf_modified(chords[0u64]) { any = true } else {
+            km.notes.push(KfNote { line, message: "${what}must start with a modifier or a function key: ${raw}" })
+        }
     }
     any
 }
@@ -145,8 +222,19 @@ priv fn kf_map(mut km: BtKeymap, rest: str, line: u64, platform: ui.terminal.Hos
         km.notes.push(KfNote { line, message: "map takes a chord and an action" })
         return
     }
+    let .Some(alts) = kf_keys(keys, platform) else {
+        km.notes.push(KfNote { line, message: "invalid chord: ${keys}" })
+        return
+    }
     if name == "unbind" || name == "none" {
-        if kf_keys(keys, platform) is .Some(alts) { for c in alts { if c.len() == 1u64 { km_remove_chord(mut km.bindings, c[0u64]) } } }
+        for c in alts {
+            let k: u64 = km.bound.len()
+            while k > 0u64 {
+                k -= 1u64
+                if km.bound[k].chords.len() == c.len() && kf_same_start(km.bound[k].chords.view_of(), c.view_of()) { kf_release(mut km, k) }
+            }
+            if c.len() == 1u64 { km_remove_chord(mut km.bindings, c[0u64]) }
+        }
         return
     }
     let found: Result<BtAction, str> = kf_action(name, mut km.requests)
@@ -157,17 +245,33 @@ priv fn kf_map(mut km: BtKeymap, rest: str, line: u64, platform: ui.terminal.Hos
             return
         }
     }
-    if kf_keys(keys, platform) is .None {
-        km.notes.push(KfNote { line, message: "invalid chord: ${keys}" })
-        return
-    }
-    // The action's default keys are free once it has keys of its own.
-    let k: u64 = km.bindings.len()
+    if !kf_usable(mut km, keys, "a chord ", line, platform) { return }
+    // The keys the action had are free once it has keys of its own: those of an earlier line, and the built-in
+    // ones. Names that share an action leave them to the first of them.
+    let k: u64 = km.bound.len()
     while k > 0u64 {
         k -= 1u64
-        if km.bindings[k].action == action { let _ = km.bindings.try_remove(k) }
+        if !km.bound[k].command && km.bound[k].name == name { kf_release(mut km, k) }
     }
-    if kf_bind(mut km, keys, action, repeat, line, platform) { km.bound.push(KfBound { name, keys }) }
+    if kf_owns_defaults(name, action) {
+        k = km.bindings.len()
+        while k > 0u64 {
+            k -= 1u64
+            if km.bindings[k].action == action && !kf_from_file(km, km.bindings[k].chord) { let _ = km.bindings.try_remove(k) }
+        }
+    }
+    kf_bind(mut km, keys, action, name, false, repeat, line, platform)
+}
+
+priv fn kf_owns_defaults(name: str, action: BtAction) -> bool {
+    for a in KF_NAMED { if a.1 == action { return a.0 == name } }
+    true
+}
+
+/// Whether a line of the file bound this chord.
+priv fn kf_from_file(km: BtKeymap, chord: BtChord) -> bool {
+    for b in km.bound { if b.chords.len() == 1u64 && b.chords[0u64] == chord { return true } }
+    false
 }
 
 priv fn kf_command(mut km: BtKeymap, rest: str, line: u64, platform: ui.terminal.HostPlatform) {
@@ -178,38 +282,58 @@ priv fn kf_command(mut km: BtKeymap, rest: str, line: u64, platform: ui.terminal
     let body: str = rest[end + 1u64..rest.len()].trim_start().clone()
     let keys: str = ""
     let (first, more) = kf_word(body)
-    if kf_keys(first, platform) is .Some(alts) && kf_modified(alts[0u64][0u64]) { keys = first; body = more }
-    let repeat: bool = false
-    let error_hud: bool = false
+    if kf_keys(first, platform) is .Some(_) {
+        // Without a modifier it may as well be a program with a short name, so it stays in the shell line.
+        if kf_usable(mut km, first, "the shortcut of command \"${name}\" ", line, platform) { keys = first.clone(); body = more.clone() }
+    } else if kf_typo(first, platform) {
+        km.notes.push(KfNote { line, message: "command \"${name}\" has an invalid alternative in its shortcut: ${first}" })
+    }
+    let (repeat, error_hud): (bool, bool) = (false, false)
     let position: str = "center"
+    let seen: Vec<str> = Vec.new<str>()
     loop {
         let (flag, left) = kf_word(body)
+        if flag == "--" { body = left.clone(); break }
+        if flag != "--repeat" && !flag.starts_with("--error-") { break }
+        if seen.contains(flag) { km.notes.push(KfNote { line, message: "command \"${name}\" repeats ${flag}" }); return }
+        body = left.clone()
         match flag {
-            "--repeat" => { repeat = true; body = left }
-            "--error-hud" => { error_hud = true; body = left }
+            "--repeat" => { repeat = true }
+            "--error-hud" => { error_hud = true }
             "--error-position" | "--error-pane" => {
                 let (value, after) = kf_word(left)
-                if flag == "--error-position" { position = value }
-                body = after
+                if value == "top" || value == "bottom" { value = "${value}-center" }
+                let known: bool = if flag == "--error-pane" { value == "left" || value == "right" } else { bk_known(TR_HUD_POSITIONS, value) }
+                if !known { km.notes.push(KfNote { line, message: "command \"${name}\": ${flag} cannot be '${value}'" }); return }
+                if flag == "--error-position" { position = value.clone() }
+                body = after.clone()
             }
-            "--" => { body = left; break }
-            _ => {
-                if flag.starts_with("--error-") { km.notes.push(KfNote { line, message: "unknown option: ${flag}" }); return }
-                break
-            }
+            _ => { km.notes.push(KfNote { line, message: "unknown option: ${flag}" }); return }
         }
+        seen.push(flag)
+    }
+    if !error_hud && (seen.contains("--error-position") || seen.contains("--error-pane")) {
+        km.notes.push(KfNote { line, message: "command \"${name}\" needs --error-hud to place its errors" })
+        return
     }
     if body.trim().is_empty() { km.notes.push(KfNote { line, message: "command \"${name}\" has nothing to run" }); return }
     for c in km.commands { if c.name == name { km.notes.push(KfNote { line, message: "command \"${name}\" is defined twice" }); return } }
-    km.commands.push(KfCommand { name, shell: body, keys: keys.clone(), error_hud, position })
-    if !keys.is_empty() { let _ = kf_bind(mut km, keys, BtAction.Command(km.commands.len() - 1u64), repeat, line, platform) }
+    km.commands.push(KfCommand { name: name.clone(), shell: body.clone(), keys: "", error_hud, position: position.clone(), repeat })
+    if !keys.is_empty() { kf_bind(mut km, keys, BtAction.Command(km.commands.len() - 1u64), name, true, repeat, line, platform) }
+}
+
+/// The alternatives still bound to a name, as written.
+priv fn kf_bound_keys(km: BtKeymap, name: str, command: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for b in km.bound { if b.command == command && b.name == name { out.push(b.raw.clone()) } }
+    out
 }
 
 /// The chord that shows and hides the quick terminal from any app. The last line wins.
 priv fn kf_hotkey(mut km: BtKeymap, text: str, line: u64) {
     let (token, more) = kf_word(text)
     if token.is_empty() { km.notes.push(KfNote { line, message: "global-hotkey needs a chord" }); return }
-    if !more.trim().is_empty() && !more.starts_with("#") { km.notes.push(KfNote { line, message: "global-hotkey takes one chord, found '${text.trim()}'" }); return }
+    if !more.trim().is_empty() { km.notes.push(KfNote { line, message: "global-hotkey takes one chord, found '${text.trim()}'" }); return }
     let .Some(c) = km_parse_chord(token, .MacOs) else { km.notes.push(KfNote { line, message: "invalid global-hotkey chord '${token}'" }); return }
     if !kf_modified(c) { km.notes.push(KfNote { line, message: "global-hotkey '${token}' must include a modifier" }); return }
     if km_to_macos_hotkey(token) is .None { km.notes.push(KfNote { line, message: "global-hotkey '${token}' names no key position; write a shifted symbol as shift+<base>" }); return }
@@ -221,8 +345,8 @@ priv fn kf_apply(mut km: BtKeymap, text: str, platform: ui.terminal.HostPlatform
     let line: u64 = 0u64
     for raw in text.split("\n") {
         line += 1u64
-        let t: str = raw.trim()
-        if t.is_empty() || t.starts_with("#") { continue }
+        let t: str = kf_uncomment(raw.trim())
+        if t.is_empty() { continue }
         let (verb, rest) = kf_word(t)
         match verb {
             "map" => kf_map(mut km, rest, line, platform),
@@ -231,6 +355,11 @@ priv fn kf_apply(mut km: BtKeymap, text: str, platform: ui.terminal.HostPlatform
             "open" => km.notes.push(KfNote { line, message: "${verb} is not available in this app" }),
             _ => km.notes.push(KfNote { line, message: "unknown verb: ${verb}" }),
         }
+    }
+    for c in 0..km.commands.len() {
+        let keys: str = ""
+        for k in kf_bound_keys(km, km.commands[c].name, true) { keys = if keys.is_empty() { k.clone() } else { "${keys}|${k}" } }
+        km.commands[c].keys = keys
     }
 }
 
@@ -281,9 +410,24 @@ priv fn kf_step(km: BtKeymap, typed: [BtChord], next: BtChord) -> KfStep {
     if more { .More } else { .Other }
 }
 
-/// Replaces the `{AGT_…}` tokens of a command line with their values.
+/// Replaces the `{AGT_…}` tokens of a command line with their values. A value that reads like a token, such as
+/// a selected one, stays as it is.
 priv fn kf_expand(shell: str, vars: [(str, str)]) -> str {
-    let out: str = shell.clone()
-    for v in vars { out = out.replace("{${v.0}}", v.1) }
-    out
+    let out: str = ""
+    let (i, from): (u64, u64) = (0u64, 0u64)
+    while i < shell.len() {
+        if shell.byte(i) == '{' {
+            let end: u64 = std.text.find_byte_in(shell, i, shell.len(), '}')
+            let hit: Option<u64> = .None
+            if end < shell.len() { for k in 0..vars.len() { if vars[k].0 == shell[i + 1u64..end] { hit = .Some(k) } } }
+            if hit is .Some(k) {
+                out = "${out}${shell[from..i]}${vars[k].1}"
+                i = end + 1u64
+                from = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    "${out}${shell[from..shell.len()]}"
 }
