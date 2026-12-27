@@ -32,11 +32,16 @@ app:
 
 # packaging/AppIcon.icon is an Icon Composer document. actool (Xcode 26+) turns it into Assets.car, which
 # macOS 26 draws with live glass and tints, and AppIcon.icns for older systems.
+#
+# The paths are absolute: actool hands the work to a daemon that keeps the directory of its first caller, so
+# relative ones can land in another checkout, with no error.
 icon:
 	mkdir -p $(APP)/Contents/Resources
-	xcrun actool packaging/AppIcon.icon --compile $(APP)/Contents/Resources --app-icon AppIcon \
+	rm -f $(APP)/Contents/Resources/AppIcon.icns $(APP)/Contents/Resources/Assets.car
+	xcrun actool "$(CURDIR)/packaging/AppIcon.icon" --compile "$(CURDIR)/$(APP)/Contents/Resources" --app-icon AppIcon \
 		--platform macosx --target-device mac --minimum-deployment-target 14.0 \
-		--output-partial-info-plist build/icon.plist --errors --warnings
+		--output-partial-info-plist "$(CURDIR)/build/icon.plist" --errors --warnings
+	test -s $(APP)/Contents/Resources/AppIcon.icns && test -s $(APP)/Contents/Resources/Assets.car
 
 sign:
 	codesign --force --sign "$(or $(SIGN_ID),-)" $(APP)
