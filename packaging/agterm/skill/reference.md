@@ -2406,7 +2406,8 @@ count keeps tracking and reads back on `tree` as `unseen`. With banners off the 
 still raises the badge, but nothing reaches macOS — so it answers `ok` with an advisory `result.text`
 (`badge updated, but "Show notification banners" is off, so no banner was posted`) instead of a bare `ok`.
 Treat the presence of `result.text` as "no banner appeared"; a delivered notification carries none. A snoozed
-session answers the same way (`badge updated, but the session is snoozed here, so nothing was delivered on this host`).
+session answers the same way (`badge updated, but the session is snoozed here, so nothing was delivered on this host`),
+and so does one while macOS does not allow this app's notifications (`badge updated, but macOS does not allow …`).
 
 For agentic attention (waiting on input, or a finished result), prefer `session status` over `notify`
 and OSC 9/777. The two overlap, either can raise an "I need you" signal, but a notification is a
@@ -3071,7 +3072,9 @@ Nothing has to be set up beyond the `agtermctl` PATH precondition above. What to
   refuses a session with no stream.
 - A notification raised while the stream is down is never shown here; status, context, info line and HUD are restored.
 - A terminal notification (OSC 9/777) is not mirrored: it already arrives in the pane's bytes and is
-  raised here once. A mirrored `notify` records a `notify` event on each app.
+  raised here once. A `notify` that runs on the origin raises the count here, without a banner or an event, and so
+  does a terminal notification from a pane that is not connected here, or from a scratch terminal or an overlay
+  there.
 - A HUD with `--hide-after` closes here on this Mac's own countdown of the time the origin had left, so
   the two panels can close a moment apart.
 - A HUD or overlay opened by a program on THIS Mac wins: a mirrored HUD never replaces or closes it.
