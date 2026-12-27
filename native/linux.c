@@ -37,3 +37,6 @@ uint64_t agb_child(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_proc_alive(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_front(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
+void agb_banners(void) {}
+// Nobody sits at a server, so any sound is fine and none plays.
+uint64_t agb_sound(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 1; }
