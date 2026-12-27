@@ -123,7 +123,7 @@ name. A click goes to the session it came from. Each one raises the session's un
 and, for all windows together, on the Dock icon (99 at most), and sends a `notify` event, which runs `notify` hooks.
 
 Of the programs' notifications those less than a second after the last one are dropped, whatever session they come from,
-and for five seconds those that say the same. `notify` has no such limit.
+and for five seconds one that only repeats it. `notify` has no such limit.
 
 The pane you type in posts none, except through `notify`. A snoozed session shows no banner and its count is in no
 total until it wakes; `tree` reports it as `unseen` all the same. Coming to a session, its other pane or its window

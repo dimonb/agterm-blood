@@ -237,8 +237,7 @@ answered its question the notification waits. Do Not Disturb or a Focus mode als
 A snoozed target holds its alerts: `result.text` then says the session is snoozed here; `session unsnooze` ends it.
 
 To separate "never posted" from "posted but not shown": `tree --json` shows a rising `unseen` on the
-target session whenever the command reached the notification path, and the log above records both the
-posted and the suppressed case under the `NotificationManager` category.
+target session whenever the command reached the notification path.
 
 ### "a tool cannot get a macOS permission"
 

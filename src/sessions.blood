@@ -672,24 +672,27 @@ priv const BT_CLICKS_NS: u64 = 100_000_000u64
 /// The name of `notify`'s notifications, apart from those of the session's programs.
 priv const BT_NOTIFY_OWN: str = "notify"
 
-/// Whether the user has session `si` in front of them.
-priv fn bt_looks_at(m: BtWinModel, si: u64) -> bool { m.is_focused && tr_active_session(m.tree, m.ws) == .Some(si) }
-
 /// Whether the keys go to `pane` now, not to a sheet or its find bar: what it says needs no notification.
 priv fn bt_types_in(m: BtWinModel, pane: PaneId) -> bool {
     if !m.is_focused || bt_modal(m) || ly_active_pane(m.ws) != .Some(pane) { return false }
     match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => m.panes[pi].state.overlay is ui.terminal.Overlay.None, .None => true }
 }
 
-/// A notification of session `si`, from a program or `notify`: the event, the count, and unless the session is snoozed
-/// the Dock icon and a banner. Without a title it has the session's name. `apart` when it is not from a pane of its own.
-priv fn bt_notice(mut app: BtApp, wi: u64, si: u64, own: str, apart: bool, title: str, body: str) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Clock } {
+/// A notification of session `si`, from a program in `pane` or `notify`: the event, the count, and unless the session is
+/// snoozed the Dock icon and a banner. Without a title it has the session's name.
+priv fn bt_notice(mut app: BtApp, wi: u64, si: u64, own: str, pane: Option<PaneId>, title: str, body: str) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Clock } {
     let name: str = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[si])
     let head: str = if title.is_empty() { name.clone() } else { title.clone() }
     let (id, place, window) = (app.wins[wi].model.tree.sessions[si].id.clone(), app.wins[wi].model.tree.sessions[si].workspace.clone(), app.wins[wi].model.uuid.clone())
     bt_emit(mut app, "notify", window, place, id, bt_payload([("name", name), ("title", head.clone()), ("body", body.clone())]))
     app.wins[wi].model.tree.sessions[si].unseen = app.wins[wi].model.tree.sessions[si].unseen.saturating_add(1u64)
-    if apart { app.wins[wi].model.tree.sessions[si].notices = app.wins[wi].model.tree.sessions[si].notices.saturating_add(1u64) }
+    let own_pane: bool = false
+    for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() {
+        if pane != .Some(app.wins[wi].model.tree.sessions[si].panes[k].pane) { continue }
+        app.wins[wi].model.tree.sessions[si].panes[k].notices = app.wins[wi].model.tree.sessions[si].panes[k].notices.saturating_add(1u64)
+        own_pane = true
+    }
+    if !own_pane { app.wins[wi].model.tree.sessions[si].notices = app.wins[wi].model.tree.sessions[si].notices.saturating_add(1u64) }
     app.wins[wi].model.dirty = true
     if tr_snoozed(app.wins[wi].model.tree, si) { return }
     bn_bounce(app)
@@ -700,20 +703,34 @@ priv fn bt_notice(mut app: BtApp, wi: u64, si: u64, own: str, apart: bool, title
 /// Posts a notification of session `si` under its name, so that a click finds the session.
 priv fn bt_post_notif(mut app: BtApp, wi: u64, si: u64, own: str, move title: str, move body: str) needs { NvSys, ui.desktop.Host, std.Log } {
     let name: str = dm_notif_name(app.wins[wi].model.tree.sessions[si].id, own)
-    app.agent.notified.retain(|n| n != name)
-    if app.agent.notified.len() >= BT_NOTIFIED_CAP { let _ = app.agent.notified.try_remove(0u64) }
-    app.agent.notified.push(name.clone())
+    bt_note_posted(mut app.agent, name)
     dm_run_notif(.Post(DmReadyNotif { title, body, identifier: .Some(name) }), app.cfg.notification_sound)
+}
+
+priv fn bt_note_posted(mut agent: BtAgent, name: str) {
+    agent.notified.retain(|n| n != name)
+    if agent.notified.len() >= BT_NOTIFIED_CAP { let _ = agent.notified.try_remove(0u64) }
+    agent.notified.push(name.clone())
+}
+
+/// A program closes its notification. Only one that was posted goes to macOS, so that a flood of these stalls nothing.
+priv fn bt_take_back(mut agent: BtAgent, name: str) needs { NvSys, ui.desktop.Host, std.Log } {
+    if !agent.notified.contains(name) { return }
+    agent.notified.retain(|n| n != name)
+    dm_run_notif(.Dismiss(name.clone()), "")
 }
 
 /// What a program in pane `pi` asks to do with a notification. The pane the user types in needs none.
 priv fn bt_pane_notif(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent, now_ns: u64) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Clock } {
     let action: DmNotifAction = dm_osc_notif(ext, mut app.wins[wi].model.panes[pi].notif_buf)
-    if action is .Post(ready) && !bn_paced(mut app.agent, ready.title, ready.body, now_ns) { return }
     let pane: PaneId = app.wins[wi].model.panes[pi].id
+    if action is .Post(ready) {
+        rm_heard(mut app.wins[wi].model, pane)
+        if !bn_paced(mut app.agent, ready.title, ready.body, now_ns) { return }
+    }
     if action is .Post(_) && bt_types_in(app.wins[wi].model, pane) { return }
     let at: Option<(u64, u64)> = if app.wins[wi].model.is_quick { .None } else { bt_find_pane_session(app.wins[wi].model, pane) }
-    let .Some((si, ti)) = at else {
+    let .Some((si, _)) = at else {
         // The quick terminal has no row to count on.
         match move action {
             .Post(ready) => {
@@ -721,9 +738,10 @@ priv fn bt_pane_notif(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent, now
                 if !app.cfg.notification_banners { return }
                 let title: str = if ready.title.is_empty() { "Quick Terminal" } else { ready.title.clone() }
                 let identifier: Option<str> = match ready.identifier { .Some(id) => .Some(dm_notif_name("quick", id)), .None => .None }
+                if identifier is .Some(name) { bt_note_posted(mut app.agent, name) }
                 dm_run_notif(.Post(DmReadyNotif { title, body: ready.body.clone(), identifier }), app.cfg.notification_sound)
             }
-            .Dismiss(id) => dm_run_notif(.Dismiss(dm_notif_name("quick", id)), ""),
+            .Dismiss(id) => bt_take_back(mut app.agent, dm_notif_name("quick", id)),
             _ => {}
         }
         return
@@ -731,11 +749,10 @@ priv fn bt_pane_notif(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent, now
     let from: str = tr_pane_id(app.wins[wi].model.tree, pane)
     match move action {
         .None => {}
-        .Dismiss(id) => dm_run_notif(.Dismiss(dm_notif_name(app.wins[wi].model.tree.sessions[si].id, "${from}/${id}")), ""),
+        .Dismiss(id) => bt_take_back(mut app.agent, dm_notif_name(app.wins[wi].model.tree.sessions[si].id, "${from}/${id}")),
         .Post(ready) => {
             let DmReadyNotif { title, body, identifier } = move ready
-            let apart: bool = app.wins[wi].model.ws.tabs[ti].id != app.wins[wi].model.tree.sessions[si].tab
-            bt_notice(mut app, wi, si, if identifier is .Some(id) { "${from}/${id}" } else { from }, apart, title, body)
+            bt_notice(mut app, wi, si, if identifier is .Some(id) { "${from}/${id}" } else { from }, .Some(pane), title, body)
         }
     }
 }
