@@ -40,6 +40,8 @@ uint64_t agb_window_key(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_insert(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
 uint64_t agb_peer_pid(int32_t a0) { (void)a0; return 0; }
 uint64_t agb_child(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_started(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_page_used(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_proc_alive(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_front(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
