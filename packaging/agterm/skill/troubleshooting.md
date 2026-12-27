@@ -232,7 +232,8 @@ Check **Settings ▸ Notifications ▸ Show notification banners** first. With i
 the unseen badge still rises, but nothing is handed to macOS — the command answers `ok` with
 `result.text` = `badge updated, but "Show notification banners" is off, so no banner was posted`
 (a delivered notification carries no `result.text`). macOS must also have granted permission (System
-Settings ▸ Notifications ▸ AgtermBlood); while it has not, `result.text` says so too. And Do Not Disturb / a Focus mode suppresses banners system-wide.
+Settings ▸ Notifications ▸ AgtermBlood): when it refuses, `result.text` says so too, and until you have
+answered its question the notification waits. Do Not Disturb or a Focus mode also suppresses banners system-wide.
 A snoozed target holds its alerts: `result.text` then says the session is snoozed here; `session unsnooze` ends it.
 
 To separate "never posted" from "posted but not shown": `tree --json` shows a rising `unseen` on the

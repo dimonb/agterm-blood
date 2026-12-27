@@ -122,16 +122,20 @@ A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. 
 name. A click goes to the session it came from. Each one raises the session's unseen count, on its row, its workspace
 and, for all windows together, on the Dock icon (99 at most), and sends a `notify` event, which runs `notify` hooks.
 
+Of the programs' notifications those less than a second after the last one are dropped, whatever session they come from,
+and for five seconds those that say the same. `notify` has no such limit.
+
 The pane you type in posts none, except through `notify`. A snoozed session shows no banner and its count is in no
 total until it wakes; `tree` reports it as `unseen` all the same. Coming to a session, its other pane or its window
 clears the count and takes its notifications out of Notification Center. A key clears the count alone, and
 `session type` leaves it.
 
 A custom command or a hook that fails while the app is in the background posts a notification, a hook once until it
-succeeds.
+succeeds or the hooks are reloaded.
 
-macOS asks once whether AgtermBlood may notify. While it may not, `notify` says so in `result.text`, and so does
-Settings ▸ Notifications, which leads to the place in System Settings. That page, or `config.toml`, has the rest:
+macOS asks once whether AgtermBlood may notify, and notifications wait for the answer. If it is no, `notify` says so in
+`result.text`, and so does Settings ▸ Notifications, which leads to the place in System Settings. That page, or
+`config.toml`, has the rest:
 
 | Key | Values | |
 |---|---|---|
@@ -139,7 +143,7 @@ Settings ▸ Notifications, which leads to the place in System Settings. That pa
 | `notification_badges` | `true`, `false` | Whether counts show on rows and the Dock icon. They are kept meanwhile |
 | `badge_reset` | `first-key`, `enter`, `never` | Which key typed in a session clears its count |
 | `dock_bounce` | `off`, `once`, `until-focused` | How the Dock icon bounces for one that comes in the background, with banners off too |
-| `notification_sound` | a system sound, `""` | What a banner plays |
+| `notification_sound` | a system sound, `""` | What the banner of a session plays; that of a failed command or hook is silent |
 
 ## Agent status
 
@@ -201,8 +205,8 @@ palette, or use the CLI:
 
 - ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
-- Name, status, context, badge and a split opened there show here too. The terminal takes the size of whoever
-  typed last.
+- Name, status, context, badge and a split opened there show here too, the badge as far as it rose while connected. The
+  terminal takes the size of whoever typed last.
 - A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
   its status when that would end it there. A rename needs the connection; an empty name brings back the automatic one.
 - When the connection drops, the row's cloud is slashed, the line under it says why, and the pane keeps its last
