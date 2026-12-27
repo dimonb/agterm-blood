@@ -190,6 +190,7 @@ gets them, and `keymap list` names both. A `map` line that binds nothing leaves 
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
 - Files pasted into or dropped on a session of another Mac; an image pasted as a file; text, links and pictures dropped on
   a terminal.
+- Folders dropped on the sidebar.
 - Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
   `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
