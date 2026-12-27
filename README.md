@@ -120,13 +120,13 @@ own link between Macs, which this app replaces: `zmx.present` `catalog.op` `cata
 ## Sidebar
 
 The pointer over a workspace brings up a "+" that opens a session there. Rested on a row or a button for a second it
-gets a tip, and from there the next one's shows at once: a name or an info line that was cut, the status, the progress and whose it is, what a button does and its
-keys. The bar under a name is the progress of the terminal on top: an overlay's, else the scratch terminal's, else the
+gets a tip, and from there the next one shows at once: a name or an info line that was cut, the status, the progress and
+whose it is, what a button does and its keys. The bar under a name is the progress of the terminal on top: an overlay's, else the scratch terminal's, else the
 focused pane's.
 
 A split session shows how it is split, also while the split is hidden; a workspace in the focus filter has a heavier
 icon. A folded parent keeps its own status, and a stack beside it takes the color of the most urgent companion inside.
-In the flagged view, the session palette and the dashboard a companion is called `parent › companion`.
+In the flagged view, the dashboard and the palettes that list sessions a companion is called `parent › companion`.
 
 The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
