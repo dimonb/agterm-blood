@@ -167,9 +167,9 @@ finds letters in order, not only side by side: `nwsp` is New Workspace.
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
-screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also brings back a
-session whose window has closed. The command palette lists every action with its key. As in agterm, it leaves out some
-that have nothing to act on, such as Close Split without a split.
+screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
+close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
+leaves out some that have nothing to act on, such as Close Split without a split.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
