@@ -6,6 +6,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#include <arpa/inet.h>
 #include <signal.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -78,10 +79,16 @@ typedef NS_OPTIONS(uint64_t, AgbFlags) {
 
 void agb_insert_track(WKUserContentController *ucc);
 
+uint64_t agb_page_do(uint64_t ident, uint64_t op);
+
+static BOOL hidden_run(void) {
+    const char *hidden = getenv("AGTERM_BLOOD_HIDDEN");
+    return hidden && strcmp(hidden, "1") == 0;
+}
+
 /// Where persistent pages keep their logins. A hidden test run has its own, so it cannot touch the user's.
 static WKWebsiteDataStore *saved_store(void) {
-    const char *hidden = getenv("AGTERM_BLOOD_HIDDEN");
-    if (!hidden || strcmp(hidden, "1") != 0) return WKWebsiteDataStore.defaultDataStore;
+    if (!hidden_run()) return WKWebsiteDataStore.defaultDataStore;
     return [WKWebsiteDataStore dataStoreForIdentifier:[[NSUUID alloc] initWithUUIDString:@"A67E0B10-0D00-4000-8000-7E5700000001"]];
 }
 
@@ -101,6 +108,10 @@ static NSString *const kTagScript = @"(()=>{"
 static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',{value:Object.freeze({"
     "request:(cmd,o={})=>webkit.messageHandlers.agterm.postMessage({cmd,target:o.target,args:o.args||{}})})})";
 
+@interface WKWebView (AgbPrivate)
+- (void)_setShouldSuppressFirstResponderChanges:(BOOL)on;
+@end
+
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
@@ -119,6 +130,7 @@ static __weak NSWindow *g_used;
 @implementation AgbWebView
 - (void)mouseDown:(NSEvent *)event { g_used = self.window; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
+- (BOOL)canBecomeKeyView { return !self.quiet && super.canBecomeKeyView; }
 - (BOOL)becomeFirstResponder {
     if (self.quiet || ![super becomeFirstResponder]) return NO;
     if (self.onFocus && !self.placing) self.onFocus();
@@ -173,10 +185,11 @@ static __weak NSWindow *g_used;
 @property uint64_t ident, host, wake;
 @property AgbFlags flags;
 @property(strong) NSView *box, *strip;
-@property(strong) NSTextField *label;
+@property(strong) NSTextField *label, *source;
 @property(strong) AgbWebView *web;
-@property(strong) NSURL *home, *grant;
-@property(copy) NSString *name, *session, *window;
+// `file` is the one the page was opened with, none for a web address.
+@property(strong) NSURL *home, *grant, *file;
+@property(copy) NSString *session, *window;
 @property BOOL asked;
 @end
 
@@ -197,7 +210,6 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
 @implementation AgbPage
 - (void)report {
     NSString *title = self.web.title ?: @"", *at = self.web.URL.absoluteString ?: @"";
-    self.label.stringValue = title.length ? title : (self.web.URL.host ?: self.name);
     emit(self, @"state", @{ @"title" : title, @"url" : at, @"loading" : @(self.web.isLoading),
                             @"back" : @(self.web.canGoBack), @"forward" : @(self.web.canGoForward) });
 }
@@ -216,6 +228,22 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     if (self.flags & AgbBrowse) return YES;
     return [scheme isEqual:self.home.scheme.lowercaseString] && [url.host.lowercaseString isEqual:self.home.host.lowercaseString] &&
            (url.port ?: @0).intValue == (self.home.port ?: @0).intValue;
+}
+
+/// Whether a page goes on over plain http to a site that is not on this Mac or its network: `pg_exposed`, for where a
+/// redirect, a script or a link leads. The transport security of the bundle lets addresses by number through.
+- (BOOL)exposed:(NSURL *)url {
+    if (![url.scheme.lowercaseString isEqual:@"http"]) return NO;
+    NSString *host = url.host.lowercaseString ?: @"";
+    struct in_addr four;
+    struct in6_addr six;
+    if (inet_pton(AF_INET, host.UTF8String, &four) == 1) {
+        uint32_t a = ntohl(four.s_addr);
+        return !(a >> 24 == 127 || a >> 24 == 10 || a >> 20 == 0xac1 || a >> 16 == 0xc0a8 || a >> 16 == 0xa9fe);
+    }
+    if (inet_pton(AF_INET6, [host stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]].UTF8String, &six) == 1)
+        return !(IN6_IS_ADDR_LOOPBACK(&six) || IN6_IS_ADDR_LINKLOCAL(&six) || (six.s6_addr[0] & 0xfe) == 0xfc);
+    return !host.length || ([host containsString:@"."] && ![host hasSuffix:@".local"] && ![host hasSuffix:@".localhost"]);
 }
 
 - (void)offer:(NSURL *)url {
@@ -239,7 +267,10 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     BOOL frame = a.targetFrame && !a.targetFrame.isMainFrame;
     // A frame may show what an image could: any web page, but only files inside the grant.
     BOOL ok = a.targetFrame && ([self allows:a.request.URL] || (frame && !a.request.URL.isFileURL));
+    BOOL exposed = ok && !frame && [self exposed:a.request.URL];
+    if (exposed) ok = NO;
     if (!ok && a.navigationType == WKNavigationTypeLinkActivated) [self offer:a.request.URL];
+    else if (exposed) emit(self, @"failed", @{ @"error" : [NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host] });
     done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r
@@ -249,7 +280,6 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { emit(self, @"loaded", nil); [self report]; }
 - (void)failed:(NSError *)e {
     if (e.code == NSURLErrorCancelled || e.code == 102) return;
-    self.label.stringValue = [NSString stringWithFormat:@"%@: %@", self.name, e.localizedDescription];
     emit(self, @"failed", @{ @"error" : e.localizedDescription ?: @"load failed" });
 }
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
@@ -305,6 +335,17 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
 - (void)backTapped { [self.web goBack]; }
 - (void)forwardTapped { [self.web goForward]; }
 - (void)reloadTapped { emit(self, @"reload", nil); }
+- (void)browserTapped { if (!hidden_run()) agb_page_do(self.ident, 3); }
+- (void)finderTapped { if (!hidden_run()) agb_page_do(self.ident, 4); }
+- (void)linkTapped {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:[self outside].absoluteString ?: @"" forType:NSPasteboardTypeString];
+}
+/// What the page is outside the app: its own file, never one it went on to, or the web address it shows.
+- (NSURL *)outside {
+    NSString *scheme = self.web.URL.scheme.lowercaseString;
+    return self.file ?: ([@[ @"http", @"https" ] containsObject:scheme ?: @""] ? self.web.URL : self.home);
+}
 @end
 
 static NSButton *strip_button(AgbPage *p, NSString *symbol, NSString *tip, SEL action) {
@@ -314,6 +355,15 @@ static NSButton *strip_button(AgbPage *p, NSString *symbol, NSString *tip, SEL a
     b.refusesFirstResponder = YES;
     [b.widthAnchor constraintEqualToConstant:22].active = YES;
     return b;
+}
+
+static NSTextField *strip_label(NSColor *ink, NSLineBreakMode cut, NSLayoutPriority keep) {
+    NSTextField *t = [NSTextField labelWithString:@""];
+    t.textColor = ink;
+    t.font = [NSFont systemFontOfSize:12];
+    t.lineBreakMode = cut;
+    [t setContentCompressionResistancePriority:keep forOrientation:NSLayoutConstraintOrientationHorizontal];
+    return t;
 }
 
 /// The view that takes the terminal's keys, which the keyboard returns to when a page goes.
@@ -339,13 +389,13 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
 }
 
 uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t ident, uint64_t flags,
-                       const uint8_t *name, size_t name_len, const uint8_t *css, size_t css_len,
+                       const uint8_t *css, size_t css_len,
                        const uint8_t *bg, size_t bg_len, const uint8_t *fg, size_t fg_len) {
     NSWindow *window = [g_windows objectForKey:@(win)];
     if (!window) return 0;
     @autoreleasepool {
         AgbPage *p = [AgbPage new];
-        p.ident = ident; p.host = host; p.wake = wake; p.flags = flags; p.name = str(name, name_len);
+        p.ident = ident; p.host = host; p.wake = wake; p.flags = flags;
         WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
         cfg.websiteDataStore = (flags & AgbPersistent) ? saved_store() : WKWebsiteDataStore.nonPersistentDataStore;
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
@@ -388,21 +438,28 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.web.navigationDelegate = p;
         p.web.UIDelegate = p;
         p.web.underPageBackgroundColor = ground;
+        // A page calls `focus()` whenever it likes, and WebKit would take the keyboard for it. A click and the app still give it.
+        if ([p.web respondsToSelector:@selector(_setShouldSuppressFirstResponderChanges:)]) [p.web _setShouldSuppressFirstResponderChanges:YES];
         [p.box addSubview:p.web];
         if (!(flags & AgbChromeless)) {
-            p.label = [NSTextField labelWithString:p.name];
-            p.label.textColor = ink;
-            p.label.font = [NSFont systemFontOfSize:12];
-            p.label.lineBreakMode = NSLineBreakByTruncatingMiddle;
-            [p.label setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-            [p.label setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+            // The title gives way first.
+            p.label = strip_label(ink, NSLineBreakByTruncatingTail, 1);
+            p.source = strip_label([ink colorWithAlphaComponent:0.55], NSLineBreakByTruncatingMiddle, 2);
+            NSView *rest = [NSView new];
+            [rest setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
             NSMutableArray *views = [NSMutableArray new];
             if (flags & AgbNavigation) {
                 [views addObject:strip_button(p, @"chevron.left", @"Back", @selector(backTapped))];
                 [views addObject:strip_button(p, @"chevron.right", @"Forward", @selector(forwardTapped))];
             }
             if (flags & (AgbNavigation | AgbRow)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
-            [views addObject:p.label];
+            [views addObjectsFromArray:@[ p.label, p.source, rest ]];
+            // Only a file's or a site's own page can do without the app, not one made here of markdown.
+            if ((flags & AgbNavigation) && !(flags & AgbViewer)) {
+                [views addObject:strip_button(p, @"safari", @"Open in Browser", @selector(browserTapped))];
+                [views addObject:(flags & AgbBridge) ? strip_button(p, @"arrow.up.forward.app", @"Show in Finder", @selector(finderTapped))
+                                                     : strip_button(p, @"link", @"Copy Link", @selector(linkTapped))];
+            }
             if (!(flags & AgbRow)) [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
             [views addObject:strip_button(p, @"xmark", @"Close", @selector(closeTapped))];
             NSStackView *row = [NSStackView stackViewWithViews:views];
@@ -420,11 +477,28 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
     return 1;
 }
 
-/// The session and window a page's commands act on when it names none.
-void agb_page_home(uint64_t ident, const uint8_t *session, size_t session_len, const uint8_t *window, size_t window_len) {
+/// The session and window a page's commands act on when it names none, and the file it was opened with.
+void agb_page_home(uint64_t ident, const uint8_t *session, size_t session_len, const uint8_t *window, size_t window_len,
+                   const uint8_t *file, size_t file_len) {
     AgbPage *p = g_pages[@(ident)];
     p.session = str(session, session_len);
     p.window = str(window, window_len);
+    p.file = file_len ? [NSURL fileURLWithPath:str(file, file_len) isDirectory:NO] : nil;
+}
+
+/// The page's strip: its title, where it comes from, dimmed, and that in full for the tooltip.
+void agb_page_label(uint64_t ident, const uint8_t *title, size_t title_len, const uint8_t *source, size_t source_len,
+                    const uint8_t *tip, size_t tip_len) {
+    AgbPage *p = g_pages[@(ident)];
+    p.label.stringValue = str(title, title_len);
+    p.source.stringValue = source_len ? [@"·  " stringByAppendingString:str(source, source_len)] : @"";
+    p.source.hidden = source_len == 0;
+    p.label.toolTip = p.source.toolTip = str(tip, tip_len);
+}
+
+void agb_page_zoom(uint64_t ident, float zoom) {
+    AgbPage *p = g_pages[@(ident)];
+    p.web.pageZoom = zoom;
 }
 
 /// 0 fine, 1 not a regular file, 2 `dir` is not a folder, 3 `dir` is / or the home folder, 4 `file` is outside `dir`.
@@ -489,9 +563,15 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
             return 1;
         case 1: return [p.web goBack] != nil;
         case 2: return [p.web goForward] != nil;
-        case 3: return [NSWorkspace.sharedWorkspace openURL:p.web.URL ?: p.home];
+        case 3: {
+            // The browser itself, not what opens the file's type.
+            NSURL *u = [p outside], *app = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:[NSURL URLWithString:@"https://example.com"]];
+            if (!u || !app) return 0;
+            [NSWorkspace.sharedWorkspace openURLs:@[ u ] withApplicationAtURL:app configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+            return 1;
+        }
         case 4: {
-            NSURL *u = p.web.URL.isFileURL ? p.web.URL : p.home;
+            NSURL *u = p.web.URL.isFileURL ? p.web.URL : p.file;
             if (!u.isFileURL) return 0;
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ u ]];
             return 1;

@@ -13,6 +13,9 @@ priv const PG_MAX_TAIL: u64 = 100_000u64
 priv const PG_MAX_FILE: u64 = 16_777_216u64
 priv const PG_MAX_READ: u64 = 4_194_304u64
 priv const PG_KEPT_ANSWERS: u64 = 32u64
+priv const PG_EXPOSED: str = "plain http is only for this Mac and its network; use https"
+/// What ⌘+ and ⌘− step through, as in agterm. One zoom is for every page.
+priv const PG_ZOOMS: [f32; 11] = [0.5, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
 /// Holds the cover's place under the page; it ends with its terminal.
 priv const PG_FILLER: str = "exec /bin/cat >/dev/null"
 
@@ -78,7 +81,12 @@ priv fn pg_escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").
 
 /// Reads the page's source again and shows it. Returns why it could not.
 priv fn pg_load(p: PgPage) -> str needs { NvSys, std.sys.Fs } {
-    if p.kind == .Url { return if NvSys.page_load(p.view, 2u64, nv(p.source).view_of(), []) == 1u64 { "" } else { "invalid URL: ${p.source}" } }
+    if p.kind == .Url {
+        let .Some(url) = pg_parse(p.source) else { return "invalid URL: ${p.source}" }
+        if pg_exposed(url) { return PG_EXPOSED }
+        // As it was read here, so that WebKit cannot take the address for another one.
+        return if NvSys.page_load(p.view, 2u64, nv(url.text).view_of(), []) == 1u64 { "" } else { "invalid URL: ${p.source}" }
+    }
     if p.kind == .Image || p.kind == .Pdf || !p.grant.is_empty() {
         if NvSys.file_check(nv(p.source).view_of(), []) != 0u64 { return "cannot read ${p.source}" }
         let grant: str = if p.grant.is_empty() { p.source.clone() } else { p.grant.clone() }
@@ -112,18 +120,40 @@ priv fn pg_reload(mut app: BtApp, at: PgAt) -> str needs { NvSys, std.sys.Fs } {
         let _ = NvSys.page_load(p.view, 0u64, nv(html).view_of(), [])
         pg_set(mut app, at, PgPage { state: "failed", error: bad.clone(), note: true, ..p })
     }
+    pg_relabel(app, at)
     bad
 }
 
-priv fn pg_loopback(url: str) -> bool {
-    let rest: str = if url.starts_with("https://") { url[8u64..].clone() } else if url.starts_with("http://") { url[7u64..].clone() } else { return false }
-    let end: u64 = rest.len()
-    for i in 0..rest.len() { if end == rest.len() && (rest.byte(i) == 47u8 || rest.byte(i) == 63u8 || rest.byte(i) == 35u8) { end = i } }
-    let host: str = rest[0u64..end].clone()
-    // A name before "@" is a login, not the host.
-    if host.contains("@") { return false }
-    for name in ["127.0.0.1", "localhost", "[::1]"] { if host == name || host.starts_with("${name}:") { return true } }
-    false
+/// An address as a browser reads it, so that `http://127.1/` or a login before the host fools nobody.
+priv fn pg_parse(url: str) -> Option<std.url.Url> { try { .Some(std.url.parse(url)?) } catch { _ => .None } }
+
+/// The scheme, host and port of a web address, without the login; any other address as it is.
+priv fn pg_origin(url: std.url.Url) -> str {
+    if url.scheme != "http" && url.scheme != "https" { return url.text.clone() }
+    let port: str = match url.port { .Some(n) => ":${n}", .None => "" }
+    "${url.scheme}://${url.host}${port}"
+}
+
+/// Whether a host, as `std.url` writes it, is this Mac or on its network: `localhost` and names under it, one-word and
+/// `.local` names, and loopback, private and link-local addresses. As in agterm.
+priv fn pg_near(host: str) -> bool {
+    if host.is_empty() { return false }
+    let bare: str = if host.starts_with("[") { host[1u64..host.len() - 1u64].clone() } else { host.clone() }
+    match http.parse_ip(bare) {
+        .Some(.V4 { addr }) => {
+            let net: u32 = addr >> 24u32
+            net == 127u32 || net == 10u32 || addr >> 20u32 == 0xac1u32 || addr >> 16u32 == 0xc0a8u32 || addr >> 16u32 == 0xa9feu32
+        }
+        .Some(.V6 { hi, lo }) => (hi == 0u64 && lo == 1u64) || hi >> 57u64 == 0x7eu64 || hi >> 54u64 == 0x3fau64,
+        .None => !host.contains(".") || host.ends_with(".local") || host.ends_with(".localhost"),
+    }
+}
+
+/// Whether anybody between here and the site can read and change what an address loads.
+priv fn pg_exposed(url: std.url.Url) -> bool { url.scheme == "http" && !pg_near(url.host) }
+
+priv fn pg_loopback(url: std.url.Url) -> bool {
+    url.userinfo.is_empty() && (url.host == "127.0.0.1" || url.host == "localhost" || url.host == "[::1]")
 }
 
 /// The page `args` ask for, `.None` when they name a command to run instead.
@@ -196,8 +226,10 @@ priv fn pg_spec(args: std.json.DocNode) -> Result<Option<PgPage>, str> {
     if flags & NV_CHROMELESS != 0u64 && flags & NV_NAVIGATION != 0u64 { return .Err("${PG_OPEN}: --chromeless cannot be combined with --navigation") }
     if kind == .Url {
         if flags & NV_CHROMELESS != 0u64 && flags & NV_BROWSE != 0u64 { return .Err("${PG_OPEN}: --chromeless cannot be combined with --browse") }
-        if !(source.starts_with("http://") || source.starts_with("https://")) { return .Err("${PG_OPEN}: --url must be an absolute http or https URL") }
-        if flags & NV_CHROMELESS != 0u64 && !pg_loopback(source) { return .Err("${PG_OPEN}: --chromeless with --url requires a loopback host: 127.0.0.1, ::1 or localhost") }
+        let absolute: bool = source.starts_with("http://") || source.starts_with("https://")
+        let .Some(url) = pg_parse(if absolute { source.clone() } else { "" }) else { return .Err("${PG_OPEN}: --url must be an absolute http or https URL") }
+        if pg_exposed(url) { return .Err("${PG_OPEN}: ${PG_EXPOSED}") }
+        if flags & NV_CHROMELESS != 0u64 && !pg_loopback(url) { return .Err("${PG_OPEN}: --chromeless with --url requires a loopback host: 127.0.0.1, ::1 or localhost") }
         return .Ok(.Some(PgPage { view: 0u64, kind, source, grant: "", flags, color, esc: esc ?? "" }))
     }
     if flags & NV_PERSISTENT != 0u64 { return .Err("${PG_OPEN}: --persistent requires --url") }
@@ -221,13 +253,94 @@ priv fn pg_refusal(cmd: str, p: PgPage) -> str needs { NvSys } {
 
 /// The name a page goes by until it has a title: its file's, or its address without the path.
 priv fn pg_name(p: PgPage) -> str {
-    if p.kind != .Url { return p.source[(p.source.rfind("/") ?? 0u64) + 1u64..].clone() }
-    let from: u64 = if p.source.starts_with("https://") { 8u64 } else { 7u64 }
-    for i in from..p.source.len() {
-        let b: u8 = p.source.byte(i)
-        if b == 47u8 || b == 63u8 || b == 35u8 { return p.source[0u64..i].clone() }
+    if p.kind != .Url { return pg_file_name(p.source) }
+    match pg_parse(p.source) { .Some(url) => pg_origin(url), .None => p.source.clone() }
+}
+
+priv fn pg_file_name(path: str) -> str { match try path.rfind("/") { .Ok(i) => path[i + 1u64..].clone(), .Err(_) => path.clone() } }
+
+/// Where a page comes from: the name of its file or its site, and the whole path or address, never with a login. A page
+/// that went on to another file names that one, and so does one with `--browse` that went on to another site.
+priv fn pg_source(p: PgPage) -> (str, str) {
+    let moved: bool = !p.note && !p.url.is_empty()
+    if p.kind != .Url {
+        if moved && p.url.starts_with("file://") && pg_parse(p.url) is .Some(url) {
+            let path: str = ""
+            try { std.url.decode_segment(url.path, mut path)? } catch { _ => { path = url.path.clone() } }
+            return (pg_file_name(path), path)
+        }
+        return (pg_file_name(p.source), p.source.clone())
     }
-    p.source.clone()
+    let at: str = if moved && p.flags & NV_BROWSE != 0u64 { p.url.clone() } else { p.source.clone() }
+    let .Some(url) = pg_parse(at) else { return (at.clone(), at) }
+    let origin: str = pg_origin(url)
+    if origin == url.text { return (origin.clone(), origin) }
+    let rest: str = url.path.clone()
+    if url.query is .Some(q) { rest = "${rest}?${q}" }
+    if url.fragment is .Some(f) { rest = "${rest}#${f}" }
+    (origin.clone(), std.text.concat(origin, rest))
+}
+
+/// The strip of a page: its title, or why it failed; where it comes from, dimmed, and that in full for the tooltip. As in
+/// agterm, a site of this Mac or its network goes by its title alone.
+priv fn pg_label(p: PgPage) -> (str, str, str) {
+    let (name, full): (str, str) = pg_source(p)
+    let from: str = ch_sanitize_title(name)
+    let tip: str = ch_sanitize_title_bounded(full, 4096u64)
+    let failed: bool = p.state == "failed"
+    let title: str = ch_sanitize_title(if failed { p.error } else { p.title })
+    if title.is_empty() { return (from, "", tip) }
+    let near: bool = p.kind == .Url && !failed && (match pg_parse(name) { .Some(url) => pg_near(url.host), .None => false })
+    (title, if near { "" } else { from }, tip)
+}
+
+priv fn pg_relabel(app: BtApp, at: PgAt) needs { NvSys } {
+    let .Some(p) = pg_get(app, at) else { return }
+    if p.view == 0u64 { return }
+    let (title, from, tip): (str, str, str) = pg_label(p)
+    NvSys.page_label(p.view, nv(title).view_of(), nv(from).view_of(), nv(tip).view_of())
+}
+
+/// The next step of the zoom from `now`; `dir` 0 goes back to 1.
+priv fn pg_zoom_step(now: f32, dir: i32) -> f32 {
+    if dir == 0i32 { return 1.0 }
+    let n: u64 = PG_ZOOMS.len()
+    // The saved number is rounded, so a step it is as good as on counts as reached.
+    if dir > 0i32 {
+        for z in PG_ZOOMS { if z > now + 0.001 { return z } }
+        return PG_ZOOMS[n - 1u64]
+    }
+    for i in 0u64..n { if PG_ZOOMS[n - 1u64 - i] < now - 0.001 { return PG_ZOOMS[n - 1u64 - i] } }
+    PG_ZOOMS[0u64]
+}
+
+/// Zooms every page, and those opened later. `pg_place` carries it out.
+priv fn pg_zoom(mut app: BtApp, win_id: u64, dir: i32, mux: view BtMux, now_ns: u64) needs { BtPaneHost, std.sys.Fs } {
+    let next: f32 = pg_zoom_step(app.cfg.page_zoom, dir)
+    if next == app.cfg.page_zoom { return }
+    app.cfg.page_zoom = next
+    bt_persist_field(mut app, win_id, "page_zoom", bt_fmt_f32_toml(next), false, now_ns)
+    bt_apply_config_all(mut app, mux, now_ns, false)
+}
+
+/// Whether ⌘+ is for a page: one has the keyboard. The dashboard's own terminals are in front of any.
+priv fn pg_zooms(m: BtWinModel) -> bool {
+    let .Some(pane) = ly_active_pane(m.ws) else { return false }
+    let .Some((i, k)) = tr_find_cover(m.tree, pane) else { return false }
+    m.dash is .None && m.tree.sessions[i].covers[k].page is .Some(_)
+}
+
+/// Whether a page in sight hides the terminal `font` names with its `--pane`, the left one without it. As in agterm.
+priv fn pg_hides(s: TrSession, pane: str) -> bool {
+    let whole: bool = pg_in_sight(s, pg_cover(s, .Session))
+    if pane == "scratch" { return whole && (match tr_cover_of(s, .Scratch) { .Some(k) => !s.covers[k].hidden, .None => false }) }
+    if whole { return true }
+    let side: u64 = match pane { "right" | "bottom" | "split" => 1u64, _ => 0u64 }
+    side < s.panes.len() && pg_in_sight(s, tr_cover_in(s, .Pane(s.panes[side].pane)))
+}
+
+priv fn pg_in_sight(s: TrSession, at: Option<u64>) -> bool {
+    match at { .Some(k) => (s.covers[k].page is .Some(_)) && !pg_unseen(s, k), .None => false }
 }
 
 /// What the view of a page has to know about the cover it is in.
@@ -253,12 +366,12 @@ priv fn pg_attach(mut app: BtApp, at: PgAt) -> str needs { NvSys, ui.WindowHost,
     let own: u64 = if at is .Cover { i, k, .. } { pg_place_flags(p, app.wins[wi].model.tree.sessions[i].covers[k].kind) } else { 0u64 }
     let host: u64 = app.wins[wi].sh.host_handle()
     let made: bool = app.wins[wi].claimed && NvSys.page_open(
-        app.wins[wi].model.win_id, host, dm_EV_PTY_WAKE.to_u64(), number, p.flags | own, nv(pg_name(p)).view_of(), nv(css).view_of(), nv(bg).view_of(), nv(pg_hex(theme.fg)).view_of()) == 1u64
+        app.wins[wi].model.win_id, host, dm_EV_PTY_WAKE.to_u64(), number, p.flags | own, nv(css).view_of(), nv(bg).view_of(), nv(pg_hex(theme.fg)).view_of()) == 1u64
     if !made {
         pg_set(mut app, at, PgPage { state: "failed", error: "the window cannot show pages", ..p })
         return "the window cannot show pages"
     }
-    NvSys.page_home(number, nv(session).view_of(), nv(app.wins[wi].model.uuid).view_of())
+    NvSys.page_home(number, nv(session).view_of(), nv(app.wins[wi].model.uuid).view_of(), nv(if p.kind == .Url { "" } else { p.source.clone() }).view_of())
     app.agent.page_live.push((number, id))
     pg_set(mut app, at, PgPage { view: number, ..p })
     pg_reload(mut app, at)
@@ -403,7 +516,7 @@ priv fn pg_command(
 }
 
 /// One entry of the tree's `htmlOverlays`.
-priv fn pg_node(mut w: std.json.Writer, p: PgPage, id: str, pane: str, hidden: bool) {
+priv fn pg_node(mut w: std.json.Writer, p: PgPage, id: str, pane: str, hidden: bool, zoom: f32) {
     w.begin_object()
     w.field_str("id", id)
     if !pane.is_empty() { w.field_str("pane", pane) }
@@ -423,6 +536,7 @@ priv fn pg_node(mut w: std.json.Writer, p: PgPage, id: str, pane: str, hidden: b
     if !p.error.is_empty() { w.field_str("error", p.error) }
     if !p.url.is_empty() && p.url != "about:blank" { w.field_str("page", p.url) }
     if !p.title.is_empty() { w.field_str("title", p.title) }
+    w.field_f64("zoom", bt_round_2(zoom).to_f64())
     w.field_bool("canGoBack", p.back)
     w.field_bool("canGoForward", p.forward)
     for (key, bit) in [("navigation", NV_NAVIGATION), ("javascript", NV_SCRIPT), ("chromeless", NV_CHROMELESS), ("persistent", NV_PERSISTENT), ("browse", NV_BROWSE)] {
@@ -445,7 +559,7 @@ priv fn pg_slots(s: TrSession) -> Vec<(str, u64)> {
 }
 
 /// The overlay fields of a session's node.
-priv fn pg_overlays_node(mut w: std.json.Writer, s: TrSession) {
+priv fn pg_overlays_node(mut w: std.json.Writer, s: TrSession, zoom: f32) {
     let over: Option<u64> = tr_cover_of(s, .Overlay)
     w.field_bool("overlay", over is .Some(_))
     if over is .Some(k) && s.covers[k].percent > 0u64 { w.field_u64("overlaySizePercent", s.covers[k].percent) }
@@ -466,7 +580,7 @@ priv fn pg_overlays_node(mut w: std.json.Writer, s: TrSession) {
     if pages == 0u64 { return }
     w.key("htmlOverlays")
     w.begin_array()
-    for (name, k) in slots { if s.covers[k].page is .Some(p) { pg_node(mut w, p, s.covers[k].id, name, pg_unseen(s, k)) } }
+    for (name, k) in slots { if s.covers[k].page is .Some(p) { pg_node(mut w, p, s.covers[k].id, name, pg_unseen(s, k), zoom) } }
     w.end_array()
 }
 
@@ -584,10 +698,16 @@ priv fn pg_events(
                 vw_start(mut app, at)
             },
             "view" => vw_note(mut app, at, e),
-            "failed" => pg_set(mut app, at, PgPage { state: "failed", error: ca_str(e, "error") ?? "load failed", ..p }),
-            "state" => pg_set(mut app, at, PgPage {
-                title: ca_str(e, "title") ?? "", url: ca_str(e, "url") ?? "", back: ca_bool(e, "back"), forward: ca_bool(e, "forward"), ..p,
-            }),
+            "failed" => {
+                pg_set(mut app, at, PgPage { state: "failed", error: ca_str(e, "error") ?? "load failed", ..p })
+                pg_relabel(app, at)
+            }
+            "state" => {
+                pg_set(mut app, at, PgPage {
+                    title: ca_str(e, "title") ?? "", url: ca_str(e, "url") ?? "", back: ca_bool(e, "back"), forward: ca_bool(e, "forward"), ..p,
+                })
+                pg_relabel(app, at)
+            }
             _ => {},
         }
     }
@@ -662,6 +782,10 @@ priv fn pg_place(mut app: BtApp) needs { NvSys, ui.WindowHost, std.sys.Fs } {
             continue
         }
         n += 1u64
+        if pg_get(app, at) is .Some(was) && was.zoom != app.cfg.page_zoom {
+            NvSys.page_zoom(number, app.cfg.page_zoom)
+            pg_set(mut app, at, PgPage { zoom: app.cfg.page_zoom, ..was })
+        }
         let .Some(p) = pg_get(app, at) else { continue }
         let (rect, radius, focus): (Option<LyRect>, f32, bool) = match at {
             .Cover { wi, i, k } => {
