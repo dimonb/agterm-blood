@@ -9,9 +9,10 @@ SIGN_ID ?= $(shell security find-identity -v -p codesigning | awk '/Developer ID
 
 .PHONY: check test lint build linux app icon sign run clean
 
-check: ; "$(BLOOD)" check
-test: ; "$(BLOOD)" test
-lint: ; "$(BLOOD)" lint
+# ctl/ is a package of its own: agbloodctl, the command line.
+check: ; "$(BLOOD)" check && cd ctl && "$(BLOOD)" check
+test: ; "$(BLOOD)" test && cd ctl && "$(BLOOD)" test
+lint: ; @a=0; "$(BLOOD)" lint || a=1; (cd ctl && "$(BLOOD)" lint) || a=1; exit $$a
 
 # Shell holders run this very file: macOS kills them if it is overwritten in place, hence the `mv`.
 #
@@ -20,6 +21,9 @@ build:
 	mkdir -p build
 	"$(BLOOD)" build --dev bterm.main -o build/agterm-blood.new
 	mv build/agterm-blood.new build/agterm-blood
+	cd ctl && "$(BLOOD)" build --dev agbloodctl.main -o ../build/agbloodctl.new
+	mv build/agbloodctl.new build/agbloodctl
+	ln -sf agbloodctl build/agtermctl
 
 # Native Linux x86-64 build; keep baseline compatibility even without the wrapper.
 linux:
@@ -28,12 +32,19 @@ linux:
 	BLOOD_CPU=generic "$(BLOOD)" build --dev bterm.main -o build/agterm-blood-linux-x86_64.new
 	mv build/agterm-blood-linux-x86_64.new build/agterm-blood-linux-x86_64
 
-# The link is the command other Macs run over ssh.
+# The first link is the command other Macs run over ssh, the second what the agent skill, the hooks and scripts written
+# for agterm call.
 app:
 	mkdir -p $(APP)/Contents/MacOS
 	"$(BLOOD)" build bterm.main -o build/AgtermBlood.new
 	mv build/AgtermBlood.new $(APP)/Contents/MacOS/AgtermBlood
 	ln -sf AgtermBlood $(APP)/Contents/MacOS/agterm-blood
+	cd ctl && "$(BLOOD)" build agbloodctl.main -o ../build/agbloodctl.app.new
+	mv build/agbloodctl.app.new $(APP)/Contents/MacOS/agbloodctl
+	ln -sf agbloodctl $(APP)/Contents/MacOS/agtermctl
+	mkdir -p $(APP)/Contents/Resources
+	rm -rf $(APP)/Contents/Resources/agterm
+	cp -R packaging/agterm $(APP)/Contents/Resources/agterm
 	cp packaging/Info.plist $(APP)/Contents/Info.plist
 	$(MAKE) icon
 	$(MAKE) sign
@@ -51,7 +62,9 @@ icon:
 		--output-partial-info-plist "$(CURDIR)/build/icon.plist" --errors --warnings
 	test -s $(APP)/Contents/Resources/AppIcon.icns && test -s $(APP)/Contents/Resources/Assets.car
 
+# The command first: the seal of the bundle covers it.
 sign:
+	codesign --force --sign "$(or $(SIGN_ID),-)" $(APP)/Contents/MacOS/agbloodctl
 	codesign --force --sign "$(or $(SIGN_ID),-)" $(APP)
 
 # Runs beside a real agterm without touching it: own state directory, own socket.

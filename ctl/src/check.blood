@@ -1,0 +1,448 @@
+/// What a command line may say. The refusals are worded as agterm's own.
+namespace agbloodctl
+
+/// Why a command stopped short of success.
+pub enum CtFail {
+    /// A command line that makes no sense: the reason and the usage line, exit 64.
+    Usage(str),
+    /// Anything else that went wrong before there was an answer: `Error: …`, exit 1.
+    Failed(str),
+    /// The time `--timeout` gave ran out: exit 124, as `timeout` has it.
+    Late,
+    /// Already reported.
+    Exit(u8),
+}
+
+priv const CK_COLORS: str = "red orange yellow green blue purple gray teal pink brown indigo mint"
+priv const CK_POSITIONS: str = "top-left top-center top-right center-left center center-right bottom-left bottom-center bottom-right"
+priv const CK_SHAPES: str = "circle square triangle triangle-down play diamond capsule seal star bolt bell checkmark"
+priv const CK_SPINNERS: str = "bar braille circle blocks dot none"
+priv const CK_KINDS: str = "status notify session.created session.closed session.selected tree.changed pane.split pane.scratch pane.focused remote.opened remote.closed app.launched message opener.run progress"
+priv const CK_STATUSES: str = "idle active completed blocked"
+priv const CK_DAY: f64 = 86400.0f64
+
+priv fn ck_in(names: str, word: str) -> bool { !word.is_empty() && !word.contains(" ") && " ${names} ".contains(" ${word} ") }
+
+priv fn ck_phrase(names: str) -> str { names.replace(" ", ", ") }
+
+priv fn ck_need(ok: bool, why: str) fails { CtFail } { if !ok { fail .Usage(why.clone()) } }
+
+priv fn ck_hex(text: str) -> bool {
+    let s: str = if text.starts_with("#") { text[1u64..text.len()].clone() } else { text.clone() }
+    if s.len() != 6u64 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false } }
+    true
+}
+
+/// Characters, not bytes.
+priv fn ck_length(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in text.chars() { n += 1u64 }
+    n
+}
+
+priv fn ck_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn ck_uuid(text: str) -> bool { try { let _ = std.Uuid.parse(text)?; text.len() == 36u64 } catch { _ => false } }
+
+priv fn ck_num(l: CtLine, name: str) -> Option<f64> fails { CtFail } {
+    let .Some(text) = val(l, name) else { return .None }
+    let n: Result<f64, std.Malformed> = try std.num.parse_f64(text)
+    match n {
+        .Ok(x) => .Some(x),
+        .Err(_) => fail .Usage("The value '${text}' is invalid for '--${name} <${name}>'"),
+    }
+}
+
+priv fn ck_int(l: CtLine, name: str) -> Option<i64> fails { CtFail } {
+    let .Some(text) = val(l, name) else { return .None }
+    let n: Option<i64> = try { .Some(std.text.parse_i64(text)?) } catch { _ => .None }
+    if n is .None { fail .Usage("The value '${text}' is invalid for '--${name} <${name}>'") }
+    n
+}
+
+priv fn ck_tint(text: str) -> bool { ck_in(CK_COLORS, text.ascii_lower_str()) || ck_hex(text) }
+
+priv fn ck_tint_parts(on: Option<str>, option: str) fails { CtFail } {
+    let .Some(list) = on else { return }
+    let seen: Vec<str> = Vec.new<str>()
+    for part in list.split(",") {
+        ck_need(ck_in("icon name", part) && !seen.any(|s| s == part), "--${option} must list icon and/or name, comma-separated")?
+        seen.push(part.clone())
+    }
+}
+
+/// Everything that can be refused without asking the app.
+priv fn ck_line(l: CtLine) fails { CtFail } {
+    let path: str = l.row.path.clone()
+    for a in l.row.args {
+        let .Some(v) = val(l, a.name) else { continue }
+        match a.kind {
+            .Int => { let _ = ck_int(l, a.name)? }
+            .Num => { let _ = ck_num(l, a.name)? }
+            _ => {}
+        }
+        if !a.names.is_empty() && (a.name != "esc" || has(l, "url")) { ck_need(ck_in(a.names, v), a.refusal)? }
+    }
+    if path == "msg ack" { ck_need(!vals(l, "ids").is_empty(), "Missing expected argument '<ids> ...'")? }
+    ck_shared(l, path)?
+    ck_ranges(l, path)?
+    if path.starts_with("session overlay") { ck_overlay(l, path)? }
+    else if path.starts_with("session hud") { ck_hud(l, path)? }
+    else if path.starts_with("session") { ck_session(l, path)? }
+    else { ck_other(l, path)? }
+}
+
+/// Options that mean the same in every command that has them.
+priv fn ck_shared(l: CtLine, path: str) fails { CtFail } {
+    ck_need(has(l, "op-id") == has(l, "epoch"), "--op-id and --epoch go together")?
+    if val(l, "op-id") is .Some(id) {
+        let ok: bool = !id.is_empty() && id.len() <= 128u64
+        for b in std.bytes.of_str(id) { if !ck_alnum(b) && b != '.' && b != '_' && b != ':' && b != '-' { ok = false } }
+        ck_need(ok, "--op-id takes 1 to 128 letters, digits, '.', '_', ':' or '-'")?
+    }
+    if val(l, "expect-panes") is .Some(list) {
+        ck_need(has(l, "op-id"), "--expect-panes needs --op-id")?
+        for p in list.split(",") { ck_need(ck_uuid(p.trim()), "--expect-panes takes pane identities separated by commas")? }
+    }
+    if val(l, "tint") is .Some(t) {
+        ck_need(ck_tint(t), "--tint must be one of: ${CK_COLORS.replace(" ", "|")}, or a #rrggbb color")?
+        ck_tint_parts(val(l, "tint-on"), "tint-on")?
+    } else { ck_need(!has(l, "tint-on"), "--tint-on requires --tint")? }
+    if val(l, "pane") is .Some(p) {
+        if path.starts_with("session overlay") || path.starts_with("session hud") || path == "ask open" {
+            ck_need(ck_in("left primary top right split bottom", p), "--pane must be left or right")?
+        } else if path != "session progress" && path != "session focus" && path != "zmx kill" {
+            ck_need(ck_in("left primary top right split bottom scratch", p), "--pane must be left, right, or scratch")?
+        }
+    }
+    if l.row.args.any(|a| a.name == "lines") {
+        ck_need(!has(l, "all") || !has(l, "lines"), "use either --all or --lines, not both")?
+        if ck_int(l, "lines")? is .Some(n) { ck_need(n > 0i64, "--lines must be greater than 0")? }
+    }
+}
+
+priv fn ck_ranges(l: CtLine, path: str) fails { CtFail } {
+    if ck_int(l, "size-percent")? is .Some(n) { ck_need(n >= 1i64 && n <= 100i64, "--size-percent must be between 1 and 100")? }
+    if ck_num(l, "hide-after")? is .Some(n) { ck_need(n >= 0.0f64 && n <= CK_DAY, "hide-after must be 0...86400 seconds")? }
+    if ck_num(l, "opacity")? is .Some(n) { ck_need(n >= 0.0f64 && n <= 1.0f64, "opacity must be between 0.0 and 1.0")? }
+    if val(l, "fit") is .Some(f) { ck_need(ck_in("contain cover stretch none", f), "fit must be one of: contain, cover, stretch, none")? }
+    if val(l, "color") is .Some(c) { ck_need(ck_hex(c), "color must be a #rrggbb hex value")? }
+    if val(l, "background-color") is .Some(c) { ck_need(ck_hex(c), "background-color must be a #rrggbb hex value")? }
+    if val(l, "text-color") is .Some(c) { ck_need(ck_hex(c), "text-color must be a #rrggbb hex value")? }
+    if val(l, "position") is .Some(p) {
+        let names: str = if path.starts_with("session hud") { "${CK_POSITIONS} top bottom" } else { CK_POSITIONS.clone() }
+        ck_need(ck_in(names, p), "position must be one of: ${ck_phrase(names)}")?
+    }
+    if ck_num(l, "timeout")? is .Some(n) {
+        if path == "pick open" || path == "ask open" { ck_need(n > 0.0f64 && n <= CK_DAY, "timeout must be more than 0 and at most 86400 seconds")? }
+        else { ck_need(n > 0.0f64 && n < 1.0e9f64, "--timeout must be a positive number of seconds")? }
+    }
+}
+
+priv fn ck_session(l: CtLine, path: str) fails { CtFail } {
+    match path {
+        "session new" => ck_session_new(l)?,
+        "session duplicate" => {
+            ck_need(!has(l, "no-select") || has(l, "companion"), "--no-select needs --companion")?
+            ck_need(!has(l, "op-id") || has(l, "companion"), "--op-id needs --companion")?
+        }
+        "session move" => ck_session_move(l)?,
+        "session close" => if val(l, "expect-companions") is .Some(list) {
+            let targets: Vec<str> = vals(l, "target")
+            ck_need(targets.len() == 1u64 && ck_uuid(targets[0u64]), "--expect-companions requires one --target with a full session UUID")?
+            ck_need(ck_uuid(val(l, "window") ?? ""), "--expect-companions requires a full UUID for --window")?
+            ck_need(!has(l, "undoable") && !has(l, "terminate"), "--expect-companions cannot be combined with --undoable or --terminate")?
+            ck_need(!has(l, "op-id"), "--expect-companions cannot be combined with catalog operation options")?
+            if !list.is_empty() { for c in list.split(",") { ck_need(ck_uuid(c.trim()), "--expect-companions takes full companion UUIDs separated by commas")? } }
+        },
+        "session reattach" => ck_need((val(l, "target") ?? "").ascii_lower_str() != "active", "a detached row is never 'active'; pass its id")?,
+        "session type" => ck_need(has(l, "stdin") || has(l, "text"), "provide TEXT or --stdin")?,
+        "session paste" => ck_need(!has(l, "pane-id") || has(l, "stdin"), "--pane-id requires --stdin")?,
+        "session lead" => if val(l, "pane-id") is .Some(id) {
+            ck_need(!has(l, "pane"), "--pane and --pane-id cannot be combined")?
+            ck_need(ck_uuid(id), "--pane-id must be a pane identity")?
+        },
+        "session scratch" => if val(l, "expect-scratch") is .Some(want) {
+            ck_need(has(l, "op-id"), "--expect-scratch needs --op-id")?
+            ck_need(want.ascii_lower_str() == "none" || ck_uuid(want), "--expect-scratch takes a scratch identity or none")?
+        },
+        "session resize" => {
+            let given: u64 = 0u64
+            for a in l.row.args { if a.kind is .Num && has(l, a.name) { given += 1u64 } }
+            ck_need(given == 1u64, "provide exactly one split ratio or grow option")?
+        }
+        "session status" => if val(l, "shape") is .Some(s) { ck_need(ck_in(CK_SHAPES, s), "shape must be one of: ${ck_phrase(CK_SHAPES)}")? },
+        "session restore" => {
+            let given: u64 = ck_count(l, "command none clear")
+            ck_need(given == 1u64, "provide exactly one of a COMMAND, --none, or --clear")?
+        }
+        "session restart" => ck_need(has(l, "pane") || !(val(l, "pane-id") ?? "").is_empty(), "provide --pane-id or --pane")?,
+        "session context" => ck_need(has(l, "text") != has(l, "clear"), "provide exactly one of a TEXT or --clear")?,
+        "session info" => {
+            ck_need(has(l, "text") != has(l, "clear"), "provide exactly one of a TEXT or --clear")?
+            ck_need(!has(l, "clear") || (!has(l, "markdown") && !has(l, "hide-after")), "--clear takes no --markdown or --hide-after")?
+        }
+        "session flag" => {
+            let anchors: u64 = ck_count(l, "before after")
+            if val(l, "mode") == .Some("move") { ck_need(anchors == 1u64, "move requires exactly one of --before or --after")? }
+            else { ck_need(anchors == 0u64, "--before and --after apply only to move")? }
+        }
+        "session snooze" => ck_need(has(l, "for") || has(l, "wake"), "provide --for or --wake")?,
+        "session tint" => ck_tint_value(l)?,
+        "session search" => {
+            ck_need(ck_count(l, "next prev close") <= 1u64, "--next, --prev, and --close are mutually exclusive")?
+            ck_need(!has(l, "close") || !has(l, "needle"), "--close cannot be combined with a needle")?
+        }
+        "session background text" => ck_need(!(val(l, "text") ?? "").is_empty() && ck_length(val(l, "text") ?? "") <= 256u64, "text must be 1–256 characters")?,
+        "session background image" => for b in std.bytes.of_str(val(l, "path") ?? "") { ck_need(b >= 0x20u8, "image path must not contain control characters")? },
+        "session convert" => ck_need(has(l, "companion"), "session convert needs --companion")?,
+        "session wait" => {
+            ck_need(has(l, "until"), "provide at least one --until status")?
+            for s in vals(l, "until") { ck_need(ck_in(CK_STATUSES, s), "invalid status: ${s} (expected idle, active, completed or blocked)")? }
+        }
+        _ => {}
+    }
+}
+
+priv fn ck_tint_value(l: CtLine) fails { CtFail } {
+    let v: str = val(l, "value") ?? ""
+    if v == "clear" { ck_need(!has(l, "on"), "--on does not apply to clear")?; return }
+    ck_need(ck_tint(v), "tint must be one of: ${CK_COLORS.replace(" ", "|")}, a #rrggbb color, or clear")?
+    ck_tint_parts(val(l, "on"), "on")?
+}
+
+priv fn ck_session_new(l: CtLine) fails { CtFail } {
+    let anchored: bool = has(l, "after") || has(l, "before")
+    ck_need(!has(l, "origin-window") || has(l, "remote"), "--origin-window requires --remote")?
+    if has(l, "remote") {
+        ck_need(!has(l, "parent") && !has(l, "create-workspace") && !anchored, "--remote takes no --parent, --create-workspace, --after or --before")?
+        ck_need(!has(l, "wait") && !has(l, "name") && !has(l, "tint") && !has(l, "op-id"), "--remote takes no --wait, --name, --tint or --op-id")?
+    }
+    let placed: bool = has(l, "workspace") || has(l, "workspace-name")
+    ck_need(!has(l, "parent") || !(placed || has(l, "create-workspace") || anchored), "--parent takes no --workspace, --workspace-name, --create-workspace, --after or --before")?
+    ck_need(!has(l, "after") || !has(l, "before"), "use either --after or --before, not both")?
+    ck_need(!anchored || !placed, "session.new takes --after/--before or a workspace, not both")?
+    ck_workspace(l)?
+    ck_need(!has(l, "wait") || has(l, "command"), "--wait requires --command")?
+}
+
+priv fn ck_workspace(l: CtLine) fails { CtFail } {
+    ck_need(!has(l, "workspace") || !has(l, "workspace-name"), "use either --workspace or --workspace-name, not both")?
+    ck_need(!has(l, "create-workspace") || has(l, "workspace-name"), "--create-workspace requires --workspace-name")?
+}
+
+priv fn ck_session_move(l: CtLine) fails { CtFail } {
+    let batch: bool = vals(l, "target").len() > 1u64
+    let anchored: bool = has(l, "after") || has(l, "before")
+    if has(l, "top-level") {
+        ck_need(!has(l, "parent") && !has(l, "index") && !has(l, "to"), "--top-level takes no --parent, --index or --to")?
+        ck_need(!batch, "--top-level moves one session")?
+        ck_need(ck_count(l, "workspace after before") <= 1u64, "--top-level takes one of a workspace, --after or --before")?
+        return
+    }
+    if has(l, "parent") || has(l, "index") {
+        ck_need(has(l, "parent"), "--index requires --parent")?
+        ck_need(!has(l, "workspace") && !has(l, "to") && !anchored, "--parent takes no workspace, --to, --after or --before")?
+        ck_need(!batch, "--parent moves one session")?
+        ck_need((ck_int(l, "index")? ?? 0i64) >= 0i64, "--index must be 0 or more")?
+        return
+    }
+    ck_need(!has(l, "after") || !has(l, "before"), "use either --after or --before, not both")?
+    if anchored {
+        ck_need(!has(l, "to"), "session.move takes --after/--before or --to, not both")?
+        ck_need(!has(l, "workspace"), "session.move takes --after/--before or a workspace, not both")?
+        return
+    }
+    ck_need(!batch || !has(l, "to"), "session.move --target can be repeated only with a workspace or --after/--before")?
+    ck_need(has(l, "workspace") || has(l, "to"), "provide a destination workspace, --to, --after/--before, or --parent")?
+    ck_need(!has(l, "workspace") || !has(l, "to"), "provide a destination workspace or --to, not both")?
+}
+
+priv fn ck_hud(l: CtLine, path: str) fails { CtFail } {
+    if path == "session hud close" { return }
+    if val(l, "spinner-style") is .Some(s) { ck_need(ck_in(CK_SPINNERS, s), "spinner style must be one of: ${ck_phrase(CK_SPINNERS)}")? }
+    ck_need(has(l, "message") || has(l, "file"), "provide MESSAGE or --file")?
+    ck_need(!has(l, "message") || !has(l, "file"), "MESSAGE and --file are mutually exclusive")?
+    if ck_num(l, "font-size")? is .Some(n) { ck_need(n >= 6.0f64 && n <= 72.0f64, "font-size must be 6...72 points")? }
+}
+
+priv fn ck_overlay(l: CtLine, path: str) fails { CtFail } {
+    match path {
+        "session overlay open" => ck_overlay_open(l)?,
+        "session overlay resize" => {
+            let points: bool = has(l, "width") || has(l, "height")
+            ck_need(!has(l, "full") || !has(l, "size-percent"), "--full cannot be combined with --size-percent")?
+            ck_need(!has(l, "full") || !points, "--full cannot be combined with --width/--height")?
+            ck_need(has(l, "full") || has(l, "size-percent") || points, "provide --size-percent PERCENT, --width/--height POINTS or --full")?
+            ck_points(l)?
+        }
+        "session overlay result" => ck_need(!has(l, "page") || !has(l, "pane"), "--page cannot be combined with --pane")?,
+        "session overlay changes" => ck_need(has(l, "next") != has(l, "prev"), "give exactly one of --next or --prev")?,
+        "session overlay files" => ck_need(!(val(l, "go") ?? "").is_empty(), "--go needs a file number or path")?,
+        "session overlay search" => {
+            let steps: u64 = ck_count(l, "next prev close")
+            ck_need(steps <= 1u64, "--next, --prev and --close are mutually exclusive")?
+            ck_need(steps == 0u64 || !has(l, "text"), "text cannot be combined with --next, --prev or --close")?
+            ck_need(steps == 1u64 || has(l, "text"), "give text, --next, --prev or --close")?
+            ck_need(steps == 1u64 || !(val(l, "text") ?? "").is_empty(), "text must not be empty")?
+        }
+        _ => {}
+    }
+}
+
+priv fn ck_points(l: CtLine) fails { CtFail } {
+    ck_need((ck_int(l, "width")? ?? 1i64) > 0i64 && (ck_int(l, "height")? ?? 1i64) > 0i64, "--width/--height must be positive")?
+}
+
+/// Whether any of `names` was given.
+priv fn ck_any(l: CtLine, names: str) -> bool { ck_count(l, names) > 0u64 }
+
+priv fn ck_cursor(text: str) -> bool { try { let _ = std.text.parse_u64(text)?; true } catch { _ => false } }
+
+/// How many of `names` were given.
+priv fn ck_count(l: CtLine, names: str) -> u64 {
+    let n: u64 = 0u64
+    for name in names.split(" ") { if has(l, name) { n += 1u64 } }
+    n
+}
+
+priv fn ck_overlay_open(l: CtLine) fails { CtFail } {
+    ck_need(!has(l, "companion") || !has(l, "page"), "--page cannot be combined with --companion")?
+    let row: str = if has(l, "companion") { "--companion" } else if has(l, "page") { "--page" } else { "" }
+    let points: bool = has(l, "width") || has(l, "height")
+    ck_need(!has(l, "op-id") || !row.is_empty(), "--op-id requires --companion or --page")?
+    if !row.is_empty() {
+        ck_need(ck_any(l, "html url markdown"), "${row} requires --html, --url or --markdown")?
+        ck_need(!ck_any(l, "pane size-percent width height"), "${row} is full size: it takes no --pane, --size-percent, --width or --height")?
+    }
+    ck_need(!has(l, "block") || !has(l, "wait"), "--block cannot be combined with --wait")?
+    ck_need(ck_count(l, "command html url image markdown text pdf") == 1u64, "provide exactly one of COMMAND, --html, --url, --image, --markdown, --text or --pdf")?
+    for n in "html image markdown text pdf".split(" ") {
+        let p: str = val(l, n) ?? ""
+        if !p.starts_with("/dev/fd/") || p.len() == 8u64 { continue }
+        let digits: bool = true
+        for b in std.bytes.of_str(p[8u64..p.len()]) { if b < '0' || b > '9' { digits = false } }
+        let hint: str = if n == "html" { ", or use zsh =(...) with --block for self-contained HTML" } else { "" }
+        ck_need(!digits, "--${n} ${p} names a process-local file descriptor. Pass a named file${hint}.")?
+    }
+    ck_need(!has(l, "line") || has(l, "text"), "--line requires --text")?
+    ck_need((ck_int(l, "line")? ?? 1i64) >= 1i64, "--line must be 1 or more")?
+    if has(l, "tail") || has(l, "follow-file") {
+        ck_need(has(l, "text"), "--tail and --follow-file require --text")?
+        ck_need(!has(l, "line"), "--tail and --follow-file cannot be combined with --line")?
+        let n: i64 = ck_int(l, "tail")? ?? 1i64
+        ck_need(n >= 1i64 && n <= 100_000i64, "--tail must be 1...100000")?
+    }
+    let page_only: bool = !row.is_empty() || ck_any(l, "block wait navigation js accept-files chromeless persistent browse cwd")
+    let page_flags: str = "--companion, --page, --block, --wait, --navigation, --js, --accept-files, --chromeless, --persistent, --browse or --cwd"
+    ck_need(!has(l, "image") || !page_only, "--image takes no ${page_flags}")?
+    ck_need(!has(l, "markdown") || !ck_any(l, "block wait js accept-files chromeless persistent browse cwd"), "--markdown takes no --block, --wait, --js, --accept-files, --chromeless, --persistent, --browse or --cwd")?
+    ck_need(!has(l, "text") || !page_only, "--text takes no ${page_flags}")?
+    ck_need(!has(l, "pdf") || !page_only, "--pdf takes no ${page_flags}")?
+    let program: bool = has(l, "command")
+    ck_need(program || !(has(l, "wait") || (has(l, "url") && has(l, "block"))), "a page takes no --wait, and a --url page no --block")?
+    ck_need(!has(l, "navigation") || !program, "--navigation requires --html, --url or --markdown")?
+    ck_need(!has(l, "js") || !program, "--js requires --html or --url")?
+    if has(l, "accept-files") {
+        ck_need(has(l, "html"), "--accept-files requires --html")?
+        ck_need(has(l, "js"), "--accept-files requires --js")?
+    }
+    if has(l, "file-drops") {
+        ck_need(has(l, "url") && has(l, "js") && has(l, "chromeless"), "--file-drops requires --url, --js and --chromeless")?
+        ck_need(row.is_empty(), "--file-drops cannot be combined with ${row}")?
+    }
+    if has(l, "chromeless") {
+        ck_need(!program, "--chromeless requires --html or a loopback --url")?
+        ck_need(!has(l, "navigation"), "--chromeless cannot be combined with --navigation")?
+        ck_need(!has(l, "browse"), "--chromeless cannot be combined with --browse")?
+        if val(l, "url") is .Some(u) { ck_need(ck_loopback(u), "--chromeless with --url requires a loopback host: 127.0.0.1, ::1 or localhost")? }
+    }
+    ck_need(!has(l, "persistent") || has(l, "url"), "--persistent requires --url")?
+    ck_need(!has(l, "browse") || has(l, "url"), "--browse requires --url")?
+    if has(l, "esc") {
+        ck_need(has(l, "url"), "--esc requires --url")?
+        ck_need(row.is_empty(), "${row} takes no --esc: its page is the session")?
+    }
+    ck_need(!has(l, "url") || !has(l, "cwd"), "--cwd cannot be combined with --url")?
+    ck_need(!has(l, "pane") || !has(l, "size-percent"), "--pane cannot be combined with --size-percent (pane overlays are always full)")?
+    ck_need(!has(l, "pane") || !points, "--pane cannot be combined with --width/--height (pane overlays are always full)")?
+    ck_points(l)?
+    ck_need(!points || has(l, "size-percent"), "--width/--height need --size-percent")?
+}
+
+/// Whether a web address names this Mac. What is not a web address is left for the app to refuse.
+priv fn ck_loopback(url: str) -> bool {
+    let low: str = url.ascii_lower_str()
+    let from: u64 = if low.starts_with("http://") { 7u64 } else if low.starts_with("https://") { 8u64 } else { return true }
+    let host: str = low[from..low.len()].clone()
+    for stop in ["/", "?", "#"] { host = host.split(stop)[0u64].clone() }
+    if host.starts_with("[::1]") { return true }
+    host = host.split(":")[0u64].clone()
+    host == "127.0.0.1" || host == "localhost"
+}
+
+priv fn ck_other(l: CtLine, path: str) fails { CtFail } {
+    match path {
+        "workspace new" => ck_need(!has(l, "after") || !has(l, "before"), "use either --after or --before, not both")?,
+        "workspace reattach" => ck_need((val(l, "target") ?? "").ascii_lower_str() != "active", "a detached row is never 'active'; pass its id")?,
+        "workspace tint" => ck_tint_value(l)?,
+        "quick type" => ck_need(has(l, "stdin") || has(l, "text"), "provide TEXT or --stdin")?,
+        "sidebar panel height" => ck_need((ck_int(l, "points")? ?? 0i64) > 0i64, "height must be a positive number of points")?,
+        "sidebar panel open" => {
+            ck_need((ck_int(l, "height")? ?? 1i64) > 0i64, "height must be a positive number of points")?
+            ck_need(!has(l, "all-windows") || !has(l, "window"), "--all-windows and --window are exclusive")?
+        }
+        "dashboard" => {
+            let sized: bool = has(l, "font-size") || has(l, "auto-size")
+            if has(l, "close") { ck_need(!has(l, "ids") && !has(l, "mru") && !sized, "--close takes no ids, --mru, or font options")?; return }
+            ck_need(!has(l, "mru") || !has(l, "ids"), "--mru cannot be combined with session ids")?
+            ck_need(has(l, "mru") || has(l, "ids"), "dashboard requires at least one session id (or --mru, or --close)")?
+            ck_need(!has(l, "font-size") || !has(l, "auto-size"), "--font-size is mutually exclusive with --auto-size")?
+            ck_need((ck_num(l, "font-size")? ?? 1.0f64) > 0.0f64, "--font-size must be a positive number")?
+        }
+        "theme set" => ck_need(!has(l, "name") || !has(l, "light"), "Pass either a NAME or --light, not both.")?,
+        "msg send" => ck_need(has(l, "text") != has(l, "stdin"), "provide the body as TEXT or --stdin, exactly one")?,
+        "msg read" => ck_need(!has(l, "timeout") || has(l, "wait"), "--timeout needs --wait")?,
+        "events" => {
+            ck_need(has(l, "run") == has(l, "after"), "events.read requires --run and --after together")?
+            if val(l, "run") is .Some(id) { ck_need(ck_uuid(id), "invalid event run id")? }
+            if val(l, "after") is .Some(n) { ck_need(ck_cursor(n), "invalid event cursor")? }
+            let n: i64 = ck_int(l, "limit")? ?? 1i64
+            ck_need(n >= 1i64 && n <= 1000i64, "event limit must be between 1 and 1000")?
+            for k in rq_kinds(l) { ck_need(ck_in(CK_KINDS, k), "invalid event kind: ${k}")? }
+        }
+        "insert" => {
+            ck_need(has(l, "page") != has(l, "ask"), "give exactly one of --page and --ask")?
+            ck_need(!has(l, "submit") || !has(l, "ask"), "--submit takes a page, not an ask")?
+            ck_need(has(l, "text") != has(l, "stdin"), "give exactly one of TEXT and --stdin")?
+            ck_need((val(l, "window") ?? "").ascii_lower_str() != "active", "--window takes a window id, not active")?
+        }
+        "zmx attach" => ck_workspace(l)?,
+        "zmx reset" => ck_need(has(l, "force"), "--force is required to end the processes in the affected live sessions")?,
+        "zmx kill" => {
+            ck_need(has(l, "force"), "--force is required to destroy a running process")?
+            ck_need(val(l, "target") != .Some("active"), "--target must name a session; 'active' is not accepted here")?
+            ck_need(val(l, "window") != .Some("active"), "--window must name a window; 'active' is not accepted here")?
+        }
+        "ask open" => ck_ask(l)?,
+        _ => {}
+    }
+}
+
+priv fn ck_ask(l: CtLine) fails { CtFail } {
+    ck_need(!(val(l, "title") ?? "").trim().is_empty(), "ask.open requires a title")?
+    let paned: bool = has(l, "pane") || has(l, "pane-id")
+    if has(l, "agent-question") {
+        ck_need(val(l, "style") == .Some("terminal"), "--agent-question takes only the terminal style")?
+        ck_need(paned, "--agent-question requires --pane or --pane-id")?
+        ck_need(!has(l, "follow"), "--agent-question does not take --follow")?
+    } else { ck_need(!has(l, "agent-token"), "--agent-token requires --agent-question")? }
+    ck_need(val(l, "style") != .Some("gui") || !paned || has(l, "target"), "--pane requires a session")?
+    if val(l, "width") is .Some(w) {
+        let n: i64 = try { std.text.parse_i64(w)? } catch { _ => 0i64 }
+        ck_need(n >= 10i64 && n <= 100i64, "width must be 10 to 100")?
+    }
+    let _ = rq_buttons(l)?
+    let _ = rq_choices(l)?
+}

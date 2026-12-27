@@ -1,0 +1,314 @@
+/// What goes into the configuration of each agent and shell, as pure functions of what is there.
+namespace agbloodctl
+
+priv const HK_GENERIC: str = "agterm-agent-status.sh"
+priv const HK_CLAUDE: str = "agterm-claude-status.sh"
+priv const HK_CODEX: str = "agterm-codex-status.sh"
+priv const HK_QUESTION: str = "agterm-claude-question.sh"
+priv const HK_AGY: str = "agterm-agy-status.sh"
+priv const HK_COPILOT: str = "agterm-copilot-status.sh"
+priv const HK_BEGIN: str = "# >>> agterm agent-status >>>"
+priv const HK_END: str = "# <<< agterm agent-status <<<"
+priv const HK_BAKED: str = "# >>> agterm agtermctl path (installer-baked) >>>"
+priv const HK_BAKED_LINES: u64 = 4u64
+
+/// What a merge came to.
+@derive(Eq, Show)
+priv enum HkMerge {
+    /// The new contents.
+    New(str),
+    Same,
+    /// The place is taken by something agterm did not write.
+    Taken,
+    Broken,
+}
+
+priv fn hk_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+priv fn hk_handler(command: str, seconds: i64) -> std.json.Value {
+    ed_object([("type", ed_text("command")), ("command", ed_text(command)), ("timeout", std.json.Value.from_i64(seconds))])
+}
+
+// ---------------------------------------------------------------- Claude Code
+
+/// Event, matcher and the state it sets. `Interrupt` only for a Claude that knows it: an older one refuses the file.
+priv const HK_CLAUDE_EVENTS: [(str, str, str); 6] = [
+    ("UserPromptSubmit", "", "active --blink"),
+    ("PostToolUse", "", "active --blink"),
+    ("Stop", "", "completed --auto-reset"),
+    ("Interrupt", "", "idle"),
+    ("PermissionRequest", "", "blocked"),
+    ("Notification", "permission_prompt", "blocked"),
+]
+
+/// Whether the Claude that printed `version` reads a settings file with events it does not know.
+priv fn hk_claude_reads_unknown(version: str) -> bool {
+    let word: str = version.trim().clone()
+    let end: u64 = word.find(" ") catch { _ => word.len() }
+    let first: str = word[0u64..end].clone()
+    let n: Vec<i64> = Vec.new<i64>()
+    for part in first.split(".") { n.push(std.text.parse_i64(part) catch { _ => { return false } }) }
+    if n.len() != 3u64 { return false }
+    if n[0u64] != 2i64 { return n[0u64] > 2i64 }
+    if n[1u64] != 1i64 { return n[1u64] > 1i64 }
+    n[2u64] >= 101i64
+}
+
+/// One command of a Claude hook entry, brought up to date.
+priv fn hk_claude_command(c: std.json.Value, dir: str, event: str, state: str) -> std.json.Value {
+    let .Some(now) = nd_str(c, "command") else { return c.clone() }
+    let old: str = "${hk_quote("${dir}/${HK_GENERIC}")} "
+    let new: str = "${hk_quote("${dir}/${HK_CLAUDE}")} ${state}"
+    let out: std.json.Value = c.clone()
+    if now == "${old}${state}" || (event == "UserPromptSubmit" && now == "${old}active") { out = ed_set(out, "command", ed_text(new)) } else if now != new { return out }
+    if c.get_view("timeout") is .None { out = ed_set(out, "timeout", std.json.Value.from_i64(5i64)) }
+    out
+}
+
+priv fn hk_names(entry: std.json.Value, dir: str) -> bool {
+    nd_map(entry, "hooks", |c| nd_or(c, "command", "")).any(|c| c.contains("${dir}/${HK_CLAUDE}") || c.contains("${dir}/${HK_GENERIC}"))
+}
+
+priv fn hk_claude(existing: str, dir: str, interrupt: bool) -> HkMerge {
+    let .Some(root) = ed_parse(existing) else { return .Broken }
+    let hooks: std.json.Value = if root.get_view("hooks") is .Some(h) { h.to_owned() } else { ed_object([]) }
+    if !hooks.is_object() { return .Broken }
+    for h in HK_CLAUDE_EVENTS {
+        if h.0 == "Interrupt" && !interrupt { continue }
+        let there: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if hooks.get_view(h.0) is .Some(v) {
+            let .Some(list) = ed_items(v) else { return .Broken }
+            there = list
+        }
+        if there.any(|e| !e.is_object()) { return .Broken }
+        let entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for e in there {
+            let commands: Option<Vec<std.json.Value>> = match e.get_view("hooks") { .Some(c) => ed_items(c), .None => .None }
+            entries.push(match commands { .Some(cs) => ed_set(e, "hooks", ed_list(cs.map(|c| hk_claude_command(c, dir, h.0, h.2)))), .None => e.clone() })
+        }
+        if !entries.any(|e| hk_names(e, dir)) {
+            let run: std.json.Value = ed_list([hk_handler("${hk_quote("${dir}/${HK_CLAUDE}")} ${h.2}", 5i64)])
+            entries.push(if h.1.is_empty() { ed_object([("hooks", run)]) } else { ed_object([("matcher", ed_text(h.1)), ("hooks", run)]) })
+        }
+        hooks = ed_set(hooks, h.0, ed_list(entries))
+    }
+    let done: std.json.Value = ed_set(root, "hooks", hooks)
+    if ed_same(done, root) { .Same } else { .New(ed_print(done)) }
+}
+
+// ---------------------------------------------------------------- shells
+
+priv fn hk_shell(existing: str, script: str) -> HkMerge {
+    if existing.contains(HK_BEGIN) { return .Same }
+    let gap: str = if existing.is_empty() { "" } else if existing.ends_with("\n") { "\n" } else { "\n\n" }
+    .New("${existing}${gap}${HK_BEGIN}\nsource ${hk_quote(script)}\n${HK_END}\n")
+}
+
+/// The wrapper with the CLI's path under its first line. An app that has moved is looked for on PATH.
+priv fn hk_bake(text: str, cli: str) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    let skip: u64 = 0u64
+    for line in text.split("\n") {
+        if skip > 0u64 { skip -= 1u64; continue }
+        if line == HK_BAKED { skip = HK_BAKED_LINES; continue }
+        lines.push(line.clone())
+        if lines.len() == 1u64 && line.starts_with("#!") {
+            for l in [HK_BAKED, "if [ -z \"$${AGTERMCTL:-}\" ]; then", "  AGTERMCTL=${hk_quote(cli)}", "  [ -x \"$$AGTERMCTL\" ] || AGTERMCTL=\"$$(command -v agtermctl || command -v agbloodctl || true)\"", "fi"] { lines.push(l.clone()) }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------- Codex
+
+priv const HK_CODEX_EVENTS: [(str, str); 6] = [
+    ("SessionStart", "session-start"), ("UserPromptSubmit", "user-prompt-submit"), ("PreToolUse", "pre-tool-use"),
+    ("PostToolUse", "post-tool-use"), ("PermissionRequest", "permission-request"), ("Stop", "stop"),
+]
+
+priv fn hk_codex_block(dir: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for h in HK_CODEX_EVENTS {
+        let command: str = toml.format_toml_string("${hk_quote("${dir}/${HK_CODEX}")} ${h.1}")
+        parts.push("[[hooks.${h.0}]]\n[[hooks.${h.0}.hooks]]\ntype = \"command\"\ncommand = ${command}\ntimeout = 5")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn hk_codex(existing: str, dir: str) -> HkMerge {
+    if existing.contains(HK_BEGIN) {
+        let new: str = hk_codex_refresh(existing, dir)
+        return if new == existing { .Same } else { .New(new) }
+    }
+    let text: str = existing.clone()
+    if !existing.trim().is_empty() {
+        let got: Result<toml.Value, toml.Error> = try toml.parse(existing)
+        let .Ok(doc) = move got else { return .Broken }
+        if doc.get("hooks") is .Some(_) { return .Taken }
+        text = hk_codex_drop_notify(existing)
+    }
+    let gap: str = if text.is_empty() { "" } else if text.ends_with("\n") { "\n" } else { "\n\n" }
+    .New("${text}${gap}${HK_BEGIN}\n${hk_codex_block(dir)}\n${HK_END}\n")
+}
+
+/// Rewrites agterm's own block. The trust Codex records for the hooks inside it stays.
+priv fn hk_codex_refresh(text: str, dir: str) -> str {
+    let lines: Vec<str> = text.split("\n").map(|l| l.clone())
+    let .Some(begin) = lines.find_index(|l| l.trim() == HK_BEGIN) else { return text.clone() }
+    let end: u64 = begin + 1u64
+    while end < lines.len() && lines[end].trim() != HK_END { end += 1u64 }
+    if end == lines.len() { return text.clone() }
+    let ours: bool = false
+    let state: u64 = end
+    for i in (begin + 1u64)..end {
+        if lines[i].contains(HK_GENERIC) || lines[i].contains(HK_CODEX) { ours = true }
+        if state == end && lines[i].trim().starts_with("[hooks.state") { state = i }
+    }
+    if !ours { return text.clone() }
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..(begin + 1u64) { out.push(lines[i].clone()) }
+    out.push(hk_codex_block(dir))
+    if state < end { out.push("") }
+    for i in state..lines.len() { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+/// Removes the `notify` line of agterm's first Codex integration, which these hooks replace.
+priv fn hk_codex_drop_notify(text: str) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    let (top, gone): (bool, bool) = (true, false)
+    for line in text.split("\n") {
+        let bare: str = line.trim()
+        if bare.starts_with("[") { top = false }
+        if top && !gone && bare.starts_with("notify") && bare.contains("codex-notify.sh") {
+            if bare[6u64..bare.len()].trim().starts_with("=") { gone = true; continue }
+        }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+// ---------------------------------------------------------------- Antigravity (agy) and Copilot
+
+/// Whether `command` runs one of agterm's adapters and nothing else.
+priv fn hk_is_adapter(command: str, names: str, actions: str) -> bool {
+    let at: u64 = command.rfind(" ") catch { _ => { return false } }
+    if !ck_in(actions, command[at + 1u64..command.len()]) { return false }
+    let path: str = command[0u64..at].clone()
+    let quoted: bool = path.len() > 1u64 && ((path.starts_with("'") && path.ends_with("'")) || (path.starts_with("\"") && path.ends_with("\"")))
+    if quoted { path = path[1u64..path.len() - 1u64].clone() }
+    for c in ["'", "\"", ";", "|", "&", "`", "<", ">", "(", ")", "\n"] { if path.contains(c) { return false } }
+    if !quoted && (path.contains(" ") || path.contains("\t")) { return false }
+    ck_in(names, fm_base(path))
+}
+
+/// Every command an agent's hook table runs; nothing when part of it has another shape.
+priv fn hk_commands(table: std.json.Value) -> Option<Vec<str>> {
+    let found: Vec<str> = Vec.new<str>()
+    let .Some(events) = ed_pairs(table) else { return .None }
+    for e in events {
+        let .Some(entries) = ed_items(e.1) else { return .None }
+        for entry in entries {
+            let handlers: Vec<std.json.Value> = [entry.clone()]
+            if entry.get_view("hooks") is .Some(inner) {
+                let .Some(list) = ed_items(inner) else { return .None }
+                handlers = list
+            }
+            for h in handlers {
+                let c: str = nd_str(h, "command") ?? nd_or(h, "bash", "")
+                if c.is_empty() { return .None }
+                found.push(c)
+            }
+        }
+    }
+    .Some(found)
+}
+
+priv fn hk_agy(existing: str, dir: str) -> HkMerge {
+    let .Some(root) = ed_parse(existing) else { return .Broken }
+    let wrapper: str = hk_quote("${dir}/${HK_AGY}")
+    let block: std.json.Value = ed_object([
+        ("PreInvocation", ed_list([hk_handler("${wrapper} invocation", 5i64)])),
+        ("PreToolUse", ed_list([ed_object([("matcher", ed_text("ask_question|ask_permission")), ("hooks", ed_list([hk_handler("${wrapper} ask", 5i64)]))])])),
+        ("Stop", ed_list([hk_handler("${wrapper} stop", 5i64)])),
+    ])
+    if root.get_view("agterm-status") is .Some(now) {
+        if ed_same(now, block) { return .Same }
+        let commands: Vec<str> = hk_commands(now) ?? Vec.new<str>()
+        if commands.is_empty() || commands.any(|c| !hk_is_adapter(c, "${HK_AGY} agy-status-hook.sh", "invocation ask tool-done stop")) { return .Taken }
+    }
+    .New(ed_print(ed_set(root, "agterm-status", block)))
+}
+
+/// Puts agterm's status line first and the user's own command, if any, behind it.
+priv fn hk_agy_line(existing: str, dir: str) -> HkMerge {
+    let .Some(root) = ed_parse(existing) else { return .Broken }
+    let adapter: str = "${hk_quote("${dir}/${HK_AGY}")} statusline"
+    let .Some(line) = root.get_view("statusLine") else {
+        let new: std.json.Value = ed_object([("type", ed_text("command")), ("command", ed_text(adapter)), ("stack_with_default", std.json.Value.Bool { value: true })])
+        return .New(ed_print(ed_set(root, "statusLine", new)))
+    }
+    if !line.is_object() || nd_or(line, "type", "command") != "command" || (nd_has(line, "enabled") && !nd_bool(line, "enabled")) { return .Taken }
+    let command: str = nd_or(line, "command", "")
+    if command.trim().is_empty() { return .Taken }
+    let new: str = "${adapter} ${hk_quote(command)}"
+    if command.contains(HK_AGY) {
+        let .Some(own) = hk_agy_wrapped(command) else { return .Taken }
+        new = if own.is_empty() { adapter } else { "${adapter} ${hk_quote(own)}" }
+    }
+    if new == command { return .Same }
+    .New(ed_print(ed_set(root, "statusLine", ed_set(line, "command", ed_text(new)))))
+}
+
+/// The user's command inside a status line agterm wrote, empty when there is none; nothing for an edited one.
+priv fn hk_agy_wrapped(command: str) -> Option<str> {
+    let mark: str = "/${HK_AGY}' statusline"
+    let at: u64 = command.find(mark) catch { _ => { return .None } }
+    let rest: str = command[at + mark.len()..command.len()].clone()
+    if !command.starts_with("'") { return .None }
+    if rest.is_empty() { return .Some("") }
+    if !rest.starts_with(" '") || !rest.ends_with("'") || rest.len() < 4u64 { return .None }
+    let quoted: str = rest[2u64..rest.len() - 1u64].clone()
+    let own: str = quoted.replace("'\\''", "'")
+    if " ${hk_quote(own)}" == rest { .Some(own) } else { .None }
+}
+
+priv fn hk_copilot_table(rows: Vec<(str, str, str)>, wrapper: str) -> std.json.Value {
+    let hooks: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    for r in rows {
+        let h: std.json.Value = ed_object([("type", ed_text("command")), ("bash", ed_text("${wrapper} ${r.1}")), ("timeoutSec", std.json.Value.from_i64(5i64))])
+        hooks.push((r.0.clone(), ed_list([if r.2.is_empty() { h } else { ed_set(h, "matcher", ed_text(r.2)) }])))
+    }
+    ed_object([("version", std.json.Value.from_i64(1i64)), ("hooks", ed_object(hooks))])
+}
+
+priv fn hk_copilot(existing: str, dir: str) -> HkMerge {
+    let new: std.json.Value = hk_copilot_table([
+        ("userPromptSubmitted", "work", ""), ("postToolUse", "work", ""), ("postToolUseFailure", "work", ""),
+        ("notification", "ask", "permission_prompt"), ("agentStop", "stop", ""), ("sessionEnd", "end", ""),
+    ], hk_quote("${dir}/${HK_COPILOT}"))
+    if existing.trim().is_empty() { return .New(ed_print(new)) }
+    let .Some(root) = ed_parse(existing) else { return .Broken }
+    if ed_same(root, new) { return .Same }
+    for p in ed_pairs(root) ?? Vec.new<(str, std.json.Value)>() { if !ck_in("version hooks", p.0) { return .Taken } }
+    let commands: Vec<str> = match root.get_view("hooks") { .Some(h) => hk_commands(h) ?? Vec.new<str>(), .None => Vec.new<str>() }
+    if commands.is_empty() || commands.any(|c| !hk_is_adapter(c, HK_COPILOT, "work ask stop end")) { return .Taken }
+    .New(ed_print(new))
+}
+
+/// Whether `text` is the Copilot recipe agterm's cookbook published before it had an installer.
+priv fn hk_is_recipe(text: str) -> bool {
+    let .Some(root) = ed_parse(text) else { return false }
+    ed_same(root, hk_copilot_table([
+        ("userPromptSubmitted", "active --blink", ""), ("postToolUse", "active --blink", ""),
+        ("agentStop", "completed --auto-reset", ""), ("notification", "blocked", "permission_prompt"),
+    ], "$$HOME/.config/agterm/agent-status/${HK_GENERIC}"))
+}
+
+/// OpenCode's major version, from what `opencode --version` prints.
+priv fn hk_opencode_major(said: str) -> Option<str> {
+    let s: str = said.trim().clone()
+    if s.starts_with("opencode ") { s = s[9u64..s.len()].clone() }
+    if s.starts_with("v") { s = s[1u64..s.len()].clone() }
+    if s.starts_with("1.") { .Some("v1") } else if s.starts_with("2.") { .Some("v2") } else { .None }
+}

@@ -1,0 +1,83 @@
+/// The control socket: one request line out, one reply line back.
+namespace agbloodctl
+
+/// A request that got no answer.
+pub struct CtLost {
+    text: str,
+    /// Nothing listens there now; an app that restarts will again.
+    refused: bool = false,
+    /// The request had been sent, so it may have been carried out.
+    sent: bool = false,
+    /// The caller's own time ran out.
+    late: bool = false,
+}
+
+priv struct CtReply {
+    priv ok: bool,
+    /// The reply as it came.
+    priv line: str,
+    /// Its `result`; null, in which no field is found, when it has none.
+    priv result: std.json.Value,
+    priv error: str,
+}
+
+priv struct CtWire {
+    priv path: str,
+    /// When to give up on a reply, on the monotonic clock; 0 waits for as long as it takes.
+    priv until_ns: u64,
+}
+
+/// `--socket`, `$AGTERM_STATE_DIR/agterm.sock`, the app this shell runs in, or the installed app's.
+priv fn cl_path(l: CtLine) -> str needs { std.sys.Env } {
+    if val(l, "socket") is .Some(p) { return p }
+    if std.sys.Env.var("AGTERM_STATE_DIR") is .Some(dir) { return "${dir}/agterm.sock" }
+    if std.sys.Env.var("AGTERM_SOCKET") is .Some(p) { if !p.is_empty() { return p.clone() } }
+    if std.sys.Env.var("AGTERM_BLOOD_STATE_DIR") is .Some(dir) { return "${dir}/agterm.sock" }
+    "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/agterm-blood/agterm.sock"
+}
+
+priv fn cl_send(w: CtWire, r: CtReq) -> CtReply needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { CtLost } {
+    let line: str = rq_line(r)
+    if line.len() > RQ_MAX_LINE { fail CtLost { text: "request too large (${line.len()} bytes, cap ${RQ_MAX_LINE}) — split the input into smaller requests" } }
+    if w.path.len() >= 104u64 { fail CtLost { text: "socket path too long (${w.path.len()} bytes): ${w.path}" } }
+    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(w.path)
+    let fd: std.os.Fd = match move got { .Ok(fd) => move fd, .Err(e) => fail cl_unreachable(w.path, e.kind) }
+    let answer: Result<std.bytes.Bytes, CtLost> = try cl_exchange(fd, w, "${line}\n")
+    let _ = try std.sys.Net.close(move fd)
+    let bytes: std.bytes.Bytes = match move answer { .Ok(b) => move b, .Err(e) => fail move e }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    let .Ok(root) = move parsed else { fail CtLost { text: "could not decode response: it is not JSON", sent: true } }
+    if !nd_has(root, "ok") { fail CtLost { text: "could not decode response: it has no ok field", sent: true } }
+    let result: std.json.Value = nd_copy(root, "result")
+    CtReply { ok: nd_bool(root, "ok"), line: text, result, error: nd_or(root, "error", "unknown error") }
+}
+
+priv fn cl_unreachable(path: str, kind: std.sys.IoKind) -> CtLost {
+    let refused: bool = kind == std.sys.IoKind.Other { code: std.os.ECONNREFUSED }
+    let hint: str = if refused || kind is .NotFound { "agterm-blood may be stopped or unable to accept connections" } else { "is agterm-blood running?" }
+    CtLost { text: "connect(${path}) failed: ${kind.message()} — ${hint}", refused }
+}
+
+/// Everything up to the first line break. A reply cut off by the end of the connection counts as whole.
+priv fn cl_exchange(fd: std.os.Fd, w: CtWire, line: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { CtLost } {
+    try { std.sys.Net.send(fd, std.bytes.of_str(line).view_of())? } catch { e => { fail CtLost { text: "write failed: ${e.kind.message()}" } } }
+    if w.until_ns > 0u64 { let _ = try std.sys.Net.set_nonblocking(fd, true) }
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let from: u64 = all.len()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut all, 65_536u64)
+        match got {
+            .Ok(n) => {
+                for i in from..all.len() { if all.view_of()[i] == 0x0Au8 { all.truncate(i); return all } }
+                if n == 0u64 { if all.is_empty() { fail CtLost { text: "no response from ${w.path}", sent: true } }; return all }
+            }
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) { fail CtLost { text: "no response from ${w.path}", sent: true } }
+                if std.sys.Clock.now() >= w.until_ns { fail CtLost { text: "timed out", sent: true, late: true } }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+    }
+}
