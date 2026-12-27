@@ -1,0 +1,84 @@
+namespace bterm
+
+/// A blinking cursor changes between two frames that differ in nothing else. Both are kept, so that a blink shows
+/// the other one and builds nothing.
+priv struct BlPair {
+    /// The frame that is not on the screen, once a blink has drawn it.
+    priv other: Option<ui.engine.FrameBuffers> = .None,
+    /// The window holds a frame the scene did not draw last.
+    priv swapped: bool = false,
+}
+
+/// Whether nothing but a cursor's blink can change the window at this tick.
+priv fn bl_only(mut win: BtWin, now_ns: u64) -> bool {
+    if !win.has_presented || win.model.dirty || win.input_dirty || win.first_frame || win.pending_show || win.live
+        || win.scene.wants_frame() || bt_submit_pending(win)
+    {
+        return false
+    }
+    for i in 0..win.model.panes.len() {
+        if !bt_pane_on_screen(win.model, win.model.panes[i].id) { continue }
+        let p: view ui.terminal.PaneState = win.model.panes[i].state
+        if p.dirty || p.has_pending_snapshot() || p.has_pending_media_sync() || p.next_animation_deadline_ns() is .Some(_) { return false }
+        if bl_else_due(mut win.model.panes[i].state, now_ns) { return false }
+    }
+    true
+}
+
+/// Whether the pane has something to do now besides its blink.
+priv fn bl_else_due(mut p: ui.terminal.PaneState, now_ns: u64) -> bool {
+    let (blinks, on): (bool, bool) = (p.cursor_blink_enabled, p.cursor_blink_on)
+    p.cursor_blink_enabled = false
+    p.cursor_blink_on = true
+    let due: Option<u64> = p.next_tick_deadline_ns(now_ns)
+    p.cursor_blink_enabled = blinks
+    p.cursor_blink_on = on
+    if due is .Some(at) { at <= now_ns } else { false }
+}
+
+/// Shows the window after a tick that `bl_only` spoke for.
+priv fn bl_step(mut win: BtWin, now_ns: u64) needs { ui.WindowHost } {
+    let turned: bool = false
+    for p in win.model.panes { if p.state.dirty && bt_pane_on_screen(win.model, p.id) { turned = true } }
+    if !turned { return }
+    bl_own_text(mut win)
+    if win.blink.other is .None {
+        let last: ui.engine.FrameBuffers = std.mem.replace(mut win.sh.core.fb, ui.engine.FrameBuffers.new())
+        bt_step_present_window(mut win, now_ns, false, false)
+        // Too early for a frame: the last one stays.
+        if win.sh.core.fb.quads.is_empty() { win.sh.core.fb = move last; win.sh.core.plan_frame() } else { win.blink = BlPair { other: .Some(move last), swapped: false } }
+        return
+    }
+    bl_swap(mut win)
+    for i in 0..win.model.panes.len() {
+        if bt_pane_on_screen(win.model, win.model.panes[i].id) { win.model.panes[i].state.dirty = false }
+    }
+    if win.hidden {
+        let _ = win.sh.present_offscreen(mut win.scene, .Paint, false)
+    } else {
+        let _ = win.sh.present(mut win.scene, .Paint, false)
+    }
+    win.last_present_ns = now_ns
+}
+
+/// A frame refers to the text of the scene, which the next one overwrites.
+priv fn bl_own_text(mut win: BtWin) {
+    if win.sh.core.fb.text.is_empty() { win.sh.core.fb.text.push_bytes(win.scene.slab.v.decl.bytes.view_of()) }
+}
+
+priv fn bl_swap(mut win: BtWin) {
+    if std.mem.replace(mut win.blink.other, .None) is .Some(other) {
+        let last: ui.engine.FrameBuffers = std.mem.replace(mut win.sh.core.fb, move other)
+        win.blink.other = .Some(move last)
+        win.blink.swapped = !win.blink.swapped
+        win.sh.core.plan_frame()
+    }
+}
+
+/// Before the scene draws: gives it its own last frame back. Returns whether the screen shows the other one.
+priv fn bl_forget(mut win: BtWin) -> bool {
+    let swapped: bool = win.blink.swapped
+    if swapped { bl_swap(mut win) }
+    win.blink = BlPair {}
+    swapped
+}

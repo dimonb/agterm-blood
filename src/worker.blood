@@ -241,8 +241,8 @@ priv const bt_MUX_MAX_RX_PER_PANE: u64 = 8_388_608u64
 /// Waking the app costs far more than parsing a line, and nobody sees the output of these panes.
 priv const bt_MUX_QUIET_NS: u64 = 100_000_000u64
 priv const bt_MUX_QUIET_MAX: u64 = 1_048_576u64
-/// How often such a pane is asked whether its program reads a password.
-priv const bt_MUX_QUIET_PW_NS: u64 = 1_000_000_000u64
+/// How often a pane is asked whether its program reads a password, unless it is on the screen and was busy within that time.
+priv const bt_MUX_REST_PW_NS: u64 = 1_000_000_000u64
 priv const bt_MUX_MAX_TX_PER_PANE: u64 = 16_777_216u64
 priv const bt_MUX_READ_CAP: u64 = 65_536u64
 priv const bt_MUX_COALESCE_MAX_BYTES: u64 = 262_144u64
@@ -290,6 +290,8 @@ priv struct BtMuxSlot {
     /// There may be something to read. Set by the poller, and unset only by a read that found nothing.
     ready: bool,
     quiet: bool,
+    /// The last output or input.
+    busy_ns: u64,
     draining: bool,
     closed_sent: bool,
     last_pw: bool,
@@ -713,9 +715,17 @@ priv fn bt_mux_push_event(mut out: Vec<BtMuxEvent>, move ev: BtMuxEvent) {
     }
 }
 
-priv fn bt_mux_send(mut slots: Vec<BtMuxSlot>, mux_id: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc, std.Log } {
+/// How often the pane is asked whether its program reads a password. A holder tells by itself.
+priv fn bt_mux_pw_every(slot: BtMuxSlot, now_ns: u64) -> u64 {
+    if slot.quiet || dm_elapsed_ns(slot.busy_ns, now_ns) >= bt_MUX_REST_PW_NS { bt_MUX_REST_PW_NS } else { dm_LINE_MODE_CHECK_INTERVAL_NS }
+}
+
+priv fn bt_mux_send(mut slots: Vec<BtMuxSlot>, mux_id: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     if bytes.len() == 0u64 { return }
-    if bt_mux_find_slot(slots, mux_id) is .Some(idx) && !slots[idx].draining { bt_mux_send_tx_slot(mut slots[idx], bytes) }
+    if bt_mux_find_slot(slots, mux_id) is .Some(idx) && !slots[idx].draining {
+        slots[idx].busy_ns = std.sys.Clock.now()
+        bt_mux_send_tx_slot(mut slots[idx], bytes)
+    }
 }
 
 priv fn bt_mux_unsent(shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>) -> Vec<(u64, std.bytes.Bytes)> {
@@ -798,6 +808,7 @@ priv fn bt_mux_worker_main(
                         reg_state: 0u8,
                         ready: true,
                         quiet: false,
+                        busy_ns: std.sys.Clock.now(),
                         draining: false,
                         closed_sent: false,
                         last_pw: false,
@@ -821,7 +832,14 @@ priv fn bt_mux_worker_main(
                 }
             }
         }
-        if quiet_new { for k in 0..slots.len() { slots[k].quiet = quiet.contains(slots[k].mux_id) } }
+        if quiet_new {
+            for k in 0..slots.len() {
+                let unseen: bool = quiet.contains(slots[k].mux_id)
+                // One that comes on the screen is asked at once.
+                if slots[k].quiet && !unseen { slots[k].busy_ns = std.sys.Clock.now(); slots[k].last_pw_check_ns = 0u64 }
+                slots[k].quiet = unseen
+            }
+        }
         let hit_read_cap: bool = false
         let need_reap_poll: bool = false
         let now_ns: u64 = if slots.len() > 0u64 { std.sys.Clock.now() } else { 0u64 }
@@ -877,6 +895,7 @@ priv fn bt_mux_worker_main(
                         }
                     }
                     if rx_buf.len() > 0u64 {
+                        slots[i].busy_ns = now_ns
                         let got: u64 = rx_buf.len()
                         bt_mux_push_output_slice(mut out_events, slot_id, rx_buf.view_of())
                         bt_mux_add_queued(mut batch_rx_bytes, slot_id, got)
@@ -893,9 +912,9 @@ priv fn bt_mux_worker_main(
                 }
                 if io_take_copied(mut slots[i].local) is .Some(text) { out_events.push(BtMuxEvent.Copied { mux_id: slot_id, text }) }
                 if !slots[i].draining {
-                    let last_pw_ns: u64 = slots[i].last_pw_check_ns
-                    let every_ns: u64 = if slots[i].quiet { bt_MUX_QUIET_PW_NS } else { dm_LINE_MODE_CHECK_INTERVAL_NS }
-                    if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= every_ns {
+                    // On a common beat, so that a hundred panes are one wake-up.
+                    let every_ns: u64 = bt_mux_pw_every(slots[i], now_ns)
+                    if io_is_kept(slots[i].local) || slots[i].last_pw_check_ns / every_ns != now_ns / every_ns {
                         slots[i].last_pw_check_ns = now_ns
                         let pw: bool = io_asks_password(slots[i].local)
                         if pw != slots[i].last_pw {
@@ -1028,10 +1047,14 @@ priv fn bt_mux_worker_main(
             .Some(bt_MUX_SHORT_POLL_NS)
         } else if need_reap_poll {
             .Some(dm_EXIT_REAP_POLL_NS)
-        } else if slots.len() > 0u64 {
-            .Some(dm_LINE_MODE_CHECK_INTERVAL_NS)
         } else {
-            .None
+            let next: Option<u64> = .None
+            for k in 0..slots.len() {
+                if slots[k].draining || io_is_kept(slots[k].local) { continue }
+                let every_ns: u64 = bt_mux_pw_every(slots[k], now_ns)
+                next = .Some(std.num.min(next ?? every_ns, every_ns - now_ns % every_ns))
+            }
+            next
         }
         if waiting_ns != 0u64 {
             let left: u64 = bt_MUX_QUIET_NS.saturating_sub(dm_elapsed_ns(waiting_ns, now_ns))
