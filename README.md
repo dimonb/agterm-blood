@@ -223,8 +223,9 @@ A drop goes to the pane under the pointer and leaves the keyboard where it was. 
 page's title strip and the find bar let no drop through.
 
 Text of several lines, or with control characters, is pasted with ⌘V or a right click only after a question. A drop asks
-only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then.
-`session.paste.text` sends the text of its caller as it is.
+only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then. Without
+bracketed paste a tab counts too: zsh completes at one, which can run a command in the text. `session.paste.text` asks and
+refuses nothing: control characters in the text of its caller become spaces.
 
 A right click pastes too, unless the program follows the mouse; Shift makes it paste there as well. "Right-click pastes"
 in Settings, or `right_click_paste = false`, turns that off.
@@ -235,14 +236,15 @@ A session of another Mac takes no files and no pictures yet: they are on this on
 
 A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
 `ask` or `deny`. A program that wants to read the clipboard always gets a question first, and an empty answer after a
-no. The question names the session, also when that is in the background, and waits while something else is open. Only a
+no; any other selection than the clipboard is answered as empty. The question names the session, also when that is in the background, and waits while something else is open. Only a
 click allows; Esc refuses. "Don’t ask again, in any session, until I quit" keeps the answer for every program, for reads
 or for writes; a change of the write setting in Settings forgets the one for writes.
 
 `agbloodctl clipboard set TEXT`, or with the text on stdin, puts it on the clipboard of every window that shows the pane
-it runs in, here and on other Macs, each by its own setting; one over ssh that denies it still counts as done. The limit is 1 MB, and 12 KB for a window attached over ssh,
-where the text can break an escape sequence that the program is just writing. A shell started by an older build of this app
-cannot pass the text on, so only the window here gets it.
+it runs in, here and on other Macs, each by its own setting; one over ssh that denies it still counts as done. The limit is
+about 1 MB, less for text with many line ends or quotes, and 12 KB for a window attached over ssh, where the text can break
+an escape sequence that the program is just writing. A shell started by an older build of this app cannot pass the text on,
+so only the window here gets it.
 
 ## Pages
 
