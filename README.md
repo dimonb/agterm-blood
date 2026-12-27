@@ -118,10 +118,28 @@ own link between Macs, which this app replaces: `zmx.present` `catalog.op` `cata
 
 ## Notifications
 
-A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. A click goes to the session it came
-from. The session on screen posts none, except through `notify`, and a snoozed one stays quiet. Coming to a session
-takes its notifications out of Notification Center. macOS has to allow them for AgtermBlood in System Settings ▸
-Notifications; while it does not, they are dropped without a word.
+A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. Without a title it has the session's
+name. A click goes to the session it came from. Each one raises the session's unseen count, on its row, its workspace
+and, for all windows together, on the Dock icon (99 at most), and sends a `notify` event, which runs `notify` hooks.
+
+The pane you type in posts none, except through `notify`. A snoozed session shows no banner and its count is in no
+total until it wakes; `tree` reports it as `unseen` all the same. Coming to a session, its other pane or its window
+clears the count and takes its notifications out of Notification Center. A key clears the count alone, and
+`session type` leaves it.
+
+A custom command or a hook that fails while the app is in the background posts a notification, a hook once until it
+succeeds.
+
+macOS asks once whether AgtermBlood may notify. While it may not, `notify` says so in `result.text`, and so does
+Settings ▸ Notifications, which leads to the place in System Settings. That page, or `config.toml`, has the rest:
+
+| Key | Values | |
+|---|---|---|
+| `notification_banners` | `true`, `false` | Without banners the counts and events stay, and `notify` says that it posted none |
+| `notification_badges` | `true`, `false` | Whether counts show on rows and the Dock icon. They are kept meanwhile |
+| `badge_reset` | `first-key`, `enter`, `never` | Which key typed in a session clears its count |
+| `dock_bounce` | `off`, `once`, `until-focused` | How the Dock icon bounces for one that comes in the background, with banners off too |
+| `notification_sound` | a system sound, `""` | What a banner plays |
 
 ## Agent status
 
