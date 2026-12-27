@@ -59,7 +59,10 @@ blood build --dev bterm.main -o /tmp/bterm
 | `transport.blood` | `dm_` / `bt_` | Local PTY launch, `OSC 7` CWD decoding, and shell-integration setup |
 | `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
 | `worker.blood` | `dm_` / `bt_` | Multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
-| `main.blood` | `dm_` / `bt_` | `bterm.main` entry point and multi-window/tab/split app host (`bt_run_app`) |
+| `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, app state (`BtApp`, `BtWin`) and main loop (`bt_run_app`) |
+| `input.blood` | `bt_` | Keys, mouse, overlays and control messages: `bt_handle_host_event`, `bt_exec_action`, `bt_handle_msg` |
+| `windows.blood` | `bt_` | Opening, laying out, presenting and closing windows, tabs and panes; the quick terminal |
+| `settings.blood` | `bt_` | Applying themes, fonts and configuration to open windows, and saving changes |
 
 ## Notes & limitations
 

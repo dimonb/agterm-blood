@@ -19,7 +19,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - It cannot check a real keyboard, IME or window focus: ask the user to try those
 
 ## Gotchas
-- Overlays are drawn in `src/chrome.blood`; their input is `bt_handle_overlay_event` in `src/main.blood`
+- Overlays are drawn in `src/chrome.blood`; their input is `bt_handle_overlay_event` in `src/input.blood`
 - `ui` scene fields keep mouse selection to themselves and know only single clicks; the palette field sends the mouse to `ui.TextField.pointer_event`
 - A focused scene field also moves the IME cursor; `bt_sync_cursor_and_ime` runs after present and must set it back
 - The user's app runs from `build/agterm-blood.app` in the main checkout: rebuild it, but never restart it yourself

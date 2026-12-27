@@ -1,0 +1,1859 @@
+/// Keys, the mouse and the messages of the window's own controls: what an event means, and who gets it.
+namespace bterm
+
+priv const dm_IME_BUF_CAP: u64 = 1024u64
+
+priv fn dm_read_ime(sh: ui.Window, kind: u32, mut scratch: buf<u8>) -> str needs { ui.WindowHost } {
+    if kind != ui.engine.EV_PREEDIT && kind != ui.engine.EV_COMMIT {
+        return ""
+    }
+    let got: u64 = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut scratch, 0u64, dm_IME_BUF_CAP)
+        if kind == ui.engine.EV_PREEDIT { sh.ime_preedit(mut dst) } else { sh.ime_commit(mut dst) }
+    }
+    if got == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(got)
+    let i: u64 = 0u64
+    while i < got {
+        out.push_byte(scratch.get(i))
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn bt_is_left_button(mods: u32) -> bool {
+    ui.engine.button_from_mods(mods) is ui.Button.Left
+}
+
+priv fn bt_button_bit(mods: u32) -> u8 {
+    match ui.engine.button_from_mods(mods) {
+        .Left => 1u8,
+        .Right => 2u8,
+        .Middle => 4u8,
+    }
+}
+
+priv const bt_PALETTE_MAX_QUERY_BYTES: u64 = 128u64
+
+priv fn bt_clear_pending_clipboard_if_overlay(mut app: BtApp, wi: u64) {
+    if bt_overlay_is_confirm_kind(app.wins[wi].model.overlay, BtConfirmKind.ClipboardWrite) {
+        app.wins[wi].pending_clipboard = ""
+    }
+}
+
+priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
+    win.dragging = false
+    win.drag_split = .None
+    win.drag_side = false
+    win.bar_press_active = false
+    win.chrome_buttons_down = 0u8
+    if win.pane_buttons_down != 0u8 || (win.pane_capture_id is .Some(_)) {
+        let pi: u64 = 0u64
+        while pi < win.model.panes.len() {
+            win.model.panes[pi].state.drag = ui.terminal.DragState.None
+            pi += 1u64
+        }
+    }
+    win.pane_buttons_down = 0u8
+    win.pane_capture_id = .None
+    win.last_ptr_in_bar = false
+    if win.last_cursor == .ResizeEW || win.last_cursor == .ResizeNS {
+        if win.sh.set_cursor(.Default) {
+            win.last_cursor = .Default
+        }
+    }
+}
+
+priv fn bt_refresh_palette_entries_win(
+    mut win: BtWin,
+    platform: ui.terminal.HostPlatform,
+    km: BtKeymap,
+) {
+    // The rows belong to the caller of `pick.open` until it is answered.
+    if win.model.pick is .Some(_) { return }
+    win.model.palette_entries = km_palette_entries_for(platform, km)
+    let query: str = if win.model.overlay is BtOverlay.Palette { .. } { win.model.field.value.clone() } else { "" }
+    win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), query)
+}
+
+priv fn bt_refresh_palette_entries_all(mut app: BtApp) {
+    let i: u64 = 0u64
+    while i < app.wins.len() {
+        bt_refresh_palette_entries_win(mut app.wins[i], app.platform, app.keymap)
+        i += 1u64
+    }
+}
+
+/// Whether the pointer is over the sidebar or the title bar, whose controls the scene handles.
+priv fn bt_over_chrome(m: BtWinModel, px: f32, py: f32) -> bool {
+    py < bt_chrome_bar_height(m) || px < bt_sidebar_w(m)
+}
+
+priv fn bt_find_parent_split(nodes: [LyNode], child_idx: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = nodes.len()
+    while i < n {
+        if nodes[i] is LyNode.Split { first, second, .. } {
+            if first == child_idx || second == child_idx {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_nudge_split(mut ws: LyWorkspace, want_dir: SplitDir, delta: f32) -> bool {
+    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return false
+    }
+    let active: u64 = ws.active
+    let focused: PaneId = ws.tabs[active].focused
+    let .Some(loc) = ly_find_pane_in_tab(ws.tabs[active], focused) else {
+        return false
+    }
+    let cur: u64 = loc.node_idx
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        let .Some(parent_idx) = bt_find_parent_split(ws.tabs[active].nodes.view_of(), cur) else {
+            return false
+        }
+        if ws.tabs[active].nodes[parent_idx] is LyNode.Split { id, dir, ratio, .. } {
+            if dir == want_dir {
+                return ly_resize_split(mut ws, id, ratio + delta)
+            }
+        }
+        cur = parent_idx
+        steps += 1u64
+    }
+    false
+}
+
+priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost } {
+    if win.model.overlay is BtOverlay.Palette { .. } {
+        win.model.overlay = BtOverlay.None
+    } else {
+        bt_clear_win_pointer_state(mut win)
+        win.model.palette_entries = km_palette_entries_for(win.model.platform, km)
+        win.model.field.set("")
+        bt_palette_edited(mut win.model)
+    }
+    win.model.dirty = true
+}
+
+priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
+    if win.model.overlay is BtOverlay.Settings { .. } {
+        win.model.overlay = BtOverlay.None
+    } else {
+        bt_clear_win_pointer_state(mut win)
+        win.model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Appearance }
+    }
+    win.model.dirty = true
+}
+
+priv fn bt_pop_utf8_scalar(s: str) -> str {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    let i: u64 = n - 1u64
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    s[0u64..i].clone()
+}
+
+priv fn bt_sanitize_single_line(s: str, max_bytes: u64) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if n < max_bytes { n } else { max_bytes })
+    let i: u64 = 0u64
+    while i < n && out.len() < max_bytes {
+        let b: u8 = s.byte(i)
+        if b == '\r' || b == '\n' {
+            break
+        }
+        if b >= 0x20u8 && b != 0x7Fu8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let len: u64 = out.len()
+    if len > 0u64 && i < n && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        let end: u64 = len
+        let v: [u8] = out.view_of()
+        while end > 0u64 && (v[end - 1u64] & 0xC0u8) == 0x80u8 {
+            end -= 1u64
+        }
+        if end > 0u64 && (v[end - 1u64] & 0xC0u8) == 0xC0u8 {
+            end -= 1u64
+        }
+        let trimmed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+        let k: u64 = 0u64
+        while k < end {
+            trimmed.push_byte(v[k])
+            k += 1u64
+        }
+        return trimmed.into_str_lossy()
+    }
+    out.into_str_lossy()
+}
+
+priv fn bt_clipboard_preview(text: str) -> str {
+    let line: str = bt_sanitize_single_line(text, 256u64)
+    let has_nl: bool = false
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == '\r' || b == '\n' {
+            has_nl = true
+            break
+        }
+        i += 1u64
+    }
+    if has_nl {
+        std.text.concat(ch_truncate_utf8(line, 82u64), " (+more lines)")
+    } else {
+        line
+    }
+}
+
+/// Lists the rows for the palette's changed text, from the first one.
+priv fn bt_palette_edited(mut m: BtWinModel) {
+    m.palette_filtered = km_filter_palette(m.palette_entries.view_of(), m.field.value)
+    m.overlay = BtOverlay.Palette { selected: 0u64 }
+    m.dirty = true
+}
+
+/// Typed or pasted text, in place of the selection.
+priv fn bt_palette_insert(mut win: BtWin, extra: str, now_ns: u64) {
+    if !(win.model.overlay is BtOverlay.Palette { .. }) { return }
+    let kept: u64 = win.model.field.value.len() - win.model.field.selected().len()
+    let clean: str = bt_sanitize_single_line(extra, bt_PALETTE_MAX_QUERY_BYTES.saturating_sub(kept))
+    if clean.is_empty() { return }
+    if win.model.field.commit(clean, now_ns) is .Changed { bt_palette_edited(mut win.model) }
+}
+
+/// Places the caret, or selects by dragging and double clicks, in the palette's field. `false` leaves the event to
+/// the scene, whose own fields know only single clicks.
+priv fn bt_palette_mouse(mut win: BtWin, ev: ui.engine.HostEvent, now_ns: u64) -> bool {
+    if !(win.model.overlay is BtOverlay.Palette { .. }) { return false }
+    let .Some(r) = win.scene.rect_of(ch_palette_field_id()) else { return false }
+    let (x, y): (f32, f32) = (win.pointer_x, win.pointer_y)
+    if ev.kind == ui.engine.EV_DOWN && !(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) { return false }
+    if !win.model.field.pointer_event(ui.Rect { x: r.x - win.field_scroll, ..r }, ui.engine.HostEvent { t_ns: now_ns, ..ev }) { return false }
+    win.model.dirty = true
+    true
+}
+
+/// Caret, selection, erasing, undo and clipboard keys of the palette's field.
+priv fn bt_palette_key(mut win: BtWin, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
+    match win.model.field.key(ui.engine.HostEvent { t_ns: now_ns, ..ev }) {
+        .Changed => bt_palette_edited(mut win.model),
+        .Handled => { win.model.dirty = true }
+        .Copy => { let _ = win.sh.clipboard_write(win.model.field.selected()) }
+        .Cut => if win.sh.clipboard_write(win.model.field.selected()) && win.model.field.cut() is .Changed { bt_palette_edited(mut win.model) },
+        .Paste => if win.sh.clipboard_read() is .Some(clip) { bt_palette_insert(mut win, clip, now_ns) },
+        .Pass => {}
+    }
+}
+
+priv fn bt_send_focused_input(
+    mut app: BtApp,
+    win_id: u64,
+    inp: ui.terminal.PaneInput,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pid) = ly_active_pane(app.wins[wi].model.ws) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
+    if app.wins[wi].model.panes[pi].state.has_pending_snapshot() {
+        app.wins[wi].model.panes[pi].state.flush_snapshot()
+    }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
+    if actions.len() > 0u64 {
+        bt_dispatch_pane_actions(mut app, win_id, pid, mut actions, mux, now_ns, true, true)
+    }
+}
+
+/// A session has one split, which its key shows and hides as `session.split` does. Windows without a
+/// tree keep splitting.
+priv fn bt_toggle_split(
+    mut app: BtApp, win_id: u64, dir: SplitDir, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.agent.state_dir.is_empty() || app.wins[wi].model.is_quick { return bt_exec_split(mut app, win_id, dir, mux, now_ns) }
+    let .Some(si) = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) else { return }
+    let line: str = mn_request("session.split", app.wins[wi].model.tree.sessions[si].id, [("mode", "toggle"), ("axis", if dir is .Vertical { "horizontal" } else { "vertical" })])
+    bt_run_request(mut app, win_id, line, mux, now_ns)
+}
+
+/// Feeds a key to the sequences of `keymap.conf`. `true` when one took it.
+priv fn bt_leader_step(
+    mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64,
+) -> bool needs { BtHost } {
+    if app.keymap.seqs.is_empty() { return false }
+    if ev.kind == ui.engine.EV_TEXT && app.leader_text { return true }
+    if ev.kind != ui.engine.EV_KEY { return false }
+    app.leader_text = false
+    let repeating: bool = app.leader_until_ns != 0u64
+    if repeating && now_ns > app.leader_until_ns {
+        app.leader = Vec.new<BtChord>()
+        app.leader_until_ns = 0u64
+        repeating = false
+    }
+    let waiting: bool = !app.leader.is_empty()
+    let .Some(chord) = km_event_chord(ev, app.platform) else { return waiting && !repeating }
+    if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 && !repeating { return waiting }
+    match kf_step(app.keymap, app.leader.view_of(), chord) {
+        .More => {
+            app.leader.push(chord)
+            app.leader_until_ns = 0u64
+        }
+        .Fire { action, repeat } => {
+            if repeat {
+                app.leader_until_ns = now_ns + 500_000_000u64
+            } else {
+                app.leader = Vec.new<BtChord>()
+                app.leader_until_ns = 0u64
+            }
+            app.leader_text = true
+            bt_exec_action(mut app, win_id, action, mux, now_ns)
+            return true
+        }
+        .Other => {
+            app.leader = Vec.new<BtChord>()
+            app.leader_until_ns = 0u64
+            // A key that ends a repeat is typed as usual; one that breaks a sequence is dropped with it.
+            if !waiting || repeating { return false }
+        }
+    }
+    app.leader_text = true
+    true
+}
+
+priv fn bt_exec_action(
+    mut app: BtApp,
+    win_id: u64,
+    action: BtAction,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { BtHost } {
+    match action {
+        .Unbound => {}
+        .NewTab => bt_exec_new_tab(mut app, win_id, mux, now_ns),
+        .CloseTab => {
+            if zm_leave(mut app, win_id, mux, now_ns) { return }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let active: u64 = app.wins[wi].model.ws.active
+                bt_request_close_tab(mut app, win_id, active, mux, now_ns)
+            }
+        }
+        .ClosePane => {
+            if zm_leave(mut app, win_id, mux, now_ns) { return }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    bt_request_close_pane(mut app, win_id, pid, mux, now_ns)
+                }
+            }
+        }
+        .CloseWindow => bt_request_close_window(mut app, win_id, mux),
+        .QuitApp => bt_request_quit(mut app, mux, now_ns),
+        .NextTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if !bt_has_tab_strip(app.wins[wi].model) {
+                    bt_step_session(mut app, win_id, 1i64, mux, now_ns)
+                } else if ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .PrevTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if !bt_has_tab_strip(app.wins[wi].model) {
+                    bt_step_session(mut app, win_id, -1i64, mux, now_ns)
+                } else if ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .SelectTab(idx) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if !bt_has_tab_strip(app.wins[wi].model) {
+                    bt_select_nth(mut app, win_id, idx, mux, now_ns)
+                    return
+                }
+                let n: u64 = app.wins[wi].model.ws.tabs.len()
+                let target: u64 = if idx < n {
+                    idx
+                } else if idx == 8u64 && n > 0u64 {
+                    n - 1u64
+                } else {
+                    n
+                }
+                if target < n && ly_select_tab(mut app.wins[wi].model.ws, target) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .MoveTabLeft => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let cur: u64 = app.wins[wi].model.ws.active
+                if cur > 0u64 && ly_move_tab(mut app.wins[wi].model.ws, cur, cur - 1u64) {
+                    app.wins[wi].model.dirty = true
+                }
+            }
+        }
+        .MoveTabRight => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let cur: u64 = app.wins[wi].model.ws.active
+                if cur + 1u64 < app.wins[wi].model.ws.tabs.len() && ly_move_tab(mut app.wins[wi].model.ws, cur, cur + 1u64) {
+                    app.wins[wi].model.dirty = true
+                }
+            }
+        }
+        .SplitRight => bt_toggle_split(mut app, win_id, SplitDir.Horizontal, mux, now_ns),
+        .SplitDown => bt_toggle_split(mut app, win_id, SplitDir.Vertical, mux, now_ns),
+        .FocusLeft => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Left, bounds) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .FocusRight => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Right, bounds) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .FocusUp => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Up, bounds) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .FocusDown => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Down, bounds) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .EqualizeSplits => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if ly_equalize(mut app.wins[wi].model.ws) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ToggleZoom => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if !app.agent.state_dir.is_empty() && !app.wins[wi].model.is_quick { return bt_run_request(mut app, win_id, "{\"cmd\":\"surface.zoom\",\"args\":{\"mode\":\"toggle\"}}", mux, now_ns) }
+                if ly_toggle_zoom(mut app.wins[wi].model.ws) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeLeft => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Horizontal, -0.05) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeRight => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Horizontal, 0.05) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeUp => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Vertical, -0.05) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeDown => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Vertical, 0.05) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .NewWindow => {
+            let cwd: str = bt_focused_cwd(app, win_id)
+            if bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, cwd, "", true, now_ns) is .Some(new_id) {
+                if bt_find_win_idx(app.wins.view_of(), new_id) is .Some(nwi) {
+                    bt_step_present_window(mut app.wins[nwi], now_ns, false, true)
+                }
+            } else {
+                bt_set_toast(mut app, win_id, "Failed to open window", now_ns)
+            }
+        }
+        .ToggleQuickTerminal => bt_toggle_quick_terminal(mut app, mux, now_ns),
+        .ToggleDashboard => ds_toggle(mut app, win_id, mux, now_ns),
+        .NewWorkspace | .NewCompanion | .RenameSession | .RenameWorkspace | .ToggleScratch | .ToggleSidebar | .ToggleFlag | .NextAttention => {
+            bt_exec_session_action(mut app, win_id, action, mux, now_ns)
+        }
+        .OpenSettings => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_open_settings(mut app.wins[wi])
+            }
+        }
+        .OpenPalette => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_open_palette(mut app.wins[wi], app.keymap)
+            }
+        }
+        .OpenFind => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_clear_win_pointer_state(mut app.wins[wi])
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+            }
+            bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.OpenFind, mux, now_ns)
+        }
+        .Copy => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Copy, mux, now_ns),
+        .Paste => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                    if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                        bt_palette_insert(mut app.wins[wi], clip, now_ns)
+                    } else if ak_shown(app.wins[wi].model) is .Some(_) {
+                        bt_ask_apply(mut app, wi, .Paste(clip))
+                    } else if app.wins[wi].model.overlay is BtOverlay.None {
+                        bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(clip), mux, now_ns)
+                    }
+                }
+            }
+        }
+        .FontIncrease => bt_set_font_size(mut app, win_id, app.cfg.font_size + 1.0, mux, now_ns),
+        .FontDecrease => bt_set_font_size(mut app, win_id, app.cfg.font_size - 1.0, mux, now_ns),
+        .FontReset => bt_set_font_size(mut app, win_id, dm_FONT_SIZE_PT, mux, now_ns),
+        .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
+        .JumpPrevPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(-1i64), mux, now_ns),
+        .JumpNextPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(1i64), mux, now_ns),
+        .ClearScrollback => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                        app.wins[wi].model.panes[pi].state.clear_scrollback()
+                        app.wins[wi].model.dirty = true
+                    }
+                }
+            }
+        }
+        .Request(idx) => {
+            let line: str = app.keymap.requests[idx].clone()
+            bt_run_request(mut app, win_id, line, mux, now_ns)
+        }
+        .Command(idx) => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                if bt_run_command(mut app, wi, pid, idx) is .Err(why) { bt_set_toast(mut app, win_id, why.clone(), now_ns) }
+            }
+        },
+        .SendText(idx) => if idx < app.keymap.send_texts.len() && bt_keys_reach_shell(app, win_id) {
+            let text: str = app.keymap.send_texts[idx].clone()
+            bt_send_focused_input(mut app, win_id, .Commit { text: move text, composed: true }, mux, now_ns)
+        },
+    }
+}
+
+/// Whether keys go to the shell of the focused pane, not to a question, the find bar or a paste warning over it.
+priv fn bt_keys_reach_shell(app: BtApp, win_id: u64) -> bool {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if ak_shown(app.wins[wi].model) is .Some(_) { return false }
+    let .Some(pid) = ly_active_pane(app.wins[wi].model.ws) else { return false }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return false }
+    app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.None
+}
+
+priv fn bt_handle_msg(
+    mut app: BtApp,
+    win_id: u64,
+    msg: BtMsg,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { BtHost } {
+    match msg {
+        .MenuPick(i) => bt_menu_pick(mut app, win_id, i, mux, now_ns),
+        .SideDrag { row, dy } => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            app.wins[wi].model.side_drop = mn_drop(app.wins[wi].model.tree, tr_rows(app.wins[wi].model.tree).view_of(), row, dy)
+            app.wins[wi].model.dirty = true
+        },
+        .SideDragEnd => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            app.wins[wi].model.side_drop = .Nowhere
+            app.wins[wi].model.dirty = true
+        },
+        .SideDrop { row, dy } => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            let rows: Vec<TrRow> = tr_rows(app.wins[wi].model.tree)
+            let drop: MnDrop = mn_drop(app.wins[wi].model.tree, rows.view_of(), row, dy)
+            app.wins[wi].model.side_drop = .Nowhere
+            app.wins[wi].model.dirty = true
+            if row < rows.len() { for line in mn_drop_requests(app.wins[wi].model.tree, rows.view_of(), row, drop) { bt_run_request(mut app, win_id, line, mux, now_ns) } }
+        },
+        .SideSession(_) | .SideFoldWorkspace(_) | .SideFoldSession(_) | .SideNewWorkspace | .SideFlag | .SideFlaggedOnly | .PanelFold | .PanelDrag { .. } | .DashPick(_) | .DashClose => {
+            bt_handle_side_msg(mut app, win_id, msg, mux, now_ns)
+        }
+        .AskButton(i) => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_ask_apply(mut app, wi, .Press(i)) },
+        .AskRow(i) => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_ask_apply(mut app, wi, .Row(i)) },
+        .AskIdle => {},
+        .SelectTab(idx) => bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns),
+        .CloseTab(idx) => bt_request_close_tab(mut app, win_id, idx, mux, now_ns),
+        .NewTab => bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns),
+        .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
+        .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
+        .CloseOverlay => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+            }
+        }
+        .SettingsTab(tab) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                app.wins[wi].model.overlay = BtOverlay.Settings { tab }
+                app.wins[wi].model.dirty = true
+            }
+        }
+        .PickTheme(idx) => {
+            if idx < BT_THEME_NAMES.len() {
+                let name: str = BT_THEME_NAMES[idx].clone()
+                app.theme_override = .None
+                app.cfg.theme = name.clone()
+                bt_persist_field(mut app, win_id, "theme", name, true, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            }
+        }
+        .StepFontSize(dir) => {
+            bt_set_font_size(mut app, win_id, app.cfg.font_size + dir.to_f32(), mux, now_ns)
+        }
+        .StepLineHeight(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.line_height + dir.to_f32() * 0.05, CFG_MIN_LINE_HEIGHT.to_f32(), CFG_MAX_LINE_HEIGHT.to_f32()))
+            if next != app.cfg.line_height {
+                app.cfg.line_height = next
+                bt_persist_field(mut app, win_id, "line_height", bt_fmt_f32_toml(next), false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, true)
+            }
+        }
+        .StepCellWidth(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.cell_width + dir.to_f32() * 0.05, 0.7, 1.8))
+            if next != app.cfg.cell_width {
+                app.cfg.cell_width = next
+                bt_persist_field(mut app, win_id, "cell_width", bt_fmt_f32_toml(next), false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, true)
+            }
+        }
+        .StepPadX(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.padding_x + dir.to_f32() * 2.0, 0.0, 64.0))
+            if next != app.cfg.padding_x {
+                app.cfg.padding_x = next
+                bt_persist_field(mut app, win_id, "padding_x", bt_fmt_f32_toml(next), false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, true)
+            }
+        }
+        .StepPadY(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.padding_y + dir.to_f32() * 2.0, 0.0, 64.0))
+            if next != app.cfg.padding_y {
+                app.cfg.padding_y = next
+                bt_persist_field(mut app, win_id, "padding_y", bt_fmt_f32_toml(next), false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, true)
+            }
+        }
+        .StepOpacity(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.background_opacity + dir.to_f32() * 0.05, 0.1, 1.0))
+            if next != app.cfg.background_opacity {
+                app.cfg.background_opacity = next
+                bt_persist_field(mut app, win_id, "background_opacity", bt_fmt_f32_toml(next), false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            }
+        }
+        .StepUnfocusedOpacity(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.unfocused_split_opacity + dir.to_f32() * 0.05, 0.1, 1.0))
+            if next != app.cfg.unfocused_split_opacity {
+                app.cfg.unfocused_split_opacity = next
+                bt_persist_field(mut app, win_id, "unfocused_split_opacity", bt_fmt_f32_toml(next), false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            }
+        }
+        .ToggleGlass => {
+            app.cfg.glass = !app.cfg.glass
+            let raw: str = if app.cfg.glass { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "glass", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleCursorBlink => {
+            app.cfg.cursor_blink = !app.cfg.cursor_blink
+            let raw: str = if app.cfg.cursor_blink { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "cursor_blink", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .StepScrollback(dir) => {
+            let next: u64 = bt_step_scrollback(app.cfg.scrollback_lines, dir)
+            if next != app.cfg.scrollback_lines {
+                app.cfg.scrollback_lines = next
+                bt_persist_field(mut app, win_id, "scrollback_lines", bt_fmt_u64_toml(next), false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            }
+        }
+        .ToggleShellIntegration => {
+            app.cfg.shell_integration = !app.cfg.shell_integration
+            let raw: str = if app.cfg.shell_integration { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "shell_integration", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .CycleOptionAsAlt => {
+            let next: vt.OptionAsAlt = match app.cfg.option_as_alt {
+                .None => vt.OptionAsAlt.Left,
+                .Left => vt.OptionAsAlt.Right,
+                .Right => vt.OptionAsAlt.Both,
+                .Both => vt.OptionAsAlt.None,
+            }
+            app.cfg.option_as_alt = next
+            bt_persist_field(mut app, win_id, "option_as_alt", cfg_option_as_alt_str(next), true, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleCopyOnSelect => {
+            app.cfg.copy_on_select = !app.cfg.copy_on_select
+            let raw: str = if app.cfg.copy_on_select { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "copy_on_select", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .CycleClipboardWrite => {
+            let next: BtClipboardPolicy = match app.cfg.clipboard_write {
+                .Allow => BtClipboardPolicy.Deny,
+                .Deny => BtClipboardPolicy.Ask,
+                .Ask => BtClipboardPolicy.Allow,
+            }
+            app.cfg.clipboard_write = next
+            bt_persist_field(mut app, win_id, "clipboard_write", cfg_clipboard_policy_str(next), true, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleConfirmClose => {
+            app.cfg.confirm_close = !app.cfg.confirm_close
+            let raw: str = if app.cfg.confirm_close { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "confirm_close", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleBellVisual => {
+            app.cfg.bell_visual = !app.cfg.bell_visual
+            let raw: str = if app.cfg.bell_visual { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "bell_visual", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleBellHaptic => {
+            app.cfg.bell_haptic = !app.cfg.bell_haptic
+            let raw: str = if app.cfg.bell_haptic { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "bell_haptic", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .PickFontPreset(idx) => {
+            if idx < BT_FONT_PRESETS.len() {
+                let fam: str = BT_FONT_PRESETS[idx].clone()
+                app.cfg.font_family = fam.clone()
+                bt_persist_field(mut app, win_id, "font_family", fam, true, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, true)
+            }
+        }
+        .PickHotkeyPreset(idx) => {
+            if idx < BT_HOTKEY_PRESETS.len() {
+                let hk: str = BT_HOTKEY_PRESETS[idx].clone()
+                app.cfg.quick_terminal_hotkey = hk.clone()
+                bt_persist_field(mut app, win_id, "quick_terminal_hotkey", hk, true, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, false)
+                bt_sync_hotkey(mut app, mux, now_ns)
+            }
+        }
+        .ImportGhostty => {
+            let imported: Result<BtConfig, str> = cio_import_ghostty(mut app.cfg_store, false)
+            match move imported {
+                .Ok(next_cfg) => {
+                    bt_apply_imported_config(mut app, win_id, move next_cfg, "Imported Ghostty config", mux, now_ns)
+                }
+                .Err(err_msg) => {
+                    if err_msg == CIO_ERR_EXISTS {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                            bt_clear_win_pointer_state(mut app.wins[wi])
+                            app.wins[wi].model.overlay = BtOverlay.Confirm {
+                                kind: BtConfirmKind.ImportGhostty,
+                                running_count: 0u64,
+                                title: app.cfg_store.path.clone(),
+                            }
+                            app.wins[wi].model.dirty = true
+                        }
+                    } else {
+                        bt_sync_config_meta(mut app)
+                        bt_set_toast(mut app, win_id, err_msg, now_ns)
+                    }
+                }
+            }
+        }
+        .RevealConfig => {
+            let path: str = app.cfg_store.path.clone()
+            if path.is_empty() {
+                bt_set_toast(mut app, win_id, "No config file configured", now_ns)
+                return
+            }
+            if cio_stat_checked(path) is .Missing {
+                let _ = cio_save_config(mut app.cfg_store, app.cfg)
+                bt_sync_config_meta(mut app)
+            }
+            let norm: str = dm_normalize_reveal_path(path, std.os.target() is .Windows)
+            let err_opt: Option<str> = try {
+                ui.desktop.reveal_file(norm)?
+                .None
+            } catch {
+                ui.desktop.Error.Unsupported => .Some("Reveal in file manager unsupported on this platform"),
+                ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => .Some("Invalid config file path"),
+                ui.desktop.Error.Failed { message } => .Some(message),
+            }
+            if err_opt is .Some(err_msg) {
+                bt_set_toast(mut app, win_id, err_msg, now_ns)
+            }
+        }
+        .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
+        .PaletteSelect(anchor, caret) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                app.wins[wi].model.field.select(anchor, caret)
+                app.wins[wi].model.dirty = true
+            }
+        }
+        .PalettePick(row_idx) => {
+            if bt_answer_pick(mut app, win_id, row_idx) { return }
+            let picked: Option<(BtAction, Option<u64>)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if row_idx < app.wins[wi].model.palette_filtered.len() {
+                    let ei: u64 = app.wins[wi].model.palette_filtered[row_idx]
+                    if ei < app.wins[wi].model.palette_entries.len() {
+                        .Some((
+                            app.wins[wi].model.palette_entries[ei].action,
+                            app.wins[wi].model.palette_entries[ei].theme_idx,
+                        ))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                app.wins[wi2].model.overlay = BtOverlay.None
+                app.wins[wi2].model.dirty = true
+            }
+            if picked is .Some((action, theme_idx_opt)) {
+                // Anything but the settings acts on what the dashboard covers, so it goes first.
+                if theme_idx_opt is .None && action != .OpenSettings && action != .ToggleDashboard { ds_close(mut app, win_id, mux, now_ns) }
+                match theme_idx_opt {
+                    .Some(ti) => bt_handle_msg(mut app, win_id, BtMsg.PickTheme(ti), mux, now_ns),
+                    .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
+                }
+            }
+        }
+        .ConfirmAccept => {
+            let kind_opt: Option<BtConfirmKind> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                app.wins[wi].model.dirty = true
+                match move prev {
+                    .Confirm { kind, .. } => .Some(kind),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+            if kind_opt is .Some(kind) {
+                match kind {
+                    .ClosePane(raw) => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) is .Some(pid) {
+                                bt_close_pane_force(mut app, win_id, pid, mux, now_ns)
+                            }
+                        }
+                    }
+                    .CloseTab(raw) => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti) {
+                                bt_close_tab_force(mut app, win_id, ti, mux, now_ns)
+                            }
+                        }
+                    }
+                    .DeleteWorkspace(raw) => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                        if raw < app.wins[wi].model.tree.workspaces.len() {
+                            let line: str = mn_request("workspace.delete", app.wins[wi].model.tree.workspaces[raw].id, [])
+                            bt_run_request(mut app, win_id, line, mux, now_ns)
+                        }
+                    },
+                    .CloseWindow => bt_close_window_force(mut app, win_id, mux),
+                    .QuitApp => { app.quitting = true }
+                    .ImportGhostty => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            app.wins[wi].model.overlay = .Settings { tab: .Behavior }
+                            app.wins[wi].model.dirty = true
+                        }
+                        let imported: Result<BtConfig, str> = cio_import_ghostty(mut app.cfg_store, true)
+                        match move imported {
+                            .Ok(next_cfg) => {
+                                bt_apply_imported_config(mut app, win_id, move next_cfg, "Imported Ghostty config (saved .bak)", mux, now_ns)
+                            }
+                            .Err(err_msg) => {
+                                bt_sync_config_meta(mut app)
+                                bt_set_toast(mut app, win_id, err_msg, now_ns)
+                            }
+                        }
+                    }
+                    .ClipboardWrite => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            let clip: str = std.mem.replace(mut app.wins[wi].pending_clipboard, "")
+                            let _ = app.wins[wi].sh.clipboard_write(clip)
+                            bt_set_toast(mut app, win_id, "Copied to clipboard", now_ns)
+                        }
+                    }
+                }
+            }
+        }
+        .ConfirmCancel => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                if move prev is .Confirm { kind, .. } {
+                    match kind {
+                        .ImportGhostty => {
+                            app.wins[wi].model.overlay = .Settings { tab: .Behavior }
+                        }
+                        .ClipboardWrite => {
+                            app.wins[wi].pending_clipboard = ""
+                        }
+                        .ClosePane(_) | .CloseTab(_) | .DeleteWorkspace(_) | .CloseWindow | .QuitApp => {}
+                    }
+                }
+                app.wins[wi].model.dirty = true
+            }
+        }
+    }
+}
+
+priv fn bt_drain_win_msgs(
+    mut app: BtApp,
+    win_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { BtHost } {
+    loop {
+        let msgs: Vec<BtMsg> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+            .Some(wi) => {
+                if app.wins[wi].model.pending_msgs.len() == 0u64 {
+                    break
+                }
+                std.mem.replace(mut app.wins[wi].model.pending_msgs, Vec.new<BtMsg>())
+            }
+            .None => { break }
+        }
+        for msg in move msgs {
+            if app.quitting {
+                return
+            }
+            bt_handle_msg(mut app, win_id, msg, mux, now_ns)
+        }
+    }
+}
+
+priv fn bt_scene_input(mut win: BtWin, ev: ui.engine.HostEvent, ptr_x: f32, ptr_y: f32) -> bool {
+    if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && !bt_is_left_button(ev.mods) {
+        return false
+    }
+    if ui.engine.HostEvent.input(ev, ptr_x, ptr_y) is .Some(inp) {
+        win.scene.input_with(mut win.model, inp, bt_draw_window, bt_on_msg)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn bt_pt_to_fx(v: f32) -> i32 {
+    if !std.f32.is_finite(v) {
+        return 0i32
+    }
+    let scaled: f32 = v * 16.0
+    if scaled >= 0.0 { (scaled + 0.5).to_i32() } else { (scaled - 0.5).to_i32() }
+}
+
+priv fn bt_shift_ev_xy(ev: ui.engine.HostEvent, ox_pt: f32, oy_pt: f32) -> ui.engine.HostEvent {
+    let dx: i32 = bt_pt_to_fx(ox_pt)
+    let dy: i32 = bt_pt_to_fx(oy_pt)
+    ui.engine.HostEvent {
+        a: dm_shift_y_fx(ev.a, dx),
+        b: dm_shift_y_fx(ev.b, dy),
+        ..ev
+    }
+}
+
+priv fn bt_hit_divider(dividers: [LyDivider], px: f32, py: f32) -> Option<LyDivider> {
+    let i: u64 = 0u64
+    while i < dividers.len() {
+        let d: LyDivider = dividers[i]
+        let r: LyRect = d.rect
+        let hit: bool = match d.dir {
+            .Horizontal => {
+                let cx: f32 = r.x + r.w * 0.5
+                let half: f32 = r.w * 0.5 + BT_DIVIDER_HIT_SLOP_PT
+                std.f32.abs(px - cx) <= half && py >= r.y && py <= r.y + r.h
+            }
+            .Vertical => {
+                let cy: f32 = r.y + r.h * 0.5
+                let half: f32 = r.h * 0.5 + BT_DIVIDER_HIT_SLOP_PT
+                std.f32.abs(py - cy) <= half && px >= r.x && px <= r.x + r.w
+            }
+        }
+        if hit {
+            return .Some(d)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_hit_pane(panes: [LyPaneRect], px: f32, py: f32) -> Option<LyPaneRect> {
+    let i: u64 = 0u64
+    while i < panes.len() {
+        let pr: LyPaneRect = panes[i]
+        let r: LyRect = pr.rect
+        if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
+            return .Some(pr)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_pane_rect_for(m: BtWinModel, pane_id: PaneId) -> LyRect {
+    let bounds: LyRect = bt_ws_bounds(m)
+    let res: LyLayoutResult = ly_compute_rects(m.ws, bounds, BT_DIVIDER_PT)
+    let i: u64 = 0u64
+    while i < res.panes.len() {
+        if res.panes[i].pane == pane_id {
+            return res.panes[i].rect
+        }
+        i += 1u64
+    }
+    bounds
+}
+
+priv fn bt_translate_pane_ev(
+    mut win: BtWin,
+    pi: u64,
+    ev: ui.engine.HostEvent,
+    local_x: f32,
+    local_y: f32,
+    platform: ui.terminal.HostPlatform,
+    ime_text: str,
+) -> Option<ui.terminal.PaneInput> {
+    if win.model.panes[pi].state.has_pending_snapshot() {
+        win.model.panes[pi].state.flush_snapshot()
+    }
+    let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+        overlay_open: !(win.model.panes[pi].state.overlay is ui.terminal.Overlay.None),
+        has_selection: win.model.panes[pi].state.selection is .Some(_),
+        platform,
+    }
+    let metrics: ui.terminal.CellMetrics = win.model.panes[pi].state.metrics
+    let term_size: vt.GridSize = win.model.panes[pi].state.term.size()
+    ui.terminal.translate_host_event(
+        ev,
+        metrics,
+        term_size,
+        local_x,
+        local_y,
+        ctx,
+        ime_text,
+        mut win.tracker,
+    )
+}
+
+priv fn bt_forward_ev_to_pane(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: PaneId,
+    ev: ui.engine.HostEvent,
+    local_x: f32,
+    local_y: f32,
+    ime_text: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return }
+    let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: now_ns, ..ev }
+    let inp_opt: Option<ui.terminal.PaneInput> = bt_translate_pane_ev(
+        mut app.wins[wi],
+        pi,
+        ev_mono,
+        local_x,
+        local_y,
+        app.platform,
+        ime_text,
+    )
+    if inp_opt is .Some(inp) {
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        // Opt+Backspace types no character, so Option is Alt for it whatever `option_as_alt` says, as in Ghostty.
+        let erases_word: bool = if inp is .Key(k) { k.key is .Backspace && k.mods.alt } else { false }
+        if erases_word { app.wins[wi].model.panes[pi].state.set_option_as_alt(.Both) }
+        app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
+        if erases_word { app.wins[wi].model.panes[pi].state.set_option_as_alt(app.cfg.option_as_alt) }
+        if actions.len() > 0u64 {
+            bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, true, true)
+        }
+    }
+}
+
+/// Whether a host text event carries a character, not a control or function key code.
+priv fn bt_is_typed(c: i32) -> bool {
+    c >= 32i32 && c != 127i32 && !(c >= 0xD800i32 && c <= 0xDFFFi32) && !(c >= 0xF700i32 && c <= 0xF8FFi32) && c <= 0x10FFFFi32
+}
+
+priv fn bt_handle_overlay_event(
+    mut app: BtApp,
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    ime_text: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && !bt_is_left_button(ev.mods) {
+            return
+        }
+        if bt_palette_mouse(mut app.wins[wi], ev, now_ns) { return }
+        let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+        app.wins[wi].model.dirty = true
+        bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        return
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let px: f32 = app.wins[wi].pointer_x
+        let py: f32 = app.wins[wi].pointer_y
+        let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+        app.wins[wi].model.dirty = true
+        bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        return
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        match km_match_event_full(app.keymap, ev, app.platform) {
+            .Matched(action) => {
+                match action {
+                    .CloseTab if app.wins[wi].model.overlay is BtOverlay.None && app.wins[wi].model.dash is .Some(_) => {
+                        ds_close(mut app, win_id, mux, now_ns)
+                        return
+                    }
+                    .OpenSettings | .OpenPalette | .QuitApp | .CloseWindow | .ToggleDashboard => {
+                        bt_exec_action(mut app, win_id, action, mux, now_ns)
+                        return
+                    }
+                    .Paste => {
+                        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                            bt_exec_action(mut app, win_id, BtAction.Paste, mux, now_ns)
+                            return
+                        }
+                    }
+                    _ => {}
+                }
+                if ev.kind == ui.engine.EV_TEXT {
+                    return
+                }
+            }
+            .Consumed => {
+                return
+            }
+            .Unmatched => {}
+        }
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+        let no_chord: bool = !mods.ctrl && !mods.alt && !mods.super_key
+        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+                return
+            }
+            if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                let sel: u64 = match app.wins[wi].model.overlay {
+                    .Palette { selected } => selected,
+                    _ => 0u64,
+                }
+                let total: u64 = app.wins[wi].model.palette_filtered.len()
+                let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
+                if shown > 0u64 && sel < shown {
+                    bt_handle_msg(mut app, win_id, BtMsg.PalettePick(sel), mux, now_ns)
+                } else {
+                    let _ = bt_answer_pick(mut app, win_id, std.u64.MAX)
+                }
+                return
+            }
+            let norm_ctrl: i32 = if mods.ctrl && !mods.alt && !mods.super_key {
+                match km_normalize_host_key(ev.a, mods) {
+                    .Some(k) => k,
+                    .None => 0i32,
+                }
+            } else {
+                0i32
+            }
+            let up: bool = ev.a == ui.engine.HOST_KEY_UP || norm_ctrl == 112i32 || norm_ctrl == 107i32
+            let down: bool = ev.a == ui.engine.HOST_KEY_DOWN || norm_ctrl == 110i32 || norm_ctrl == 106i32
+            let total: u64 = app.wins[wi].model.palette_filtered.len()
+            let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
+            if (up || down) && shown > 0u64 {
+                if app.wins[wi].model.overlay is .Palette { selected } {
+                    let next: u64 = if up { if selected == 0u64 { shown - 1u64 } else { selected - 1u64 } } else if selected + 1u64 >= shown { 0u64 } else { selected + 1u64 }
+                    app.wins[wi].model.overlay = BtOverlay.Palette { selected: next }
+                    app.wins[wi].model.dirty = true
+                }
+                return
+            }
+            if ev.a != ui.engine.HOST_KEY_SPACE || no_chord { bt_palette_key(mut app.wins[wi], ev, now_ns) }
+        } else if app.wins[wi].model.overlay is BtOverlay.Menu { .. } {
+            let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+            app.wins[wi].model.dirty = true
+            if move prev is .Menu { workspace, id, x, y, picked } && ev.a != ui.engine.HOST_KEY_ESCAPE {
+                let items: Vec<MnItem> = mn_items(app.wins[wi].model, workspace, id)
+                let next: Option<u64> = match ev.a {
+                    ui.engine.HOST_KEY_DOWN => mn_step(items.view_of(), picked, false),
+                    ui.engine.HOST_KEY_UP => mn_step(items.view_of(), picked, true),
+                    _ => picked,
+                }
+                app.wins[wi].model.overlay = BtOverlay.Menu { workspace, id, x, y, picked: next }
+                if ev.a == ui.engine.HOST_KEY_ENTER && picked is .Some(i) { bt_menu_pick(mut app, win_id, i, mux, now_ns) }
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.Settings { .. } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                bt_handle_msg(mut app, win_id, BtMsg.ConfirmCancel, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                bt_handle_msg(mut app, win_id, BtMsg.ConfirmAccept, mux, now_ns)
+            }
+        } else if app.wins[wi].model.dash is .Some(_) {
+            ds_key(mut app, win_id, ev.a, mux, now_ns)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_TEXT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) {
+        let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+        if !mods.ctrl && !mods.super_key
+            && bt_is_typed(ev.b)
+        {
+            bt_palette_insert(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()), now_ns)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_COMMIT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) && ime_text.len() > 0u64 {
+        bt_palette_insert(mut app.wins[wi], ime_text, now_ns)
+    }
+}
+
+priv fn bt_sync_tracker_mods(
+    mut tracker: ui.terminal.InputTracker,
+    ev: ui.engine.HostEvent,
+    platform: ui.terminal.HostPlatform,
+) {
+    let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+        overlay_open: true,
+        has_selection: false,
+        platform,
+    }
+    let _ = ui.terminal.translate_host_event(
+        ev,
+        ui.terminal.CellMetrics.default_mono(),
+        vt.GridSize.new(1u64, 1u64),
+        0.0,
+        0.0,
+        ctx,
+        "",
+        mut tracker,
+    )
+}
+
+priv fn bt_handle_host_event(
+    mut app: BtApp,
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    ime_text: str,
+    mux: view BtMux,
+    now_ns: u64,
+) -> bool needs { BtHost } {
+    if ev.kind == dm_EV_PTY_WAKE {
+        return false
+    }
+    if ev.kind == bt_UI_EV_REOPEN {
+        if !bt_has_standard_win(app.wins.view_of()) {
+            if bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now_ns) is .Some(new_id) {
+                if bt_find_win_idx(app.wins.view_of(), new_id) is .Some(nwi) {
+                    bt_step_present_window(mut app.wins[nwi], now_ns, false, true)
+                }
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < app.wins.len() {
+                if !app.wins[i].model.is_quick {
+                    app.wins[i].pending_show = false
+                    bt_show_window(mut app.wins[i])
+                    app.wins[i].visible = true
+                    app.wins[i].model.dirty = true
+                    break
+                }
+                i += 1u64
+            }
+        }
+        return true
+    }
+    if ev.kind == ui.engine.EV_HOTKEY {
+        if ev.a > 0i32 && ev.a.to_u64() == bt_QUICK_HOTKEY_ID {
+            bt_toggle_quick_terminal(mut app, mux, now_ns)
+        }
+        return true
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if ev.kind == ui.engine.EV_QUIT {
+        if (ev.mods & bt_UI_QUIT_APP) != 0u32 {
+            if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) || app.quit_prompted_this_tick {
+                return true
+            }
+            if ev.a != 0i32 && ev.a == app.last_quit_token {
+                return true
+            }
+            app.last_quit_token = ev.a
+            app.quit_prompted_this_tick = true
+            bt_request_quit(mut app, mux, now_ns)
+        } else if app.wins[wi].model.is_quick {
+            if !app.wins[wi].visible || !bt_has_standard_win(app.wins.view_of()) {
+                bt_request_quit(mut app, mux, now_ns)
+            } else {
+                bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
+            }
+        } else {
+            bt_request_close_window(mut app, win_id, mux)
+        }
+        return true
+    }
+    if ev.kind == ui.engine.EV_RESIZE {
+        let w: f32 = ev.a.to_f32() / 16.0
+        let h: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].ime_has_state = false
+        if w > 0.0 && h > 0.0 {
+            app.wins[wi].model.win_w = w
+            app.wins[wi].model.win_h = h
+            let next_scale: f32 = dm_window_scale(app.wins[wi].sh, app.is_headless)
+            let cur_scale: f32 = if app.wins[wi].model.panes.len() > 0u64 {
+                app.wins[wi].model.panes[0u64].state.metrics.scale_factor
+            } else {
+                next_scale
+            }
+            if next_scale != cur_scale {
+                let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+                let font_size: f32 = ch_clamp_f32(app.cfg.font_size, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32())
+                let pi: u64 = 0u64
+                while pi < app.wins[wi].model.panes.len() {
+                    app.wins[wi].model.panes[pi].state.set_metrics(metrics, font_size)
+                    pi += 1u64
+                }
+            }
+            let _ = bt_scene_input(mut app.wins[wi], ev, 0.0, 0.0)
+            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        }
+        return true
+    }
+    if ev.kind == ui.engine.EV_FOCUS {
+        app.wins[wi].model.is_focused = true
+        app.wins[wi].ime_has_state = false
+        app.focused_win_id = win_id
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        return true
+    }
+    if ev.kind == ui.engine.EV_BLUR {
+        app.wins[wi].model.is_focused = false
+        app.wins[wi].ime_has_state = false
+        app.wins[wi].tracker = ui.terminal.InputTracker.new()
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi_clr) {
+            bt_clear_win_pointer_state(mut app.wins[wi_clr])
+            let _ = bt_scene_input(mut app.wins[wi_clr], ev, 0.0, 0.0)
+        }
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            if app.wins[wi2].model.is_quick && app.wins[wi2].visible && (app.wins[wi2].model.overlay is BtOverlay.None) {
+                bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
+            }
+        }
+        return true
+    }
+    if app.wins[wi].dragging {
+        if ev.kind == ui.engine.EV_DOWN {
+            if !bt_is_left_button(ev.mods) {
+                app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | bt_button_bit(ev.mods)
+            }
+            return true
+        }
+        if ev.kind == ui.engine.EV_MOVE {
+            let px: f32 = ev.a.to_f32() / 16.0
+            let py: f32 = ev.b.to_f32() / 16.0
+            app.wins[wi].has_ptr = true
+            app.wins[wi].pointer_x = px
+            app.wins[wi].pointer_y = py
+            if app.wins[wi].drag_side {
+                let width: f32 = px - app.wins[wi].drag_container_start
+                if sb_resize(mut app.wins[wi].model, width) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
+                return true
+            }
+            let span: f32 = app.wins[wi].drag_container_span
+            if span > 1.0 {
+                if app.wins[wi].drag_split is .Some(sid) {
+                    let pos: f32 = match app.wins[wi].drag_dir {
+                        .Horizontal => px,
+                        .Vertical => py,
+                    }
+                    let ratio: f32 = (pos - app.wins[wi].drag_container_start) / span
+                    if ly_resize_split(mut app.wins[wi].model.ws, sid, ratio) {
+                        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                    }
+                }
+            }
+            return true
+        }
+        if ev.kind == ui.engine.EV_UP {
+            if bt_is_left_button(ev.mods) {
+                app.wins[wi].dragging = false
+                app.wins[wi].drag_split = .None
+                if app.wins[wi].drag_side { tr_touch(mut app.wins[wi].model.tree) }
+                app.wins[wi].drag_side = false
+                app.wins[wi].model.dirty = true
+                return true
+            }
+        }
+    }
+    if !(app.wins[wi].model.overlay is BtOverlay.None) || app.wins[wi].model.dash is .Some(_) {
+        if ev.kind == ui.engine.EV_MODS {
+            bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform)
+            return false
+        }
+        bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        return true
+    }
+    let asked: bool = ak_shown(app.wins[wi].model) is .Some(_)
+    if asked && (ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_SCROLL) {
+        bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        return true
+    }
+    if bt_leader_step(mut app, win_id, ev, mux, now_ns) { return true }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        match km_match_event_full(app.keymap, ev, app.platform) {
+            .Matched(action) => if !(action is .SendText(_)) || bt_keys_reach_shell(app, win_id) {
+                bt_exec_action(mut app, win_id, action, mux, now_ns)
+                return true
+            },
+            .Consumed => {
+                return true
+            }
+            .Unmatched => {}
+        }
+    }
+    if asked {
+        if ev.kind == ui.engine.EV_MODS { bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform) }
+        bt_ask_event(mut app, wi, ev, ime_text)
+        return true
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                if app.wins[wi].model.panes[pi].exited_banner && (app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.None) {
+                    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+                    let is_repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+                    if !is_repeat && !mods.ctrl && !mods.alt && !mods.super_key
+                        && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_SPACE)
+                    {
+                        bt_close_pane_force(mut app, win_id, pid, mux, now_ns)
+                        return true
+                    }
+                }
+            }
+            let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            let lx: f32 = app.wins[wi].pointer_x - rect.x
+            let ly: f32 = app.wins[wi].pointer_y - rect.y
+            bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
+        }
+        return true
+    }
+    if ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT
+        || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS
+    {
+        if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+            let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            let lx: f32 = app.wins[wi].pointer_x - rect.x
+            let ly: f32 = app.wins[wi].pointer_y - rect.y
+            bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
+        }
+        return ev.kind != ui.engine.EV_MODS
+    }
+    if ev.kind == ui.engine.EV_DOWN {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        let is_left: bool = bt_is_left_button(ev.mods)
+        let btn_bit: u8 = bt_button_bit(ev.mods)
+        let inv_bit: u8 = 255u8 ^ btn_bit
+        let pane_other_held: bool = (app.wins[wi].pane_buttons_down & inv_bit) != 0u8
+        if pane_other_held || (app.wins[wi].bar_press_active && !is_left) {
+            if (app.wins[wi].pane_buttons_down & btn_bit) == 0u8 {
+                app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | btn_bit
+            }
+            return true
+        }
+        if is_left && !app.wins[wi].bar_press_active && sb_edge_hit(app.wins[wi].model, px, py) {
+            if (app.wins[wi].pane_buttons_down & btn_bit) != 0u8 {
+                bt_clear_win_pointer_state(mut app.wins[wi])
+            }
+            app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down & inv_bit
+            app.wins[wi].dragging = true
+            app.wins[wi].drag_side = true
+            app.wins[wi].drag_dir = .Horizontal
+            app.wins[wi].drag_container_start = px - bt_sidebar_w(app.wins[wi].model)
+            return true
+        }
+        if bt_over_chrome(app.wins[wi].model, px, py) {
+            if (app.wins[wi].pane_buttons_down & btn_bit) != 0u8 {
+                bt_clear_win_pointer_state(mut app.wins[wi])
+            }
+            if !is_left {
+                app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | btn_bit
+                if px < bt_sidebar_w(app.wins[wi].model) {
+                    app.wins[wi].menu_at = .Some((px, py))
+                    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+                        let click = ui.engine.HostEvent { kind, mods: 0u32, a: ev.a, b: ev.b, t_ns: ev.t_ns }
+                        let _ = bt_scene_input(mut app.wins[wi], click, px, py)
+                    }
+                    bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+                    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(back) { app.wins[back].menu_at = .None }
+                }
+                return true
+            }
+            app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down & inv_bit
+            app.wins[wi].bar_press_active = true
+            app.wins[wi].last_ptr_in_bar = true
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+            return true
+        }
+        if is_left && app.wins[wi].bar_press_active {
+            // Recover from a missed left EV_UP on the chrome bar so the next release is not stolen.
+            app.wins[wi].bar_press_active = false
+            app.wins[wi].last_ptr_in_bar = false
+            let cancel_ev = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0i32, b: 0i32, t_ns: ev.t_ns }
+            let _ = bt_scene_input(mut app.wins[wi], cancel_ev, 0.0, 0.0)
+            app.wins[wi].model.dirty = true
+        }
+        let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+        let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
+        if bt_hit_divider(res.dividers.view_of(), px, py) is .Some(div) {
+            if (app.wins[wi].pane_buttons_down & btn_bit) != 0u8 {
+                bt_clear_win_pointer_state(mut app.wins[wi])
+            }
+            if !is_left {
+                app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | btn_bit
+                return true
+            }
+            app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down & inv_bit
+            app.wins[wi].dragging = true
+            app.wins[wi].drag_split = .Some(div.split)
+            app.wins[wi].drag_dir = div.dir
+            app.wins[wi].drag_container_start = div.container_start
+            app.wins[wi].drag_container_span = div.container_span
+            return true
+        }
+        if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
+            let cur_active: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+            if cur_active != .Some(pr.pane) {
+                if ly_focus_pane(mut app.wins[wi].model.ws, pr.pane) {
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                if cur_active != .Some(pr.pane) && (app.wins[wi2].pane_buttons_down != 0u8 || (app.wins[wi2].pane_capture_id is .Some(_))) {
+                    bt_clear_win_pointer_state(mut app.wins[wi2])
+                }
+                app.wins[wi2].chrome_buttons_down = app.wins[wi2].chrome_buttons_down & inv_bit
+                let safepaste_target: bool = false
+                if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pr.pane) is .Some(pi) {
+                    safepaste_target = app.wins[wi2].model.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_)
+                }
+                if !safepaste_target {
+                    app.wins[wi2].pane_buttons_down = app.wins[wi2].pane_buttons_down | btn_bit
+                    app.wins[wi2].pane_capture_id = .Some(pr.pane)
+                }
+            }
+            let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, pr.rect.x, pr.rect.y)
+            bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+        } else {
+            app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | btn_bit
+        }
+        return true
+    }
+    if ev.kind == ui.engine.EV_MOVE {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        if app.wins[wi].pane_buttons_down != 0u8 {
+            let capture_stale: bool = false
+            if app.wins[wi].pane_capture_id is .Some(cap_id) {
+                if ly_active_pane(app.wins[wi].model.ws) != .Some(cap_id) {
+                    capture_stale = true
+                }
+            }
+            if capture_stale {
+                bt_clear_win_pointer_state(mut app.wins[wi])
+            } else {
+                if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+                    let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
+                    bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+                }
+                return true
+            }
+        }
+        let in_bar: bool = bt_over_chrome(app.wins[wi].model, px, py)
+        let bar_pressed: bool = app.wins[wi].bar_press_active
+        if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
+            app.wins[wi].last_ptr_in_bar = in_bar
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        }
+        if !in_bar && !bar_pressed {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                if !app.wins[wi2].bar_press_active && !bt_modal(app.wins[wi2].model) {
+                    let bounds: LyRect = bt_ws_bounds(app.wins[wi2].model)
+                    let res: LyLayoutResult = ly_compute_rects(app.wins[wi2].model.ws, bounds, BT_DIVIDER_PT)
+                    if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
+                        let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, pr.rect.x, pr.rect.y)
+                        bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if ev.kind == ui.engine.EV_UP {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        let is_left: bool = bt_is_left_button(ev.mods)
+        let btn_bit: u8 = bt_button_bit(ev.mods)
+        let inv_bit: u8 = 255u8 ^ btn_bit
+        let was_chrome: bool = (app.wins[wi].chrome_buttons_down & btn_bit) != 0u8
+        app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down & inv_bit
+        if is_left && app.wins[wi].bar_press_active {
+            app.wins[wi].bar_press_active = false
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+            return true
+        }
+        if (app.wins[wi].pane_buttons_down & btn_bit) != 0u8 {
+            let active_opt: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+            let capture_stale: bool = match active_opt {
+                .None => true,
+                .Some(pid) => match app.wins[wi].pane_capture_id {
+                    .Some(cid) => cid != pid,
+                    .None => false,
+                },
+            }
+            if capture_stale {
+                bt_clear_win_pointer_state(mut app.wins[wi])
+                return true
+            }
+            app.wins[wi].pane_buttons_down = app.wins[wi].pane_buttons_down & inv_bit
+            if app.wins[wi].pane_buttons_down == 0u8 {
+                app.wins[wi].pane_capture_id = .None
+            }
+            if active_opt is .Some(pid) {
+                let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+                let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
+                bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+            }
+            return true
+        }
+        if was_chrome {
+            return false
+        }
+        if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+            let safepaste_pane: bool = false
+            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                safepaste_pane = app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_)
+            }
+            if safepaste_pane {
+                let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+                let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
+                bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+                return true
+            }
+        }
+        return false
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let px: f32 = app.wins[wi].pointer_x
+        let py: f32 = app.wins[wi].pointer_y
+        if app.wins[wi].has_ptr && px < bt_sidebar_w(app.wins[wi].model) {
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            return true
+        }
+        if !app.wins[wi].has_ptr || !bt_over_chrome(app.wins[wi].model, px, py) {
+            let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+            let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
+            let target_opt: Option<LyPaneRect> = if app.wins[wi].has_ptr {
+                match bt_hit_pane(res.panes.view_of(), px, py) {
+                    .Some(pr) => .Some(pr),
+                    .None => match ly_active_pane(app.wins[wi].model.ws) {
+                        .Some(pid) => .Some(LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
+                        .None => .None,
+                    },
+                }
+            } else {
+                match ly_active_pane(app.wins[wi].model.ws) {
+                    .Some(pid) => .Some(LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
+                    .None => .None,
+                }
+            }
+            if target_opt is .Some(pr) {
+                bt_forward_ev_to_pane(mut app, win_id, pr.pane, ev, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn bt_desired_cursor(win: BtWin) -> ui.PointerCursor {
+    let want_cursor: ui.PointerCursor = .Default
+    if win.dragging {
+        want_cursor = if win.drag_dir == .Horizontal { .ResizeEW } else { .ResizeNS }
+    } else if !bt_modal(win.model) {
+        if win.pane_buttons_down == 0u8 && win.has_ptr && !win.bar_press_active && sb_edge_hit(win.model, win.pointer_x, win.pointer_y) {
+            want_cursor = .ResizeEW
+        } else if !(win.pane_buttons_down == 0u8 && win.has_ptr && bt_over_chrome(win.model, win.pointer_x, win.pointer_y)) {
+            let bounds: LyRect = bt_ws_bounds(win.model)
+            let res: LyLayoutResult = ly_compute_rects(win.model.ws, bounds, BT_DIVIDER_PT)
+            let hit_div: Option<LyDivider> = if win.pane_buttons_down == 0u8 && win.has_ptr {
+                bt_hit_divider(res.dividers.view_of(), win.pointer_x, win.pointer_y)
+            } else {
+                .None
+            }
+            if hit_div is .Some(div) {
+                want_cursor = if div.dir == .Horizontal { .ResizeEW } else { .ResizeNS }
+            } else {
+                let over_link = false
+                let osc_cursor: Option<ui.PointerCursor> = .None
+                if win.has_ptr {
+                    if bt_hit_pane(res.panes.view_of(), win.pointer_x, win.pointer_y) is .Some(pr) {
+                        if bt_find_pane_idx(win.model.panes.view_of(), pr.pane) is .Some(pi) {
+                            over_link = win.model.panes[pi].state.hover is .Some
+                            osc_cursor = win.model.panes[pi].pointer_cursor
+                        }
+                    }
+                }
+                want_cursor = grid_cursor(over_link, osc_cursor)
+            }
+        }
+    }
+    want_cursor
+}
+
+priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.WindowHost } {
+    let want_cursor = bt_desired_cursor(win)
+    // Window.set_cursor deduplicates unchanged requests and only caches accepted ones.
+    if win.sh.set_cursor(want_cursor) {
+        win.last_cursor = want_cursor
+    }
+    if !update_ime || !win.sh.has_cap(ui.CAP_IME) {
+        return
+    }
+    // A focused field of the scene moves the input cursor behind this function's back, so set it again.
+    let scene_ime: bool = win.sh.core.ime_cursor.active != 0u32
+    if scene_ime || win.scene_ime { win.ime_has_state = false }
+    win.scene_ime = scene_ime
+    let next_ime: DmImeSnap = DmImeSnap {}
+    if win.model.is_focused && !bt_modal(win.model) {
+        if ly_active_pane(win.model.ws) is .Some(pid) {
+            if bt_find_pane_idx(win.model.panes.view_of(), pid) is .Some(pi) {
+                let rect: LyRect = bt_pane_rect_for(win.model, pid)
+                match win.model.panes[pi].state.snap.cursor {
+                    .Visible { row, col, .. } => {
+                        let is_dw: bool = row < win.model.panes[pi].state.snap.rows.len()
+                            && !(win.model.panes[pi].state.snap.rows[row].line_size is vt.LineSize.Single)
+                        let cw: f32 = win.model.panes[pi].state.metrics.cell_w
+                        let ch: f32 = win.model.panes[pi].state.metrics.cell_h
+                        let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+                        next_ime = DmImeSnap {
+                            active: true,
+                            x: rect.x + win.model.panes[pi].state.metrics.pad_x + col.to_f32() * step_cw,
+                            y: rect.y + win.model.panes[pi].state.metrics.pad_y + row.to_f32() * ch,
+                            w: step_cw,
+                            h: ch,
+                        }
+                    }
+                    .Hidden | .ScrolledAway => {}
+                }
+            }
+        }
+    }
+    if next_ime.active {
+        if !win.ime_has_state || !win.last_ime.ime.active
+            || win.last_ime.ime.x != next_ime.x || win.last_ime.ime.y != next_ime.y
+            || win.last_ime.ime.w != next_ime.w || win.last_ime.ime.h != next_ime.h
+        {
+            if win.sh.set_ime_cursor(ui.ImeCursor.at(ui.Rect.new(next_ime.x, next_ime.y, next_ime.w, next_ime.h), 0u32, 0u32)) {
+                win.ime_has_state = true
+                win.last_ime.ime = next_ime
+            } else {
+                win.ime_has_state = false
+            }
+        }
+    } else if !win.ime_has_state || win.last_ime.ime.active {
+        if win.sh.set_ime_cursor(ui.ImeCursor.inactive()) {
+            win.ime_has_state = true
+            win.last_ime.ime.active = false
+        } else {
+            win.ime_has_state = false
+        }
+    }
+}
