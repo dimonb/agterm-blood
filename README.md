@@ -133,8 +133,8 @@ shells and starts the programs again, `none` does neither.
 
 A session of another Mac that runs agterm-blood opens here as a row with a cloud: the same shell, shown in both
 places. List the hosts in `remotes.conf` in the config directory, one ssh destination per line with an optional
-label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` or `new_remote_session` in
-`keymap.conf`, or use the CLI:
+label, then press ⇧⌘R or right-click a workspace ▸ Attach Remote…, pick New Remote Session… in the command
+palette, or use the CLI:
 
     agtermctl zmx tree studio.local
     agtermctl zmx attach studio.local SESSION --companions
@@ -163,7 +163,7 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
 
 A remote window shows a whole window of another Mac: `agtermctl window remote open studio.local`, right-click a
-workspace ▸ Open Remote Window…, or bind `open_remote_window`. Creating, renaming, moving, flagging and closing
+workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, renaming, moving, flagging and closing
 sessions and workspaces there act on that Mac, and its own changes show up here. ⌘W and Detach only hide a session
 here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
 Mac can't be reached the last sidebar stays, with the reason on top.
@@ -240,7 +240,6 @@ default key.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
-- `--serve` on Linux is written but has not been built there yet.
 - `session.duplicate`, `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
