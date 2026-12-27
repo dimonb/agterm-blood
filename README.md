@@ -130,6 +130,8 @@ label, then right-click a workspace ▸ Attach Remote…, bind `attach_remote` o
   screen under a panel with ssh's own message. It connects again by itself; any key, a click on the panel or
   right-click ▸ Retry Connection does it at once. `tree` has the same under `presentation`.
 - When the ssh agent refuses to sign, as after a declined Touch ID prompt, nothing is tried again until you ask.
+  When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
+  here until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
   `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
   only there, within its undo time.
