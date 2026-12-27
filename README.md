@@ -301,15 +301,24 @@ size of their cells.
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
 too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
-after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
-finds letters in order, not only side by side: `nwsp` is New Workspace.
+after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes, and ⌃⇧O
+(`custom_command_palette`) the commands of `keymap.conf` alone. Every palette finds letters in order, not only side by
+side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too.
+
+⌃⇧I (`show_attention`) lists the sessions of every window that have a status and are not snoozed: blocked ones first,
+then those at work, then completed ones, the latest change first in each group. Return there brings the waiting pane
+back from under the scratch terminal or a zoomed pane, and opens a split that was put away. `go_to_snoozed`, which has
+no key of its own, lists the snoozed sessions of every window by their return. Return goes to the session in its
+window and ends the snooze that hides it; ⌥Return opens what else can be done: unsnooze, another time, or another way
+to wake.
 
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
 screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
 close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
-leaves out some that have nothing to act on, such as Close Split without a split.
+leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
+row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -337,13 +346,16 @@ default key.
   `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
   lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`, `edit_flagged_sessions` and
-  `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+  `delete_window`, `open_directory`, `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds
+  `pane.focused`, `progress`, `remote.*` and `opener.run`.
+- A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
+  `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
-- `session.duplicate`, `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac.
+- `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac, and
+  `session.duplicate` opens a shell of this Mac beside it.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
