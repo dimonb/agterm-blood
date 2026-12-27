@@ -220,15 +220,22 @@ size of their cells.
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
 too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
-after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
-finds letters in order, not only side by side: `nwsp` is New Workspace.
+after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes, and ⌃⇧O
+(`custom_command_palette`) the commands of `keymap.conf` alone. Every palette finds letters in order, not only side by
+side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too.
+
+⌃⇧I (`show_attention`) lists the sessions of every window that have a status and are not snoozed: blocked ones first,
+then those at work, then completed ones, the latest change first in each group. `go_to_snoozed`, which has no key of its
+own, lists the snoozed sessions of every window by their return. Return goes to the session in its window and ends the
+snooze that hides it; ⌥Return opens what else can be done: unsnooze, another time, or another way to wake.
 
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
 screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
 close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
-leaves out some that have nothing to act on, such as Close Split without a split.
+leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
+row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -251,8 +258,7 @@ default key.
 - Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
   `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`, `edit_flagged_sessions` and
-  `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+  `delete_window`, `open_directory`, `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
