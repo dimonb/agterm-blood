@@ -21,10 +21,9 @@ It takes the commit from `package.blood`, builds it with the released compiler n
 `.github/release/seed.json`, and leaves `blood` and `std-store` in `DIR`; keep them side by side. On an x86-64 CPU
 without AVX2 set `BLOOD_CPU=generic`, both for building the compiler and for every program it builds.
 
-CI (`.github/workflows/ci.yml`) does the same on macOS and caches the result until the pinned commit changes. It checks
-and tests every pull request and keeps the built app as an artifact. A tag `vX.Y.Z` equal to the version in
-`packaging/Info.plist` publishes the app as a release. That app has only an ad-hoc signature, so after a download macOS
-opens it only once `xattr -dr com.apple.quarantine AgtermBlood.app` is run.
+CI (`.github/workflows/ci.yml`) does the same on Linux and caches the result until the pinned commit changes. It runs
+`make check`, `make test` and `make build` on every pull request. The macOS parts, `native/*.m` and `make app`, are not
+built there.
 
 `make app` also needs Xcode 26 for the icon.
 
