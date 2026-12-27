@@ -139,7 +139,8 @@ size of their cells.
 ## Keys, commands and hooks
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
-too; Return goes to one, and the same key closes the list. In the quick terminal ⌃P goes to its shell. ⇧⌘P opens the
+too; Return goes to one, and the same key closes the list. The shell gets ⌃P only in the quick
+terminal, or after `map ctrl+p unbind`. ⇧⌘P opens the
 commands and themes. Every palette finds letters in order, not only side by side: `nwsp` is New Workspace.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
