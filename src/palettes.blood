@@ -1,0 +1,395 @@
+/// The palettes of sessions that need attention or are snoozed, in every window, and what the rows of any palette need
+/// to know beyond their own window: which can act now, and what a snoozed session's row can do besides open it.
+namespace bterm
+
+/// What a window's palette depends on outside of the window.
+@derive(Copy, Eq, Show)
+priv struct PlAround {
+    /// Open ones, the quick terminal not counted.
+    priv windows: u64 = 1u64,
+    /// A session is snoozed in some window.
+    priv snoozed: bool = false,
+    /// `remotes.conf` names another host.
+    priv remotes: bool = false,
+}
+
+/// The actions of the snoozed session `id`, open under its row.
+priv struct PlMenu {
+    priv window: str,
+    priv id: str,
+    priv items: Vec<MnItem>,
+    priv picked: Option<u64> = .None,
+}
+
+priv const PL_TIMES: [(str, str); 6] = [
+    ("1h", "1 Hour"), ("4h", "4 Hours"), ("8h", "8 Hours"), ("1d", "1 Day"), ("2d", "2 Days"), ("1w", "1 Week"),
+]
+
+/// How a snooze ends, as `session.snooze` names it, as the menu does, and as the second line does.
+priv const PL_WAKES: [(str, str, str); 3] = [
+    ("never", "Quiet", "quiet"), ("while-blocked", "Show While Blocked", "shows while blocked"),
+    ("on-blocked", "Wake When Blocked", "wakes when blocked"),
+]
+
+priv const PL_DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const PL_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// A moment on the clock and the calendar of this Mac.
+@derive(Copy, Eq, Show)
+priv struct PlTime {
+    /// Counted from 1970.
+    priv day: i64,
+    /// 0 is January, and Sunday.
+    priv month: u64,
+    priv date: u64,
+    priv weekday: u64,
+    priv hour: u64,
+    priv minute: u64,
+}
+
+priv fn pl_time(ms: u64) -> PlTime needs { NvSys } {
+    let at: [i64; 6] = [0i64; 6]
+    let _ = NvSys.local_time(ms / 1_000u64, mut at)
+    PlTime { day: at[0u64], month: at[1u64].to_u64(), date: at[2u64].to_u64(), weekday: at[3u64].to_u64(), hour: at[4u64].to_u64(), minute: at[5u64].to_u64() }
+}
+
+/// When a snooze ends: "back in 52 min", "back in 4 h", later than that "21:00", "tomorrow 9:00", "Thu 9:00", "Dec 24".
+priv fn pl_back_text(left_ms: u64, now: PlTime, until: PlTime) -> str {
+    let minutes: u64 = std.num.max(1u64, (left_ms + 59_999u64) / 60_000u64)
+    if minutes < 60u64 { return "back in ${minutes} min" }
+    if left_ms < 12u64 * 3_600_000u64 { return "back in ${(left_ms + 1_800_000u64) / 3_600_000u64} h" }
+    let clock: str = "${until.hour}:${if until.minute < 10u64 { "0" } else { "" }}${until.minute}"
+    let days: i64 = until.day - now.day
+    if days <= 0i64 { return clock }
+    if days == 1i64 { return "tomorrow ${clock}" }
+    if days < 7i64 { return "${PL_DAYS[until.weekday % 7u64]} ${clock}" }
+    "${PL_MONTHS[until.month % 12u64]} ${until.date}"
+}
+
+/// The session whose snooze keeps `i` away: itself, or its parent.
+priv fn pl_owner(t: TrTree, i: u64) -> Option<u64> {
+    if t.sessions[i].snooze_ms > 0u64 { return .Some(i) }
+    if tr_find_session(t, t.sessions[i].parent) is .Some(p) && t.sessions[p].snooze_ms > 0u64 { return .Some(p) }
+    .None
+}
+
+/// When `i` is back, by its own snooze and its parent's.
+priv fn pl_until(t: TrTree, i: u64) -> u64 {
+    let own: u64 = t.sessions[i].snooze_ms
+    if tr_find_session(t, t.sessions[i].parent) is .Some(p) { std.num.max(own, t.sessions[p].snooze_ms) } else { own }
+}
+
+/// The window's name, "" while it is the only one. One without a name has its session's title in the bar, which would
+/// leave no room for the rest of the line: it goes by its number, as in agterm.
+priv fn pl_window_name(app: BtApp, w: u64) -> str {
+    if pl_windows(app) < 2u64 { return "" }
+    let name: str = ch_sanitize_title(app.wins[w].model.tree.title)
+    if !name.is_empty() { return name }
+    let n: u64 = 0u64
+    for i in 0..w + 1u64 { if !app.wins[i].model.is_quick { n += 1u64 } }
+    "window ${n}"
+}
+
+priv fn pl_windows(app: BtApp) -> u64 {
+    let n: u64 = 0u64
+    for w in app.wins { if !w.model.is_quick { n += 1u64 } }
+    n
+}
+
+priv fn pl_any_snoozed(app: BtApp) -> bool {
+    for w in app.wins { if !w.model.is_quick { for s in w.model.tree.sessions { if s.snooze_ms > 0u64 { return true } } } }
+    false
+}
+
+priv fn pl_attention_sub(app: BtApp, w: u64, i: u64) -> str {
+    let m: view BtWinModel = app.wins[w].model
+    let host: str = match m.tree.sessions[i].far { .Some(f) => ch_sanitize_title(f.host), .None => "" }
+    sb_dots([pl_window_name(app, w), sb_workspace_name(m, i), host, sb_session_detail(m, i)])
+}
+
+priv fn pl_snoozed_sub(app: BtApp, w: u64, i: u64, wall: u64) -> str needs { NvSys } {
+    let m: view BtWinModel = app.wins[w].model
+    let until: u64 = pl_until(m.tree, i)
+    let mode: str = match pl_owner(m.tree, i) {
+        .Some(o) if o == i => pl_wake(m.tree.sessions[i].snooze_wake).2.clone(),
+        .Some(_) => "with its parent",
+        .None => return sb_dots([pl_window_name(app, w), sb_workspace_name(m, i)]),
+    }
+    let back: str = pl_back_text(until.saturating_sub(wall), pl_time(wall), pl_time(until))
+    sb_dots([pl_window_name(app, w), sb_workspace_name(m, i), mode, back])
+}
+
+priv fn pl_wake(name: str) -> (str, str, str) {
+    for k in PL_WAKES { if k.0 == name { return k.clone() } }
+    PL_WAKES[0u64].clone()
+}
+
+/// The sessions with a status that no snooze hides, in every window: first those that wait, then those at work, then
+/// those that are done, and in each group the one that changed last.
+priv fn pl_attention(app: BtApp) -> Vec<BtPaletteEntry> {
+    let found: Vec<(u64, u64, u64, u64)> = Vec.new<(u64, u64, u64, u64)>()
+    for w in 0..app.wins.len() {
+        let t: view TrTree = app.wins[w].model.tree
+        if app.wins[w].model.is_quick { continue }
+        for i in 0..t.sessions.len() {
+            if !tr_snoozed(t, i) && !(t.sessions[i].mark.status is .Idle) { found.push((tr_status_rank(t.sessions[i].mark.status), t.sessions[i].status_changed_ms, w, i)) }
+        }
+    }
+    found.sort_by(|a, b| {
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else if a.2 != b.2 { a.2.cmp(b.2) } else { a.3.cmp(b.3) }
+    })
+    let rows: Vec<BtPaletteEntry> = Vec.with_capacity<BtPaletteEntry>(found.len())
+    for f in found { rows.push(sb_palette_entry(app.wins[f.2].model, f.3, pl_attention_sub(app, f.2, f.3))) }
+    rows
+}
+
+/// The snoozed sessions of every window, also those that show while they are blocked, the first one back first.
+priv fn pl_snoozed(app: BtApp, wall: u64) -> Vec<BtPaletteEntry> needs { NvSys } {
+    let found: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    for w in 0..app.wins.len() {
+        let t: view TrTree = app.wins[w].model.tree
+        if app.wins[w].model.is_quick { continue }
+        for i in 0..t.sessions.len() { if pl_owner(t, i) is .Some(_) { found.push((pl_until(t, i), w, i)) } }
+    }
+    found.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) })
+    let rows: Vec<BtPaletteEntry> = Vec.with_capacity<BtPaletteEntry>(found.len())
+    for f in found { rows.push(sb_palette_entry(app.wins[f.1].model, f.2, pl_snoozed_sub(app, f.1, f.2, wall))) }
+    rows
+}
+
+/// The rows of `list` in window `wi`.
+priv fn pl_rows(app: BtApp, wi: u64, list: BtPaletteList) -> Vec<BtPaletteEntry> needs { NvSys, std.sys.Clock } {
+    match list {
+        .Commands => km_palette_rows(app.wins[wi].model, app.keymap),
+        .Custom => km_command_rows(app.keymap, ""),
+        .Sessions => sb_palette_rows(app.wins[wi].model),
+        .Attention => pl_attention(app),
+        .Snoozed => pl_snoozed(app, bt_wall_ms()),
+    }
+}
+
+/// Whether `remotes.conf` names a host that is not this Mac.
+priv fn pl_remotes(app: BtApp) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let own: str = bt_local_hostname()
+    for h in rm_hosts(app.agent) { if !rm_is_self(h.0, own) { return true } }
+    false
+}
+
+/// Whether a row of commands can act now: its window still lists it, and it has what to act on. A request from the
+/// quick terminal goes to the window behind it, and what is about sessions does nothing there.
+priv fn pl_ready(app: BtApp, wi: u64, action: BtAction) -> bool {
+    let at: u64 = wi
+    if app.wins[wi].model.is_quick {
+        match action {
+            .NewWorkspace | .NewCompanion | .RenameSession | .RenameWorkspace | .ToggleScratch | .ToggleSidebar | .ToggleFlag | .ToggleDashboard
+            | .OpenSessions | .OpenAttention | .OpenSnoozed => return false,
+            .Request(_) => if ca_front_window(app) is .Some(id) { at = bt_find_win_idx(app.wins.view_of(), id) ?? wi },
+            _ => {}
+        }
+    }
+    // What there is to reopen was looked up for the palette's own window.
+    km_row_shown(app.wins[at].model, app.wins[wi].model.closed, action) && km_row_ready(app.wins[at].model, app.wins[wi].model.around, action)
+}
+
+/// Where a row's session is now.
+priv fn pl_find(app: BtApp, window: str, id: str) -> Option<(u64, u64)> {
+    for w in 0..app.wins.len() {
+        if app.wins[w].model.uuid == window && tr_find_session(app.wins[w].model.tree, id) is .Some(i) { return .Some((w, i)) }
+    }
+    .None
+}
+
+/// Looks again at what the rows of the open palette stand for: which can act, and the status and second line of a
+/// session. The rows keep their places.
+priv fn pl_refresh(mut app: BtApp, wi: u64, now_ns: u64) needs { NvSys, std.sys.Clock } {
+    let .Some(list) = bt_list_shown(app.wins[wi].model) else { return }
+    app.wins[wi].model.around.windows = pl_windows(app)
+    app.wins[wi].model.around.snoozed = pl_any_snoozed(app)
+    if list == .Commands { app.wins[wi].model.closed = rc_closed(app, wi, now_ns) }
+    let wall: u64 = bt_wall_ms()
+    for k in 0..app.wins[wi].model.palette_entries.len() {
+        let e: view BtPaletteEntry = app.wins[wi].model.palette_entries[k]
+        if e.session.is_empty() {
+            if e.theme_idx is .Some(_) { continue }
+            let off: bool = !pl_ready(app, wi, e.action)
+            if off != e.off {
+                app.wins[wi].model.palette_entries[k].off = off
+                app.wins[wi].model.dirty = true
+            }
+            continue
+        }
+        let (off, mark, sub): (bool, TrMark, str) = match pl_find(app, e.window, e.session) {
+            .Some((w, i)) => {
+                let t: view TrTree = app.wins[w].model.tree
+                // What is open over another window's sessions stays there, and the session would come up under it.
+                let covered: bool = w != wi && fw_covered(app.wins[w].model)
+                match list {
+                    .Attention => (covered, t.sessions[i].mark, pl_attention_sub(app, w, i)),
+                    .Snoozed => (covered || pl_owner(t, i) is .None, t.sessions[i].mark, pl_snoozed_sub(app, w, i, wall)),
+                    _ => (false, t.sessions[i].mark, e.sub.clone()),
+                }
+            }
+            .None => (true, TrMark {}, e.sub.clone()),
+        }
+        if off == e.off && mark == e.mark && sub == e.sub { continue }
+        app.wins[wi].model.palette_entries[k].off = off
+        app.wins[wi].model.palette_entries[k].mark = mark
+        app.wins[wi].model.palette_entries[k].sub = sub
+        app.wins[wi].model.dirty = true
+    }
+}
+
+/// Keeps the rows of every open palette true. What was typed lists the sessions of other windows anew: they come and go
+/// while the list is open. Under a row's open actions they stay, so that these are of the row they hang from.
+priv fn pl_tick(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Clock } {
+    for wi in 0..app.wins.len() {
+        let .Some(list) = bt_list_shown(app.wins[wi].model) else { continue }
+        if pl_menu_shown(app.wins[wi].model) { pl_refresh(mut app, wi, now_ns); continue }
+        if app.wins[wi].model.palette_typed && (list == .Attention || list == .Snoozed) {
+            let rows: Vec<BtPaletteEntry> = pl_rows(app, wi, list)
+            app.wins[wi].model.palette_entries = move rows
+            app.wins[wi].model.palette_filtered = km_filter_palette(app.wins[wi].model.palette_entries.view_of(), app.wins[wi].model.field.value)
+            app.wins[wi].model.dirty = true
+        }
+        app.wins[wi].model.palette_typed = false
+        pl_refresh(mut app, wi, now_ns)
+    }
+}
+
+/// The entry of row `row` of the palette in window `wi`.
+priv fn pl_entry(m: BtWinModel, row: u64) -> Option<u64> {
+    if row >= m.palette_filtered.len() || m.palette_filtered[row] >= m.palette_entries.len() { return .None }
+    .Some(m.palette_filtered[row])
+}
+
+/// The pane a session waits for the user in. The host of an attached one names it by the holder it shows.
+priv fn pl_waits(s: TrSession) -> Option<PaneId> {
+    if !(s.mark.status is .Blocked || s.mark.status is .Completed) { return .None }
+    if s.mark.pane is .Some(p) { return .Some(p) }
+    let .Some(f) = s.far else { return .None }
+    for p in s.panes { if !p.far.is_empty() && p.far == f.said_pane { return .Some(p.pane) } }
+    .None
+}
+
+/// Brings back the pane that waits for the user from under the scratch terminal. One that the user put away with its
+/// split or zoomed over comes back with `away` alone. An overlay stays over it: its program is still at work.
+priv fn pl_reveal(mut m: BtWinModel, i: u64, away: bool) {
+    let .Some(pane) = pl_waits(m.tree.sessions[i]) else { return }
+    let cover: Option<u64> = .None
+    for k in 0..m.tree.sessions[i].covers.len() { if m.tree.sessions[i].covers[k].pane == pane { cover = .Some(k) } }
+    if cover is .Some(k) && m.tree.sessions[i].covers[k].base is .None {
+        // The scratch terminal or the session's own overlay waits, over all the rest.
+        bt_hide_cover(mut m, i, k, false)
+        return
+    }
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[i].tab) else { return }
+    let base: PaneId = ly_base(m.ws.tabs[ti], pane)
+    if !ly_tab_panes(m.ws.tabs[ti]).contains(base) { return }
+    let behind: bool = match m.ws.tabs[ti].zoomed { .Some(front) => ly_base(m.ws.tabs[ti], front) != base, .None => false }
+    if behind && !away { return }
+    if tr_cover_of(m.tree.sessions[i], .Scratch) is .Some(k) { bt_hide_cover(mut m, i, k, true) }
+    if cover is .Some(k) {
+        bt_hide_cover(mut m, i, k, false)
+        // A pane that fills the window does so without what is over it.
+        if m.zoom is .Some(z) && z.pane == base { let _ = zm_end(mut m, false) }
+    }
+    if behind {
+        m.ws.tabs[ti].zoomed = .None
+        m.tree.sessions[i].split_hidden = false
+    }
+    m.ws.tabs[ti].focused = base
+    tr_touch(mut m.tree)
+}
+
+/// Goes to a picked session in its window, and to the pane that waits there, see `pl_reveal` for `away`. A snooze that
+/// hides the session ends, and one that lets it show while it is blocked stays.
+priv fn pl_go(
+    mut app: BtApp, win_id: u64, window: str, id: str, away: bool, mux: view BtMux, now_ns: u64,
+) needs { BtPaneHost, std.sys.Clock } {
+    // The dashboard would cover it.
+    ds_close(mut app, win_id, mux, now_ns)
+    let .Some((w, i)) = pl_find(app, window, id) else { return }
+    if tr_snoozed(app.wins[w].model.tree, i) { sn_wake(mut app.wins[w].model.tree, i) }
+    pl_reveal(mut app.wins[w].model, i, away)
+    fw_go(mut app, w, i, mux, now_ns)
+}
+
+/// What can be done to a snooze. A companion that only its parent's snooze hides has that one to change.
+priv fn pl_menu_items(app: BtApp, window: str, id: str) -> Vec<MnItem> {
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    let .Some((w, i)) = pl_find(app, window, id) else { return out }
+    let t: view TrTree = app.wins[w].model.tree
+    let .Some(owner) = pl_owner(t, i) else { return out }
+    let of_parent: bool = match tr_find_session(t, t.sessions[i].parent) { .Some(p) => t.sessions[p].snooze_ms > 0u64, .None => false }
+    let whose: str = t.sessions[owner].id.clone()
+    out.push(mn_run(if of_parent { "Unsnooze with Parent" } else { "Unsnooze" }, "session.unsnooze", id, [("window", window.clone())]))
+    out.push(mn_rule())
+    for k in PL_TIMES { out.push(mn_run("${if owner == i { "Snooze" } else { "Snooze Parent" }} for ${k.1}", "session.snooze", whose, [("window", window.clone()), ("for", k.0.clone())])) }
+    out.push(mn_rule())
+    let mode: str = pl_wake(t.sessions[owner].snooze_wake).0.clone()
+    for k in PL_WAKES {
+        let name: str = if owner == i { k.1.clone() } else { "Parent: ${k.1}" }
+        out.push(MnItem { label: name, act: .Run(mn_request("session.snooze", whose, [("window", window.clone()), ("wake", k.0.clone())])), on: k.0 == mode })
+    }
+    out
+}
+
+/// Opens the actions of row `row`. `false` when it has none: only snoozed sessions do.
+priv fn pl_menu_open(mut app: BtApp, wi: u64, row: u64, now_ns: u64) -> bool needs { NvSys, std.sys.Clock } {
+    if bt_list_shown(app.wins[wi].model) != .Some(.Snoozed) { return false }
+    pl_refresh(mut app, wi, now_ns)
+    let .Some(k) = pl_entry(app.wins[wi].model, row) else { return false }
+    if app.wins[wi].model.palette_entries[k].off { return true }
+    let (window, id): (str, str) = (app.wins[wi].model.palette_entries[k].window.clone(), app.wins[wi].model.palette_entries[k].session.clone())
+    let items: Vec<MnItem> = pl_menu_items(app, window, id)
+    if !items.is_empty() { app.wins[wi].model.palette_menu = .Some(PlMenu { window, id, items: move items, picked: .Some(0u64) }) }
+    app.wins[wi].model.dirty = true
+    true
+}
+
+/// Whether a row's actions are open. What took the palette's place took theirs.
+priv fn pl_menu_shown(m: BtWinModel) -> bool { m.palette_menu is .Some(_) && bt_list_shown(m) == .Some(.Snoozed) }
+
+/// Closes the row's actions and leaves the palette. `false` when they are not open.
+priv fn pl_menu_close(mut m: BtWinModel) -> bool {
+    if !pl_menu_shown(m) { return false }
+    m.palette_menu = .None
+    m.dirty = true
+    true
+}
+
+/// A key while a row's actions are open, which takes them all. `false` when they are not.
+priv fn pl_menu_key(
+    mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64,
+) -> bool needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if !pl_menu_shown(app.wins[wi].model) { return false }
+    let .Some(menu) = app.wins[wi].model.palette_menu else { return false }
+    let picked: Option<u64> = menu.picked
+    if ev.a == ui.engine.HOST_KEY_ESCAPE { return pl_menu_close(mut app.wins[wi].model) }
+    if ev.a == ui.engine.HOST_KEY_ENTER {
+        if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 && picked is .Some(i) { pl_menu_pick(mut app, win_id, i, mux, now_ns) }
+        return true
+    }
+    let back: bool = ev.a == ui.engine.HOST_KEY_UP
+    if back || ev.a == ui.engine.HOST_KEY_DOWN {
+        let next: Option<u64> = mn_step(menu.items.view_of(), picked, back)
+        if std.mem.replace(mut app.wins[wi].model.palette_menu, .None) is .Some(old) { app.wins[wi].model.palette_menu = .Some(PlMenu { picked: next, ..old }) }
+        app.wins[wi].model.dirty = true
+    }
+    true
+}
+
+/// Does item `i` of the open actions and closes the palette. The snooze may have ended or changed hands since they
+/// opened, and then nothing is done.
+priv fn pl_menu_pick(
+    mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(menu) = std.mem.replace(mut app.wins[wi].model.palette_menu, .None) else { return }
+    app.wins[wi].model.overlay = BtOverlay.None
+    app.wins[wi].model.dirty = true
+    let now: Vec<MnItem> = pl_menu_items(app, menu.window, menu.id)
+    if i >= now.len() || i >= menu.items.len() || now[i].label != menu.items[i].label { return }
+    if now[i].act is .Run(line) { bt_run_request(mut app, win_id, line, mux, now_ns) }
+}

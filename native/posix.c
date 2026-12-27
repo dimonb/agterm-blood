@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_term;
@@ -45,6 +46,22 @@ void agb_nap(uint64_t ms) {
     struct pollfd p = {.fd = g_wake[0], .events = POLLIN};
     char junk[64];
     if (poll(&p, 1, (int)(ms > 60000 ? 60000 : ms)) > 0) while (read(g_wake[0], junk, sizeof junk) > 0) {}
+}
+
+/// A wall-clock second in the time zone of this computer: the day since 1970, the month from 0, its day, the weekday
+/// from Sunday, the hour and the minute. 0 when it cannot be told.
+uint64_t agb_local_time(uint64_t s, int64_t *out, size_t cap) {
+    time_t at = (time_t)s;
+    struct tm t;
+    if (cap < 6 || !localtime_r(&at, &t)) return 0;
+    int64_t local = (int64_t)at + t.tm_gmtoff;
+    out[0] = local / 86400;
+    out[1] = t.tm_mon;
+    out[2] = t.tm_mday;
+    out[3] = t.tm_wday;
+    out[4] = t.tm_hour;
+    out[5] = t.tm_min;
+    return 1;
 }
 
 // The terminal end of `agterm-blood __attach`, which shows a kept shell in the terminal it runs in.
