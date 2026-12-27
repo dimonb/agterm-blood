@@ -1,0 +1,143 @@
+/// Files given to a terminal, dropped on it or copied in Finder: their paths are pasted, escaped for a shell.
+namespace bterm
+
+/// Where the library draws a pane's find bar at its widest, from the pane's top right corner.
+priv const DR_FIND_W_PT: f32 = 410.0
+priv const DR_FIND_H_PT: f32 = 44.0
+/// The characters a shell reads as its own: agterm's, and `^`, a pattern in zsh with `extendedglob`. Names with a tab
+/// or a line end are refused.
+priv const DR_ESCAPED: str = "\\ ()[]{}<>\"'`!#$&;|*?^"
+
+/// A part of a window during a drag. The first one that has the pointer decides.
+@derive(Copy, Eq, Show)
+priv struct DrArea {
+    priv pane: PaneId,
+    priv rect: LyRect,
+    /// Whether the pane gets what is dropped here. Not under a page, a question or the find bar.
+    priv takes: bool,
+}
+
+/// The paths as one line of shell arguments. A path with nothing to escape stays as it is.
+priv fn dr_text(paths: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for path in paths {
+        if path.is_empty() { continue }
+        if out.len() > 0u64 { out.push_byte(32u8) }
+        for i in 0..path.len() {
+            let b: u8 = path.byte(i)
+            for k in 0..DR_ESCAPED.len() { if DR_ESCAPED.byte(k) == b { out.push_byte(92u8) } }
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Whether a path holds a control character, a tab and a line end included.
+priv fn dr_controls(path: str) -> bool {
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        // U+0080 to U+009F
+        if b == 0xC2u8 && i + 1u64 < path.len() && path.byte(i + 1u64) < 0xA0u8 { return true }
+    }
+    false
+}
+
+/// What files put into a pane's shell, empty when there are none. An error is for the user. A program on another Mac
+/// cannot open a path of this one.
+priv fn dr_paths(t: TrTree, pane: PaneId, files: [str]) -> Result<str, str> {
+    let text: str = dr_text(files)
+    if text.is_empty() { return .Ok(text) }
+    if rm_pane(t, pane) is .Some((host, _)) { return .Err("The files are on this Mac, not on ${host}") }
+    for path in files { if dr_controls(path) { return .Err("Not pasted: a file name has a line end or another control character in it") } }
+    .Ok(text)
+}
+
+/// What a clipboard with these files and this text puts there: the paths, else the text.
+priv fn dr_choose(t: TrTree, pane: PaneId, files: [str], text: str) -> Result<str, str> {
+    match dr_paths(t, pane, files) {
+        .Ok(paths) => .Ok(if paths.is_empty() { text.clone() } else { paths }),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// The same for the clipboard as it is now.
+priv fn dr_clipboard(win: BtWin, pane: PaneId) -> Result<str, str> needs { ui.WindowHost, ui.desktop.Host, std.Log } {
+    let files: Vec<str> = try { ui.desktop.clipboard_read_files()? } catch {
+        e => {
+            let why: str = "${e}"
+            std.Log.log(.Warn, "bterm", "failed to read the files of the clipboard", [.Str("error", why)])
+            Vec.new<str>()
+        }
+    }
+    dr_choose(win.model.tree, pane, files.view_of(), win.sh.clipboard_read() ?? "")
+}
+
+/// The same for a paste by the user, which an open find bar takes as text to look for.
+priv fn dr_pasted(win: BtWin, pi: u64) -> Result<str, str> needs { ui.WindowHost, ui.desktop.Host, std.Log } {
+    if win.model.panes[pi].state.overlay is ui.terminal.Overlay.Find(_) { return .Ok(win.sh.clipboard_read() ?? "") }
+    dr_clipboard(win, win.model.panes[pi].id)
+}
+
+/// The panes on screen, and whether each takes a drop: a floating overlay's first, then those around it.
+priv fn dr_areas(m: BtWinModel) -> Vec<DrArea> {
+    let out: Vec<DrArea> = Vec.new<DrArea>()
+    if bt_modal(m) { return out }
+    let shown: LyLayoutResult = ly_compute_rects(m.ws, bt_ws_bounds(m), BT_DIVIDER_PT)
+    let (side_w, bar_h): (f32, f32) = (bt_sidebar_w(m), bt_chrome_bar_height(m))
+    for u in bt_under_rects(m) { shown.panes.push(LyPaneRect { pane: u.pane, rect: LyRect { x: u.rect.x + side_w, y: u.rect.y + bar_h, ..u.rect } }) }
+    for pr in shown.panes {
+        let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pr.pane) else { continue }
+        // One of another Mac refuses with the reason, also when its connection is gone.
+        let takes: bool = (m.panes[pi].running || rm_pane(m.tree, pr.pane) is .Some(_)) && !(m.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_))
+        if tr_find_cover(m.tree, pr.pane) is .Some((si, k)) && m.tree.sessions[si].covers[k].page is .Some(_) { takes = false }
+        if m.panes[pi].state.overlay is ui.terminal.Overlay.Find(_) {
+            let w: f32 = std.f32.min(pr.rect.w, DR_FIND_W_PT)
+            out.push(DrArea { pane: pr.pane, rect: LyRect { x: pr.rect.x + pr.rect.w - w, y: pr.rect.y, w, h: std.f32.min(pr.rect.h, DR_FIND_H_PT) }, takes: false })
+        }
+        out.push(DrArea { pane: pr.pane, rect: pr.rect, takes })
+    }
+    move out
+}
+
+priv fn dr_target(m: BtWinModel, x: f32, y: f32) -> Option<PaneId> {
+    for a in dr_areas(m) {
+        if x >= a.rect.x && x <= a.rect.x + a.rect.w && y >= a.rect.y && y <= a.rect.y + a.rect.h {
+            return if a.takes { .Some(a.pane) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Tells the native side where a drop is welcome: AppKit asks while the drag moves, and cannot wait for an answer.
+priv fn dr_sync(mut app: BtApp) needs { NvSys, ui.WindowHost } {
+    for wi in 0..app.wins.len() {
+        if !app.wins[wi].sh.is_open() { continue }
+        let areas: Vec<DrArea> = dr_areas(app.wins[wi].model)
+        if app.wins[wi].drops is .Some(was) && was == areas { continue }
+        nv_claim(mut app.wins[wi])
+        if !app.wins[wi].claimed { continue }
+        let flat: Vec<f32> = Vec.with_capacity<f32>(areas.len() * 5u64)
+        for a in areas.view_of() { for v in [a.rect.x, a.rect.y, a.rect.w, a.rect.h, if a.takes { 1.0 } else { 0.0 }] { flat.push(v) } }
+        NvSys.drops(app.wins[wi].model.win_id, app.wins[wi].sh.host_handle(), dm_EV_PTY_WAKE.to_u64(), flat.view_of())
+        app.wins[wi].drops = .Some(areas)
+    }
+}
+
+/// Files dropped at a point of a window. The keyboard stays where it was, and an open find bar is left alone.
+priv fn dr_drop(
+    mut app: BtApp, win_id: u64, x: f32, y: f32, paths: [str], mux: view BtMux, now_ns: u64,
+) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pane) = dr_target(app.wins[wi].model, x, y) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    let text: str = match dr_paths(app.wins[wi].model.tree, pane, paths) {
+        .Ok(text) => text,
+        .Err(why) => return bt_set_toast(mut app, win_id, why, now_ns),
+    }
+    if text.is_empty() { return }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    vt.encode_paste_into(text, app.wins[wi].model.panes[pi].state.term.modes().bracketed_paste, mut bytes)
+    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+    bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+}

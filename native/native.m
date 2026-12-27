@@ -156,13 +156,18 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @property BOOL asked;
 @end
 
+/// Queues an event and wakes the app with `wake` on `host`.
+static void post(uint64_t host, uint64_t wake, NSDictionary *event) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
+    if (!data) return;
+    [g_events addObject:data];
+    blood_ui_post_event(host, wake, 0, 0, 0);
+}
+
 static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     NSMutableDictionary *e = [@{ @"page" : @(page.ident), @"kind" : kind } mutableCopy];
     [e addEntriesFromDictionary:more ?: @{}];
-    NSData *data = [NSJSONSerialization dataWithJSONObject:e options:0 error:nil];
-    if (!data) return;
-    [g_events addObject:data];
-    blood_ui_post_event(page.host, page.wake, 0, 0, 0);
+    post(page.host, page.wake, e);
 }
 
 @implementation AgbPage
@@ -492,6 +497,8 @@ void agb_reply(uint64_t rid, const uint8_t *line, size_t line_len) {
     reply(r[@"result"] ?: @{}, nil);
 }
 
+uint64_t agb_events(void) { return g_events.count; }
+
 /// Copies the oldest event out. Returns its size, 0 when there is none; one larger than `out` stays queued.
 size_t agb_event(uint8_t *out, size_t cap) {
     NSData *e = g_events.firstObject;
@@ -783,6 +790,104 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
         default: return 0;
     }
     return 1;
+}
+
+// MARK: - dropped files
+
+/// Where a window takes files, kept on the view that draws its terminals.
+@interface AgbDrops : NSObject
+@property uint64_t win, host, wake;
+@property(strong) NSData *areas;
+@end
+
+@implementation AgbDrops
+@end
+
+static char kDrops;
+
+static NSArray<NSURL *> *dragged_files(id<NSDraggingInfo> drag) {
+    return [drag.draggingPasteboard readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
+}
+
+/// The point of the drag from the view's top left, and whether a terminal takes files there.
+static BOOL drop_at(NSView *view, id<NSDraggingInfo> drag, NSPoint *at) {
+    AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
+    NSPoint p = [view convertPoint:drag.draggingLocation fromView:nil];
+    if (!view.isFlipped) p.y = view.bounds.size.height - p.y;
+    *at = p;
+    const float *a = d.areas.bytes;
+    for (size_t i = 0; i + 5 <= d.areas.length / sizeof(float); i += 5) {
+        if (p.x >= a[i] && p.x <= a[i] + a[i + 2] && p.y >= a[i + 1] && p.y <= a[i + 1] + a[i + 3]) return a[i + 4] != 0;
+    }
+    return NO;
+}
+
+/// The view that draws the terminals belongs to Blood's window library, which has no file drops, so its class gets
+/// the methods of a drop target here. AppKit offers a drag to a page first when the page is on top.
+static void teach_drops(Class c) {
+    NSDragOperation (^over)(NSView *, id<NSDraggingInfo>) = ^NSDragOperation(NSView *view, id<NSDraggingInfo> drag) {
+        NSPoint at;
+        return drop_at(view, drag, &at) && dragged_files(drag).count > 0 ? NSDragOperationCopy : NSDragOperationNone;
+    };
+    BOOL (^take)(NSView *, id<NSDraggingInfo>) = ^BOOL(NSView *view, id<NSDraggingInfo> drag) {
+        NSPoint at;
+        if (!drop_at(view, drag, &at)) return NO;
+        NSMutableArray<NSString *> *paths = [NSMutableArray new];
+        for (NSURL *url in dragged_files(drag)) {
+            NSString *path = url.filePathURL.path;
+            if (path.length) [paths addObject:path];
+        }
+        if (paths.count == 0) return NO;
+        AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
+        post(d.host, d.wake, @{ @"kind" : @"drop", @"win" : @(d.win), @"x" : @(at.x), @"y" : @(at.y), @"paths" : paths });
+        return YES;
+    };
+    NSString *answers = [NSString stringWithFormat:@"%s@:@", @encode(NSDragOperation)];
+    class_addMethod(c, @selector(draggingEntered:), imp_implementationWithBlock(over), answers.UTF8String);
+    class_addMethod(c, @selector(draggingUpdated:), imp_implementationWithBlock(over), answers.UTF8String);
+    NSString *says = [NSString stringWithFormat:@"%s@:@", @encode(BOOL)];
+    class_addMethod(c, @selector(performDragOperation:), imp_implementationWithBlock(take), says.UTF8String);
+}
+
+void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, size_t count) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return;
+    NSView *view = shell_view(w);
+    AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
+    if (!d) {
+        static Class taught;
+        if (taught != view.class) teach_drops(taught = view.class);
+        d = [AgbDrops new];
+        objc_setAssociatedObject(view, &kDrops, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [view registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+    }
+    d.win = win; d.host = host; d.wake = wake;
+    d.areas = [NSData dataWithBytes:areas length:count * sizeof(float)];
+}
+
+/// The two things the methods above ask of a drag.
+@interface AgbTestDrag : NSObject
+@property(strong) NSPasteboard *draggingPasteboard;
+@property NSPoint draggingLocation;
+@end
+
+@implementation AgbTestDrag
+@end
+
+uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *paths, size_t paths_len) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return 0;
+    NSMutableArray<NSURL *> *urls = [NSMutableArray new];
+    for (NSString *path in [str(paths, paths_len) componentsSeparatedByString:@"\0"]) if (path.length) [urls addObject:[NSURL fileURLWithPath:path]];
+    NSView<NSDraggingDestination> *view = (id)shell_view(w);
+    AgbTestDrag *drag = [AgbTestDrag new];
+    drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+    [drag.draggingPasteboard writeObjects:urls];
+    drag.draggingLocation = [view convertPoint:NSMakePoint(x, view.isFlipped ? y : view.bounds.size.height - y) toView:nil];
+    id<NSDraggingInfo> info = (id)drag;
+    BOOL took = [view draggingEntered:info] == NSDragOperationCopy && [view performDragOperation:info];
+    [drag.draggingPasteboard releaseGlobally];
+    return took;
 }
 
 // MARK: - notifications and sounds

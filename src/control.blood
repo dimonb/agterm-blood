@@ -282,6 +282,7 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
     if s.far is .Some(f) {
         w.field_str("remoteHost", f.host)
         w.field_str("remoteSessionID", f.session)
+        rh_node(mut w, f)
     }
     if !(s.mark.status is .Idle) {
         w.field_str("status", tr_status_name(s.mark.status))
@@ -462,7 +463,13 @@ priv fn ca_type(
     mut app: BtApp, wi: u64, pane: PaneId, text: str, mux: view BtMux,
 ) -> CaRes needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
-    if !app.wins[wi].model.panes[pi].running { return .Fail("the session's program has exited") }
+    if !app.wins[wi].model.panes[pi].running {
+        return .Fail(match app.wins[wi].model.panes[pi].far_end {
+            .Some(.Lost) => "pane is not connected; it is waiting for its host to answer",
+            .Some(_) => "pane is not connected; it has stopped on its host",
+            .None => "the session's program has exited",
+        })
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
     for i in 0..text.len() {
         let b: u8 = text.byte(i)
@@ -520,11 +527,15 @@ priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes nee
     let sound: str = ca_str(args, "sound") ?? ""
     if !sound.is_empty() && NvSys.sound(nv(sound).view_of(), 0u64) == 0u64 { return .Fail("unknown sound: ${sound}") }
     if ca_bool(args, "ifIdle") && !(app.wins[at.wi].model.tree.sessions[at.i].mark.status is .Idle) { return .Id(id) }
-    if (status is .Idle) && ca_str(args, "pane") is .None && ca_str(args, "paneID") is .None {
+    let whole: bool = (status is .Idle) && ca_str(args, "pane") is .None && ca_str(args, "paneID") is .None
+    if whole {
+        rh_cleared(mut app, at)
         // Clear Status, and anyone who names no pane, means the whole session.
         app.wins[at.wi].model.tree.sessions[at.i].working = Vec.new<TrMark>()
         bt_set_mark(mut app, at.wi, at.i, TrMark {})
     } else {
+        // A report about the pane a host's status is from takes that one's place.
+        if mark.pane is .Some(p) && rh_owns(app.wins[at.wi].model.tree.sessions[at.i], p) { let _ = tr_rest(mut app.wins[at.wi].model.tree.sessions[at.i], .None) }
         // An idle session has no mark, so nothing of the report stays.
         let shown: TrMark = tr_report(mut app.wins[at.wi].model.tree.sessions[at.i], if status is .Idle { TrMark { pane: mark.pane } } else { mark })
         bt_set_mark(mut app, at.wi, at.i, if shown.status is .Idle { TrMark {} } else { shown })
@@ -668,9 +679,10 @@ priv fn ca_affected(ids: [str]) -> CaRes {
     .Result("{\"affected\":${ids.len()}}")
 }
 
-priv fn ca_close(
+/// Closes the sessions with their companions, and returns the ids of all that closed.
+priv fn ca_close_all(
     mut app: BtApp, ids: [str], mux: view BtMux, now_ns: u64,
-) -> CaRes needs { BtPaneHost, std.sys.Clock } {
+) -> Vec<str> needs { BtPaneHost, std.sys.Clock } {
     let closed: Vec<str> = Vec.new<str>()
     for id in ids {
         if ca_resolve(app, false, id, .None) is .Ok(at) {
@@ -683,6 +695,13 @@ priv fn ca_close(
             }
         }
     }
+    closed
+}
+
+priv fn ca_close(
+    mut app: BtApp, ids: [str], mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtPaneHost, std.sys.Clock } {
+    let closed: Vec<str> = ca_close_all(mut app, ids, mux, now_ns)
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     if ids.len() == 1u64 { w.field_str("id", ids[0u64]) }
@@ -778,14 +797,20 @@ priv fn ca_regroup(
     .Result("{\"id\":\"${id}\",\"parent\":\"${made}\"}")
 }
 
-/// `window.input`, for tests of a hidden window, which no real mouse reaches: `kind` is down, move, up or
-/// key, with `x` and `y` in points, `button` right for a right click, `key` a host key code and `mods` its
-/// modifier bits.
+/// `window.input`, for tests of a hidden window, which no real mouse reaches: `kind` is down, move, up,
+/// key or drop, with `x` and `y` in points, `button` right for a right click, `key` a host key code and `mods` its
+/// modifier bits. `drop` drags the files `paths` there, on a pasteboard of its own.
 priv fn ca_input(
     mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     if !app.agent.hidden { return .Fail("window.input works only under AGTERM_BLOOD_HIDDEN=1") }
     let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    if ca_str(args, "kind") == .Some("drop") {
+        let list: std.bytes.Bytes = std.bytes.Bytes.new()
+        for path in ca_strings(args, "paths") { list.push_str(path); list.push_byte(0u8) }
+        let took: bool = NvSys.drop_test(win_id, ca_f64(args, "x") ?? 0.0f64, ca_f64(args, "y") ?? 0.0f64, list.view_of()) == 1u64
+        return if took { .Done } else { .Fail("nothing takes files there") }
+    }
     let kind: u32 = match ca_str(args, "kind") ?? "" {
         "down" => ui.engine.EV_DOWN,
         "move" => ui.engine.EV_MOVE,
@@ -973,7 +998,11 @@ priv fn ca_session(
     if cmd == "session.terminate" && (args.get("targets") is .Some(_)) && ca_strings(args, "targets").is_empty() { return .Fail("session.terminate requires at least one --target") }
     if cmd == "session.close" || cmd == "session.terminate" || cmd == "session.move" {
         let ids: Vec<str> = match ca_batch(app, target, args) { .Ok(v) => v.clone(), .Err(e) => return .Fail(e) }
-        return if cmd != "session.move" { ca_close(mut app, ids.view_of(), mux, now_ns) } else { ca_move(mut app, ids.view_of(), args) }
+        return match cmd {
+            "session.move" => ca_move(mut app, ids.view_of(), args),
+            "session.terminate" => rh_terminate(mut app, ids.view_of(), mux, now_ns),
+            _ => ca_close(mut app, ids.view_of(), mux, now_ns),
+        }
     }
     let at: CaAt = match ca_resolve(app, false, target, ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
     let wi: u64 = at.wi
@@ -991,6 +1020,7 @@ priv fn ca_session(
             bt_show_tab(mut app, win_id, tab, mux, now_ns)
             .Id(id)
         }
+        "session.rename" if app.wins[wi].model.tree.sessions[at.i].far is .Some(_) => rh_rename(mut app, at, ca_str(args, "name") ?? ""),
         "session.rename" => {
             app.wins[wi].model.tree.sessions[at.i].name = ca_str(args, "name") ?? ""
             tr_touch(mut app.wins[wi].model.tree)
@@ -1022,6 +1052,7 @@ priv fn ca_session(
         }
         "session.seen" => {
             app.wins[wi].model.tree.sessions[at.i].unseen = 0u64
+            rh_seen(mut app, wi, at.i)
             app.wins[wi].model.dirty = true
             .Id(id)
         }
@@ -1078,7 +1109,9 @@ priv fn ca_session(
                 app.wins[wi].model.panes[pi].state.dirty = true
                 return .Id(id)
             }
-            let text: str = if cmd == "session.paste.text" { ca_str(args, "text") ?? "" } else { app.wins[wi].sh.clipboard_read() ?? "" }
+            let text: str = if cmd == "session.paste.text" { ca_str(args, "text") ?? "" } else {
+                match dr_clipboard(app.wins[wi], pane) { .Ok(clip) => clip, .Err(why) => return .Fail(why) }
+            }
             if text.is_empty() { return .Fail(if cmd == "session.paste" { "the clipboard holds no text" } else { "session.paste.text requires text" }) }
             let framed: bool = app.wins[wi].model.panes[pi].state.term.modes().bracketed_paste
             match ca_type(mut app, wi, pane, ca_paste_bytes(text, framed), mux) { .Done => .Id(id), other => other }
@@ -1583,7 +1616,7 @@ priv fn ca_run(
         "window.input" => ca_input(mut app, args, mux, now_ns),
         "palette.open" => xt_palette(mut app, ca_str(args, "query") ?? "", now_ns),
         "job.done" => ca_job_done(mut app, args, mux, now_ns),
-        "remote.list" | "remote.menu" | "remote.done" | "remote.state" | "session.remote.new" | "zmx.tree" | "zmx.attach" | "zmx.attach.group" => rm_command(mut app, cmd, target, args, mux, now_ns),
+        "remote.list" | "remote.menu" | "remote.done" | "remote.state" | "remote.clear" | "session.remote.new" | "zmx.tree" | "zmx.attach" | "zmx.attach.group" => rm_command(mut app, cmd, target, args, mux, now_ns),
         "window.remote.open" | "window.remote.reconnect" | "window.remote.dismiss" | "window.remote.hidden" | "session.detach" | "session.reattach" | "workspace.detach" | "workspace.reattach" => mi_command(mut app, cmd, target, args, mux, now_ns),
         "update.check" => .Fail("update checks are off: this build has no update feed"),
         "debug.appearance" | "zmx.present" | "catalog.op" | "catalog.subscribe" | "session.overlay.job.run" | "session.overlay.page.serve" | "session.companion.page.attach" => .Fail("${cmd}: internal to the original app, not used here"),
