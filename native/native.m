@@ -120,7 +120,7 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
     unichar code = key.length ? [key characterAtIndex:0] : 0;
     BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
         (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
-    BOOL cancel = self.cancels && self.window.firstResponder == self && mods == NSEventModifierFlagCommand && [key isEqualToString:@"."];
+    BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [key isEqualToString:@"."];
     if (cancel && event.isARepeat) return YES;
     if ((mods & NSEventModifierFlagCommand) && !line && !cancel && ![@[ @"c", @"v", @"x", @"a", @"z" ] containsObject:key]) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||

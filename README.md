@@ -172,7 +172,8 @@ Text and markdown pages have a viewer of their own (`src/viewer.blood`), with a 
 
 Esc closes picture and PDF pages too. HTML pages, web addresses and page sessions keep it, but a page opened with
 `--url` and `--esc close` or `--esc hide` closes or hides on an Esc the site leaves unused. Where Esc closes or hides a
-page, ⌘. does the same, ahead of any `keymap.conf` line for it. ⌘F over any page never searches the terminal behind it.
+page, ⌘. does the same, ahead of any `keymap.conf` line for it; a markdown page session keeps ⌘. for its list and Find.
+⌘F over any page never searches the terminal behind it.
 
 A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp pictures from the file's
 own folder; any other picture is its description.
