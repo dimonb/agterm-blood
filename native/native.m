@@ -773,6 +773,14 @@ void agb_banners(void) {
     class_addMethod(c, sel, imp, "v@:@@@?");
 }
 
+/// The menu bar takes its keys before the app sees them. Full screen is the app's own action, whose key can be another
+/// one or stand for something else. Globe-F stays with the menu: no line of `keymap.conf` can name it.
+void agb_menu_keys(void) {
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray)
+        for (NSMenuItem *item in top.submenu.itemArray)
+            if (item.action == @selector(toggleFullScreen:) && (item.keyEquivalentModifierMask & NSEventModifierFlagCommand)) item.keyEquivalent = @"";
+}
+
 /// Playing the first sound of a process can take most of a second, so it never happens on the UI thread.
 uint64_t agb_sound(const uint8_t *name, size_t name_len, uint64_t play) {
     static dispatch_queue_t queue;

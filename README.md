@@ -164,6 +164,12 @@ too; Return goes to one, and the same key closes the list. The shell gets ⌃P i
 after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
 finds letters in order, not only side by side: `nwsp` is New Workspace.
 
+The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close while its shells still run, ⇧⌘J hides and
+shows the overlays, ⌘R reloads a page, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓ step through the sessions that need
+attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full screen. With no close to undo or no page
+on screen ⌘Z and ⌘R go to the shell. The command palette lists every action with its key, but not those with nothing to act
+on, such as Close Split without a split.
+
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
 
@@ -172,7 +178,8 @@ set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences su
 `--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
 `keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
-gets them, and `keymap list` names both. A `map` line that binds nothing leaves the default key.
+gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
+default key.
 
 ## Not there yet
 
