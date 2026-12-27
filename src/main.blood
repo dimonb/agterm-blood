@@ -1899,6 +1899,10 @@ priv struct BtWin {
     tracker: ui.terminal.InputTracker,
     last_ime: DmCursorIme,
     ime_has_state: bool = false,
+    /// The scene placed the input cursor in a field of its own in the last frame.
+    scene_ime: bool = false,
+    /// How far the palette's field has slid its line to the left to show the caret.
+    field_scroll: f32 = 0.0,
     priv last_cursor: ui.PointerCursor = .Default,
     glass_synced: bool = false,
     last_glass: bool = false,
@@ -2715,10 +2719,7 @@ priv fn bt_refresh_palette_entries_win(
     // The rows belong to the caller of `pick.open` until it is answered.
     if win.model.pick is .Some(_) { return }
     win.model.palette_entries = km_palette_entries_for(platform, km)
-    let query: str = match win.model.overlay {
-        .Palette { query: q, .. } => q.clone(),
-        _ => "",
-    }
+    let query: str = if win.model.overlay is BtOverlay.Palette { .. } { win.model.field.value.clone() } else { "" }
     win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), query)
 }
 
@@ -4286,8 +4287,8 @@ priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost } {
     } else {
         bt_clear_win_pointer_state(mut win)
         win.model.palette_entries = km_palette_entries_for(win.model.platform, km)
-        win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), "")
-        win.model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
+        win.model.field.set("")
+        bt_palette_edited(mut win.model)
     }
     win.model.dirty = true
 }
@@ -4368,24 +4369,43 @@ priv fn bt_clipboard_preview(text: str) -> str {
     }
 }
 
-priv fn bt_palette_append(mut win: BtWin, extra: str) {
-    let prev: BtOverlay = std.mem.replace(mut win.model.overlay, BtOverlay.None)
-    match move prev {
-        .Palette { query, .. } => {
-            let rem: u64 = if query.len() < bt_PALETTE_MAX_QUERY_BYTES {
-                bt_PALETTE_MAX_QUERY_BYTES - query.len()
-            } else {
-                0u64
-            }
-            let clean: str = bt_sanitize_single_line(extra, rem)
-            let next_q: str = if clean.len() > 0u64 { std.text.concat(query, clean) } else { move query }
-            win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), next_q)
-            win.model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
-            win.model.dirty = true
-        }
-        other => {
-            win.model.overlay = move other
-        }
+/// Lists the rows for the palette's changed text, from the first one.
+priv fn bt_palette_edited(mut m: BtWinModel) {
+    m.palette_filtered = km_filter_palette(m.palette_entries.view_of(), m.field.value)
+    m.overlay = BtOverlay.Palette { selected: 0u64 }
+    m.dirty = true
+}
+
+/// Typed or pasted text, in place of the selection.
+priv fn bt_palette_insert(mut win: BtWin, extra: str, now_ns: u64) {
+    if !(win.model.overlay is BtOverlay.Palette { .. }) { return }
+    let kept: u64 = win.model.field.value.len() - win.model.field.selected().len()
+    let clean: str = bt_sanitize_single_line(extra, bt_PALETTE_MAX_QUERY_BYTES.saturating_sub(kept))
+    if clean.is_empty() { return }
+    if win.model.field.commit(clean, now_ns) is .Changed { bt_palette_edited(mut win.model) }
+}
+
+/// Places the caret, or selects by dragging and double clicks, in the palette's field. `false` leaves the event to
+/// the scene, whose own fields know only single clicks.
+priv fn bt_palette_mouse(mut win: BtWin, ev: ui.engine.HostEvent, now_ns: u64) -> bool {
+    if !(win.model.overlay is BtOverlay.Palette { .. }) { return false }
+    let .Some(r) = win.scene.rect_of(ch_palette_field_id()) else { return false }
+    let (x, y): (f32, f32) = (win.pointer_x, win.pointer_y)
+    if ev.kind == ui.engine.EV_DOWN && !(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) { return false }
+    if !win.model.field.pointer_event(ui.Rect { x: r.x - win.field_scroll, ..r }, ui.engine.HostEvent { t_ns: now_ns, ..ev }) { return false }
+    win.model.dirty = true
+    true
+}
+
+/// Caret, selection, erasing, undo and clipboard keys of the palette's field.
+priv fn bt_palette_key(mut win: BtWin, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
+    match win.model.field.key(ui.engine.HostEvent { t_ns: now_ns, ..ev }) {
+        .Changed => bt_palette_edited(mut win.model),
+        .Handled => { win.model.dirty = true }
+        .Copy => { let _ = win.sh.clipboard_write(win.model.field.selected()) }
+        .Cut => if win.sh.clipboard_write(win.model.field.selected()) && win.model.field.cut() is .Changed { bt_palette_edited(mut win.model) },
+        .Paste => if win.sh.clipboard_read() is .Some(clip) { bt_palette_insert(mut win, clip, now_ns) },
+        .Pass => {}
     }
 }
 
@@ -4736,7 +4756,7 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
                     if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
-                        bt_palette_append(mut app.wins[wi], clip)
+                        bt_palette_insert(mut app.wins[wi], clip, now_ns)
                     } else if ak_shown(app.wins[wi].model) is .Some(_) {
                         bt_ask_apply(mut app, wi, .Paste(clip))
                     } else if app.wins[wi].model.overlay is BtOverlay.None {
@@ -5032,6 +5052,12 @@ priv fn bt_handle_msg(
             }
         }
         .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
+        .PaletteSelect(anchor, caret) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                app.wins[wi].model.field.select(anchor, caret)
+                app.wins[wi].model.dirty = true
+            }
+        }
         .PalettePick(row_idx) => {
             if bt_answer_pick(mut app, win_id, row_idx) { return }
             let picked: Option<(BtAction, Option<u64>)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -5341,6 +5367,7 @@ priv fn bt_handle_overlay_event(
         if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && !bt_is_left_button(ev.mods) {
             return
         }
+        if bt_palette_mouse(mut app.wins[wi], ev, now_ns) { return }
         let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
         app.wins[wi].model.dirty = true
         bt_drain_win_msgs(mut app, win_id, mux, now_ns)
@@ -5395,7 +5422,7 @@ priv fn bt_handle_overlay_event(
             }
             if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
                 let sel: u64 = match app.wins[wi].model.overlay {
-                    .Palette { selected, .. } => selected,
+                    .Palette { selected } => selected,
                     _ => 0u64,
                 }
                 let total: u64 = app.wins[wi].model.palette_filtered.len()
@@ -5415,45 +5442,19 @@ priv fn bt_handle_overlay_event(
             } else {
                 0i32
             }
-            if ev.a == ui.engine.HOST_KEY_UP || norm_ctrl == 112i32 || norm_ctrl == 107i32 {
-                let total: u64 = app.wins[wi].model.palette_filtered.len()
-                let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
-                if shown > 0u64 {
-                    let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
-                    if move prev is .Palette { query, selected } {
-                        let next_sel: u64 = if selected == 0u64 { shown - 1u64 } else { selected - 1u64 }
-                        app.wins[wi].model.overlay = BtOverlay.Palette { query: move query, selected: next_sel }
-                        app.wins[wi].model.dirty = true
-                    }
-                }
-                return
-            }
-            if ev.a == ui.engine.HOST_KEY_DOWN || norm_ctrl == 110i32 || norm_ctrl == 106i32 {
-                let total: u64 = app.wins[wi].model.palette_filtered.len()
-                let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
-                if shown > 0u64 {
-                    let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
-                    if move prev is .Palette { query, selected } {
-                        let next_sel: u64 = if selected + 1u64 >= shown { 0u64 } else { selected + 1u64 }
-                        app.wins[wi].model.overlay = BtOverlay.Palette { query: move query, selected: next_sel }
-                        app.wins[wi].model.dirty = true
-                    }
-                }
-                return
-            }
-            if ev.a == ui.engine.HOST_KEY_BACKSPACE {
-                let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
-                if move prev is .Palette { query, .. } {
-                    let next_q: str = bt_pop_utf8_scalar(query)
-                    app.wins[wi].model.palette_filtered = km_filter_palette(app.wins[wi].model.palette_entries.view_of(), next_q)
-                    app.wins[wi].model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
+            let up: bool = ev.a == ui.engine.HOST_KEY_UP || norm_ctrl == 112i32 || norm_ctrl == 107i32
+            let down: bool = ev.a == ui.engine.HOST_KEY_DOWN || norm_ctrl == 110i32 || norm_ctrl == 106i32
+            let total: u64 = app.wins[wi].model.palette_filtered.len()
+            let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
+            if (up || down) && shown > 0u64 {
+                if app.wins[wi].model.overlay is .Palette { selected } {
+                    let next: u64 = if up { if selected == 0u64 { shown - 1u64 } else { selected - 1u64 } } else if selected + 1u64 >= shown { 0u64 } else { selected + 1u64 }
+                    app.wins[wi].model.overlay = BtOverlay.Palette { selected: next }
                     app.wins[wi].model.dirty = true
                 }
                 return
             }
-            if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
-                bt_palette_append(mut app.wins[wi], " ")
-            }
+            if ev.a != ui.engine.HOST_KEY_SPACE || no_chord { bt_palette_key(mut app.wins[wi], ev, now_ns) }
         } else if app.wins[wi].model.overlay is BtOverlay.Menu { .. } {
             let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
             app.wins[wi].model.dirty = true
@@ -5488,12 +5489,12 @@ priv fn bt_handle_overlay_event(
         if !mods.ctrl && !mods.super_key
             && bt_is_typed(ev.b)
         {
-            bt_palette_append(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()))
+            bt_palette_insert(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()), now_ns)
         }
         return
     }
     if ev.kind == ui.engine.EV_COMMIT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) && ime_text.len() > 0u64 {
-        bt_palette_append(mut app.wins[wi], ime_text)
+        bt_palette_insert(mut app.wins[wi], ime_text, now_ns)
     }
 }
 
@@ -6029,6 +6030,10 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
     if !update_ime || !win.sh.has_cap(ui.CAP_IME) {
         return
     }
+    // A focused field of the scene moves the input cursor behind this function's back, so set it again.
+    let scene_ime: bool = win.sh.core.ime_cursor.active != 0u32
+    if scene_ime || win.scene_ime { win.ime_has_state = false }
+    win.scene_ime = scene_ime
     let next_ime: DmImeSnap = DmImeSnap {}
     if win.model.is_focused && !bt_modal(win.model) {
         if ly_active_pane(win.model.ws) is .Some(pid) {
@@ -6077,8 +6082,21 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
 }
 
 priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    let asks: bool = win.model.overlay is BtOverlay.Palette { .. }
+    // The scene scrolls a long line itself, so the field measures its glyphs on an endless one.
+    if asks { win.model.field.layout(win.sh.host_handle(), ui.FieldFont { size: PALETTE_FIELD_FONT_PT, face: ui.FACE_REGULAR }, 1_000_000.0) }
     win.scene.invalidate()
-    win.scene.step_host_with(win.model, mut win.sh, bt_draw_window)
+    let kind: ui.engine.FrameKind = win.scene.step_host_with(win.model, mut win.sh, bt_draw_window)
+    // Only a field already on screen takes the focus, so a new palette shows its caret from the next frame.
+    if asks && win.scene.focused() != ch_palette_field_id() {
+        win.scene.input_with(mut win.model, ui.Input.Focus { id: ch_palette_field_id() }, bt_draw_window, bt_on_msg)
+        win.model.dirty = true
+    }
+    win.field_scroll = 0.0
+    if asks && win.sh.core.ime_cursor.active != 0u32 && win.scene.rect_of(ch_palette_field_id()) is .Some(r) {
+        win.field_scroll = win.model.field.caret_x() - (win.sh.core.ime_cursor.x - r.x)
+    }
+    kind
 }
 
 priv fn bt_show_window(mut win: BtWin) needs { ui.WindowHost } {
@@ -6530,7 +6548,7 @@ priv fn bt_run_headless_demo(
         .Palette => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 app.wins[wi].model.palette_filtered = km_filter_palette(app.wins[wi].model.palette_entries.view_of(), "")
-                app.wins[wi].model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
+                app.wins[wi].model.overlay = BtOverlay.Palette { selected: 0u64 }
                 app.wins[wi].model.dirty = true
             }
         }
