@@ -84,9 +84,8 @@ left alone and named. From the menu the installs see the PATH and the variables 
 like. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
 
 agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
-internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`. `clipboard` and `paste`
-([#163](https://github.com/dimonb/agterm-blood/issues/163)) and `sidebar panel attach`
-([#94](https://github.com/dimonb/agterm-blood/issues/94)) are not built yet.
+internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`. `sidebar panel attach`
+([#94](https://github.com/dimonb/agterm-blood/issues/94)) is not built yet.
 
 | Area | Commands |
 |---|---|
@@ -105,12 +104,14 @@ internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
 | Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` `.density` `.workspace-weight` `.flagged-layout` `.projection.set` `.projection.show` `.projection.delete` |
 | Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
+| Clipboard | `clipboard.set` with `text`; there is no command that reads the clipboard |
 | App | `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
 
-Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
+Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the command line, which in agterm goes
+around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), drops files on it, chooses from the menu bar and reads the dialog of an install.
-Such a window keeps web logins apart from the normal ones.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it, chooses from the menu bar and reads the dialog of an install.
+Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
@@ -212,12 +213,38 @@ Mac can't be reached the last sidebar stays, with the reason on top.
 ## Paste and drop
 
 Files copied in Finder and pasted with ⌘V or `agtermctl session paste`, or dropped on a terminal, arrive as their paths,
-several ones with a space between, with a backslash before every character a shell would read as its own. Text pastes as
-text. A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the
-dashboard, a page's title strip and the find bar let no drop through. When a name has a line end or another control
-character in it, nothing is pasted and a message says so.
+several ones with a space between, with a backslash before every character a shell would read as its own. When a name has
+a line end or another control character in it, nothing is pasted and a message says so. Links dropped from a browser
+arrive as their addresses, escaped the same way. Text comes as text. A picture with neither is saved as a PNG, and the
+path of that file is pasted; the files are in `~/Library/Caches/agterm-blood/paste`, readable only by you, and go a day
+later, at the next such paste.
 
-A session of another Mac takes no files yet: they are on this one, and a message says so.
+A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the dashboard, a
+page's title strip and the find bar let no drop through.
+
+Text of several lines, or with control characters, is pasted with ⌘V or a right click only after a question. A drop asks
+only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then. Without
+bracketed paste a tab counts too: zsh completes at one, which can run a command in the text. `session.paste.text` asks and
+refuses nothing: tabs and line ends in the text of its caller go through, other control characters become spaces.
+
+A right click pastes too, unless the program follows the mouse; Shift makes it paste there as well. "Right-click pastes"
+in Settings, or `right_click_paste = false`, turns that off.
+
+A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
+
+## Programs and the clipboard
+
+A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
+`ask` or `deny`. A program that wants to read the clipboard always gets a question first, and an empty answer after a
+no; any other selection than the clipboard is answered as empty. The question names the session, also when that is in the background, and waits while something else is open. Only a
+click allows; Esc refuses. "Don’t ask again, in any session, until I quit" keeps the answer for every program, for reads
+or for writes; a change of the write setting in Settings forgets the one for writes.
+
+`agbloodctl clipboard set TEXT`, or with the text on stdin, puts it on the clipboard of every window that shows the pane
+it runs in, here and on other Macs, each by its own setting; one over ssh that denies it still counts as done. The limit is
+about 1 MB, less for text with many line ends or quotes, and 12 KB for a window attached over ssh, where the text can break
+an escape sequence that the program is just writing. A shell started by an older build of this app cannot pass the text on,
+so only the window here gets it.
 
 ## Pages
 
@@ -285,8 +312,7 @@ default key.
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
-- Files pasted into or dropped on a session of another Mac; an image pasted as a file; text, links and pictures dropped on
-  a terminal.
+- Files and pictures pasted into or dropped on a session of another Mac.
 - Folders dropped on the sidebar.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD or an info line.

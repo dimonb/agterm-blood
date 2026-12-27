@@ -828,9 +828,9 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
     return 1;
 }
 
-// MARK: - dropped files
+// MARK: - what is dropped, and the clipboard of a test run
 
-/// Where a window takes files, kept on the view that draws its terminals.
+/// Where a window takes what is dropped, kept on the view that draws its terminals.
 @interface AgbDrops : NSObject
 @property uint64_t win, host, wake;
 @property(strong) NSData *areas;
@@ -841,11 +841,54 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
 
 static char kDrops;
 
-static NSArray<NSURL *> *dragged_files(id<NSDraggingInfo> drag) {
-    return [drag.draggingPasteboard readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
+static NSData *g_dropped;
+
+/// Files, links, text, a picture: what a drag has to offer for one of these to be of use here.
+static NSArray<NSPasteboardType> *dragged_types(void) {
+    return @[ NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeString, NSPasteboardTypePNG, NSPasteboardTypeTIFF ];
 }
 
-/// The point of the drag from the view's top left, and whether a terminal takes files there.
+/// The picture on the pasteboard as PNG, within the limits that the library has for the clipboard.
+static NSData *dragged_picture(NSPasteboard *board, BOOL *large) {
+    @try {
+        NSData *png = [board dataForType:NSPasteboardTypePNG];
+        if (!png.length) {
+            NSData *tiff = [board dataForType:NSPasteboardTypeTIFF];
+            if (!tiff.length) return nil;
+            NSBitmapImageRep *rep = tiff.length <= 128u << 20 ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+            *large = tiff.length > 128u << 20 || rep.pixelsWide > 16384 || rep.pixelsHigh > 16384 || (uint64_t)rep.pixelsWide * (uint64_t)rep.pixelsHigh > 64u << 20;
+            if (*large) return nil;
+            png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+        *large = png.length > 64u << 20;
+        return *large ? nil : png;
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+/// The first of links, text and a picture that the pasteboard has. A link is a path or a web address.
+static NSDictionary *dragged(NSPasteboard *board) {
+    NSMutableArray<NSString *> *links = [NSMutableArray new];
+    for (NSURL *url in [board readObjectsForClasses:@[ NSURL.class ] options:nil]) {
+        NSString *link = url.isFileURL ? url.filePathURL.path : url.absoluteString;
+        if (link.length) [links addObject:link];
+    }
+    if (links.count) return @{ @"links" : links };
+    NSString *text = [board stringForType:NSPasteboardTypeString];
+    if (text.length) return @{ @"text" : text };
+    BOOL large = NO;
+    g_dropped = dragged_picture(board, &large);
+    return large ? @{ @"large" : @YES } : g_dropped.length ? @{ @"picture" : @YES } : nil;
+}
+
+size_t agb_drop_picture(uint8_t *out, size_t cap) {
+    size_t n = copy_out(g_dropped ?: [NSData data], out, cap);
+    if (n <= cap) g_dropped = nil;
+    return n;
+}
+
+/// The point of the drag from the view's top left, and whether a terminal takes a drop there.
 static BOOL drop_at(NSView *view, id<NSDraggingInfo> drag, NSPoint *at) {
     AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
     NSPoint p = [view convertPoint:drag.draggingLocation fromView:nil];
@@ -863,19 +906,18 @@ static BOOL drop_at(NSView *view, id<NSDraggingInfo> drag, NSPoint *at) {
 static void teach_drops(Class c) {
     NSDragOperation (^over)(NSView *, id<NSDraggingInfo>) = ^NSDragOperation(NSView *view, id<NSDraggingInfo> drag) {
         NSPoint at;
-        return drop_at(view, drag, &at) && dragged_files(drag).count > 0 ? NSDragOperationCopy : NSDragOperationNone;
+        BOOL some = [drag.draggingPasteboard availableTypeFromArray:dragged_types()] != nil;
+        return drop_at(view, drag, &at) && some ? NSDragOperationCopy : NSDragOperationNone;
     };
     BOOL (^take)(NSView *, id<NSDraggingInfo>) = ^BOOL(NSView *view, id<NSDraggingInfo> drag) {
         NSPoint at;
         if (!drop_at(view, drag, &at)) return NO;
-        NSMutableArray<NSString *> *paths = [NSMutableArray new];
-        for (NSURL *url in dragged_files(drag)) {
-            NSString *path = url.filePathURL.path;
-            if (path.length) [paths addObject:path];
-        }
-        if (paths.count == 0) return NO;
+        NSDictionary *what = dragged(drag.draggingPasteboard);
+        if (!what) return NO;
         AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
-        post(d.host, d.wake, @{ @"kind" : @"drop", @"win" : @(d.win), @"x" : @(at.x), @"y" : @(at.y), @"paths" : paths });
+        NSMutableDictionary *event = [@{ @"kind" : @"drop", @"win" : @(d.win), @"x" : @(at.x), @"y" : @(at.y) } mutableCopy];
+        [event addEntriesFromDictionary:what];
+        post(d.host, d.wake, event);
         return YES;
     };
     NSString *answers = [NSString stringWithFormat:@"%s@:@", @encode(NSDragOperation)];
@@ -895,7 +937,7 @@ void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, s
         if (taught != view.class) teach_drops(taught = view.class);
         d = [AgbDrops new];
         objc_setAssociatedObject(view, &kDrops, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [view registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+        [view registerForDraggedTypes:dragged_types()];
     }
     d.win = win; d.host = host; d.wake = wake;
     d.areas = [NSData dataWithBytes:areas length:count * sizeof(float)];
@@ -910,15 +952,52 @@ void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, s
 @implementation AgbTestDrag
 @end
 
-uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *paths, size_t paths_len) {
+/// Puts things on a pasteboard, each with the letter in front that says what it is.
+static void put_things(NSPasteboard *board, NSString *things) {
+    [board clearContents];
+    NSMutableArray<id<NSPasteboardWriting>> *items = [NSMutableArray new];
+    for (NSString *thing in [things componentsSeparatedByString:@"\0"]) {
+        if (thing.length < 2) continue;
+        NSString *rest = [thing substringFromIndex:1];
+        switch ([thing characterAtIndex:0]) {
+            case 'f': [items addObject:[NSURL fileURLWithPath:rest]]; break;
+            case 'u': [items addObject:[NSURL URLWithString:rest]]; break;
+            case 't': [items addObject:rest]; break;
+            case 'i': [items addObject:[[NSImage alloc] initWithContentsOfFile:rest]]; break;
+        }
+    }
+    [board writeObjects:items];
+}
+
+static NSPasteboard *g_board;
+
+static void drop_board(void) { [g_board releaseGlobally]; }
+
+void agb_own_clipboard(void) {
+    if (g_board) return;
+    g_board = [NSPasteboard pasteboardWithUniqueName];
+    atexit(drop_board);
+    Method m = class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard));
+    method_setImplementation(m, imp_implementationWithBlock(^NSPasteboard *(id self) { return g_board; }));
+}
+
+uint64_t agb_clip_test(const uint8_t *things, size_t things_len, uint8_t *out, size_t cap) {
+    if (!g_board) return 0;
+    if (things_len) {
+        put_things(g_board, str(things, things_len));
+        return 0;
+    }
+    NSString *text = [g_board stringForType:NSPasteboardTypeString] ?: @"";
+    return copy_out([text dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+}
+
+uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *things, size_t things_len) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return 0;
-    NSMutableArray<NSURL *> *urls = [NSMutableArray new];
-    for (NSString *path in [str(paths, paths_len) componentsSeparatedByString:@"\0"]) if (path.length) [urls addObject:[NSURL fileURLWithPath:path]];
     NSView<NSDraggingDestination> *view = (id)shell_view(w);
     AgbTestDrag *drag = [AgbTestDrag new];
     drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
-    [drag.draggingPasteboard writeObjects:urls];
+    put_things(drag.draggingPasteboard, str(things, things_len));
     drag.draggingLocation = [view convertPoint:NSMakePoint(x, view.isFlipped ? y : view.bounds.size.height - y) toView:nil];
     id<NSDraggingInfo> info = (id)drag;
     BOOL took = [view draggingEntered:info] == NSDragOperationCopy && [view performDragOperation:info];

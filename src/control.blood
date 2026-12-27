@@ -464,14 +464,6 @@ priv fn ca_pane_text(p: BtPaneEntry, args: std.json.DocNode) -> str {
 priv fn ca_type(
     mut app: BtApp, wi: u64, pane: PaneId, text: str, mux: view BtMux,
 ) -> CaRes needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
-    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
-    if !app.wins[wi].model.panes[pi].running {
-        return .Fail(match app.wins[wi].model.panes[pi].far_end {
-            .Some(.Lost) => "pane is not connected; it is waiting for its host to answer",
-            .Some(_) => "pane is not connected; it has stopped on its host",
-            .None => "the session's program has exited",
-        })
-    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
     for i in 0..text.len() {
         let b: u8 = text.byte(i)
@@ -481,22 +473,25 @@ priv fn ca_type(
             out.push_byte(b)
         }
     }
-    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
-    bt_send_pty_bytes(mut app, mux_id, move out, mux)
-    if !text.is_empty() { bt_typed(mut app, wi, pane, if text.contains("\n") || text.contains("\r") { .Submit } else { .Other }) }
-    .Done
+    ca_enter(mut app, wi, pane, text, move out, mux)
 }
 
-/// Text as a paste: framed for a program that asked for it, and unable to end its own frame.
-priv fn ca_paste_bytes(text: str, framed: bool) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 12u64)
-    if framed { out.push_bytes(std.bytes.of_str("\x1b[200~")) }
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        out.push_byte(if b == 27u8 || b == 8u8 || b == 127u8 || b == 3u8 || b == 26u8 || b == 21u8 || b == 23u8 { 32u8 } else { b })
+/// Sends `bytes`, which are `text` as typed or as pasted.
+priv fn ca_enter(
+    mut app: BtApp, wi: u64, pane: PaneId, text: str, move bytes: std.bytes.Bytes, mux: view BtMux,
+) -> CaRes needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
+    if !app.wins[wi].model.panes[pi].running {
+        return .Fail(match app.wins[wi].model.panes[pi].far_end {
+            .Some(.Lost) => "pane is not connected; it is waiting for its host to answer",
+            .Some(_) => "pane is not connected; it has stopped on its host",
+            .None => "the session's program has exited",
+        })
     }
-    if framed { out.push_bytes(std.bytes.of_str("\x1b[201~")) }
-    std.text.from_utf8_lossy(out.view_of())
+    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+    bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+    if !text.is_empty() { bt_typed(mut app, wi, pane, if text.contains("\n") || text.contains("\r") { .Submit } else { .Other }) }
+    .Done
 }
 
 /// The pane that reports a status: the one named, else the main one. A program outlives the pane it was started
@@ -810,18 +805,28 @@ priv fn ca_regroup(
 
 /// `window.input`, for tests of a hidden window, which no real mouse reaches: `kind` is down, move, up,
 /// key or drop, with `x` and `y` in points, `button` right for a right click, `key` a host key code and `mods` its
-/// modifier bits. `drop` drags the files `paths` there, on a pasteboard of its own; `menu` chooses `item` of `menu` in
-/// the menu bar; `dialog` presses `button` of the last install's dialog, or without one says what is in it.
+/// modifier bits. `drop` drags `things` there, on a pasteboard of its own: each starts with `f` for a file, `u` a link,
+/// `t` text or `i` the picture in this file. `clip` puts such things on the clipboard, which in such an instance is not
+/// the user's, or without any answers with its text. `menu` chooses `item` of `menu` in the menu bar; `dialog` presses
+/// `button` of the last install's dialog, or without one says what is in it.
 priv fn ca_input(
     mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     if !app.agent.hidden { return .Fail("window.input works only under AGTERM_BLOOD_HIDDEN=1") }
     let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    let list: std.bytes.Bytes = std.bytes.Bytes.new()
+    for thing in ca_strings(args, "things") { list.push_str(thing); list.push_byte(0u8) }
     if ca_str(args, "kind") == .Some("drop") {
-        let list: std.bytes.Bytes = std.bytes.Bytes.new()
-        for path in ca_strings(args, "paths") { list.push_str(path); list.push_byte(0u8) }
         let took: bool = NvSys.drop_test(win_id, ca_f64(args, "x") ?? 0.0f64, ca_f64(args, "y") ?? 0.0f64, list.view_of()) == 1u64
-        return if took { .Done } else { .Fail("nothing takes files there") }
+        return if took { .Done } else { .Fail("nothing takes that there") }
+    }
+    if ca_str(args, "kind") == .Some("clip") {
+        let room: buf<u8> = std.buf.filled<u8>(CT_MAX_REQUEST, 0u8)
+        let size: u64 = {
+            let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
+            NvSys.clip_test(list.view_of(), mut into)
+        }
+        return ca_one("text", pg_str(room, std.num.min(size, room.len())))
     }
     if ca_str(args, "kind") == .Some("menu") {
         let took: bool = NvSys.menu_test(nv(ca_str(args, "menu") ?? "").view_of(), nv(ca_str(args, "item") ?? "").view_of()) == 1u64
@@ -1137,12 +1142,14 @@ priv fn ca_session(
                 app.wins[wi].model.panes[pi].state.dirty = true
                 return .Id(id)
             }
-            let text: str = if cmd == "session.paste.text" { ca_str(args, "text") ?? "" } else {
-                match dr_clipboard(app.wins[wi], pane) { .Ok(clip) => clip, .Err(why) => return .Fail(why) }
-            }
-            if text.is_empty() { return .Fail(if cmd == "session.paste" { "the clipboard holds no text" } else { "session.paste.text requires text" }) }
             let framed: bool = app.wins[wi].model.panes[pi].state.term.modes().bracketed_paste
-            match ca_type(mut app, wi, pane, ca_paste_bytes(text, framed), mux) { .Done => .Id(id), other => other }
+            let text: str = if cmd == "session.paste.text" { ca_str(args, "text") ?? "" } else {
+                match dr_command(app.wins[wi], pane, framed) { .Ok(clip) => clip, .Err(why) => return .Fail(why) }
+            }
+            if text.is_empty() { return .Fail(if cmd == "session.paste" { "the clipboard holds nothing to paste" } else { "session.paste.text requires text" }) }
+            let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+            vt.encode_paste_into(text, framed, mut bytes)
+            match ca_enter(mut app, wi, pane, text, move bytes, mux) { .Done => .Id(id), other => other }
         }
         "session.reveal" => {
             let cwd: str = ca_session_cwd(app, at)
@@ -1651,6 +1658,7 @@ priv fn ca_run(
         },
         "dashboard" => ds_command(mut app, args, mux, now_ns),
         "window.input" => ca_input(mut app, args, mux, now_ns),
+        "clipboard.set" => cp_command(mut app, to, args),
         "palette.open" => xt_palette(mut app, ca_str(args, "query") ?? "", now_ns),
         "job.done" => ca_job_done(mut app, args, mux, now_ns),
         "install.done" => is_done(mut app, args, now_ns),
