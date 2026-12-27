@@ -1,0 +1,331 @@
+/// Turns a command line into the one-line JSON request the app reads.
+namespace agbloodctl
+
+priv struct CtReq {
+    priv cmd: str,
+    priv target: Option<str>,
+    /// Field names and their JSON.
+    priv args: Vec<(str, str)>,
+}
+
+priv const RQ_MAX_LINE: u64 = 1_048_576u64
+
+priv fn rq_new(cmd: str) -> CtReq { CtReq { cmd: cmd.clone(), target: .None, args: Vec.new<(str, str)>() } }
+
+priv fn rq_for(cmd: str, target: str) -> CtReq { CtReq { target: .Some(target.clone()), ..rq_new(cmd) } }
+
+priv fn js(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn js_list(items: Vec<str>) -> str { "[${std.text.join(items.map(|s| js(s)), ",")}]" }
+
+/// Puts `json` in the field `name`, in place of what is there.
+priv fn rq_put(mut r: CtReq, name: str, json: str) {
+    r.args.retain(|a| a.0 != name)
+    r.args.push((name.clone(), json.clone()))
+}
+
+priv fn rq_text(mut r: CtReq, name: str, text: str) { rq_put(mut r, name, js(text)) }
+
+priv fn rq_line(r: CtReq) -> str {
+    let out: str = "{\"cmd\":${js(r.cmd)}"
+    if r.target is .Some(t) { out.push(",\"target\":${js(t)}") }
+    if !r.args.is_empty() { out.push(",\"args\":{${std.text.join(r.args.map(|a| "${js(a.0)}:${a.1}"), ",")}}") }
+    out.push("}")
+    out
+}
+
+priv fn rq_number(n: f64) -> str {
+    if n == n.floor() && n.abs() < 1.0e15f64 { "${n.to_i64()}" } else { "${n}" }
+}
+
+/// `path` made absolute against the current directory, with `.` and `..` worked out.
+priv fn rq_absolute(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    std.path.normalize(std.path.join(rq_cwd(), path))
+}
+
+priv fn rq_cwd() -> str needs { std.sys.Fs, std.sys.Env } {
+    try { std.sys.Fs.resolve(".")? } catch { _ => std.sys.Env.var("PWD") ?? "/" }
+}
+
+priv fn rq_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } fails { CtFail } {
+    let got: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(64_000_000u64)
+    match move got { .Ok(b) => move b, .Err(_) => fail .Failed("could not read stdin") }
+}
+
+priv fn rq_stdin_text() -> str needs { std.sys.Stdio } fails { CtFail } {
+    let bytes: std.bytes.Bytes = rq_stdin()?
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => { fail .Usage("stdin must be valid UTF-8") } }
+}
+
+/// The request a command line stands for. Commands that ask more than once start with it too.
+priv fn rq_build(l: CtLine) -> CtReq needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CtFail } {
+    let r: CtReq = rq_new(l.row.wire)
+    for a in l.row.args {
+        if a.wire.is_empty() { continue }
+        if a.kind is .Texts {
+            let all: Vec<str> = vals(l, a.name)
+            if !all.is_empty() { rq_put(mut r, a.wire, js_list(all)) }
+            continue
+        }
+        if a.kind is .Flag { if has(l, a.name) { rq_put(mut r, a.wire, "true") }; continue }
+        let .Some(v) = val(l, a.name) else { continue }
+        if a.wire == "@target" { r.target = .Some(v); continue }
+        match a.kind {
+            .Int => rq_put(mut r, a.wire, "${ck_int(l, a.name)? ?? 0i64}"),
+            .Num => rq_put(mut r, a.wire, rq_number(ck_num(l, a.name)? ?? 0.0f64)),
+            .File => rq_text(mut r, a.wire, rq_absolute(v)),
+            _ => rq_text(mut r, a.wire, v),
+        }
+    }
+    if (l.row.share & (CT_TARGET | CT_TARGET_ID)) != 0u64 { r.target = val(l, "target") }
+    if (l.row.share & CT_TARGETS) != 0u64 {
+        let all: Vec<str> = vals(l, "target")
+        r.target = .Some(if all.is_empty() { "active" } else { all[0u64].clone() })
+        if all.len() > 1u64 { rq_put(mut r, "targets", js_list(all)) }
+    }
+    if val(l, "expect-panes") is .Some(list) { rq_put(mut r, "panes", js_list(list.split(",").map(|p| p.trim()))) }
+    if l.row.path != "session tint" && l.row.path != "workspace tint" { rq_tint(mut r, val(l, "tint"), val(l, "tint-on")) }
+    if l.row.path.starts_with("session overlay") { rq_overlay(l, mut r) }
+    else if l.row.path.starts_with("session") { rq_session(l, mut r)? }
+    else { rq_other(l, mut r)? }
+    r
+}
+
+priv fn rq_tint(mut r: CtReq, tint: Option<str>, on: Option<str>) {
+    if tint is .Some(t) { rq_text(mut r, "tint", t.ascii_lower_str()) }
+    if on is .Some(list) { rq_put(mut r, "tintOn", js_list(list.split(",").map(|p| p.clone()))) }
+}
+
+priv fn rq_tint_value(l: CtLine, mut r: CtReq) {
+    let v: str = val(l, "value") ?? ""
+    if v == "clear" { rq_text(mut r, "mode", "clear"); return }
+    rq_text(mut r, "mode", "set")
+    rq_tint(mut r, .Some(v), val(l, "on"))
+}
+
+/// The first of `names` given, as the word the app takes.
+priv fn rq_step(l: CtLine, mut r: CtReq, names: str) { for n in names.split(" ") { if has(l, n) { rq_text(mut r, "to", n); return } } }
+
+/// The typed text, from the command line or stdin.
+priv fn rq_payload(l: CtLine) -> str needs { std.sys.Stdio } fails { CtFail } { if has(l, "stdin") { rq_stdin_text()? } else { val(l, "text") ?? "" } }
+
+priv fn rq_session(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CtFail } {
+    match l.row.path {
+        "session new" => {
+            if has(l, "remote") { r.cmd = "session.remote.new" }
+            else if val(l, "parent") is .Some(p) { r.cmd = "session.companion.new"; r.target = .Some(p) }
+        }
+        "session duplicate" => if has(l, "companion") { r.cmd = "session.companion.duplicate" },
+        "session close" => {
+            if has(l, "terminate") { r.cmd = "session.terminate" }
+            if val(l, "expect-companions") is .Some(list) {
+                r.cmd = "session.close.checked"
+                let ids: Vec<str> = if list.is_empty() { Vec.new<str>() } else { list.split(",").map(|c| c.trim().upper()) }
+                rq_put(mut r, "expectCompanions", js_list(ids))
+            }
+        }
+        "session move" => {
+            if has(l, "top-level") { r.cmd = "session.companion.promote" }
+            else if has(l, "parent") { r.cmd = "session.companion.move" }
+        }
+        "session type" => {
+            rq_text(mut r, "text", rq_payload(l)?)
+            rq_put(mut r, "select", "${has(l, "select")}")
+        }
+        "session paste" => if has(l, "stdin") {
+            let text: str = rq_stdin_text()?
+            if text.is_empty() { fail .Usage("stdin is empty: nothing to paste") }
+            r.cmd = "session.paste.text"
+            rq_text(mut r, "text", text)
+        },
+        "session split close" => if has(l, "pane-id") { r.cmd = "session.split.close.pane" },
+        "session resize" => {
+            if ck_num(l, "split-ratio")? is .Some(x) { rq_put(mut r, "ratio", rq_number(x)) }
+            for n in "grow-left grow-primary grow-top".split(" ") { if ck_num(l, n)? is .Some(x) { rq_put(mut r, "ratioDelta", rq_number(x)) } }
+            for n in "grow-right grow-split grow-bottom".split(" ") { if ck_num(l, n)? is .Some(x) { rq_put(mut r, "ratioDelta", rq_number(0.0f64 - x)) } }
+        }
+        "session restore" => rq_text(mut r, "mode", if has(l, "none") { "none" } else if has(l, "clear") { "clear" } else { "set" }),
+        "session context" | "session info" => rq_text(mut r, "mode", if has(l, "clear") { "clear" } else { "set" }),
+        "session snooze" => if val(l, "for") is .Some(name) {
+            let hours: u64 = match name { "1h" => 1u64, "4h" => 4u64, "8h" => 8u64, "1d" => 24u64, "2d" => 48u64, _ => 168u64 }
+            let now: f64 = std.sys.Clock.wall().ns.to_f64() / 1.0e9f64
+            rq_put(mut r, "until", "${now + (hours * 3600u64).to_f64()}")
+        },
+        "session tint" => rq_tint_value(l, mut r),
+        "session search" => rq_step(l, mut r, "next prev close"),
+        "session background image" => rq_text(mut r, "mode", "image"),
+        "session background text" => rq_text(mut r, "mode", "text"),
+        "session background color" => rq_text(mut r, "mode", "color"),
+        "session background clear" => rq_text(mut r, "mode", "clear"),
+        "session hud open" | "session hud update" => {
+            let style: str = val(l, "spinner-style") ?? (if has(l, "spinner") { "bar" } else { "none" })
+            if style != "none" { rq_text(mut r, "spinner", style) }
+            if has(l, "no-frame") { rq_put(mut r, "frame", "false") }
+            rq_text(mut r, "message", rq_message(l)?)
+        }
+        _ => {}
+    }
+}
+
+/// The HUD's text. A file loses its last line break, and Windows line ends become plain ones.
+priv fn rq_message(l: CtLine) -> str needs { std.sys.Fs } fails { CtFail } {
+    let .Some(path) = val(l, "file") else { return val(l, "message") ?? "" }
+    let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match move got {
+        .Err(e) => fail .Usage("cannot read --file ${path}: ${e.kind.message()}"),
+        .Ok(bytes) => {
+            let raw: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => { fail .Usage("--file ${path} is not valid UTF-8") } }
+            let text: str = raw.replace("\r\n", "\n")
+            if text.ends_with("\n") { text[0u64..text.len() - 1u64].clone() } else { text }
+        }
+    }
+}
+
+priv fn rq_overlay(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Env } {
+    match l.row.path {
+        "session overlay open" => {
+            if has(l, "companion") { r.cmd = "session.companion.page" } else if has(l, "page") { r.cmd = "session.page" }
+            if val(l, "cwd") is .Some(dir) { rq_text(mut r, "cwd", if has(l, "html") { rq_absolute(dir) } else { dir }) }
+        }
+        "session overlay search" | "session overlay changes" => rq_step(l, mut r, "next prev close"),
+        "session overlay result" => if has(l, "page") { r.target = .None; r.args.retain(|a| a.0 == "page") },
+        _ => {}
+    }
+}
+
+/// `AGTERM_SESSION_ID:AGTERM_PANE_ID` of the pane this runs in, or what `--as` says.
+priv fn rq_identity(l: CtLine) -> Option<str> needs { std.sys.Env } fails { CtFail } {
+    if val(l, "as") is .Some(who) { return .Some(who) }
+    match (std.sys.Env.var("AGTERM_SESSION_ID"), std.sys.Env.var("AGTERM_PANE_ID")) {
+        (.None, .None) => .None,
+        (.Some(s), .Some(p)) if !s.is_empty() && !p.is_empty() => .Some("${s}:${p}"),
+        _ => fail .Failed("incomplete pane identity: AGTERM_SESSION_ID and AGTERM_PANE_ID must both be set; pass --as SESSION:PANE-ID"),
+    }
+}
+
+priv fn rq_kinds(l: CtLine) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for given in vals(l, "kind") { for k in given.split(",") { out.push(k.trim()) } }
+    out
+}
+
+/// The event kinds asked for, once each and in the app's order.
+priv fn rq_put_kinds(mut r: CtReq, kinds: Vec<str>) {
+    if !kinds.is_empty() { rq_put(mut r, "kinds", js_list(CK_KINDS.split(" ").map(|k| k.clone()).filter(|k| kinds.any(|w| w == k)))) }
+}
+
+priv fn rq_other(l: CtLine, mut r: CtReq) needs { std.sys.Env, std.sys.Stdio } fails { CtFail } {
+    match l.row.path {
+        "workspace tint" => rq_tint_value(l, mut r),
+        "quick type" => rq_text(mut r, "text", rq_payload(l)?),
+        "clipboard set" => {
+            let text: str = val(l, "text") ?? rq_stdin_text()?
+            if text.is_empty() { fail .Usage("nothing to copy") }
+            rq_text(mut r, "text", text)
+            if !has(l, "target") && !has(l, "window") && !has(l, "pane") && !has(l, "pane-id") {
+                r.target = std.sys.Env.var_non_empty("AGTERM_SESSION_ID")
+                if std.sys.Env.var_non_empty("AGTERM_PANE_ID") is .Some(id) { rq_text(mut r, "paneID", id) }
+            }
+        }
+        "window minimize" => {
+            let (id, mode): (str, Option<str>) = (val(l, "id") ?? "active", val(l, "mode"))
+            // `window minimize off` names a mode, not a window.
+            let alone: bool = mode is .None && ck_in("on off toggle", id)
+            r.target = .Some(if alone { "active" } else { id.clone() })
+            rq_text(mut r, "mode", if alone { id } else { mode ?? "toggle" })
+        }
+        "keymap run" => if has(l, "pane-id") { r.cmd = "keymap.run.pane" },
+        "sidebar projection set" => if !has(l, "sessions") { rq_put(mut r, "sessions", "[]") },
+        "zmx kill" => if has(l, "pane-id") { r.cmd = "zmx.kill.pane" },
+        "zmx attach" => if has(l, "companions") { r.cmd = "zmx.attach.group" },
+        "events" => rq_put_kinds(mut r, rq_kinds(l)),
+        "insert" => {
+            if has(l, "submit") { r.cmd = "insert.submit" }
+            rq_text(mut r, "text", rq_payload(l)?)
+        }
+        "msg send" | "msg read" | "msg ack" => {
+            if l.row.path == "msg send" { rq_text(mut r, "body", rq_payload(l)?) }
+            if rq_identity(l)? is .Some(who) { rq_text(mut r, "identity", who) }
+        }
+        "ask open" => {
+            if has(l, "agent-question") { r.cmd = "ask.agent" }
+            r.target = val(l, "target")
+            if val(l, "width") is .Some(w) { rq_put(mut r, "width", w.trim()) }
+            if rq_buttons(l)? is .Some(json) { rq_put(mut r, "buttons", json) }
+            if rq_choices(l)? is .Some(json) { rq_put(mut r, "choices", json) }
+        }
+        "pick open" => rq_put(mut r, "items", rq_items(rq_stdin()?)?),
+        _ => {}
+    }
+}
+
+/// Splits `ID=TEXT`.
+priv fn rq_pair(token: str) -> Option<(str, str)> {
+    let at: u64 = token.find("=") catch { _ => { return .None } }
+    .Some((token[0u64..at].clone(), token[at + 1u64..token.len()].clone()))
+}
+
+priv fn rq_buttons(l: CtLine) -> Option<str> fails { CtFail } {
+    let hotkeys: Vec<str> = vals(l, "hotkey")
+    if !has(l, "button") {
+        ck_need(has(l, "input") || has(l, "choice"), "ask requires at least one --button")?
+        ck_need(hotkeys.is_empty(), "--hotkey requires --button")?
+        return .None
+    }
+    let rows: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
+    for b in vals(l, "button") {
+        let (id, label): (str, str) = rq_pair(b) ?? (b.clone(), b.clone())
+        rows.push((id, label, ""))
+    }
+    for h in hotkeys {
+        let .Some((id, key)) = rq_pair(h) else { fail .Usage("--hotkey requires ID=LETTER") }
+        let .Some(at) = rows.find_index(|r| r.0 == id) else { fail .Usage("unknown hotkey button: ${id}") }
+        ck_need(rows[at].2.is_empty(), "hotkey already assigned to button: ${id}")?
+        rows[at].2 = key.clone()
+    }
+    .Some("[${std.text.join(rows.map(|r| if r.2.is_empty() { "{\"id\":${js(r.0)},\"label\":${js(r.1)}}" } else { "{\"id\":${js(r.0)},\"label\":${js(r.1)},\"hotkey\":${js(r.2)}}" }), ",")}]")
+}
+
+priv fn rq_choices(l: CtLine) -> Option<str> fails { CtFail } {
+    if !has(l, "choice") {
+        ck_need(!has(l, "choice-subtitle"), "--choice-subtitle requires --choice")?
+        ck_need(!has(l, "other"), "--other requires --choice")?
+        return .None
+    }
+    let rows: Vec<(str, str, Option<str>)> = Vec.new<(str, str, Option<str>)>()
+    for c in vals(l, "choice") {
+        let (id, label): (str, str) = rq_pair(c) ?? (c.clone(), c.clone())
+        rows.push((id, label, .None))
+    }
+    for s in vals(l, "choice-subtitle") {
+        let .Some((id, text)) = rq_pair(s) else { fail .Usage("--choice-subtitle requires ID=TEXT") }
+        let .Some(at) = rows.find_index(|r| r.0 == id) else { fail .Usage("unknown subtitle choice: ${id}") }
+        ck_need(rows[at].2 is .None, "subtitle already set for choice: ${id}")?
+        rows[at].2 = .Some(text)
+    }
+    .Some("[${std.text.join(rows.map(|r| match r.2 { .Some(sub) => "{\"id\":${js(r.0)},\"label\":${js(r.1)},\"subtitle\":${js(sub)}}", .None => "{\"id\":${js(r.0)},\"label\":${js(r.1)}}" }), ",")}]")
+}
+
+/// The picker's rows: a JSON array as it is, or one row for each line that is not blank.
+priv fn rq_items(input: std.bytes.Bytes) -> str fails { CtFail } {
+    let text: str = try { std.text.from_utf8_slice(input.view_of())? } catch { _ => { fail .Usage("stdin must be UTF-8 text or a JSON item array") } }
+    if text.trim().starts_with("[") {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+        let .Ok(list) = move parsed else { fail .Failed("stdin is not a valid JSON item array") }
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            if !nd_has(item, "id") || !nd_has(item, "label") { fail .Failed("every item in the JSON array needs an id and a label") }
+        }
+        return list.encode()
+    }
+    let rows: Vec<str> = Vec.new<str>()
+    for line in text.replace("\r\n", "\n").split("\n") {
+        if line.trim().is_empty() { continue }
+        rows.push("{\"id\":${js(line)},\"label\":${js(line)}}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}

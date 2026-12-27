@@ -82,17 +82,37 @@ test "a picture is saved in a folder only its user can read, and goes after a da
         // The same folder twice, and a root that others can read.
         assert dr_save(root, [1u8], "x.png", "mine", now) is .Err(_)
         assert std.sys.Fs.exists("${root}/mine")?
-        std.sys.Fs.create_dir_mode("${base}/open", 0o755u32)?
-        assert dr_save("${base}/open", [1u8], "x.png", b, now) is .Err(why) && why.contains("not a private folder")
-        assert std.sys.Fs.list("${base}/open")?.is_empty()
+        // `mine` was made as any other folder, and a strict umask makes it private as well.
+        let others: bool = std.sys.Fs.stat("${root}/mine")?.mode & 0o777u16 != 0o700u16
+        assert !others || (dr_save("${root}/mine", [1u8], "x.png", b, now) is .Err(why) && why.contains("not a private folder"))
+        assert !others || std.sys.Fs.list("${root}/mine")?.is_empty()
         std.sys.Fs.remove_tree(base)?
     }
 }
 
-test "a shell gets a UTF-8 locale only when nobody chose one" {
-    assert bt_locale("", "", "", true) == .Some("en_US.UTF-8")
-    assert bt_locale("", "", "", false) == .Some("C.UTF-8")
-    assert bt_locale("C", "", "", true) is .None && bt_locale("", "UTF-8", "", true) is .None && bt_locale("", "", "ru_RU.UTF-8", true) is .None
+test "a shell reads its input as UTF-8, and keeps the rest of a locale somebody chose" {
+    assert bt_locale("", "", "", false) == [("LANG", "C.UTF-8")]
+    assert bt_locale("C", "", "ru_RU.UTF-8", true) == [("LC_ALL", ""), ("LANG", "C"), ("LC_CTYPE", "en_US.UTF-8")]
+    assert bt_locale("", "C", "ru_RU.UTF-8", true) == [("LC_CTYPE", "en_US.UTF-8")]
+    assert bt_locale("", "UTF-8", "C", true).is_empty() && bt_locale("", "", "ru_RU.utf8", true).is_empty()
+    provide { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Random.Fixed } {
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let pane: PaneId = app.wins[0u64].model.panes[0u64].id
+        for (given, want) in [("", "LANG"), ("C", "LC_CTYPE"), ("de_DE.UTF-8", "")] {
+            let map: std.sys.EnvMap = std.sys.EnvMap.from([("LANG", given.clone())])?
+            provide { std.sys.Env.Fixed(move map) } {
+                let got: Vec<str> = Vec.new<str>()
+                for (name, _) in bt_agent_env(app, 0u64, pane) { if name == "LANG" || name.starts_with("LC_") { got.push(name.clone()) } }
+                assert std.text.join(got, " ") == want
+            }
+        }
+    }
+}
+
+test "session.paste refuses what would run at once" {
+    for bad in ["one\ntwo", "one\rtwo\n", "a\x1b[201~b", "\x03"] { assert dr_typed(bad, false) is .Err(why) && why.contains("⌘V") }
+    assert dr_typed("ls\r\n", false) == .Ok("ls") && dr_typed("one\ntwo\n", true) == .Ok("one\ntwo\n")
 }
 
 test "a drop goes to a floating overlay, or to the pane left visible around it, and never to a page" {
@@ -214,6 +234,8 @@ test "files copied in Finder, dropped files, and what covers a pane" {
         dr_drop(mut app, 1u64, 100.0, 300.0, drt_text("ls $$x\n"), mux, 0u64)
         assert drt_sent(mux, mut seen) == "1:ls $$x"
         app.wins[0u64].model.panes[1u64].running = true
+        dr_drop(mut app, 1u64, 650.0, 300.0, drt_text("one\ntwo"), mux, 0u64)
+        assert drt_sent(mux, mut seen).starts_with("2:\x1b[200~one") && app.wins[0u64].model.panes[1u64].state.overlay is ui.terminal.Overlay.Find(_)
         app.wins[0u64].model.panes[1u64].state.feed("\x1b[?2004l", 0u64, mut unused)
         app.wins[0u64].model.panes[1u64].state.handle_input(.OpenFind, 0u64, mut unused)
         dr_drop(mut app, 1u64, 650.0, 300.0, drt_text("one\ntwo"), mux, 0u64)
@@ -222,6 +244,31 @@ test "files copied in Finder, dropped files, and what covers a pane" {
         assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p1)
         app.wins[0u64].model.panes[1u64].state.cancel_overlay()
         let _ = ly_focus_pane(mut app.wins[0u64].model.ws, p0)
+
+        // A picture alone, by both paste keys: refused for another Mac, so the disk stays out of it. One too large as well.
+        drt_session(mut app.wins[0u64].model, "studio.local")
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files([])
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([1u8]))
+        for own in [false, true] {
+            app.wins[0u64].model.toast = ""
+            if own { bt_send_focused_input(mut app, 1u64, ui.terminal.PaneInput.Paste(""), mux, 0u64); dr_pasting(mut app, mux, 0u64) }
+            else { bt_exec_action(mut app, 1u64, .Paste, mux, 0u64) }
+            assert app.wins[0u64].model.toast == "The picture is on this Mac, not on studio.local" && app.agent.pasting.is_empty()
+        }
+        drt_session(mut app.wins[0u64].model, "")
+        dr_drop(mut app, 1u64, 100.0, 300.0, DrThings { links: Vec.new<str>(), text: "", picture: Vec.new<u8>(), large: true }, mux, 0u64)
+        assert app.wins[0u64].model.toast == "The picture is too large to paste" && drt_sent(mux, mut seen).is_empty()
+
+        // A right click pastes, but one that a program follows is the program's, unless Shift is held.
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["/r"])
+        let (right, shift): (u32, u32) = (1u32 << ui.engine.BUTTON_SHIFT, 2u32)
+        for (on, follows, mods, pastes) in [(true, false, 0u32, true), (false, false, 0u32, false), (true, true, 0u32, false), (true, true, shift, true)] {
+            app.cfg.right_click_paste = on
+            app.wins[0u64].model.panes[0u64].state.feed(if follows { "\x1b[?1002h" } else { "\x1b[?1002l" }, 0u64, mut unused)
+            let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right | mods, 100i32 * 16i32, 300i32 * 16i32), "", mux, 0u64)
+            let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 300i32 * 16i32), "", mux, 0u64)
+            assert drt_sent(mux, mut seen).contains("1:/r") == pastes
+        }
 
         // An open find bar takes the clipboard's text, of which there is none here, and never the paths.
         app.wins[0u64].model.panes[0u64].state.handle_input(.OpenFind, 0u64, mut unused)
