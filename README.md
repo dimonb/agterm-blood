@@ -249,10 +249,10 @@ gets them, and `keymap list` names both. A `map` line that binds nothing leaves 
   `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
 - Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new, `workspace
   new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close --undoable`,
-  `font` with a target, window or pane, `pick open --session`, `--follow`, and `--timeout` when it comes with
-  `--no-block`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame` or `--pane`. It refuses
-  `theme set` with `--light`, `--dark` or no name, `session lead`, `session flag move`, `root` as a workspace, `--op-id`
-  and `--attach-pending`.
+  `font` with a target, window or pane, `theme set NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when
+  it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`,
+  `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
+  lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
   `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`, `edit_flagged_sessions` and
   `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
