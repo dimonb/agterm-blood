@@ -26,7 +26,6 @@ priv const BT_HOTKEY_PRESETS: [str; 4] = [
 priv const CH_QUICK_TABBAR_H_PT: f32 = 40.0
 priv const CH_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const CH_SPLIT_KEY_OFFSET: u64 = 1_000_000u64
-priv const CH_PALETTE_MAX_ROWS: u64 = 256u64
 priv const HAIRLINE_PT: f32 = 0.5
 priv const SHEET_RADIUS_PT: f32 = 26.0
 /// Dark edge drawn around every sheet.
@@ -38,12 +37,15 @@ priv const SHEET_RIM: ui.GlassRim = ui.GlassRim {
     width: 0.5, glow_spread: 1.0, glow: 0.0, prism: 0.0, sheen: 0.0, corner: 0.0, wash: 0.0,
 }
 priv const PALETTE_ROW_HEIGHT_PT: f32 = 36.0
+/// Every row of a list that has second lines.
+priv const PALETTE_TALL_ROW_HEIGHT_PT: f32 = 48.0
 priv const PALETTE_HEADER_HEIGHT_PT: f32 = 24.0
 priv const PALETTE_SECTION_GAP_PT: f32 = PALETTE_ROW_HEIGHT_PT - PALETTE_HEADER_HEIGHT_PT
 priv const PALETTE_LIST_PADDING_PT: f32 = 8.0
 priv const PALETTE_SEARCH_HEIGHT_PT: f32 = 56.0
 priv const PALETTE_EMPTY_HEIGHT_PT: f32 = 72.0
 priv const PALETTE_PROMPT_HEIGHT_PT: f32 = 40.0
+priv const PALETTE_HINT_HEIGHT_PT: f32 = 30.0
 /// Palette height outside its list: the search field, its hairline and the sheet contour.
 priv const PALETTE_CHROME_HEIGHT_PT: f32 = PALETTE_SEARCH_HEIGHT_PT + HAIRLINE_PT + 2.0 * SHEET_CONTOUR_PT
 priv const CH_TAB_MAX_W_PT: f32 = 200.0
@@ -110,6 +112,7 @@ priv enum BtConfirmKind {
     CloseWindow,
     QuitApp,
     ImportGhostty,
+    ClipboardRead,
     ClipboardWrite,
 }
 
@@ -137,7 +140,7 @@ priv enum BtOverlay {
 
 /// What the palette lists while no caller's `pick` is open.
 @derive(Copy, Eq, Show)
-priv enum BtPaletteList { Commands, Sessions }
+priv enum BtPaletteList { Commands, Sessions, Custom, Attention, Snoozed }
 
 @derive(Copy, Eq, Show)
 priv enum BtMsg {
@@ -162,6 +165,7 @@ priv enum BtMsg {
     ToggleShellIntegration,
     CycleOptionAsAlt,
     ToggleCopyOnSelect,
+    ToggleRightClickPaste,
     CycleClipboardWrite,
     ToggleConfirmClose,
     ToggleBellVisual,
@@ -192,6 +196,7 @@ priv enum BtMsg {
     PaletteSelect(u64, u64),
     ConfirmAccept,
     ConfirmCancel,
+    ConfirmAlways,
     AskButton(u64),
     AskRow(u64),
     /// A click that does nothing: beside the dialog, where it is only kept from the terminal, or on a switch that has no
@@ -299,8 +304,14 @@ priv struct BtWinModel {
     /// The line of text the palette edits.
     field: ui.TextField = ui.TextField {},
     palette_list: BtPaletteList = .Commands,
-    /// What there was to reopen when the palette opened.
+    /// What there is to reopen while the palette is open.
     closed: RcClosed = RcClosed {},
+    /// What else its rows go by that this window does not know.
+    priv around: PlAround = PlAround {},
+    /// The text changed, and the rows of other windows are to be listed anew.
+    priv palette_typed: bool = false,
+    /// The actions open under a row of the snoozed sessions.
+    priv palette_menu: Option<PlMenu> = .None,
     /// The last key press undid a close, so its repeats are no keys for the shell.
     undid: bool = false,
     /// The caller's `pick.open` list, while the palette shows it instead of the app's own rows.
@@ -321,6 +332,9 @@ priv struct BtWinModel {
     mark_dim: bool = false,
     /// macOS refuses the app's notifications. Kept while the settings show it.
     notes_refused: bool = false,
+    /// The session of the program the clipboard question is about, and its "Don't ask again" box.
+    clip_who: str = "",
+    clip_always: bool = false,
     follow: FwState = FwState {},
 }
 
@@ -1595,10 +1609,12 @@ priv fn ch_keycaps(shortcut: str) -> Vec<str> {
 
 /// Plain key glyphs. On a Mac each modifier takes an equal centered cell, so shortcuts line up from
 /// row to row. Other hosts name their modifiers, which need a space between the words.
-priv fn draw_shortcut(mut v: ui.View<BtMsg>, pal: ChPalette, shortcut: str, platform: ui.terminal.HostPlatform) {
-    let keys = ch_keycaps(shortcut)
+priv fn draw_shortcut(mut v: ui.View<BtMsg>, pal: ChPalette, shortcut: str, platform: ui.terminal.HostPlatform, off: bool = false) {
+    // The keys of a command are as `keymap.conf` has them, in words.
+    let plain: bool = platform is .MacOs && shortcut.is_ascii()
+    let keys: Vec<str> = if plain && !shortcut.is_empty() { [shortcut.clone()] } else { ch_keycaps(shortcut) }
     if keys.is_empty() { return }
-    let glyph_style = ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR)
+    let glyph_style = ch_text_style(mut v, if off { ch_muted(pal) } else { ch_quiet(pal) }, 13.0, ui.FACE_REGULAR)
     v.row("keys", ui.Box { w: .Hug, gap: if platform is .MacOs { 0.0 } else { 6.0 }, align: .Center }) { mut v =>
         v.describe(0u8, shortcut)
         for i in 0..keys.len() {
@@ -1645,10 +1661,12 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .ClearScrollback => "trash",
         .FontIncrease | .FontDecrease | .FontReset => "textformat.size",
         .OpenSessions => "rectangle.stack",
+        .OpenAttention => "bell",
+        .OpenSnoozed => "moon.zzz",
         .OpenDocs => "questionmark.circle",
         .Install(_) => "arrow.down.circle",
         .Request(_) => ch_request_symbol(kf_request_name(action)),
-        .Unbound | .OpenPalette | .SendText(_) | .Command(_) => "command",
+        .Unbound | .OpenPalette | .OpenCustom | .SendText(_) | .Command(_) => "command",
     }
 }
 
@@ -1705,21 +1723,27 @@ priv fn palette_section_starts(entries: [BtPaletteEntry], filtered: [u64], i: u6
 }
 
 /// Extra height of drawing rows `i - 1` and `i` together instead of either alone.
-priv fn palette_step_height(entries: [BtPaletteEntry], filtered: [u64], i: u64, grouping: PaletteGrouping) -> f32 {
+priv fn palette_step_height(entries: [BtPaletteEntry], filtered: [u64], i: u64, grouping: PaletteGrouping, row_h: f32) -> f32 {
     if grouping == .Grouped && palette_section_starts(entries, filtered, i) {
-        PALETTE_SECTION_GAP_PT + PALETTE_HEADER_HEIGHT_PT + PALETTE_ROW_HEIGHT_PT
+        PALETTE_SECTION_GAP_PT + PALETTE_HEADER_HEIGHT_PT + row_h
     } else {
-        PALETTE_ROW_HEIGHT_PT
+        row_h
     }
 }
 
 /// Tallest list of whole rows within `room`, never less than one row. A section gap and its
-/// header add up to one row, so an overflowing list keeps this height wherever it scrolls.
-priv fn palette_fill_height(room: f32, grouping: PaletteGrouping) -> f32 {
+/// header add up to one plain row, so an overflowing list keeps this height wherever it scrolls.
+priv fn palette_fill_height(room: f32, grouping: PaletteGrouping, row_h: f32 = PALETTE_ROW_HEIGHT_PT) -> f32 {
     let lead: f32 = match grouping { .Grouped => PALETTE_HEADER_HEIGHT_PT, .Flat => 0.0 }
-    if !std.f32.is_finite(room) { return lead + PALETTE_ROW_HEIGHT_PT }
-    let rows = std.f32.max(1.0, (room - lead) / PALETTE_ROW_HEIGHT_PT).to_u64()
-    lead + rows.to_f32() * PALETTE_ROW_HEIGHT_PT
+    if !std.f32.is_finite(room) { return lead + row_h }
+    let rows = std.f32.max(1.0, (room - lead) / row_h).to_u64()
+    lead + rows.to_f32() * row_h
+}
+
+/// The height of a row, one for the whole list. Only lists without sections have second lines.
+priv fn palette_row_height(entries: [BtPaletteEntry]) -> f32 {
+    for e in entries { if !e.sub.is_empty() { return PALETTE_TALL_ROW_HEIGHT_PT } }
+    PALETTE_ROW_HEIGHT_PT
 }
 
 /// Picks the rows to draw for a list with `room` points of height, filling up from the selected
@@ -1733,27 +1757,28 @@ priv fn palette_window(
     selected: u64,
     grouping: PaletteGrouping,
     room: f32,
+    row_h: f32 = PALETTE_ROW_HEIGHT_PT,
 ) -> PaletteWindow {
     let total = if count < filtered.len() { count } else { filtered.len() }
     if total == 0 {
         return PaletteWindow { start: 0, end: 0, selected: 0, height: 0.0, grouping: .Flat }
     }
     let sel = if selected >= total { total - 1 } else { selected }
-    let fitted: PaletteGrouping = if room >= PALETTE_HEADER_HEIGHT_PT + PALETTE_ROW_HEIGHT_PT { grouping } else { .Flat }
+    let fitted: PaletteGrouping = if room >= PALETTE_HEADER_HEIGHT_PT + row_h { grouping } else { .Flat }
     let start = sel
     let end = sel + 1
     let height: f32 = match fitted {
-        .Grouped => PALETTE_HEADER_HEIGHT_PT + PALETTE_ROW_HEIGHT_PT,
-        .Flat => PALETTE_ROW_HEIGHT_PT,
+        .Grouped => PALETTE_HEADER_HEIGHT_PT + row_h,
+        .Flat => row_h,
     }
     while start > 0 {
-        let next_height = height + palette_step_height(entries, filtered, start, fitted)
+        let next_height = height + palette_step_height(entries, filtered, start, fitted, row_h)
         if !(next_height <= room) { break }
         height = next_height
         start -= 1
     }
     while end < total {
-        let next_height = height + palette_step_height(entries, filtered, end, fitted)
+        let next_height = height + palette_step_height(entries, filtered, end, fitted, row_h)
         if !(next_height <= room) { break }
         height = next_height
         end += 1
@@ -1795,29 +1820,35 @@ priv fn draw_palette_header(mut v: ui.View<BtMsg>, pal: ChPalette, category: str
     }
 }
 
-/// Theme rows mark the theme in use and end in its colors. Command rows end in their shortcut.
+/// Theme rows mark the theme in use and end in its colors, command rows end in their shortcut, and those of sessions in
+/// the status. One that cannot act now is dimmed.
 priv fn ch_palette_row(
     m: BtWinModel,
     pal: ChPalette,
     entry: BtPaletteEntry,
     i: u64,
     rows: PaletteWindow,
+    row_h: f32,
     width: f32,
     mut v: ui.View<BtMsg>,
 ) {
     let selected = i == rows.selected
+    let fills: ui.Style = if entry.off {
+        ui.Style { bg: .Some(if selected { filled(pal, ch_panel(pal), FILL_ON) } else { ui.Color.clear() }) }
+    } else {
+        press_fills(pal, ch_panel(pal), if selected { .Selected } else { .Idle })
+    }
     v.row_ix(i, ui.Box {
-        h: .Fixed { pt: PALETTE_ROW_HEIGHT_PT }, pad: ui.Insets.xy(14.0, 0.0), align: .Center, gap: 10.0,
-        style: v.style(ui.Style {
-            corners: .Capsule, clip_children: true,
-            ..press_fills(pal, ch_panel(pal), if selected { .Selected } else { .Idle })
-        }),
+        h: .Fixed { pt: row_h }, pad: ui.Insets.xy(14.0, 0.0), align: .Center, gap: 10.0,
+        style: v.style(ui.Style { corners: .Capsule, clip_children: true, ..fills }),
     }) { mut v =>
         v.on_click(BtMsg.PalettePick(i))
-        v.describe(ch_selection(selected), if entry.session.is_empty() { entry.title.clone() } else { sb_session_spoken(m, entry) })
-        let title_style = ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR)
-        let category_ink = if selected { ch_quiet(pal) } else { ch_muted(pal) }
-        let names_category = rows.grouping == .Flat && width >= 436.0
+        v.describe(ch_selection(selected) | (if entry.off { ui.DISABLED } else { 0u8 }), sb_row_spoken(m, entry))
+        let title_ink = if entry.off { ch_muted(pal) } else { ch_ink(pal) }
+        let title_style = ch_text_style(mut v, title_ink, 13.0, ui.FACE_REGULAR)
+        let quiet_ink = if selected && !entry.off { ch_quiet(pal) } else { ch_muted(pal) }
+        let icon_ink = if entry.off { ch_muted(pal) } else if selected { ch_ink(pal) } else { ch_quiet(pal) }
+        let names_category = rows.grouping == .Flat && width >= 436.0 && !entry.category.is_empty()
         if entry.theme_idx is .Some(theme_index) && theme_index < BT_THEME_NAMES.len() {
             let theme = bt_theme_or_default(BT_THEME_NAMES[theme_index], .Dark)
             if theme == m.theme {
@@ -1827,42 +1858,57 @@ priv fn ch_palette_row(
             }
             v.text_box("title", BT_THEME_NAMES[theme_index], .Fill, .Hug, title_style)
             if names_category {
-                v.text("cat", entry.category, ch_text_style(mut v, category_ink, 12.0, ui.FACE_REGULAR))
+                v.text("cat", entry.category, ch_text_style(mut v, quiet_ink, 12.0, ui.FACE_REGULAR))
             }
             draw_theme_inks(mut v, theme)
-        } else if !entry.session.is_empty() {
-            sb_draw_palette_row(m, pal, entry, selected, width, mut v)
         } else {
-            if m.pick is .None { ch_symbol(mut v, ch_command_symbol(entry.action), 20.0, 14.0, if selected { ch_ink(pal) } else { ch_quiet(pal) }) }
-            v.text_box("title", entry.title, .Fill, .Hug, title_style)
-            if m.pick is .Some(_) {
-                v.text("sub", entry.shortcut, ch_text_style(mut v, category_ink, 12.0, ui.FACE_REGULAR))
-                return
+            let session = !entry.session.is_empty()
+            if session {
+                ch_symbol(mut v, sb_row_icon(m, entry), 20.0, 14.0, icon_ink)
+            } else if m.pick is .None {
+                ch_symbol(mut v, ch_command_symbol(entry.action), 20.0, 14.0, icon_ink)
             }
+            v.col("lines", ui.Box.col(2.0)) { mut v =>
+                v.text_box("title", entry.title, .Fill, .Hug, title_style)
+                if !entry.sub.is_empty() { v.text_box("sub", entry.sub, .Fill, .Hug, ch_text_style(mut v, quiet_ink, 11.0, ui.FACE_REGULAR)) }
+            }
+            if session { sb_draw_marks(mut v, pal, TrBadge { mark: sb_look(m.cfg, sb_row_mark(m, entry)), unseen: 0u64 }, m.mark_dim) }
+            if session || m.pick is .Some(_) { return }
             if names_category {
-                v.text("cat", entry.category, ch_text_style(mut v, category_ink, 12.0, ui.FACE_REGULAR))
+                v.text("cat", entry.category, ch_text_style(mut v, quiet_ink, 12.0, ui.FACE_REGULAR))
             }
             let shortcut_width: f32 = if m.platform is .MacOs { 310.0 } else { 380.0 }
-            if entry.shortcut.is_empty() && selected {
+            if entry.shortcut.is_empty() && selected && !entry.off {
                 v.row("run", ui.Box.hug()) { mut v =>
                     ch_symbol(mut v, "return", 14.0, 11.0, ch_quiet(pal))
                 }
             } else if width >= shortcut_width {
-                draw_shortcut(mut v, pal, entry.shortcut, m.platform)
+                draw_shortcut(mut v, pal, entry.shortcut, m.platform, entry.off)
             }
         }
     }
 }
 
-priv fn bt_palette_prompt(m: BtWinModel) -> str {
-    match m.pick {
-        .Some(p) => if p.prompt.is_empty() { "Search" } else { p.prompt.clone() },
-        .None => match m.palette_list { .Commands => "Search commands and themes", .Sessions => "Go to session…" },
+/// What the palette lists, `.None` while it is closed or shows a caller's list.
+priv fn bt_list_shown(m: BtWinModel) -> Option<BtPaletteList> {
+    if m.overlay is .Palette { .. } && m.pick is .None { .Some(m.palette_list) } else { .None }
+}
+
+/// How a list is named: what its empty field asks for, how a screen reader calls it, what one row is, and what stands
+/// there without any.
+priv fn palette_names(m: BtWinModel) -> (str, str, str, str) {
+    if m.pick is .Some(p) { return (if p.prompt.is_empty() { "Search" } else { p.prompt.clone() }, "Command Palette", "command", "No matching commands") }
+    match m.palette_list {
+        .Commands => ("Search commands and themes", "Command Palette", "command", "No matching commands"),
+        .Sessions => ("Go to session…", "Go to Session", "session", "No matching sessions"),
+        .Custom => ("Run a custom command…", "Custom Commands", "command", "No commands in keymap.conf"),
+        .Attention => ("Go to a session that needs attention…", "Show Attention", "session", "No sessions need attention"),
+        .Snoozed => ("Go to a snoozed session…", "Go to Snoozed", "session", "No snoozed sessions"),
     }
 }
 
 /// Whether the palette is open on the window's sessions.
-priv fn bt_sessions_shown(m: BtWinModel) -> bool { m.overlay is .Palette { .. } && m.pick is .None && m.palette_list == .Sessions }
+priv fn bt_sessions_shown(m: BtWinModel) -> bool { bt_list_shown(m) == .Some(.Sessions) }
 
 /// Whether the window's `field` is on screen and takes what is typed.
 priv fn bt_field_shown(m: BtWinModel) -> bool { m.overlay is .Palette { .. } || m.overlay is .Prompt { .. } }
@@ -1905,15 +1951,14 @@ priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, symbol: str, fi
     }
 }
 
-priv fn ch_fmt_palette_count(shown: u64, total: u64, noun: str) -> str {
-    if shown < total { return "${shown} of ${total}" }
+priv fn ch_fmt_palette_count(total: u64, noun: str) -> str {
     if total == 1 { return "1 ${noun}" }
     "${total} ${noun}s"
 }
 
-priv fn palette_empty_label(query: str, noun: str) -> str {
+priv fn palette_empty_label(query: str, none: str) -> str {
     let clean = ui.tokens.fit(ch_sanitize_title_bounded(query, 512u64), 32u64, .Right)
-    if clean.is_empty() { "No matching ${noun}s" } else { "No matches for “${clean}”" }
+    if clean.is_empty() { none.clone() } else { "No matches for “${clean}”" }
 }
 
 priv fn bt_draw_palette(
@@ -1928,30 +1973,32 @@ priv fn bt_draw_palette(
     let card_max_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > top_off + 120.0 {
         std.f32.min(460.0, m.win_h - top_off - 24.0)
     } else { ch_clamp_dim(m.win_h, 380.0) }
-    let total_hits: u64 = m.palette_filtered.len()
-    let shown_count: u64 = if total_hits > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total_hits }
-    let room = std.f32.max(PALETTE_ROW_HEIGHT_PT, card_max_h - PALETTE_CHROME_HEIGHT_PT - 2.0 * PALETTE_LIST_PADDING_PT)
     let entries: [BtPaletteEntry] = m.palette_entries.view_of()
     let filtered: [u64] = m.palette_filtered.view_of()
-    let sessions: bool = bt_sessions_shown(m)
-    let noun: str = if sessions { "session" } else { "command" }
-    let grouping: PaletteGrouping = if query.is_empty() && m.pick is .None && !sessions { .Grouped } else { .Flat }
-    let rows = palette_window(entries, filtered, shown_count, selected, grouping, room)
-    let overflows = rows.end - rows.start < shown_count
-    let list_h: f32 = if shown_count == 0u64 {
+    let total: u64 = filtered.len()
+    let row_h: f32 = palette_row_height(entries)
+    let list: Option<BtPaletteList> = bt_list_shown(m)
+    let space: f32 = card_max_h - PALETTE_CHROME_HEIGHT_PT - 2.0 * PALETTE_LIST_PADDING_PT
+    // The keys of its rows, unless the window is too low for them.
+    let hint: bool = list == .Some(.Snoozed) && total > 0u64 && space >= row_h + PALETTE_HINT_HEIGHT_PT
+    let room = std.f32.max(row_h, if hint { space - PALETTE_HINT_HEIGHT_PT } else { space })
+    let (prompt, name, noun, none): (str, str, str, str) = palette_names(m)
+    let grouping: PaletteGrouping = if query.is_empty() && list == .Some(.Commands) { .Grouped } else { .Flat }
+    let rows = palette_window(entries, filtered, total, selected, grouping, room, row_h)
+    let overflows = rows.end - rows.start < total
+    let list_h: f32 = if total == 0u64 {
         std.f32.min(PALETTE_EMPTY_HEIGHT_PT, room + 2.0 * PALETTE_LIST_PADDING_PT)
     } else {
-        (if overflows { palette_fill_height(room, rows.grouping) } else { rows.height }) + 2.0 * PALETTE_LIST_PADDING_PT
+        (if overflows { palette_fill_height(room, rows.grouping, row_h) } else { rows.height }) + 2.0 * PALETTE_LIST_PADDING_PT
     }
-    let spoken = "${if sessions { "Go to Session" } else { "Command Palette" }}, ${ch_fmt_palette_count(shown_count, total_hits, noun)}"
-    draw_field_card(m, pal, "magnifyingglass", bt_palette_prompt(m), spoken, mut v) { mut v =>
+    draw_field_card(m, pal, "magnifyingglass", prompt, "${name}, ${ch_fmt_palette_count(total, noun)}", mut v) { mut v =>
         v.col("pal_list", ui.Box {
             h: .Fixed { pt: list_h }, pad: ui.Insets.all(PALETTE_LIST_PADDING_PT),
             style: v.style(ui.Style { clip_children: true }),
         }) { mut v =>
-            if shown_count == 0 {
+            if total == 0 {
                 v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    v.text("label", palette_empty_label(query, noun),
+                    v.text("label", palette_empty_label(query, none),
                         ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR))
                 }
             } else {
@@ -1963,11 +2010,21 @@ priv fn bt_draw_palette(
                             let gap: f32 = if i == rows.start { 0.0 } else { PALETTE_SECTION_GAP_PT }
                             draw_palette_header(mut v, pal, entries[ei].category, i, gap)
                         }
-                        ch_palette_row(m, pal, entries[ei], i, rows, card_w, mut v)
+                        ch_palette_row(m, pal, entries[ei], i, rows, row_h, card_w, mut v)
                     }
                 }
             }
         }
+        if hint {
+            v.row("hint", ui.Box { h: .Fixed { pt: PALETTE_HINT_HEIGHT_PT }, pad: ui.Insets { left: 22.0, top: 2.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+                v.text("keys", "Return opens · ⌥Return actions · Esc closes", ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+    if list == .Some(.Snoozed) && m.palette_menu is .Some(menu) {
+        let below: f32 = (rows.selected - rows.start + 1u64).to_f32() * row_h
+        let y: f32 = top_off + PALETTE_SEARCH_HEIGHT_PT + HAIRLINE_PT + PALETTE_LIST_PADDING_PT + below
+        mn_draw(m, pal, menu.items.view_of(), (m.win_w - card_w) / 2.0 + 42.0, y, menu.picked, mut v)
     }
 }
 
@@ -2592,6 +2649,8 @@ priv fn bt_settings_terminal(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg
                 ch_option_as_alt_label(m.cfg.option_as_alt), ch_option_as_alt_label(next_alt), .CycleOptionAsAlt)
             ch_inset_divider(mut v, "before_copy", pal)
             ch_settings_toggle(mut v, "copy_sel", pal, "Copy on selection", m.cfg.copy_on_select, .ToggleCopyOnSelect)
+            ch_inset_divider(mut v, "before_right", pal)
+            ch_settings_toggle(mut v, "right_paste", pal, "Right-click pastes", m.cfg.right_click_paste, .ToggleRightClickPaste)
             ch_inset_divider(mut v, "before_clipboard", pal)
             let next_write: BtClipboardPolicy = match m.cfg.clipboard_write {
                 .Allow => .Deny, .Deny => .Ask, .Ask => .Allow,
@@ -2859,7 +2918,7 @@ priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut 
     }
 }
 
-priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -> str {
+priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str, who: str = "") -> str {
     if kind is .ImportGhostty {
         let fitted = ch_sanitize_long_middle(title, 96u64)
         let path = if fitted.is_empty() { "config.toml" } else { fitted }
@@ -2869,10 +2928,13 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
     match kind {
         .ImportGhostty => "",
         .ClearFlagged => if running_count == 1 { "This unflags 1 session. The session itself is not closed." } else { "This unflags ${running_count} sessions. The sessions themselves are not closed." },
-        .ClipboardWrite => {
-            if clean.is_empty() { return "A terminal program wants to copy text to your clipboard." }
-            let preview = ch_truncate_utf8(clean, 96u64)
-            "A terminal program wants to copy this text to your clipboard: “${preview}”"
+        .ClipboardRead | .ClipboardWrite => {
+            // The name may be the program's own title: a quote in it must not end the quotation here.
+            let from = ch_truncate_utf8(ch_sanitize_title(who).replace("“", "'").replace("”", "'").replace("\"", "'"), CH_TAB_LABEL_CHARS)
+            let program = if from.is_empty() { "A program running in the terminal" } else { "A program running in “${from}”" }
+            if kind is .ClipboardRead { return "${program} is trying to read your clipboard contents, which could expose passwords or other copied data." }
+            if clean.is_empty() { return "${program} is trying to replace your clipboard contents." }
+            "${program} is trying to replace your clipboard contents with “${ch_truncate_utf8(clean, 96u64)}”."
         }
         .ClosePane(_) | .CloseTab(_) | .DeleteWorkspace | .CloseWindow | .QuitApp => {
             let name = ch_truncate_utf8(clean, CH_TAB_LABEL_CHARS)
@@ -2929,7 +2991,8 @@ priv fn bt_draw_confirm(
         .CloseWindow => "Close window?",
         .QuitApp => "Quit ${dm_DEFAULT_TITLE}?",
         .ImportGhostty => "Replace existing config?",
-        .ClipboardWrite => "Allow clipboard write?",
+        .ClipboardRead => "Allow a program to read the clipboard?",
+        .ClipboardWrite => "Allow a program to set the clipboard?",
     }
     let (action, role): (str, ConfirmRole) = match kind {
         .QuitApp => ("Quit", .Destroy),
@@ -2937,9 +3000,10 @@ priv fn bt_draw_confirm(
         .DeleteWorkspace(_) => ("Delete", .Destroy),
         .ClearFlagged => ("Clear", .Destroy),
         .ImportGhostty => ("Replace", .Proceed),
-        .ClipboardWrite => ("Allow", .Proceed),
+        .ClipboardRead | .ClipboardWrite => ("Allow", .Proceed),
     }
-    let detail = ch_confirm_detail(kind, running_count, title)
+    let clip = kind is .ClipboardRead || kind is .ClipboardWrite
+    let detail = ch_confirm_detail(kind, running_count, title, m.clip_who)
     let card_w = ch_clamp_dim(m.win_w, 320.0)
     let actions_height: f32 = 58.0
     // Longer text scrolls and keeps the buttons on screen.
@@ -2961,12 +3025,28 @@ priv fn bt_draw_confirm(
                         v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style {
                             color: .Some(ch_quiet(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
                         }))
+                        if clip {
+                            v.stack("always", ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+                                v.button_box("action", "Don’t ask again, in any session, until I quit", .Fill, .Fill, v.style(ui.Style {
+                                    color: .Some(ch_ink(pal)), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), text_trim: .Cap,
+                                    pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 0.0 },
+                                    ..press_fills(pal, card_fill(pal), .Idle)
+                                }), .ConfirmAlways)
+                                v.describe_switch(m.clip_always)
+                                v.row("mark", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                                    v.decorative()
+                                    v.text_box("box", ch_ask_mark(true, m.clip_always), .Hug, .Hug, v.style(ui.Style {
+                                        color: .Some(ch_ink(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+                                    }))
+                                }
+                            }
+                        }
                     }
                     v.row("actions", ui.Box {
                         h: .Fixed { pt: actions_height }, gap: 8.0,
                         pad: ui.Insets { left: 10.0, top: 16.0, right: 10.0, bottom: 10.0 },
                     }) { mut v =>
-                        v.button_box("cancel", "Cancel", .Fill, .Fill, ch_confirm_button(mut v, pal, .Cancel), .ConfirmCancel)
+                        v.button_box("cancel", if clip { "Deny" } else { "Cancel" }, .Fill, .Fill, ch_confirm_button(mut v, pal, .Cancel), .ConfirmCancel)
                         v.button_box("accept", action, .Fill, .Fill, ch_confirm_button(mut v, pal, role), .ConfirmAccept)
                     }
                 }

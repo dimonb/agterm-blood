@@ -19,7 +19,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 
 ## See a change without touching the running app
 - `AGTERM_BLOOD_STATE_DIR=<short dir> AGTERM_BLOOD_HIDDEN=1 AGTERM_BLOOD_HOLD=0 ./build/agterm-blood` - own state and socket, no visible window
-- Send one JSON line per connection to `<dir>/agterm.sock`: `{"cmd":"window.screenshot","args":{"path":"/abs.png"}}`; also `window.resize`, `window.input` (`kind`: key/down/move/up, drop with `paths`, menu with `menu` and `item`, dialog with an optional `button`), `palette.open`, `pick.open`
+- Send one JSON line per connection to `<dir>/agterm.sock`: `{"cmd":"window.screenshot","args":{"path":"/abs.png"}}`; also `window.resize`, `window.input` (`kind`: key/down/move/up, drop with `things`: `f`, `u`, `t` or `i` before a file, link, text or picture file; `clip` sets or reads its own clipboard, menu with `menu` and `item`, dialog with an optional `button`), `palette.open`, `pick.open`
 - Screenshots are 2x: halve pixels to get `window.input` coordinates
 - It cannot check a real keyboard, IME or window focus: ask the user to try those
 

@@ -84,9 +84,8 @@ left alone and named. From the menu the installs see the PATH and the variables 
 like. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
 
 agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
-internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`. `clipboard` and `paste`
-([#163](https://github.com/dimonb/agterm-blood/issues/163)) and `sidebar panel attach`
-([#94](https://github.com/dimonb/agterm-blood/issues/94)) are not built yet.
+internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`. `sidebar panel attach`
+([#94](https://github.com/dimonb/agterm-blood/issues/94)) is not built yet.
 
 | Area | Commands |
 |---|---|
@@ -105,12 +104,14 @@ internal `zmx present`, `session overlay run-job`, `page-serve` and `page-attach
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
 | Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` `.density` `.workspace-weight` `.flagged-layout` `.projection.set` `.projection.show` `.projection.delete` |
 | Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
+| Clipboard | `clipboard.set` with `text`; there is no command that reads the clipboard |
 | App | `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
 
-Three commands are this app's own: `window.screenshot` with an absolute `path`; `palette.open`, which opens the
+Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the command line, which in agterm goes
+around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), drops files on it, chooses from the menu bar and reads the dialog of an install.
-Such a window keeps web logins apart from the normal ones.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it, chooses from the menu bar and reads the dialog of an install.
+Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
@@ -234,12 +235,38 @@ Mac can't be reached the last sidebar stays, with the reason on top.
 ## Paste and drop
 
 Files copied in Finder and pasted with ⌘V or `agtermctl session paste`, or dropped on a terminal, arrive as their paths,
-several ones with a space between, with a backslash before every character a shell would read as its own. Text pastes as
-text. A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the
-dashboard, a page's title strip and the find bar let no drop through. When a name has a line end or another control
-character in it, nothing is pasted and a message says so.
+several ones with a space between, with a backslash before every character a shell would read as its own. When a name has
+a line end or another control character in it, nothing is pasted and a message says so. Links dropped from a browser
+arrive as their addresses, escaped the same way. Text comes as text. A picture with neither is saved as a PNG, and the
+path of that file is pasted; the files are in `~/Library/Caches/agterm-blood/paste`, readable only by you, and go a day
+later, at the next such paste.
 
-A session of another Mac takes no files yet: they are on this one, and a message says so.
+A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the dashboard, a
+page's title strip and the find bar let no drop through.
+
+Text of several lines, or with control characters, is pasted with ⌘V or a right click only after a question. A drop asks
+only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then. Without
+bracketed paste a tab counts too: zsh completes at one, which can run a command in the text. `session.paste.text` asks and
+refuses nothing: tabs and line ends in the text of its caller go through, other control characters become spaces.
+
+A right click pastes too, unless the program follows the mouse; Shift makes it paste there as well. "Right-click pastes"
+in Settings, or `right_click_paste = false`, turns that off.
+
+A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
+
+## Programs and the clipboard
+
+A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
+`ask` or `deny`. A program that wants to read the clipboard always gets a question first, and an empty answer after a
+no; any other selection than the clipboard is answered as empty. The question names the session, also when that is in the background, and waits while something else is open. Only a
+click allows; Esc refuses. "Don’t ask again, in any session, until I quit" keeps the answer for every program, for reads
+or for writes; a change of the write setting in Settings forgets the one for writes.
+
+`agbloodctl clipboard set TEXT`, or with the text on stdin, puts it on the clipboard of every window that shows the pane
+it runs in, here and on other Macs, each by its own setting; one over ssh that denies it still counts as done. The limit is
+about 1 MB, less for text with many line ends or quotes, and 12 KB for a window attached over ssh, where the text can break
+an escape sequence that the program is just writing. A shell started by an older build of this app cannot pass the text on,
+so only the window here gets it.
 
 ## Pages
 
@@ -282,15 +309,24 @@ size of their cells.
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
 too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
-after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes. Every palette
-finds letters in order, not only side by side: `nwsp` is New Workspace.
+after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes, and ⌃⇧O
+(`custom_command_palette`) the commands of `keymap.conf` alone. Every palette finds letters in order, not only side by
+side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too.
+
+⌃⇧I (`show_attention`) lists the sessions of every window that have a status and are not snoozed: blocked ones first,
+then those at work, then completed ones, the latest change first in each group. Return there brings the waiting pane
+back from under the scratch terminal or a zoomed pane, and opens a split that was put away. `go_to_snoozed`, which has
+no key of its own, lists the snoozed sessions of every window by their return. Return goes to the session in its
+window and ends the snooze that hides it; ⌥Return opens what else can be done: unsnooze, another time, or another way
+to wake.
 
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
 screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
 close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
-leaves out some that have nothing to act on, such as Close Split without a split.
+leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
+row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -307,8 +343,7 @@ default key.
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
-- Files pasted into or dropped on a session of another Mac; an image pasted as a file; text, links and pictures dropped on
-  a terminal.
+- Files and pictures pasted into or dropped on a session of another Mac.
 - Folders dropped on the sidebar.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD or an info line.
@@ -319,13 +354,16 @@ default key.
   `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
   lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window`, `open_directory`, `go_to_snoozed`, `show_attention`, `edit_flagged_sessions` and
-  `edit_focused_workspaces`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+  `delete_window`, `open_directory`, `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds
+  `pane.focused`, `progress`, `remote.*` and `opener.run`.
+- A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
+  `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
-- `session.duplicate`, `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac.
+- `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac, and
+  `session.duplicate` opens a shell of this Mac beside it.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
