@@ -33,6 +33,7 @@ priv enum BtAction {
     ToggleQuickTerminal,
     OpenSettings,
     OpenPalette,
+    OpenSessions,
     OpenFind,
     Copy,
     Paste,
@@ -99,7 +100,7 @@ priv struct BtKeymap {
     hotkey: str = "",
 }
 
-/// One searchable entry displayed in the command palette (command or built-in theme selector).
+/// One searchable row of a palette: a command, a built-in theme, a session or a caller's choice.
 /// Theme entries carry `theme_idx: .Some(i)` into `BT_THEME_NAMES` and `action: .Unbound`.
 priv struct BtPaletteEntry {
     title: str,
@@ -107,6 +108,8 @@ priv struct BtPaletteEntry {
     shortcut: str,
     action: BtAction,
     theme_idx: Option<u64>,
+    /// The session the row goes to, by id. Its `category` is the workspace.
+    session: str = "",
 }
 
 /// Returns `true` when `s` starts with ASCII `prefix`, compared without regard to ASCII case.
@@ -128,7 +131,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 55] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 56] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -164,6 +167,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 55] = [
     (BtAction.ToggleQuickTerminal, "toggle_quick_terminal"),
     (BtAction.OpenSettings, "open_config"),
     (BtAction.OpenPalette, "toggle_command_palette"),
+    (BtAction.OpenSessions, "session_palette"),
     (BtAction.OpenFind, "start_search"),
     (BtAction.Copy, "copy_to_clipboard"),
     (BtAction.Paste, "paste_from_clipboard"),
@@ -440,6 +444,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+,", platform, .OpenSettings)
             km_set_default(mut bindings, "Cmd+Shift+P", platform, .OpenPalette)
             km_set_default(mut bindings, "Ctrl+Shift+P", platform, .OpenPalette)
+            km_set_default(mut bindings, "Ctrl+P", platform, .OpenSessions)
             km_set_default(mut bindings, "Cmd+F", platform, .OpenFind)
             km_set_default(mut bindings, "Cmd+C", platform, .Copy)
             km_set_default(mut bindings, "Cmd+V", platform, .Paste)
@@ -643,6 +648,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .ToggleQuickTerminal
         | .OpenSettings
         | .OpenPalette
+        | .OpenSessions
         | .OpenFind
         | .Copy
         | .Paste
@@ -922,6 +928,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Close Session", "Sessions", .CloseTab)
     km_push_palette_cmd(mut out, bindings, platform, "Next Session", "Sessions", .NextTab)
     km_push_palette_cmd(mut out, bindings, platform, "Previous Session", "Sessions", .PrevTab)
+    km_push_palette_cmd(mut out, bindings, platform, "Go to Session…", "Sessions", .OpenSessions)
     km_push_palette_cmd(mut out, bindings, platform, "New Workspace", "Sessions", .NewWorkspace)
     km_push_palette_cmd(mut out, bindings, platform, "New Companion Session", "Sessions", .NewCompanion)
     km_push_palette_cmd(mut out, bindings, platform, "Rename Session…", "Sessions", .RenameSession)
@@ -985,65 +992,36 @@ priv fn km_palette_entries_for(
     out
 }
 
-priv fn km_contains_ascii_ci(haystack: str, needle: str, n_start: u64, n_end: u64) -> bool {
-    let m: u64 = n_end - n_start
-    let h_len: u64 = haystack.len()
-    if m == 0u64 {
-        return true
-    }
-    if m > h_len {
-        return false
-    }
-    let limit: u64 = h_len - m
-    let i: u64 = 0u64
-    while i <= limit {
-        let j: u64 = 0u64
-        while j < m && std.text.ascii_lower(haystack.byte(i + j)) == std.text.ascii_lower(needle.byte(n_start + j)) {
-            j += 1u64
+/// What a word found in the category costs, so that a title matching as well comes first. It is one more than `fuzzy`
+/// gives a match at the very start of a text.
+priv const KM_CATEGORY_COST: i64 = 17i64
+
+/// How well every one of `words` matches the entry's title or category, or `None` when one of them matches neither.
+priv fn km_score_entry(mut matcher: fuzzy.Matcher, entry: BtPaletteEntry, words: [str]) -> Option<i64> {
+    let total: i64 = 0i64
+    for word in words {
+        let title: Option<i64> = matcher.score_only(word, entry.title)
+        let place: Option<i64> = if matcher.score_only(word, entry.category) is .Some(n) { .Some(n - KM_CATEGORY_COST) } else { .None }
+        total += match title {
+            .Some(t) => std.num.max(t, place ?? t),
+            .None => match place { .Some(n) => n, .None => return .None },
         }
-        if j == m {
-            return true
-        }
-        i += 1u64
     }
-    false
+    .Some(total)
 }
 
-priv fn km_entry_matches_query(entry: BtPaletteEntry, query: str) -> bool {
-    let qn: u64 = query.len()
-    let pos: u64 = 0u64
-    while pos < qn {
-        while pos < qn && std.text.is_ascii_space(query.byte(pos)) {
-            pos += 1u64
-        }
-        if pos >= qn {
-            break
-        }
-        let tok_start: u64 = pos
-        while pos < qn && !std.text.is_ascii_space(query.byte(pos)) {
-            pos += 1u64
-        }
-        let in_title: bool = km_contains_ascii_ci(entry.title, query, tok_start, pos)
-        let in_cat: bool = km_contains_ascii_ci(entry.category, query, tok_start, pos)
-        if !in_title && !in_cat {
-            return false
-        }
-    }
-    true
-}
-
-/// Filters `entries` with an ASCII case-insensitive multi-token substring match across each
-/// entry's `title` and `category`. Every whitespace-separated token must match at least one of
-/// the two fields; an empty or whitespace-only query returns every index in order.
+/// The indices of the entries that match `query`, the best first and equal ones in their own order. Each word of it has
+/// to occur in the title or the category, its letters in order but not side by side, in either case. Without a word
+/// every entry is there, in order.
 priv fn km_filter_palette(entries: [BtPaletteEntry], query: str) -> Vec<u64> {
-    let n: u64 = entries.len()
-    let hits: Vec<u64> = Vec.new<u64>()
-    let i: u64 = 0u64
-    while i < n {
-        if km_entry_matches_query(entries[i], query) {
-            hits.push(i)
-        }
-        i += 1u64
+    let words: Vec<str> = std.text.split_whitespace(query)
+    let matcher: fuzzy.Matcher = fuzzy.Matcher.new(.Insensitive)
+    let hits: Vec<(i64, u64)> = Vec.new<(i64, u64)>()
+    for i in 0..entries.len() {
+        if km_score_entry(mut matcher, entries[i], words.view_of()) is .Some(score) { hits.push((score, i)) }
     }
-    hits
+    hits.sort_by(|a, b| if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) })
+    let out: Vec<u64> = Vec.with_capacity<u64>(hits.len())
+    for h in hits { out.push(h.1) }
+    out
 }

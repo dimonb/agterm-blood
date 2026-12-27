@@ -91,8 +91,8 @@ priv fn bt_refresh_palette_entries_win(
     platform: ui.terminal.HostPlatform,
     km: BtKeymap,
 ) {
-    // The rows belong to the caller of `pick.open` until it is answered.
-    if win.model.pick is .Some(_) { return }
+    // The rows belong to the caller of `pick.open` until it is answered, and sessions have no keys to show.
+    if win.model.pick is .Some(_) || bt_sessions_shown(win.model) { return }
     win.model.palette_entries = km_palette_entries_for(platform, km)
     let query: str = if win.model.overlay is BtOverlay.Palette { .. } { win.model.field.value.clone() } else { "" }
     win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), query)
@@ -151,24 +151,30 @@ priv fn bt_nudge_split(mut ws: LyWorkspace, want_dir: SplitDir, delta: f32) -> b
     false
 }
 
-priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost } {
-    if bt_field_shown(win.model) {
+/// Opens the palette on `list`, or closes it when that is what it shows. A caller's list and a prompt only close.
+priv fn bt_open_palette(mut win: BtWin, km: BtKeymap, list: BtPaletteList) needs { ui.WindowHost } {
+    let other: bool = win.model.overlay is .Palette { .. } && win.model.pick is .None && win.model.palette_list != list
+    if bt_field_shown(win.model) && !other {
         win.model.overlay = BtOverlay.None
     } else {
         bt_clear_win_pointer_state(mut win)
-        win.model.palette_entries = km_palette_entries_for(win.model.platform, km)
+        win.model.palette_list = list
+        win.model.overlay = BtOverlay.Palette { selected: 0u64 }
+        win.model.palette_entries = match list { .Sessions => sb_palette_rows(win.model), .Commands => km_palette_entries_for(win.model.platform, km) }
         win.model.field.set("")
         bt_palette_list(mut win.model)
     }
     win.model.dirty = true
 }
 
-priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
+priv fn bt_open_settings(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost } {
     if win.model.overlay is BtOverlay.Settings { .. } {
         win.model.overlay = BtOverlay.None
     } else {
         bt_clear_win_pointer_state(mut win)
         win.model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Appearance }
+        // Its list of keys is made of the commands' rows, and the palette may have shown others.
+        win.model.palette_entries = km_palette_entries_for(win.model.platform, km)
     }
     win.model.dirty = true
 }
@@ -248,6 +254,8 @@ priv fn bt_palette_list(mut m: BtWinModel) {
 
 /// The text of the palette or prompt changed.
 priv fn bt_palette_edited(mut m: BtWinModel) {
+    // Sessions come and go while their list is open.
+    if bt_sessions_shown(m) { m.palette_entries = sb_palette_rows(m) }
     if m.overlay is .Palette { .. } { bt_palette_list(mut m) }
     m.dirty = true
 }
@@ -536,13 +544,22 @@ priv fn bt_exec_action(
         .OpenSettings => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
-                bt_open_settings(mut app.wins[wi])
+                bt_open_settings(mut app.wins[wi], app.keymap)
             }
         }
         .OpenPalette => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
-                bt_open_palette(mut app.wins[wi], app.keymap)
+                // Esc and this key can come in one batch, before the list closed by Esc is answered for.
+                if !bt_field_shown(app.wins[wi].model) { bt_cancel_pick(mut app, wi) }
+                bt_open_palette(mut app.wins[wi], app.keymap, .Commands)
+            }
+        }
+        .OpenSessions => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) && !app.wins[wi].model.is_quick {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                if !bt_field_shown(app.wins[wi].model) { bt_cancel_pick(mut app, wi) }
+                bt_open_palette(mut app.wins[wi], app.keymap, .Sessions)
             }
         }
         .OpenFind => {
@@ -607,6 +624,22 @@ priv fn bt_keys_reach_shell(app: BtApp, win_id: u64) -> bool {
     let .Some(pid) = ly_active_pane(app.wins[wi].model.ws) else { return false }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return false }
     app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.None
+}
+
+/// Whether the key of the session palette opens or closes it here. It is any other key in the quick terminal, which has
+/// no sessions, in a caller's list and in a prompt.
+priv fn bt_sessions_key(m: BtWinModel) -> bool {
+    !m.is_quick && !(m.overlay is .Prompt { .. }) && !(m.overlay is .Palette { .. } && m.pick is .Some(_))
+}
+
+/// What a key is bound to in this window. A held key counts as the first press did, so that the shell of the quick
+/// terminal gets every Ctrl+P.
+priv fn bt_match_key(app: BtApp, wi: u64, ev: ui.engine.HostEvent) -> BtKeyMatch {
+    if !bt_sessions_key(app.wins[wi].model) {
+        let first = ui.engine.HostEvent { mods: ev.mods - (ev.mods & ui.engine.MOD_REPEAT), ..ev }
+        if km_match_event_full(app.keymap, first, app.platform) is .Matched(.OpenSessions) { return .Unmatched }
+    }
+    km_match_event_full(app.keymap, ev, app.platform)
 }
 
 priv fn bt_handle_msg(
@@ -677,11 +710,12 @@ priv fn bt_handle_msg(
     }
 }
 
-/// Runs the palette's row `row_idx`: a caller's choice, a theme or one of the app's own commands.
+/// Runs the palette's row `row_idx`: a caller's choice, a session, a theme or one of the app's own commands.
 priv fn bt_palette_pick(
     mut app: BtApp, win_id: u64, row_idx: u64, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
     if bt_answer_pick(mut app, win_id, row_idx) { return }
+    if bt_pick_session(mut app, win_id, row_idx, mux, now_ns) { return }
     let picked: Option<(BtAction, Option<u64>)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
         if row_idx < app.wins[wi].model.palette_filtered.len() {
             let ei: u64 = app.wins[wi].model.palette_filtered[row_idx]
@@ -704,13 +738,29 @@ priv fn bt_palette_pick(
         app.wins[wi2].model.dirty = true
     }
     if picked is .Some((action, theme_idx_opt)) {
-        // Anything but the settings acts on what the dashboard covers, so it goes first.
-        if theme_idx_opt is .None && action != .OpenSettings && action != .ToggleDashboard { ds_close(mut app, win_id, mux, now_ns) }
+        // Anything but the settings and the list of sessions acts on what the dashboard covers, so it goes first.
+        if theme_idx_opt is .None && action != .OpenSettings && action != .OpenSessions && action != .ToggleDashboard { ds_close(mut app, win_id, mux, now_ns) }
         match theme_idx_opt {
             .Some(ti) => bt_handle_msg(mut app, win_id, BtMsg.PickTheme(ti), mux, now_ns),
             .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
         }
     }
+}
+
+/// Goes to the session of row `row` of the session palette. `false` when the palette lists something else.
+priv fn bt_pick_session(mut app: BtApp, win_id: u64, row: u64, mux: view BtMux, now_ns: u64) -> bool needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if !bt_sessions_shown(app.wins[wi].model) { return false }
+    let id: str = if row < app.wins[wi].model.palette_filtered.len() { app.wins[wi].model.palette_entries[app.wins[wi].model.palette_filtered[row]].session.clone() } else { "" }
+    app.wins[wi].model.overlay = BtOverlay.None
+    app.wins[wi].model.dirty = true
+    // It may have closed while the palette was open.
+    let .Some(si) = tr_find_session(app.wins[wi].model.tree, id) else { return true }
+    let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
+    // The dashboard would cover it.
+    ds_close(mut app, win_id, mux, now_ns)
+    bt_show_tab(mut app, win_id, tab, mux, now_ns)
+    true
 }
 
 /// Does what the open question asked about.
@@ -1002,14 +1052,14 @@ priv fn bt_handle_overlay_event(
         return
     }
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
-        match km_match_event_full(app.keymap, ev, app.platform) {
+        match bt_match_key(app, wi, ev) {
             .Matched(action) => {
                 match action {
                     .CloseTab if app.wins[wi].model.overlay is BtOverlay.None && app.wins[wi].model.dash is .Some(_) => {
                         ds_close(mut app, win_id, mux, now_ns)
                         return
                     }
-                    .OpenSettings | .OpenPalette | .QuitApp | .CloseWindow | .ToggleDashboard => {
+                    .OpenSettings | .OpenPalette | .OpenSessions | .QuitApp | .CloseWindow | .ToggleDashboard => {
                         bt_exec_action(mut app, win_id, action, mux, now_ns)
                         return
                     }
@@ -1063,7 +1113,8 @@ priv fn bt_handle_overlay_event(
     }
 }
 
-/// A key of the palette: Return picks, arrows and Ctrl+N, P, J, K move, and the rest edits its field.
+/// A key of the palette: Return picks, arrows and Ctrl+N, P, J, K move, and the rest edits its field. A binding of the
+/// key goes first, as Ctrl+P's to the session palette does outside a caller's list.
 priv fn bt_palette_overlay_key(
     mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
@@ -1247,7 +1298,7 @@ priv fn bt_handle_host_event(
     }
     if bt_leader_step(mut app, win_id, ev, mux, now_ns) { return true }
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
-        match km_match_event_full(app.keymap, ev, app.platform) {
+        match bt_match_key(app, wi, ev) {
             .Matched(action) => if !(action is .SendText(_)) || bt_keys_reach_shell(app, win_id) {
                 bt_exec_action(mut app, win_id, action, mux, now_ns)
                 return true
