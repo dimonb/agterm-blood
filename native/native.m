@@ -3,7 +3,9 @@
 #include <sys/stat.h>
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 #include <signal.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -754,5 +756,42 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
         case 4: [w makeKeyAndOrderFront:nil]; break;
         default: return 0;
     }
+    return 1;
+}
+
+// MARK: - notifications and sounds
+
+/// macOS shows no banner of the app in front unless the center's delegate asks for it. That delegate belongs to
+/// Blood's desktop library, which has no such answer, so it gets one here, before the library installs it.
+void agb_banners(void) {
+    Class c = NSClassFromString(@"BloodDesktopNotifDelegate");
+    if (!c) return;
+    SEL sel = @selector(userNotificationCenter:willPresentNotification:withCompletionHandler:);
+    IMP imp = imp_implementationWithBlock(^(id me, UNUserNotificationCenter *center, UNNotification *note, void (^done)(UNNotificationPresentationOptions)) {
+        done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+    });
+    class_addMethod(c, sel, imp, "v@:@@@?");
+}
+
+/// Playing the first sound of a process can take most of a second, so it never happens on the UI thread.
+uint64_t agb_sound(const uint8_t *name, size_t name_len, uint64_t play) {
+    static dispatch_queue_t queue;
+    static NSString *last;
+    static NSTimeInterval last_at;
+    if (!queue) queue = dispatch_queue_create("agterm-blood.sound", DISPATCH_QUEUE_SERIAL);
+    NSString *want = str(name, name_len);
+    BOOL beep = [want isEqualToString:@"default"] || [want isEqualToString:@"beep"];
+    NSSound *sound = beep ? nil : [NSSound soundNamed:want];
+    if (!beep && !sound) return 0;
+    if (!play) return 1;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if ([want isEqualToString:last] && now - last_at < 0.2) return 1;
+    last = want;
+    last_at = now;
+    dispatch_async(queue, ^{
+        if (beep) { NSBeep(); return; }
+        [sound stop];
+        [sound play];
+    });
     return 1;
 }

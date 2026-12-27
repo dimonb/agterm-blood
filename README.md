@@ -52,6 +52,13 @@ Refused with the reason: `update.check`, since a build from source has no update
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
 `session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`.
 
+## Notifications
+
+A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. A click goes to the session it came
+from. The session on screen posts none, except through `notify`, and a snoozed one stays quiet. Coming to a session
+takes its notifications out of Notification Center. macOS has to allow them for agterm-blood in System Settings ▸
+Notifications; while it does not, they are dropped without a word.
+
 ## Shells outlive the app
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
