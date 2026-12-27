@@ -13,6 +13,7 @@ uint64_t agb_page_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 void agb_page_close(uint64_t a0) { (void)a0; }
 uint64_t agb_page_read(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_run(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+void agb_page_send(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
 uint64_t agb_file_mark(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_file_tail(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_picture(const void *a0, size_t a1, const void *a2, size_t a3, uint64_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }

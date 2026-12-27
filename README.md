@@ -253,10 +253,27 @@ a web address gets no such bridge. Links leaving the page open in the browser af
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
 
-Text and markdown pages have a viewer of their own (`src/viewer.blood`). In a page `/` or ⌘F finds, `n` and `N` step
-through the matches, `w` wraps long lines, `e` lays out JSON Lines, CSV and TSV records, `[` and `]` step through a
-diff's changes, `F` follows a log. A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg,
-gif and webp pictures from the file's own folder; any other picture is its description.
+Text and markdown pages have a viewer of their own (`src/viewer.blood`), with a bar of buttons on top. Its keys:
+
+| Key | Does |
+|---|---|
+| ⌘F, `/` | open Find, which searches as you type; ⌘F again closes it |
+| Return, ⇧Return, `n`, `N` | next and previous match |
+| `f` | the list of a diff's files or of a markdown page's headings; typing narrows it, arrows or ⌃J and ⌃K move, Return goes |
+| `[`, `]` | previous and next change of a diff, or heading of a markdown page |
+| `w` | wrap long lines |
+| `e` | lay out JSON Lines, CSV and TSV records, or show them as written |
+| `F` | follow a log, or pause |
+| `G` or End, `g` or Home | in a log: go to the end and follow, go to the top and pause |
+| Esc, ⌘. | close the list, else Find, else the page |
+
+Esc closes picture and PDF pages too. HTML pages, web addresses and page sessions keep it, but a page opened with
+`--url` and `--esc close` or `--esc hide` closes or hides on an Esc the site leaves unused. Where Esc closes or hides a
+page, ⌘. does the same, ahead of any `keymap.conf` line for it; a markdown page session keeps ⌘. for its list and Find.
+⌘F over any page never searches the terminal behind it.
+
+A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp pictures from the file's
+own folder; any other picture is its description.
 
 ## Dashboard
 
@@ -295,8 +312,8 @@ default key.
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
 - Files and pictures pasted into or dropped on a session of another Mac.
 - Folders dropped on the sidebar.
-- Files dropped on a page, pages closed with Esc, `--width` and `--height`; PDF pages, `--diff` (a `.diff` or
-  `.patch` file opens with `--text`), syntax colors; markdown in a HUD or an info line.
+- Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
+  `--text`), syntax colors; markdown in a HUD or an info line.
 - Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new, `workspace
   new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close --undoable`,
   `font` with a target, window or pane, `theme set NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when

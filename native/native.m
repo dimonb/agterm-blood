@@ -73,7 +73,7 @@ uint64_t agb_typed_key(uint64_t scalar) {
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128, AgbViewer = 256,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512,
 };
 
 void agb_insert_track(WKUserContentController *ucc);
@@ -104,6 +104,9 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
+@property(nonatomic, copy) void (^onCancel)(void);
+// The page has a use for Esc, and so for Command and a period.
+@property(nonatomic) BOOL cancels;
 @property(nonatomic) uint64_t host;
 /// Called when the page gets the keyboard other than from the app.
 @property(nonatomic, copy) void (^onFocus)(void);
@@ -114,7 +117,6 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 static __weak NSWindow *g_used;
 
 @implementation AgbWebView
-- (void)keyDown:(NSEvent *)event { g_used = self.window; [super keyDown:event]; }
 - (void)mouseDown:(NSEvent *)event { g_used = self.window; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
 - (BOOL)becomeFirstResponder {
@@ -130,10 +132,17 @@ static __weak NSWindow *g_used;
     unichar code = key.length ? [key characterAtIndex:0] : 0;
     BOOL line = !(mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) &&
         (code == NSDeleteCharacter || code == NSLeftArrowFunctionKey || code == NSRightArrowFunctionKey);
-    // In a layout without Latin letters only `characters` has the one that Cmd makes of the key.
+    // In a layout without Latin letters only `characters` has the one that Cmd makes of the key, a period too.
     NSArray *edits = @[ @"c", @"v", @"x", @"a", @"z" ];
     BOOL edit = [edits containsObject:key] || [edits containsObject:event.characters.lowercaseString ?: @""];
-    if ((mods & NSEventModifierFlagCommand) && !line && !edit) {
+    BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [event.characters isEqualToString:@"."];
+    if (cancel) g_used = self.window;
+    if (cancel && event.isARepeat) return YES;
+    // AppKit knows Cmd-period only by the letter without Cmd, so the page gets the event of a Latin layout.
+    if (cancel && ![key isEqualToString:@"."])
+        event = [NSEvent keyEventWithType:event.type location:event.locationInWindow modifierFlags:event.modifierFlags timestamp:event.timestamp
+                             windowNumber:event.windowNumber context:nil characters:@"." charactersIgnoringModifiers:@"." isARepeat:NO keyCode:event.keyCode];
+    if ((mods & NSEventModifierFlagCommand) && !line && !edit && !cancel) {
         if (![self.window.firstResponder isKindOfClass:NSView.class] ||
             ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
         if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
@@ -147,6 +156,16 @@ static __weak NSWindow *g_used;
         return YES;
     }
     return [super performKeyEquivalent:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    g_used = self.window;
+    if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
+    [super keyDown:event];
+}
+// An Esc the page has no use for comes back from WebKit as this. It stops here: up the responder chain the window would
+// leave full screen on it.
+- (void)cancelOperation:(id)sender {
+    if (self.onCancel) self.onCancel();
 }
 @end
 
@@ -360,6 +379,12 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         __weak AgbPage *page = p;
         p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
         p.web.quiet = (flags & AgbPanel) != 0;
+        p.web.cancels = (flags & (AgbEsc | AgbViewer)) != 0;
+        p.web.onCancel = ^{
+            AgbPage *open = page;
+            // The answer comes after a while, and the keyboard may have moved on.
+            if (open && open.web.window.firstResponder == open.web) emit(open, @"cancel", nil);
+        };
         p.web.navigationDelegate = p;
         p.web.UIDelegate = p;
         p.web.underPageBackgroundColor = ground;
@@ -452,7 +477,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.web.placing = NO;
 }
 
-/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder.
+/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
@@ -471,6 +496,7 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ u ]];
             return 1;
         }
+        case 5: return [p.web.window makeFirstResponder:p.web];
     }
     return 0;
 }
@@ -569,6 +595,11 @@ size_t agb_page_read(uint64_t ident, uint64_t visible) {
 }
 
 size_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
+
+void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
+    AgbPage *p = g_pages[@(ident)];
+    [p.web callAsyncJavaScript:str(js, js_len) arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"] completionHandler:nil];
+}
 
 /// Changes whenever the file does; 0 while there is no such file.
 uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
