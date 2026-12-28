@@ -1012,7 +1012,16 @@ uint64_t agb_window_reframe(uint64_t win, const uint8_t *frame, size_t frame_len
     return agb_window_state(win, at, 8) && agb_window_move(win, at[0], at[1], -1) == 1;
 }
 
-/// `op`: 0 zoom, 1 full screen, 2 minimize, 3 restore, 4 raise.
+/// What System Settings has for a double click on a title bar. The key is missing until the user changes it, and the
+/// default is to zoom. "Fill" zooms too, the nearest that a window can be told.
+static void title_double(NSWindow *w) {
+    if (w.styleMask & NSWindowStyleMaskFullScreen) return;
+    NSString *what = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
+    if ([what isEqualToString:@"Minimize"]) [w performMiniaturize:nil];
+    else if (![what isEqualToString:@"None"]) [w zoom:nil];
+}
+
+/// `op`: 0 zoom, 1 full screen, 2 minimize, 3 restore, 4 raise, 5 what a double click on the title bar does.
 uint64_t agb_window_do(uint64_t win, uint64_t op) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return 0;
@@ -1022,6 +1031,7 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
         case 2: [w miniaturize:nil]; break;
         case 3: [w deminiaturize:nil]; break;
         case 4: [w makeKeyAndOrderFront:nil]; break;
+        case 5: title_double(w); break;
         default: return 0;
     }
     return 1;
@@ -1129,6 +1139,9 @@ uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
 static char kDrops;
 
 static NSData *g_dropped;
+
+/// No bar of the app is higher.
+static const CGFloat kDoubleBand = 80;
 
 /// Files, links, text, a picture: what a drag has to offer for one of these to be of use here.
 static NSArray<NSPasteboardType> *dragged_types(void) {
@@ -1249,6 +1262,24 @@ static void teach_drops(Class c) {
     class_addMethod(c, @selector(performDragOperation:), imp_implementationWithBlock(take), says.UTF8String);
 }
 
+/// Tells the app of a double click near the top of its window, which may be one on the title bar. AppKit does nothing with
+/// it there: the app's view fills the window, also under the bar, and no view of a title bar gets the click.
+static void watch_double_clicks(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+        NSWindow *w = e.clickCount == 2 ? e.window : nil;
+        NSView *view = w && [g_windows.objectEnumerator.allObjects containsObject:w] ? shell_view(w) : nil;
+        AgbDrops *d = view ? objc_getAssociatedObject(view, &kDrops) : nil;
+        if (!d || w.attachedSheet) return e;
+        NSPoint p = [view convertPoint:e.locationInWindow fromView:nil];
+        if (!view.isFlipped) p.y = view.bounds.size.height - p.y;
+        // The window's own three buttons lie over the bar.
+        NSView *hit = [w.contentView.superview hitTest:e.locationInWindow];
+        if (p.y < 0 || p.y > kDoubleBand || [hit isKindOfClass:NSControl.class]) return e;
+        post(d.host, d.wake, @{ @"kind" : @"double", @"win" : @(d.win), @"x" : @(p.x), @"y" : @(p.y) });
+        return e;
+    }];
+}
+
 void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, size_t count) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return;
@@ -1256,6 +1287,7 @@ void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, s
     AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
     if (!d) {
         static Class taught;
+        if (!taught) watch_double_clicks();
         if (taught != view.class) teach_drops(taught = view.class);
         d = [AgbDrops new];
         objc_setAssociatedObject(view, &kDrops, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
