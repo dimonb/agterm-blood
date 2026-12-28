@@ -54,6 +54,7 @@ test "a shell whose directory is gone starts at home" {
         std.sys.Fs.write_atomic("/work/file", std.bytes.of_str(""))?
         assert bh_start("/work/a", "/Users/me") == ("/work/a", false) && bh_start("", "/Users/me") == ("", false)
         assert bh_start("/work/b", "/Users/me") == ("/Users/me", true) && bh_start("/work/file", "/Users/me") == ("/Users/me", true)
+        for path in ["/work/file/sub", "$$HOME/work", "work", "~bob/work"] { assert bh_start(path, "/Users/me") == ("/Users/me", true) }
     }
 }
 
@@ -98,7 +99,7 @@ test "a scroll goes further by the setting, for the history and for programs ali
 
 test "a shell at home for want of its directory runs nothing meant for that one" {
     provide {
-        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
         std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
     } {
         let poller: std.sys.Poller = std.sys.Poll.open()?
@@ -113,11 +114,59 @@ test "a shell at home for want of its directory runs nothing meant for that one"
         app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.pin = "make clean"
         let pane: PaneId = app.wins[0u64].model.panes[0u64].id
         let seen: u64 = 0u64
+        let home: str = "/Users/me"
+        std.sys.Fs.make_dir_all(home)?
+        app.home = home.clone()
         app.agent.run_next = "rm -rf build"
-        rp_replay(mut app, 0u64, pane, 1u64, true, mux, true)
+        rp_replay(mut app, 0u64, pane, 1u64, true, mux, "/work")
         assert drt_sent(mux, mut seen) == "" && app.agent.run_next.is_empty()
+        rp_settle(mut app, 0u64, pane, home, "/work")
+        rp_replay(mut app, 0u64, pane, 1u64, true, mux, "/work")
+        assert drt_sent(mux, mut seen) == ""
+        // Seen at home since, the pane still belongs to the directory of its pin: the next start tries that one again.
+        assert rp_cwd(app, 0u64, pane, home) == "/work"
+        // A line left by a command goes where that said, and once the user went on, that is the pane's directory.
+        app.agent.run_next = "ls"
+        assert rp_cwd(app, 0u64, pane, home) == home
+        rp_settle(mut app, 0u64, pane, home, "")
         rp_replay(mut app, 0u64, pane, 1u64, true, mux)
-        assert drt_sent(mux, mut seen) == "1:make clean\r"
+        assert drt_sent(mux, mut seen) == "1:ls\r" && rp_cwd(app, 0u64, pane, home) == "/work" && rp_cwd(app, 0u64, pane, "/srv") == "/srv"
+        // Back in its directory it runs the pin.
+        rp_settle(mut app, 0u64, pane, "/work", "")
+        rp_replay(mut app, 0u64, pane, 1u64, true, mux)
+        assert drt_sent(mux, mut seen) == "1:make clean\r" && rp_cwd(app, 0u64, pane, home) == home
+        // Without its directory the command a pane was made with does not run, now or later.
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again = TrAgain { made: "make" }
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].cwd = "/work"
+        assert rp_made(app, 0u64, pane) == ""
+        rp_settle(mut app, 0u64, pane, home, "/work")
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].cwd = home.clone()
+        assert rp_made(app, 0u64, pane) == "" && rp_cwd(app, 0u64, pane, home) == "/work"
+        // Not after a program the user ran at home was started again there,
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.ran = "claude"
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.ran_cwd = home.clone()
+        assert rp_cwd(app, 0u64, pane, home) == home
+        rp_settle(mut app, 0u64, pane, home, "")
+        rp_replay(mut app, 0u64, pane, 1u64, true, mux)
+        assert drt_sent(mux, mut seen) == "1:claude\r" && rp_made(app, 0u64, pane) == ""
+        // nor after a pin was set at home, ran there and was cleared.
+        for mode in ["set", "clear"] {
+            let _ = agt_run(mut app, "{\"cmd\":\"session.restore\",\"target\":\"a\",\"args\":{\"mode\":\"${mode}\",\"command\":\"ls\",\"pane\":\"left\"}}", mux)
+            assert app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.pinned == (mode == "set")
+            if mode == "set" { assert rp_cwd(app, 0u64, pane, home) == home; rp_settle(mut app, 0u64, pane, home, "") }
+        }
+        assert rp_made(app, 0u64, pane) == "" && rp_cwd(app, 0u64, pane, home) == "/work"
+        // Its directory is back: the command runs there and nothing waits any more.
+        std.sys.Fs.make_dir_all("/work")?
+        assert rp_made(app, 0u64, pane) == "make"
+        rp_settle(mut app, 0u64, pane, "/work", "")
+        assert rp_cwd(app, 0u64, pane, home) == home
+        // When nothing runs again, a shell starts where the pane was, not where a program ran.
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.ran = "claude"
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.ran_cwd = "/work"
+        assert rp_cwd(app, 0u64, pane, "/srv") == "/work"
+        app.agent.restore_launch = "none"
+        assert rp_cwd(app, 0u64, pane, "/srv") == "/srv"
     }
 }
 
@@ -403,6 +452,10 @@ test "the info line shows always, in the flagged view, or never, and trouble wit
     assert sb_row(m, ch_palette(m), row).1.info.is_empty()
     m.tree.look.info = .Flagged
     assert sb_row_h(m.tree, row) == bare
+    // A list a script shows for a while is not the flagged view.
+    m.tree.projection = "p"
+    assert sb_row_h(m.tree, row) == bare
+    m.tree.projection = ""
     m.tree.flagged_only = true
     assert sb_row_h(m.tree, row) > bare && in_text(sb_row(m, ch_palette(m), row).1.info.view_of()) == "building"
     m.tree.look.info = .Off

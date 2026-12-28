@@ -186,11 +186,39 @@ priv fn rp_tick(mut app: BtApp, now_ns: u64, now: bool) needs { NvSys, std.sys.U
     let _ = rp_capture(mut app)
 }
 
-/// Where the pane's next shell starts: the directory of the program that will run again.
-priv fn rp_cwd(app: BtApp, wi: u64, pane: PaneId, cwd: str) -> str needs { std.sys.Fs } {
-    let .Some((si, k)) = rp_find(app.wins[wi].model.tree, pane) else { return cwd.clone() }
+/// The directory of a pane last seen in `cwd`: the one it had to leave for the home, unless the user went on from there.
+priv fn rp_dir(a: TrAgain, cwd: str, home: str) -> str {
+    let from: str = if a.pinned { a.pin_from.clone() } else { a.made_from.clone() }
+    if from.is_empty() || cwd != home { cwd.clone() } else { from }
+}
+
+/// Whether the next shell runs again what the pane ran last, in the directory of that.
+priv fn rp_again(app: BtApp, a: TrAgain) -> bool needs { std.sys.Fs } {
+    rp_active(app.agent) != "none" && !a.pinned && !a.ran.is_empty() && !a.ran_cwd.is_empty() && !bh_start(a.ran_cwd, "").1
+}
+
+/// Notes, for a shell just started in `start`, which directory the pane's lines still wait for: `gone`, when that could not
+/// be used. A shell started for another line, of a command or of the program that ran last, says nothing about it.
+priv fn rp_settle(mut app: BtApp, wi: u64, pane: PaneId, start: str, gone: str) needs { std.sys.Fs } {
+    if !app.agent.run_next.is_empty() { return }
+    let .Some((si, k)) = rp_find(app.wins[wi].model.tree, pane) else { return }
+    let a: TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again.clone()
+    if gone.is_empty() && rp_again(app, a) { return }
+    if a.pinned { a.pin_from = gone.clone() }
+    if gone.is_empty() {
+        if !a.pinned || a.made_from == start { a.made_from = "" }
+    } else if !a.made.is_empty() && (!a.pinned || a.made_from.is_empty()) { a.made_from = gone.clone() }
+    app.wins[wi].model.tree.sessions[si].panes[k].again = move a
+}
+
+/// Where the pane's next shell starts: the directory of the program that will run again. A line a command left for it goes
+/// where that command said.
+priv fn rp_cwd(app: BtApp, wi: u64, pane: PaneId, seen: str) -> str needs { std.sys.Fs } {
+    let .Some((si, k)) = rp_find(app.wins[wi].model.tree, pane) else { return seen.clone() }
+    if !app.agent.run_next.is_empty() { return seen.clone() }
     let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
-    if a.pinned || a.ran.is_empty() || !cio_path_exists(a.ran_cwd) { cwd.clone() } else { a.ran_cwd.clone() }
+    let cwd: str = rp_dir(a, seen, app.home)
+    if rp_again(app, a) { a.ran_cwd.clone() } else { cwd }
 }
 
 /// The command a restored pane was created with, when nothing better is known to run in it.
@@ -198,24 +226,26 @@ priv fn rp_made(app: BtApp, wi: u64, pane: PaneId) -> str needs { std.sys.Fs } {
     if rp_active(app.agent) == "none" { return "" }
     let .Some((si, k)) = rp_find(app.wins[wi].model.tree, pane) else { return "" }
     let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
-    if a.pinned || (!a.ran.is_empty() && cio_path_exists(a.ran_cwd)) { "" } else { a.made.clone() }
+    if a.pinned || rp_again(app, a) { return "" }
+    // Without its directory it does not run: a plain shell starts at home.
+    if bh_start(rp_dir(a, app.wins[wi].model.tree.sessions[si].panes[k].cwd, app.home), "").1 { "" } else { a.made.clone() }
 }
 
 /// Types into a shell that just started what belongs there: the line a command left for it, the pane's
-/// pin, or what the pane ran last. A shell that was still there gets nothing, nor does one `astray`, at home because its
-/// own directory cannot be used: a line meant for that one could do harm there.
-priv fn rp_replay(mut app: BtApp, wi: u64, pane: PaneId, mux_id: u64, fresh: bool, mux: view BtMux, astray: bool = false) needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Fs } {
+/// pin, or what the pane ran last. A shell that was still there gets nothing, nor does one at home because its own
+/// directory `gone` cannot be used: a line meant for that one could do harm there.
+priv fn rp_replay(mut app: BtApp, wi: u64, pane: PaneId, mux_id: u64, fresh: bool, mux: view BtMux, gone: str = "") needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Fs } {
     let line: str = std.mem.replace(mut app.agent.run_next, "")
     if fresh && (bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi)) && !app.wins[wi].model.panes[pi].held { app.wins[wi].model.panes[pi].plain = true }
     if rp_find(app.wins[wi].model.tree, pane) is .Some((si, k)) {
         if line.is_empty() && fresh && rp_active(app.agent) != "none" {
             let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
-            if a.pinned { line = a.pin.clone() } else if cio_path_exists(a.ran_cwd) { line = a.ran.clone() }
+            if a.pinned { line = a.pin.clone() } else if rp_again(app, a) { line = a.ran.clone() }
         }
         app.wins[wi].model.tree.sessions[si].panes[k].again.ran = ""
         app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = ""
     }
-    if astray || line.is_empty() || ak_controls(line, false) { return }
+    if !gone.is_empty() || line.is_empty() || ak_controls(line, false) { return }
     if line.len() > RP_MAX_TYPED {
         let path: str = "${app.agent.state_dir}/run-${mux_id}.sh"
         let kept: bool = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${line}\n"))?; true } catch {
@@ -317,13 +347,14 @@ priv fn rp_pin(mut app: BtApp, at: CaAt, args: std.json.DocNode, now_ns: u64) ->
         _ => return .Fail("invalid restore mode: ${mode} (set|none|clear)"),
     }
     let k: u64 = match rp_pick(app.wins[at.wi].model.tree.sessions[at.i], args, false, "the scratch terminal is never restored") { .Ok(k) => k, .Err(e) => return .Fail(e.clone()) }
-    let was: (bool, str) = (app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pinned, app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pin.clone())
+    let was: TrAgain = app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.clone()
     app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pinned = mode != "clear"
     app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pin = line
+    // A pin belongs to where the pane is now, the command it was made with stays where it was.
+    app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pin_from = ""
     bt_save_state(mut app, now_ns, true)
     if app.agent.unsaved {
-        app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pinned = was.0
-        app.wins[at.wi].model.tree.sessions[at.i].panes[k].again.pin = was.1.clone()
+        app.wins[at.wi].model.tree.sessions[at.i].panes[k].again = move was
         return .Fail("failed to save the restore override, the previous value is still in effect")
     }
     let w: std.json.Writer = std.json.Writer.new()
@@ -393,6 +424,7 @@ priv fn rp_restart(
     }
     app.agent.run_next = line.clone()
     app.wins[wi].model.tree.sessions[si].panes[k].again.made = ""
+    app.wins[wi].model.tree.sessions[si].panes[k].again.made_from = ""
     app.wins[wi].model.tree.sessions[si].panes[k].again.wait = false
     let begun: bool = bt_spawn_pane(mut app, win_id, pane, size, cwd, "", true, mux, now_ns)
     app.agent.run_next = ""

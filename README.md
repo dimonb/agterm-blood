@@ -190,12 +190,12 @@ Settings ▸ Behavior, and for the scroll speed Settings ▸ Terminal, or `confi
 
 | Key | Values | |
 |---|---|---|
-| `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window the directory is one over there, and the one in focus is that of the host when this Mac does not know it. A shell that cannot start in its directory starts at home instead, with a message, and runs nothing there |
+| `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window the directory is one over there, and the one in focus is that of the host when this Mac does not know it. A shell that cannot start in its directory starts at home instead, with a message, and runs nothing there. A new window and a companion start in the directory of the terminal in focus, whatever is set here |
 | `new_session_placement` | `end`, `after-current` | At the end of its workspace, or after the selected session and its companions when that is in the workspace |
 | `confirm_close` | `true`, `false` | Whether closing a session, a window or a workspace asks while a shell in it runs, idle or not |
 | `confirm_quit` | `true`, `false` | The same for quitting. Without this line quitting goes by `confirm_close`; changing that in Settings first writes this line, so that quitting stays as it is. "Don't ask again" in the question turns it off |
-| `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions. In a remote window the host's own setting counts |
-| `scroll_speed` | `1` to `10` | How many times further a wheel or a trackpad scrolls, in the history and in programs that follow the mouse |
+| `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions. In a remote window the host's setting says whether the shells wait, and the one here whether Undo Close is offered |
+| `scroll_speed` | `1` to `10` | How many times further a wheel or a trackpad scrolls, in the history and in programs that follow the mouse. Those get at most 16 lines at once, which a notch of a wheel reaches at `6` |
 | `workspace_click_folds` | `true`, `false` | Off, only the mark, the icon and the menu of a workspace fold it |
 | `session_info` | `always`, `flagged`, `off` | Where the line of `session info` shows: in every view, or in the flagged view only. The line stays set, and trouble with a connection always shows |
 | `sidebar_active_window_only` | `false`, `true` | The window that comes to the front shows its sidebar and the others hide theirs. A click that brings a sidebar back with its window does nothing else |
