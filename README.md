@@ -274,7 +274,7 @@ Settings ▸ Behavior, for the scroll speed Settings ▸ Terminal, for `session_
 | `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window the directory is one over there, and the one in focus is that of the host when this Mac does not know it. A shell that cannot start in its directory starts at home instead, with a message, and runs nothing there. A new window starts in the directory of the terminal in focus whatever is set here, and a companion in that of its session |
 | `new_session_placement` | `end`, `after-current` | At the end of its workspace, or after the selected session and its companions when that is in the workspace |
 | `confirm_close` | `true`, `false` | Whether closing a session or a workspace asks while a shell in it runs, idle or not, and closing or deleting a window whenever it has sessions, also one of another Mac |
-| `confirm_quit` | `true`, `false` | The same for quitting. Without this line quitting goes by `confirm_close`; changing that in Settings first writes this line, so that quitting stays as it is. "Don't ask again" in the question turns it off |
+| `confirm_quit` | `true`, `false` | Whether quitting asks while a shell runs, idle or not. Without this line quitting goes by `confirm_close`; changing that in Settings first writes this line, so that quitting stays as it is. "Don't ask again" in the question turns it off |
 | `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions. In a remote window the host's setting says whether the shells wait, and the one here whether Undo Close is offered |
 | `scroll_speed` | `1` to `10` | How many times further a wheel or a trackpad scrolls, in the history and in programs that follow the mouse. Those get at most 16 lines at once, which a notch of a wheel reaches at `6` |
 | `workspace_click_folds` | `true`, `false` | Off, only the mark, the icon and the menu of a workspace fold it |
@@ -631,8 +631,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `session close
   --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick result` and
   `pick cancel` with `--window`, `ask open` with `--pane`, `--pane-id` or `--style gui` (only `askPending` in `tree`
-  tells of that one), `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and
-  `--attach-pending`.
+  tells of that one), `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme
+  set` without a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
