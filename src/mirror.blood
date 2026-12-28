@@ -6,7 +6,7 @@ namespace bterm
 
 /// A session closed from a remote window, and until when its host can undo that.
 @derive(std.Json, Eq, Show)
-priv struct TrUndo { priv id: str, priv until_ns: u64 }
+priv struct TrUndo { priv id: str, priv until_ns: u64, priv rows: Vec<str> = Vec.new<str>() }
 
 /// A closed session, or a deleted `workspace`, as a list of them shows it.
 @derive(std.Json, Eq, Show)
@@ -23,7 +23,7 @@ priv struct TrMirror {
     /// `connecting`, `connected`, `disconnected` or `refused`.
     priv state: str = "connecting",
     priv reason: str = "",
-    /// What was closed from here, the last one at the end.
+    /// What was closed from here, the last one at the end, each with the rows it had.
     priv undo: Vec<TrUndo> = Vec.new<TrUndo>(),
     /// What the host can reopen, the last one closed first.
     priv recent: Vec<TrClosed> = Vec.new<TrClosed>(),
@@ -178,7 +178,7 @@ priv fn mi_said(app: BtApp, line: str) -> Option<str> {
 /// Sends a request that is about a remote window's rows to its host. `.None` for any other.
 priv fn mi_forward(
     mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, now_ns: u64,
-) -> Option<CaRes> needs { std.sys.Env, std.sys.Process } {
+) -> Option<CaRes> needs { std.sys.Env, std.sys.Process, std.sys.Random } {
     let send: MiSend = match mi_route(app, cmd, target, args) {
         .Some(.Ok(s)) => move s,
         .Some(.Err(e)) => return .Some(.Fail(e)),
@@ -195,6 +195,8 @@ priv fn mi_forward(
         let several: bool = false
         for id in ids { if id != ids[0u64] { several = true } }
         // As the host has it: one session that a script closed is final, and so is a workspace.
+        let rows: Vec<str> = Vec.new<str>()
+        for s in app.wins[wi].model.tree.sessions { if ids.contains(s.id) || ids.contains(s.parent) || ids.contains(s.workspace) { rows.push(s.id.clone()) } }
         let keeps: bool = ca_bool(args, "undoable") || (cmd == "session.close" && several)
         if keeps && cmd == "session.close" {
             let before: Vec<str> = Vec.new<str>()
@@ -206,12 +208,12 @@ priv fn mi_forward(
                 before.push(id.clone())
             }
             // What one command closed comes back as one, by the id of any of them.
-            if !last.is_empty() { undo.push(TrUndo { id: last, until_ns }) }
+            if !last.is_empty() { undo.push(TrUndo { id: last, until_ns, rows: move rows }) }
         } else if keeps {
             // An empty one goes by its own id.
             let last: str = aim.clone()
             for i in tr_workspace_sessions(app.wins[wi].model.tree, aim) { if app.wins[wi].model.tree.sessions[i].parent.is_empty() { last = app.wins[wi].model.tree.sessions[i].id.clone() } }
-            if !last.is_empty() { undo.push(TrUndo { id: last, until_ns }) }
+            if !last.is_empty() { undo.push(TrUndo { id: last, until_ns, rows: move rows }) }
         }
         let gone: Vec<TrUndo> = Vec.new<TrUndo>()
         for u in m.gone { if u.until_ns > now_ns { gone.push(u.clone()) } }
@@ -228,8 +230,10 @@ priv fn mi_forward(
         }
         app.wins[wi].model.tree.mirror = .Some(TrMirror { undo: move undo, gone: move gone, ..m.clone() })
     }
+    let back: Vec<str> = Vec.new<str>()
     if cmd == "session.undo" || cmd == "recent.clear" {
         let undo: Vec<TrUndo> = Vec.new<TrUndo>()
+        for u in m.undo { if cmd == "session.undo" && u.id == aim { back = u.rows.clone() } }
         for u in m.undo { if cmd == "session.undo" && u.id != aim { undo.push(u.clone()) } }
         app.wins[wi].model.tree.mirror = .Some(TrMirror { undo: move undo, ..m.clone() })
     }
@@ -238,6 +242,13 @@ priv fn mi_forward(
     let job: RmJob = rm_job(mut app.agent, .Forward, win_id, m.host, "")
     // A page comes up only when that is asked for.
     job.select = send.makes && (if cmd.ends_with(".page") { ca_bool(args, "follow") } else { !ca_bool(args, "noSelect") })
+    // As in agterm nothing is selected here for what comes back.
+    if cmd == "session.undo" || cmd == "recent.open" { job.select = false }
+    job.makes = send.makes
+    job.rows = move back
+    let (on, at): (str, str) = ("", if cmd == "session.new" { mi_target(app, wi, args) } else { "" })
+    if ids.len() > 0u64 { if cmd.starts_with("workspace.") { at = ids[0u64].clone() } else { on = ids[0u64].clone() } }
+    job.mark = mk_new(app, wi, mk_label(cmd, args, ids.len() > 1u64), on, at)
     if cmd == "workspace.new" { job.select = !ca_bool(args, "collapsed") && !ca_bool(args, "noSelect") }
     if cmd == "session.new" && ca_bool(args, "createWorkspace") && ca_str(args, "workspaceName") is .Some(name) {
         // The host's next report may bring the workspace before the answer comes.
@@ -245,6 +256,23 @@ priv fn mi_forward(
         for o in app.wins[wi].model.tree.workspaces { if o.name == name { job.adds = false } }
     }
     .Some(rm_send(mut app.agent, move job, send.line))
+}
+
+/// The workspace of this window that a new session goes to; "" when the request names another place.
+priv fn mi_target(app: BtApp, wi: u64, args: std.json.DocNode) -> str {
+    if ca_str(args, "workspace") is .Some(n) { return match ca_resolve(app, true, n, .Some(app.wins[wi].model.uuid.clone())) { .Ok(a) => app.wins[a.wi].model.tree.workspaces[a.i].id.clone(), .Err(_) => "" } }
+    for key in ["workspaceName", "after", "before"] { if ca_str(args, key) is .Some(_) { return "" } }
+    app.wins[wi].model.tree.active_workspace.clone()
+}
+
+/// The rows a request brought into its window: those its answer names, and those of the close it took back.
+priv fn mi_made(job: RmJob) -> Vec<str> {
+    let out: Vec<str> = job.rows.clone()
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(job.reply)
+    let .Ok(doc) = move parsed else { return out }
+    if ca_str(doc.root(), "id") is .Some(id) { out.push(id) }
+    if doc.root().get("recentOpen") is .Some(r) && r.get("item") is .Some(item) { for id in ca_strings(item, "sessionIDs") { out.push(id.clone()) } }
+    out
 }
 
 /// The UI's own way to say the same: a request about this window.
@@ -339,6 +367,7 @@ priv fn mi_open(
         for wi in 0..app.wins.len() {
             if app.wins[wi].model.uuid != uuid { continue }
             for i in 0..list.len() { if list.at(i) is .Some(e) { rm_begin(mut app.wins[wi].model.tree, ca_str(e, "id") ?? "", e) } }
+            for id in app.wins[wi].model.tree.sessions.map(|s| s.id.clone()) { le_want_row(mut app, wi, id, mux, now_ns) }
         }
     }
     .Id(uuid)
@@ -375,6 +404,7 @@ priv fn mi_sync(
     let .Some(windows) = r.get("windows") else { return }
     let .Some(node) = windows.at(k) else { return }
     let .Some(list) = r.get("sessions") else { return }
+    mk_gone(mut app.wins[wi].model, list, node.get("workspaces"))
     let flags: Vec<str> = Vec.new<str>()
     for i in 0..list.len() {
         if list.at(i) is .Some(e) && ca_bool(e, "flagged") && ca_str(e, "windowID") == .Some(m.window.clone()) && ca_str(e, "id") is .Some(id) { flags.push(id) }
@@ -518,8 +548,7 @@ priv fn mi_command(
     let .Some(m) = mi_of(app, wi) else { return .Fail("${cmd}: not a remote window") }
     let uuid: str = app.wins[wi].model.uuid.clone()
     match cmd {
-        // Every request here ends with an answer or a failure, so no mark is ever left to drop.
-        "window.remote.dismiss" => .Id(uuid),
+        "window.remote.dismiss" => .Result("{\"text\":\"${mk_keep(mut app.wins[wi].model, |_| false)} dismissed\"}"),
         "window.remote.reconnect" => {
             if m.state == "connected" { return .Id(uuid) }
             rh_forget_host(mut app.agent, m.host)
@@ -607,8 +636,8 @@ priv fn mi_detach(
     if ids.len() == 1u64 { .Id(ids[0u64].clone()) } else { .Result("{\"affected\":${hidden}}") }
 }
 
-priv fn mi_node(mut w: std.json.Writer, t: TrTree) {
-    let .Some(m) = t.mirror else { return }
+priv fn mi_node(mut w: std.json.Writer, win: BtWinModel, agent: BtAgent) {
+    let .Some(m) = win.tree.mirror else { return }
     w.key("remote")
     w.begin_object()
     w.field_str("host", m.host)
@@ -619,6 +648,7 @@ priv fn mi_node(mut w: std.json.Writer, t: TrTree) {
     if !m.reason.is_empty() { w.field_str("reason", m.reason) }
     if !m.sessions.is_empty() { ms_write_strings(mut w, "detachedSessions", m.sessions.view_of()) }
     if !m.workspaces.is_empty() { ms_write_strings(mut w, "detachedWorkspaces", m.workspaces.view_of()) }
+    mk_node(mut w, win, agent)
     w.end_object()
 }
 

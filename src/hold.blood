@@ -6,8 +6,9 @@
 /// to go to.
 /// While no window is attached, the holder's own terminal answers the program's queries.
 ///
-/// Several windows can show one pane, here and over ssh. All get the output; the size follows the one
-/// that typed last, the leader.
+/// Several windows can show one pane, here and over ssh. All get the output; the size follows one of them, the leader, and
+/// only the leader types. A window says in its hello whether it takes the lead (`HD_CLAIMS`) or only wants back what it
+/// had (`HD_BACK`), and hears in `HD_ROLE` which it is. One that says neither, of an app before that, leads once it types.
 namespace bterm
 
 /// Holders outlive app updates: a later app must still speak version 1, and both sides skip unknown kinds.
@@ -21,9 +22,15 @@ priv const HD_KILL: u8 = 4u8
 /// lines (2, with a `u32` count) or everything (3). Whoever only asks says no hello and is no window; a window asks after
 /// its hello, for the answer comes behind the replay.
 priv const HD_ASK: u8 = 5u8
+/// Another first byte: for the column of the cursor, in digits.
+priv const HD_ASK_CURSOR: u8 = 4u8
 /// Text for the clipboard of every window that can take it. Whoever sends it says no hello, and hears how many got
 /// it in a `HD_TOLD`. A holder from before this kind skips it and says nothing.
 priv const HD_COPY: u8 = 6u8
+/// This window takes the lead.
+priv const HD_CLAIM: u8 = 7u8
+/// Text of a script for the program, which moves no lead: nobody is at the window that sends it.
+priv const HD_TYPE: u8 = 8u8
 priv const HD_OUTPUT: u8 = 17u8
 priv const HD_SECRET: u8 = 18u8
 priv const HD_EXIT: u8 = 19u8
@@ -40,6 +47,18 @@ priv const HD_MORE: u8 = 24u8
 priv const HD_AGAIN: u8 = 25u8
 /// First of all to every window: when this holder began and how many notifications its programs have sent (see `ta_parse`).
 priv const HD_NOTED: u8 = 26u8
+/// `HD_LEADS` or `HD_FOLLOWS`, to a window that said a wish: after its hello, and whenever that changes.
+priv const HD_ROLE: u8 = 27u8
+priv const HD_LEADS: u8 = 1u8
+priv const HD_FOLLOWS: u8 = 2u8
+
+/// The wish, the byte after `how` in a hello: the lead only if this pane had it last and nobody used it since, or if nobody
+/// has it. After the wish comes the name of the pane there, by which the holder knows it again.
+priv const HD_BACK: u8 = 1u8
+/// The lead, whoever has it.
+priv const HD_CLAIMS: u8 = 2u8
+/// The longest name that counts.
+priv const HD_WHO: u64 = 64u64
 
 /// Bits of the byte after `takes` in a hello. For a window that only looks for what lives: no program is started, one
 /// without a program closes the connection, and the lead stays with the window that has it.
@@ -191,6 +210,20 @@ priv fn hd_hello_payload(move size: std.bytes.Bytes, takes: u8, how: u8) -> std.
     size.push_byte(takes)
     size.push_byte(how)
     size
+}
+
+/// The same with a wish and the name of the pane.
+priv fn hd_wish_payload(move hello: std.bytes.Bytes, wish: u8, who: str) -> std.bytes.Bytes {
+    hello.push_byte(wish)
+    hello.push_str(who)
+    hello
+}
+
+/// The wish of a hello and the name with it; no wish without a name that can be one.
+priv fn hd_parse_wish(p: [u8]) -> (u8, str) {
+    if p.len() < 13u64 || p.len() > 12u64 + HD_WHO || (p[11u64] != HD_BACK && p[11u64] != HD_CLAIMS) { return (0u8, "") }
+    for b in p[12u64..p.len()] { if b <= 0x20u8 || b >= 0x7Fu8 { return (0u8, "") } }
+    (p[11u64], std.text.from_utf8_lossy(p[12u64..p.len()]))
 }
 
 priv fn hd_parse_takes(p: [u8]) -> u8 { if p.len() > 9u64 { p[9u64] } else { 0u8 } }
@@ -487,6 +520,24 @@ priv struct HdPeer {
     priv cut: u8 = 0u8,
     /// It has had its `HD_NOTED`.
     priv numbered: bool = false,
+    /// The name of the pane there. Empty for a window that said no wish.
+    priv who: str = "",
+    /// The last `HD_ROLE` it was sent.
+    priv role: u8 = 0u8,
+    /// What it shows was laid out for a window of another size.
+    priv strayed: bool = false,
+    /// The same pane came again over another connection. This one may never end by itself, and nobody is behind it.
+    priv over: bool = false,
+}
+
+/// Who leads.
+priv struct HdReign {
+    /// The peer, 0 for none.
+    priv owner: u64 = 0u64,
+    /// The name of the pane that took the lead last, also when it is gone.
+    priv last: str = "",
+    /// The owner leads only as nobody else was there, and has not used the pane.
+    priv lent: bool = false,
 }
 
 priv fn hd_drop_peer(mut peers: Vec<HdPeer>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.os.Libc } {
@@ -587,22 +638,84 @@ priv fn hd_back(cut: u8, data: [u8]) -> str {
     }
 }
 
-/// Makes peer `i` the leader. One that was already watching has a screen laid out for another size, so
-/// it gets the whole screen again.
-priv fn hd_lead(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: Vec<ui.terminal.LocalSession>, mut owner: u64, repaint: bool)
+/// Whether this input shows that somebody is at the window: keys, a paste, or a press in a program that takes the mouse.
+priv fn hd_is_use(data: [u8]) -> bool {
+    if !hd_is_reply(data) || hd_pastes(data) { return true }
+    // `ESC [ < button ; … M` and `ESC [ M button …`. A move has 32 in its button, the wheel 64, a release is `m` or 3.
+    if data.len() > 3u64 && data[1u64] == '[' && data[2u64] == 'M' { return data[3u64] >= 32u8 && data[3u64] < 35u8 }
+    if data.len() < 5u64 || data[1u64] != '[' || data[2u64] != '<' || data[data.len() - 1u64] != 'M' { return false }
+    let n: u64 = 0u64
+    let i: u64 = 3u64
+    while i < data.len() && data[i] >= '0' && data[i] <= '9' && n < 1_000u64 { n = n * 10u64 + (data[i] - '0').to_u64(); i += 1u64 }
+    n & 96u64 == 0u64
+}
+
+/// The owner used the pane: the lead is its own now, however it came to it.
+priv fn hd_used(peers: Vec<HdPeer>, mut reign: HdReign) {
+    if !reign.lent { return }
+    reign.lent = false
+    if hd_owner(peers, reign.owner) is .Some(i) { reign.last = peers[i].who.clone() }
+}
+
+/// Whether window `i`, which said a wish, may have the lead now.
+priv fn hd_may_lead(peers: Vec<HdPeer>, reign: HdReign, i: u64, wish: u8) -> bool {
+    if wish == HD_CLAIMS || peers[i].id == reign.owner { return true }
+    let .Some(o) = hd_owner(peers, reign.owner) else { return true }
+    peers[o].who == peers[i].who || (reign.lent && reign.last == peers[i].who)
+}
+
+/// Makes peer `i` the leader; `lent` when only for want of another. One that was already watching has a screen laid out for
+/// another size, so it gets the whole screen again.
+priv fn hd_lead(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: Vec<ui.terminal.LocalSession>, mut reign: HdReign, lent: bool, repaint: bool)
     needs { pty.PtySys, std.os.Libc, std.Log }
 {
-    owner = peers[i].id
+    reign.owner = peers[i].id
+    reign.lent = lent && (peers[i].who.is_empty() || peers[i].who != reign.last)
+    if !lent { reign.last = peers[i].who.clone() }
+    hd_fit(mut peers, i, mut screen, mut held, repaint)
+}
+
+/// Gives the program the size of peer `i`, the leader.
+priv fn hd_fit(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: Vec<ui.terminal.LocalSession>, repaint: bool)
+    needs { pty.PtySys, std.os.Libc, std.Log }
+{
     let .Some((size, px)) = peers[i].size else { return }
     let same: bool = screen.term.rows() == size.rows && screen.term.cols() == size.cols
     // A hello knows no pixels, and a change in them alone would make the program draw everything again.
     if px is .None && same { px = screen.term.pixel_size() }
     screen.term.resize_with_pixels(size, px)
     if held.len() > 0u64 { try { held[0u64].resize(size, px)? } catch { err => dm_report_io("holder: cannot resize the terminal", err) } }
-    if repaint && !same {
+    if repaint && (!same || peers[i].strayed) {
         let brief: bool = peers[i].brief
         hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen, brief, true)))
         peers[i].replay = hd_backlog(peers[i].wire)
+        peers[i].strayed = false
+    }
+    for k in 0..peers.len() { if k != i { hd_stray(mut peers[k], screen) } }
+}
+
+/// Remembers that this window shows a pane of another size than its own.
+priv fn hd_stray(mut p: HdPeer, screen: HdScreen) {
+    if p.size is .Some((size, _)) && (size.rows != screen.term.rows() || size.cols != screen.term.cols()) { p.strayed = true }
+}
+
+/// Tells every window that said a wish what it is now, if it does not know.
+priv fn hd_roles(mut peers: Vec<HdPeer>, owner: u64) {
+    for k in 0..peers.len() {
+        if peers[k].who.is_empty() || peers[k].over || peers[k].size is .None { continue }
+        let role: u8 = if peers[k].id == owner { HD_LEADS } else { HD_FOLLOWS }
+        if peers[k].role == role { continue }
+        peers[k].role = role
+        hd_put(mut peers[k].wire.tx, HD_ROLE, [role])
+    }
+}
+
+/// Window `i` said who it is: an older connection of the same pane is over. It gets nothing more, and is not closed here,
+/// for its other end may still count as the pane's.
+priv fn hd_replace(mut peers: Vec<HdPeer>, i: u64) {
+    if peers[i].who.is_empty() { return }
+    for k in 0..peers.len() {
+        if k != i && peers[k].who == peers[i].who { peers[k].over = true; peers[k].size = .None }
     }
 }
 
@@ -633,6 +746,8 @@ priv fn hd_greet(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, secret: b
     hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen, brief, again)))
     if brief { hd_put(mut peers[i].wire.tx, HD_MORE, [if resized { 1u8 } else { 0u8 }]) }
     if secret { hd_put(mut peers[i].wire.tx, HD_SECRET, [1u8]) }
+    peers[i].strayed = false
+    hd_stray(mut peers[i], screen)
     peers[i].replay = hd_backlog(peers[i].wire)
 }
 
@@ -732,6 +847,7 @@ priv fn hd_answer(mut peers: Vec<HdPeer>, i: u64, screen: HdScreen, what: u8, li
         1u8 => hd_plain(screen.term, 0u64, .None),
         2u8 => hd_plain(screen.term, lines, .Some(lines)),
         3u8 => hd_plain(screen.term, screen.rows, .None),
+        HD_ASK_CURSOR => "${screen.term.cursor().col}",
         _ => "",
     }
     hd_send(mut peers[i].wire, HD_TEXT, std.bytes.of_str(text))
@@ -817,7 +933,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
         rows: scrollback, under: "", born: bt_wall_ms(),
     }
     screen.term.feed_str(HD_CURSOR_BLINKS)
-    let owner: u64 = 0u64
+    let reign: HdReign = HdReign {}
     let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HD_CHUNK)
     let secret: bool = false
     let settle_ns: u64 = 0u64
@@ -838,8 +954,8 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                 match hd_frame(peers[i].wire.rx.view_of(), peers[i].wire.rx_off) {
                     .None => { more = hd_recv(mut peers[i].wire) }
                     .Some(f) => {
-                        let mine: bool = peers[i].id == owner
-                        match f.kind {
+                        let mine: bool = peers[i].id == reign.owner
+                        match if peers[i].over && f.kind != HD_KILL && f.kind != 0u8 { 255u8 } else { f.kind } {
                             0u8 => {
                                 peers[i].wire.gone = true
                                 more = false
@@ -863,8 +979,12 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                             }
                             HD_INPUT => {
                               let back: str = hd_back(peers[i].cut, peers[i].wire.rx.view_of()[f.start..f.end])
-                              if hd_drops(mut peers[i].cut, peers[i].wire.rx.view_of()[f.start..f.end], mine) {} else if held.len() > 0u64 && !eof {
-                                if !mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, true) }
+                              if !mine && !peers[i].who.is_empty() {
+                                // It lost the lead while this was on its way.
+                                peers[i].cut = 0u8
+                              } else if hd_drops(mut peers[i].cut, peers[i].wire.rx.view_of()[f.start..f.end], mine) {} else if held.len() > 0u64 && !eof {
+                                if !mine { hd_lead(mut peers, i, mut screen, mut held, mut reign, false, true) }
+                                else if reign.lent && hd_is_use(peers[i].wire.rx.view_of()[f.start..f.end]) { hd_used(peers, mut reign) }
                                 try {
                                     if !back.is_empty() { let _ = held[0u64].send(std.bytes.of_str(back))? }
                                     let _ = held[0u64].send(peers[i].wire.rx.view_of()[f.start..f.end])?
@@ -874,14 +994,26 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                 settle_ns = now_ns
                               }
                             },
+                            HD_CLAIM => if !peers[i].who.is_empty() && (peers[i].size is .Some(_)) {
+                                hd_lead(mut peers, i, mut screen, mut held, mut reign, false, true)
+                                // It hears so in any case: another may claim before this one is told.
+                                peers[i].role = 0u8
+                            },
+                            HD_TYPE => if peers[i].size is .Some(_) && held.len() > 0u64 && !eof {
+                                try { let _ = held[0u64].send(peers[i].wire.rx.view_of()[f.start..f.end])? } catch {
+                                    err => if !deaf { deaf = true; dm_report_io("holder: input is lost", err) }
+                                }
+                                settle_ns = now_ns
+                            },
                             HD_SIZE => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
                                 peers[i].size = .Some((size, px))
-                                if mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, false) }
+                                if mine { hd_fit(mut peers, i, mut screen, mut held, false) } else { hd_stray(mut peers[i], screen) }
                             },
                             HD_HELLO => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
-                                let (takes, how): (u8, u8) = {
+                                let (takes, how, wish, who): (u8, u8, u8, str) = {
                                     let p: [u8] = peers[i].wire.rx.view_of()[f.start..f.end]
-                                    (hd_parse_takes(p), hd_parse_how(p))
+                                    let (wish, who): (u8, str) = hd_parse_wish(p)
+                                    (hd_parse_takes(p), hd_parse_how(p), wish, who)
                                 }
                                 let (running, living, again): (bool, bool, bool) = (held.len() > 0u64, how & HD_LIVING != 0u8, peers[i].size is .Some(_))
                                 if living && !running {
@@ -894,7 +1026,13 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                     peers[i].size = .Some((size, pixels))
                                     peers[i].takes = takes
                                     peers[i].brief = how & HD_BRIEF != 0u8
-                                    if !living || mine || (hd_owner(peers, owner) is .None) { hd_lead(mut peers, i, mut screen, mut held, mut owner, false) }
+                                    peers[i].who = who
+                                    let free: bool = hd_owner(peers, reign.owner) is .None
+                                    if if wish == 0u8 { !living || mine || free } else { hd_may_lead(peers, reign, i, wish) } {
+                                        hd_lead(mut peers, i, mut screen, mut held, mut reign, wish == HD_BACK && (free || reign.lent), false)
+                                    }
+                                    hd_replace(mut peers, i)
+                                    hd_roles(mut peers, reign.owner)
                                     if running {
                                         hd_greet(mut peers, i, mut screen, secret, again, rows != screen.term.rows() || cols != screen.term.cols())
                                     } else {
@@ -922,7 +1060,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
             i += 1u64
         }
         if kill { break }
-        let to: Option<u64> = hd_owner(peers, owner)
+        let to: Option<u64> = hd_owner(peers, reign.owner)
         let blocked: bool = if to is .Some(o) { hd_backlog(peers[o].wire) > HD_BACKLOG } else { false }
         let again: bool = false
         if held.len() > 0u64 {
@@ -936,7 +1074,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                         settle_ns = now_ns
                         let (out, replies): (std.bytes.Bytes, std.bytes.Bytes) = hd_screen_feed(mut screen, chunk.view_of(), !hd_watched(peers))
                         match to {
-                            .Some(_) => hd_cast(mut peers, owner, out.view_of()),
+                            .Some(_) => hd_cast(mut peers, reign.owner, out.view_of()),
                             .None => if replies.len() > 0u64 {
                                 try { let _ = held[0u64].send(replies.view_of())? } catch {
                                     err => if !deaf { deaf = true; dm_report_io("holder: input is lost", err) }
@@ -948,7 +1086,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                     .Eof => {
                         eof = true
                         // Its end will not come.
-                        hd_cast(mut peers, owner, screen.tail.view_of())
+                        hd_cast(mut peers, reign.owner, screen.tail.view_of())
                     }
                 }
             }
@@ -970,6 +1108,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
             break
         }
         let k: u64 = 0u64
+        hd_roles(mut peers, reign.owner)
         while k < peers.len() {
             hd_flush(mut peers[k].wire)
             let left: u64 = hd_backlog(peers[k].wire)
@@ -979,14 +1118,15 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                 if peers[k].wire.gone { hd_give_back(mut screen.missed, move given) }
             }
             if peers[k].wire.gone {
-                let led: bool = peers[k].id == owner
+                let led: bool = peers[k].id == reign.owner
                 hd_drop_peer(mut peers, mut poller, k)
                 // What it did not wait for, another that is here gets.
                 for j in 0..peers.len() { hd_pass_missed(mut peers, j, mut screen) }
                 if led {
-                    owner = 0u64
-                    // Whoever still watches takes over.
-                    for j in 0..peers.len() { if owner == 0u64 && peers[j].size is .Some(_) { hd_lead(mut peers, j, mut screen, mut held, mut owner, true) } }
+                    reign.owner = 0u64
+                    // Whoever still watches takes over, until the one that is gone comes back or it is used.
+                    for j in 0..peers.len() { if reign.owner == 0u64 && peers[j].size is .Some(_) { hd_lead(mut peers, j, mut screen, mut held, mut reign, true, true) } }
+                    hd_roles(mut peers, reign.owner)
                     k = 0u64
                 }
                 continue

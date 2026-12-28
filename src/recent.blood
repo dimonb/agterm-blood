@@ -307,7 +307,7 @@ priv fn rc_join(mut agent: BtAgent, ids: [str], shown: [str]) needs { std.sys.Ra
 /// Undoes the close of all sessions that closed together, in their order. As in agterm only the one that comes on screen
 /// wakes: the one that was there before, else the first, whichever of them `id` names.
 priv fn rc_undo_batch(
-    mut app: BtApp, id: str, batch: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, id: str, batch: str, show: bool, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     let (ids, order, first): (Vec<str>, Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
     // The workspace comes before the rows that were in it.
@@ -330,7 +330,7 @@ priv fn rc_undo_batch(
     }
     for one in order { for wi in 0..app.wins.len() { let _ = tr_reorder(mut app.wins[wi].model.tree, one, "bottom") } }
     for some in [order, ids] { for one in some { first.push(one.clone()) } }
-    for one in first { if rc_open(app, one) { rc_show(mut app, one, mux, now_ns); break } }
+    for one in first { if show && rc_open(app, one) { rc_show(mut app, one, mux, now_ns); break } }
     match why { .Some(e) => .Fail(e), .None => .Id(id.clone()) }
 }
 
@@ -526,11 +526,60 @@ priv fn rc_command(
     if undo && app.agent.recent[k].live_until_ns <= now_ns { return .Fail("the close is no longer undoable") }
     if undo && !app.agent.recent[k].batch.is_empty() {
         let (id, batch): (str, str) = (app.agent.recent[k].saved.id.clone(), app.agent.recent[k].batch.clone())
-        let all: CaRes = rc_undo_batch(mut app, id, batch, args, mux, now_ns)
+        let all: CaRes = rc_undo_batch(mut app, id, batch, true, args, mux, now_ns)
         return if inside is .Some(one) && all is .Id(_) { .Id(one.clone()) } else { all }
     }
+    if !undo && (app.agent.recent[k].live_until_ns > now_ns || (app.agent.recent[k].saved.place is .Some(_))) { return rc_reopen(mut app, k, args, mux, now_ns) }
     let res: CaRes = rc_bring(mut app, k, undo, true, args, mux, now_ns)
     if inside is .Some(one) && res is .Id(_) { .Id(one.clone()) } else { res }
+}
+
+/// `recent.open` of entry `k` while its close can be undone, or of a workspace. As in agterm that undoes the whole close, for
+/// a workspace every one that has it or a session of it, and what the entry has is awake and on screen.
+priv fn rc_reopen(mut app: BtApp, k: u64, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } {
+    let saved: SsRecent = app.agent.recent[k].saved.clone()
+    let place: str = match saved.place { .Some(p) => p.id.clone(), .None => "" }
+    let ids: Vec<str> = saved.sessions.map(|s| s.id.clone())
+    let (waking, why): (Vec<str>, Option<str>) = (Vec.new<str>(), .None)
+    while why is .None {
+        let next: Option<u64> = .None
+        for i in 0..app.agent.recent.len() {
+            let r: view RcEntry = app.agent.recent[i]
+            if r.live_until_ns <= now_ns { continue }
+            let same: bool = if r.saved.place is .Some(p) { p.id == place } else { false }
+            if r.saved.id == saved.id || (!place.is_empty() && (same || r.saved.sessions.any(|s| ids.contains(s.id)))) { next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        for s in app.agent.recent[i].saved.sessions { if ids.contains(s.id) { waking.push(s.id.clone()) } }
+        let (id, batch): (str, str) = (app.agent.recent[i].saved.id.clone(), app.agent.recent[i].batch.clone())
+        let res: CaRes = if batch.is_empty() { rc_bring(mut app, i, true, false, args, mux, now_ns) } else { rc_undo_batch(mut app, id, batch, false, args, mux, now_ns) }
+        if res is .Fail(e) { why = .Some(e.clone()) }
+    }
+    for wi in 0..app.wins.len() {
+        let was: SnBefore = sn_before(app.wins[wi].model.tree)
+        let woke: bool = false
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            if app.wins[wi].model.tree.sessions[si].snooze_ms == 0u64 || !waking.contains(app.wins[wi].model.tree.sessions[si].id) { continue }
+            app.wins[wi].model.tree.sessions[si].snooze_ms = 0u64
+            app.wins[wi].model.tree.sessions[si].snooze_wake = ""
+            woke = true
+        }
+        if woke { sn_settle(mut app.wins[wi].model.tree, was, false) }
+    }
+    // One whose close was final is made anew, with what is there again already.
+    for i in 0..app.agent.recent.len() { if (why is .None) && app.agent.recent[i].saved.id == saved.id { return rc_bring(mut app, i, false, true, args, mux, now_ns) } }
+    let first: Vec<str> = if place.is_empty() { [saved.id.clone()] } else { [saved.selected.clone()] }
+    if !place.is_empty() { for id in ids { first.push(id.clone()) } }
+    let home: Option<u64> = .None
+    for wi in 0..app.wins.len() { if !place.is_empty() && tr_find_workspace(app.wins[wi].model.tree, place) is .Some(_) { home = .Some(wi) } }
+    for id in first {
+        if home is .Some(_) && !rc_open(app, id) { continue }
+        for wi in 0..app.wins.len() { if tr_find_session(app.wins[wi].model.tree, id) is .Some(_) { home = .Some(wi); rc_show(mut app, id, mux, now_ns); break } }
+        if rc_open(app, id) { break }
+    }
+    let .Some(at) = home else { return .Fail(why ?? "the close is no longer undoable") }
+    if place.is_empty() && !rc_open(app, saved.id) { return .Fail(why ?? "the close is no longer undoable") }
+    rc_opened(saved, app.wins[at].model.uuid, !app.agent.recent.any(|r| r.saved.id == saved.id))
 }
 
 /// Brings back what entry `k` has, with `show` also on screen.

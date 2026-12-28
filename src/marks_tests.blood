@@ -1,0 +1,251 @@
+namespace bterm
+
+priv const MKT_OP: str = "11111111-2222-4333-8444-555555555555"
+priv const MKT_OTHER: str = "11111111-2222-4333-8444-666666666666"
+
+/// A window of studio's window w1 with the row S1.
+priv fn mkt_attach(mut app: BtApp) needs { std.sys.Random } {
+    ect_attach(mut app)
+    app.wins[0u64].model.uuid = "here"
+    app.wins[0u64].model.tree.sessions[0u64].id = "S1"
+    app.wins[0u64].model.tree.mirror = .Some(TrMirror { host: "studio", window: "w1", state: "connected" })
+    app.agent.remote.hosts[0u64].run = "r1"
+}
+
+/// An action on its way, as `mi_forward` sends it.
+priv fn mkt_sent(mut app: BtApp, id: u64, move mark: MkMark) {
+    app.agent.remote.jobs.push(RmJob {
+        id, conn: 5u64, win_id: 1u64, kind: .Forward, host: "studio", session: "", workspace: "", select: false, group: false, mark: .Some(move mark),
+    })
+}
+
+priv fn mkt_tree(mut app: BtApp, mux: view BtMux) -> str needs { BtHost } { agt_run(mut app, "{\"cmd\":\"tree\"}", mux) }
+
+test "an action has agterm's name and goes out with a number" {
+    let .Ok(none) = (try std.json.Doc.parse("{}")) else { assert false; return }
+    let .Ok(off) = (try std.json.Doc.parse("{\"mode\":\"off\"}")) else { assert false; return }
+    let .Ok(clear) = (try std.json.Doc.parse("{\"mode\":\"clear\"}")) else { assert false; return }
+    assert mk_label("session.close", none.root(), false) == "Close Session" && mk_label("session.terminate", none.root(), true) == "Close Sessions"
+    assert mk_label("session.scratch", off.root(), false) == "Hide Scratch" && mk_label("session.flag", off.root(), false) == "Unflag Session"
+    assert mk_label("session.flag", clear.root(), false) == "Clear Flagged" && mk_label("recent.list", none.root(), false) == "" && mk_label("session.status", none.root(), false) == ""
+    let line: str = mk_line("{\"cmd\":\"session.close\",\"args\":{\"undoable\":true}}", MKT_OP)
+    assert line == "{\"cmd\":\"session.close\",\"args\":{\"op\":\"${MKT_OP}\",\"undoable\":true}}" && mk_number(line) == MKT_OP
+    assert mk_number(mk_line("{\"cmd\":\"session.close\",\"args\":{}}", MKT_OP)) == MKT_OP
+    // Only its own argument is a number, and only a whole one.
+    assert mk_number("{\"cmd\":\"x\",\"args\":{\"text\":\"\\\"op\\\":\\\"${MKT_OP}\\\"\"}}") == "" && mk_number("{\"cmd\":\"x\",\"args\":{\"op\":\"1\"}}") == ""
+}
+
+test "an action whose answer was lost is marked until its host tells what came of it" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        mkt_attach(mut app)
+        let .Some(mark) = mk_new(app, 0u64, "Rename Session", "S1", "") else { assert false; return }
+        assert ms_is_uuid(mark.id) && mark.run == "r1" && mk_new(app, 0u64, "", "S1", "") is .None
+        // On its way.
+        mkt_sent(mut app, 81u64, mark.clone())
+        let tree: str = mkt_tree(mut app, mux)
+        assert tree.contains("\"operations\":[{\"id\":\"${mark.id}\",\"action\":\"Rename Session\",\"session\":\"S1\",\"state\":\"pending\"}]") && tree.contains("\"pending\":\"pending\"")
+        // ssh never reached the host, or the host refused: nothing to wonder about.
+        let _ = rht_answer(mut app, 81u64, "failed", "ssh: connect to host studio port 22: No route to host", mux)
+        assert app.wins[0u64].model.marks.is_empty() && ogt_said(app).contains("No route to host")
+        mkt_sent(mut app, 82u64, mark.clone())
+        let _ = rht_answer(mut app, 82u64, "ok", "{\"ok\":false,\"error\":\"no such session\"}", mux)
+        assert app.wins[0u64].model.marks.is_empty() && ogt_said(app).contains("no such session")
+        // The connection broke with the request in it.
+        mkt_sent(mut app, 83u64, mark.clone())
+        let _ = rht_answer(mut app, 83u64, "failed", "Connection to studio closed by remote host.", mux)
+        assert app.wins[0u64].model.marks == [mark.clone()] && ogt_said(app).contains("studio did not answer Rename Session; its outcome is unknown until studio can be asked")
+        let tree: str = mkt_tree(mut app, mux)
+        assert tree.contains("\"state\":\"unknown\"") && tree.contains("\"pending\":\"unknown\"")
+        // An answer that says nothing of it leaves it, the other three end it.
+        for (k, outcome, left) in [(0u64, "unknown", 1u64), (1u64, "applied", 0u64), (2u64, "refused", 0u64), (3u64, "fenced", 0u64)] {
+            app.wins[0u64].model.marks = [mark.clone()]
+            app.agent.remote.jobs.push(RmJob { id: 84u64 + k, conn: 0u64, win_id: 1u64, kind: .Settle, host: "studio", session: "", workspace: "", select: false, group: false, row: mark.id.clone() })
+            let _ = rht_answer(mut app, 84u64 + k, "ok", "{\"ok\":true,\"result\":{\"receipt\":{\"opID\":\"${mark.id}\",\"outcome\":\"${outcome}\"}}}", mux)
+            assert app.wins[0u64].model.marks.len() == left
+        }
+        // One about a row the host no longer has is over as well, and Dismiss drops the rest.
+        app.wins[0u64].model.marks = [mark.clone(), MkMark { id: MKT_OP, action: "Close Session", session: "S9" }, MkMark { id: MKT_OTHER, action: "New Workspace" }]
+        let .Ok(doc) = (try std.json.Doc.parse("[{\"id\":\"S1\"}]")) else { assert false; return }
+        mk_gone(mut app.wins[0u64].model, doc.root(), .None)
+        assert app.wins[0u64].model.marks.map(|m| m.action.clone()) == ["Rename Session", "New Workspace"]
+        assert agt_run(mut app, "{\"cmd\":\"window.remote.dismiss\"}", mux).contains("\"text\":\"2 dismissed\"") && app.wins[0u64].model.marks.is_empty()
+    }
+}
+
+test "a host tells what came of an action once, and one it was asked about first is not run any more" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.run_id = "r1"
+        let asks: fn(str, str) -> str = |op, run| "{\"cmd\":\"catalog.op\",\"target\":\"${op}\",\"args\":{\"run\":\"${run}\"}}"
+        let names: fn(str, str) -> str = |op, name| "{\"cmd\":\"session.rename\",\"target\":\"a\",\"args\":{\"op\":\"${op}\",\"name\":\"${name}\"}}"
+        assert ca_line(mk_run(mut app, names(MKT_OP, "x"), mux, 0u64)).contains("\"ok\":true") && app.wins[0u64].model.tree.sessions[0u64].name == "x"
+        assert agt_run(mut app, asks(MKT_OP, "r1"), mux).contains("\"receipt\":{\"opID\":\"${MKT_OP}\",\"outcome\":\"applied\"}")
+        // The same number does nothing twice.
+        assert ca_line(mk_run(mut app, names(MKT_OP, "y"), mux, 0u64)).contains("\"ok\":false") && app.wins[0u64].model.tree.sessions[0u64].name == "x"
+        // Asked by another run of the app, it cannot tell. Asked in this one, what did not come yet never will.
+        assert agt_run(mut app, asks(MKT_OTHER, "r0"), mux).contains("\"unknown\"") && agt_run(mut app, asks(MKT_OTHER, "r1"), mux).contains("\"fenced\"")
+        assert ca_line(mk_run(mut app, names(MKT_OTHER, "late"), mux, 0u64)).contains("this request was given up") && app.wins[0u64].model.tree.sessions[0u64].name == "x"
+        assert agt_run(mut app, "{\"cmd\":\"catalog.op\",\"target\":\"1\"}", mux).contains("\"ok\":false")
+        // One that fails is remembered as that, and the list stays bounded.
+        let bad: str = "11111111-2222-4333-8444-777777777777"
+        assert ca_line(mk_run(mut app, "{\"cmd\":\"session.rename\",\"target\":\"nobody\",\"args\":{\"op\":\"${bad}\",\"name\":\"x\"}}", mux, 0u64)).contains("\"ok\":false")
+        assert agt_run(mut app, asks(bad, "r1"), mux).contains("\"refused\"")
+        for i in 0..MK_KEPT { mk_note(mut app.agent, "n${i}", "applied") }
+        assert app.agent.remote.ops.len() == MK_KEPT && app.agent.remote.ops[0u64].0 == "n0"
+    }
+}
+
+test "strips over a remote window tell of its connection and of marked actions, and keep the clicks on them" {
+    let m: BtWinModel = cht_model()
+    assert mk_strips(m).is_empty() && !mk_hit(m, 400.0, 60.0)
+    let far: TrMirror = TrMirror { host: "studio", window: "w1", state: "connected" }
+    m.tree.mirror = .Some(far.clone())
+    assert mk_strips(m).is_empty()
+    for (state, reason, paused, text, button) in [
+        ("connecting", "", false, "Connecting to studio…", ""),
+        ("disconnected", "", false, "Disconnected: the connection closed. Retrying.", ""),
+        ("disconnected", "no route", false, "Disconnected: no route. Retrying.", ""),
+        ("disconnected", "x", true, "The SSH agent refused to sign a login to studio, so agterm-blood stopped opening new connections to it.", "Retry"),
+        ("refused", "that window is closed there", true, "that window is closed there", ""),
+    ] {
+        m.tree.mirror = .Some(TrMirror { state: state.clone(), reason: reason.clone(), paused, ..far.clone() })
+        let strips: Vec<MkStrip> = mk_strips(m)
+        assert strips.len() == 1u64 && strips[0u64].text == text && strips[0u64].button == button && cht_render_a11y(m).1.contains(text)
+    }
+    m.marks = [MkMark { id: MKT_OP, action: "Close Session" }]
+    assert mk_strips(m).len() == 2u64 && mk_strips(m)[1u64].text == "1 action on studio with an unknown outcome" && mk_strips(m)[1u64].button == "Dismiss"
+    m.marks.push(MkMark { id: MKT_OTHER, action: "Close Session" })
+    assert mk_strips(m)[1u64].text.starts_with("2 actions on")
+    // One under the other, inside the window however narrow it is.
+    for w in [860.0f32, 400.0] {
+        m.win_w = w
+        let rects: Vec<LyRect> = mk_rects(m, mk_strips(m).view_of())
+        assert rects[0u64].y + rects[0u64].h <= rects[1u64].y && rects[0u64].x >= 0.0 && rects[0u64].x + rects[0u64].w <= w
+        for r in rects { assert mk_hit(m, r.x + r.w * 0.5, r.y + r.h * 0.5) && bt_over_chrome(m, r.x + 1.0, r.y + 1.0) && !mk_hit(m, r.x + r.w * 0.5, r.y + r.h + MK_GAP_PT * 0.5) }
+    }
+}
+
+test "tree says why a pane of another Mac has no connection" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        app.agent.remote.hosts[0u64].heard = true
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        for key in ["originPaneID", "attachEnded", "attachWaiting", "reconnect"] { assert !mkt_tree(mut app, mux).contains(key) }
+        ect_say(mut app, 1u64, "", "{\"pane\":\"left\",\"daemon\":\"${ECT_A}\",\"id\":\"P1\"}", "", mux)
+        assert mkt_tree(mut app, mux).contains("\"originPaneID\":\"P1\"")
+
+        // Its shell there is gone while a new one is on its way: the pane waits, also until the list after the answer is in.
+        for (kind, cmd, waits) in [(RmKind.Restart, "session.restart", true), (RmKind.Shown, "session.restart", true), (RmKind.Shown, "session.rename", false)] {
+            app.agent.remote.jobs = Vec.new<RmJob>()
+            app.agent.remote.jobs.push(RmJob { id: 70u64, conn: 0u64, win_id: 1u64, kind, host: "studio", session: "S1", workspace: "", select: false, group: false, cmd: cmd.clone(), daemon: ECT_A.clone() })
+            assert og_exit(app, 0u64, pane, .Exited(RM_EXIT_GONE)) == .Some(if waits { RmEnd.Lost } else { RmEnd.Gone })
+        }
+        // One of another shell of that host is nothing to it.
+        app.agent.remote.jobs[0u64].cmd = "session.restart"
+        app.agent.remote.jobs[0u64].daemon = ECT_B.clone()
+        assert og_exit(app, 0u64, pane, .Exited(RM_EXIT_GONE)) == .Some(.Gone)
+        app.agent.remote.jobs[0u64].daemon = ECT_A.clone()
+        app.wins[0u64].model.panes[pi].mux_id = 77u64
+        app.wins[0u64].model.panes[pi].running = true
+        app.wins[0u64].model.panes[pi].exited_banner = false
+        bt_apply_mux_events(mut app, [BtMuxEvent.Exited { mux_id: 77u64, exit_status: pty.ExitStatus.Exited(RM_EXIT_GONE), status: "" }], mux, 0u64)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64 && app.wins[0u64].model.panes[pi].waits
+        assert mkt_tree(mut app, mux).contains("\"attachWaiting\":true") && cht_render_a11y(app.wins[0u64].model).1.contains("Waiting for studio to start this pane")
+        // Without the host it is a lost connection, with how often it failed and why.
+        for _ in 0..2u64 { let _ = rht_lost(mut app, "failed", "ssh: connect to host studio port 22: No route to host", mux) }
+        let tree: str = mkt_tree(mut app, mux)
+        assert !tree.contains("attachWaiting") && tree.contains("\"reconnect\":{\"failures\":") && tree.contains("\"reason\":\"connect to host studio port 22: No route to host\"") && !tree.contains("\"failures\":0")
+        // One that ended there for another reason says only that. In a remote window the ids are the host's anyway.
+        app.wins[0u64].model.panes[pi].far_end = .Some(.Ended)
+        app.wins[0u64].model.tree.mirror = .Some(TrMirror { host: "studio", window: "w1", state: "connected" })
+        let tree: str = mkt_tree(mut app, mux)
+        assert tree.contains("\"attachEnded\":true") && !tree.contains("originPaneID") && !tree.contains("\"reconnect\"")
+        // A key on it closes nothing there: the row goes when its host says so.
+        assert !cht_render_a11y(app.wins[0u64].model).1.contains("Any key closes")
+        assert ly_focus_pane(mut app.wins[0u64].model.ws, pane)
+        let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0i32), "", mux, FWT_S)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64 && app.wins[0u64].model.panes.len() == 1u64
+    }
+}
+
+test "what an undo brings back in a remote window is not selected, and this window leads in it" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        mkt_attach(mut app)
+        // The close remembers its rows, also when it cannot be sent.
+        let _ = ca_run(mut app, mn_close_request("session.close", ["S1"], "here"), mux, 0u64)
+        assert app.wins[0u64].model.tree.mirror is .Some(m) && m.undo.len() == 1u64 && m.undo[0u64].rows == ["S1"]
+        // The answers name what they made.
+        let job: RmJob = RmJob { id: 60u64, conn: 0u64, win_id: 1u64, kind: .Shown, host: "studio", session: "", workspace: "", select: false, group: false, makes: true, rows: ["S1"] }
+        job.reply = "{\"id\":\"S2\"}"
+        assert mi_made(job) == ["S1", "S2"]
+        job.reply = "{\"recentOpen\":{\"item\":{\"sessionIDs\":[\"S3\",\"S4\"]}}}"
+        assert mi_made(job) == ["S1", "S3", "S4"]
+        // The row is there again and its pane is to claim the lead, the selection stays.
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        assert !rh_retry_of(app.wins[0u64].model.tree, pane).lead
+        app.agent.remote.jobs.push(move job)
+        let sel = tr_active_session(app.wins[0u64].model.tree, app.wins[0u64].model.ws)
+        let _ = rht_answer(mut app, 60u64, "ok", ogt_list(""), mux)
+        assert rh_retry_of(app.wins[0u64].model.tree, pane).lead && tr_active_session(app.wins[0u64].model.tree, app.wins[0u64].model.ws) == sel
+    }
+}
+
+test "reopening from the list while the close can be undone brings all of it back, awake" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = slt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/nowhere"
+        for id in ["b", "c"] { assert snt_run(mut app, "session.snooze", id, "\"for\":\"4h\"", mux).contains("\"ok\":true") }
+        assert agt_run(mut app, "{\"cmd\":\"session.close\",\"args\":{\"targets\":[\"b\",\"c\"]}}", mux).contains("\"ok\":true")
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"b\"}", mux).contains("\"ok\":true")
+        // The one that was named wakes up and is shown. The other came along as it was.
+        assert app.agent.recent.is_empty() && app.wins[0u64].model.tree.sessions.len() == 4u64 && fwt_at(app, 0u64) == "b"
+        assert app.wins[0u64].model.tree.sessions[snt_i(app, "b")].snooze_ms == 0u64 && app.wins[0u64].model.tree.sessions[snt_i(app, "c")].snooze_ms != 0u64
+        // A workspace comes back with its sessions, and one of them is on screen.
+        let _ = agt_run(mut app, "{\"cmd\":\"workspace.new\",\"args\":{\"name\":\"W\"}}", mux)
+        let w: str = app.wins[0u64].model.tree.workspaces[app.wins[0u64].model.tree.workspaces.len() - 1u64].id.clone()
+        assert agt_run(mut app, "{\"cmd\":\"session.move\",\"target\":\"b\",\"args\":{\"workspace\":\"${w}\"}}", mux).contains("\"ok\":true")
+        assert agt_run(mut app, "{\"cmd\":\"workspace.delete\",\"target\":\"${w}\",\"args\":{\"undoable\":true}}", mux).contains("\"ok\":true")
+        assert tr_find_session(app.wins[0u64].model.tree, "b") is .None && !app.agent.recent.is_empty()
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"${w}\"}", mux).contains("\"ok\":true")
+        assert app.wins[0u64].model.tree.sessions[snt_i(app, "b")].workspace == w && fwt_at(app, 0u64) == "b" && ctt_broken(app) == ""
+    }
+}

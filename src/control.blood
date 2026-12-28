@@ -219,6 +219,8 @@ priv struct CaAround {
     priv kept: Set<str>,
     /// The name of the user's own shell.
     priv login: str,
+    /// The rows of remote windows that an action is on its way for.
+    priv sent: Set<str>,
 }
 
 priv fn ca_around(agent: BtAgent) -> CaAround needs { std.sys.Env } {
@@ -226,7 +228,7 @@ priv fn ca_around(agent: BtAgent) -> CaAround needs { std.sys.Env } {
     for m in agent.mail { mail.insert(m.pane.clone(), (mail.get_cloned(m.pane) ?? 0u64) + 1u64) }
     let kept: Set<str> = Set.new<str>()
     for k in agent.kept { if !agent.meet.dead.contains(k) { let _ = kept.insert(k.clone()) } }
-    CaAround { mail: move mail, kept: move kept, login: rp_base(std.sys.Env.var("SHELL") ?? "") }
+    CaAround { mail: move mail, kept: move kept, login: rp_base(std.sys.Env.var("SHELL") ?? ""), sent: mk_rows(agent) }
 }
 
 /// A count of these messages under `key`, left out at none.
@@ -306,6 +308,8 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
             // Those of a pane from another Mac wait there.
             if s.far is .None { ca_mail(mut w, "pendingMessages", around, pid) }
             for p in s.panes { if p.pane == panes[k] && p.mail > 0u64 { w.field_u64("pendingMessages", p.mail) } }
+            le_node(mut w, m, panes[k])
+            rh_pane_node(mut w, m, s, panes[k])
             w.end_object()
         }
         for k in 0..s.covers.len() {
@@ -320,6 +324,8 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
             w.field_bool("visible", seen)
             w.field_str("paneID", c.id)
             ca_mail(mut w, "pendingMessages", around, c.id)
+            le_node(mut w, m, c.pane)
+            rh_pane_node(mut w, m, s, c.pane)
             w.end_object()
         }
         w.end_array()
@@ -373,6 +379,7 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
         if f.heard && (f.followed is .Some(_)) && s.parent.is_empty() && t.mirror is .None { w.field_bool("followsCompanions", true) }
         rh_node(mut w, f)
     }
+    mk_row_node(mut w, m, s.id, around.sent)
     if !(s.mark.status is .Idle) {
         w.field_str("status", tr_status_name(s.mark.status))
         if s.mark.pane is .Some(p) { w.field_str("statusPane", ca_role(m, i, p)) }
@@ -480,7 +487,7 @@ priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.
     for i in tr_flagged(t) { flagged.push(t.sessions[i].id.clone()) }
     if !flagged.is_empty() { ms_write_strings(mut w, "flaggedOrder", flagged.view_of()) }
     pn_node(mut w, t)
-    mi_node(mut w, t)
+    mi_node(mut w, m, app.agent)
     ds_node(mut w, m)
     if m.pick is .Some(p) { w.field_str("pickPending", p.id) }
     if m.ask is .Some(a) { w.field_str("askPending", a.id) }
@@ -506,7 +513,7 @@ priv fn ca_windows(mut app: BtApp, now_ns: u64) -> str needs { NvSys, ui.WindowH
         w.field_bool("active", win.model.win_id == front)
         w.field_bool("sidebarVisible", win.model.tree.sidebar_visible)
         fw_delay(mut w, win.model)
-        mi_node(mut w, win.model.tree)
+        mi_node(mut w, win.model, app.agent)
         let at: [i64; 8] = [0i64; 8]
         if NvSys.window_state(win.model.win_id, mut at) == 1u64 {
             w.key("geometry")
@@ -627,7 +634,10 @@ priv fn ca_enter(
         })
     }
     let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
-    bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+    if le_covered(app.wins[wi].model.panes[pi]) {
+        if rm_pane(app.wins[wi].model.tree, pane) is .Some(_) { return .Fail(LE_AWAY) }
+        bt_type_pty(mut app, mux_id, move bytes, mux)
+    } else { bt_send_pty_bytes(mut app, mux_id, move bytes, mux) }
     if !text.is_empty() { bt_typed(mut app, wi, pane, if text.contains("\n") || text.contains("\r") { .Submit } else { .Other }) }
     .Done
 }
@@ -1423,6 +1433,7 @@ priv fn ca_session(
     let id: str = app.wins[wi].model.tree.sessions[at.i].id.clone()
     let win_id: u64 = app.wins[wi].model.win_id
     match cmd {
+        "session.lead" => le_command(mut app, at, args, mux, now_ns),
         "session.reconnect" => rm_session(mut app, at, .None, mux, now_ns),
         "session.page" | "session.companion.page" => pr_open(mut app, cmd, at, args, mux, now_ns),
         "session.companion.new" => ca_session_new(mut app, args, .Some(at), mux, now_ns),
@@ -1493,19 +1504,22 @@ priv fn ca_session(
             let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, bare) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
             if cmd == "session.text" {
+                let text: str = match le_ask(app, wi, pane, args, false) { .Some(.Ok(t)) => t.clone(), .Some(.Err(e)) => return .Fail(e.clone()), .None => ca_pane_text(app.wins[wi].model.panes[pi], args) }
                 let w: std.json.Writer = std.json.Writer.new()
                 w.begin_object()
-                w.field_str("text", ca_pane_text(app.wins[wi].model.panes[pi], args))
+                w.field_str("text", text)
                 w.field_str("pane", ca_role(app.wins[wi].model, at.i, pane))
                 w.end_object()
                 return .Result(std.json.Writer.finish(move w))
             }
+            if le_refused(app.wins[wi].model, pane) is .Some(why) { return .Fail(why) }
             let picked: str = app.wins[wi].model.panes[pi].state.term.selected_text()
             if picked.is_empty() { .Fail("no selection") } else { ca_one("text", picked) }
         }
         "session.paste" | "session.paste.text" | "session.selectall" | "session.search" => {
             let bare: CaBare = if cmd == "session.search" { .Searched } else { .Main }
             let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, bare) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+            if !(cmd == "session.search" && ca_str(args, "to") == .Some("close")) && le_refused(app.wins[wi].model, pane) is .Some(why) { return .Fail(why) }
             if cmd == "session.search" {
                 if rf_unknown(args, "to", " next prev close ") is .Some(_) { return .Fail("session.search --to must be next|prev|close") }
                 // To end a search nobody has to look at the session.
@@ -2086,7 +2100,8 @@ priv fn ca_run(
         "remote.list" | "remote.menu" | "remote.done" | "remote.state" | "remote.clear" | "session.remote.new" | "zmx.tree" | "zmx.attach" | "zmx.attach.group" => rm_command(mut app, cmd, target, args, mux, now_ns),
         "window.remote.open" | "window.remote.reconnect" | "window.remote.dismiss" | "window.remote.hidden" | "session.detach" | "session.reattach" | "workspace.detach" | "workspace.reattach" => mi_command(mut app, cmd, target, args, mux, now_ns),
         "update.check" => .Fail("update checks are off: this build has no update feed"),
-        "debug.appearance" | "zmx.present" | "catalog.op" | "catalog.subscribe" | "session.overlay.job.run" | "session.overlay.page.serve" | "session.companion.page.attach" => .Fail("${cmd}: internal to the original app, not used here"),
+        "debug.appearance" | "zmx.present" | "catalog.subscribe" | "session.overlay.job.run" | "session.overlay.page.serve" | "session.companion.page.attach" => .Fail("${cmd}: internal to the original app, not used here"),
+        "catalog.op" => mk_command(mut app.agent, target, args),
         "keymap.reload" | "keymap.list" | "keymap.run" | "keymap.run.pane" | "hooks.reload" | "hooks.list" => ca_conf(mut app, cmd, target, args, now_ns),
         "session.undo" | "recent.list" | "recent.open" | "recent.clear" => rc_command(mut app, cmd, target, args, mux, now_ns),
         "quick" | "quick.type" | "quick.text" | "surface.cursor" => nt_quick(mut app, cmd, to, args, mux, now_ns),
@@ -2147,7 +2162,7 @@ priv fn bt_serve_control(
     for req in bt_ctl_take(ctl) {
         app.agent.asking = req.conn
         app.agent.scripted = true
-        let res: CaRes = match mt_before(mut app, req.line, mux) { .Some(why) => .Fail(why), .None => ca_run(mut app, req.line, mux, now_ns) }
+        let res: CaRes = match mt_before(mut app, req.line, mux) { .Some(why) => .Fail(why), .None => mk_run(mut app, req.line, mux, now_ns) }
         app.agent.asking = 0u64
         if !(res is .Later) { bt_ctl_reply(ctl, req.conn, ca_line(res)) }
         while app.agent.remote.replies.try_remove(0u64) is .Some(late) { bt_ctl_reply(ctl, late.0, late.1.clone()) }

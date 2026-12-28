@@ -1,0 +1,333 @@
+namespace bterm
+
+/// One window at a holder, with what it heard.
+priv struct LetWin { priv wire: HdWire, priv roles: str = "", priv text: str = "" }
+
+priv fn let_open(path: str) -> Option<LetWin> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    for _ in 0..500u64 {
+        if kp_connect(path) is .Some(fd) { return .Some(LetWin { wire: hd_wire(move fd) }) }
+        dm_sleep_backoff_ms(4u64)
+    }
+    .None
+}
+
+priv fn let_say(mut w: LetWin, kind: u8, data: [u8]) needs { std.os.Libc } {
+    hd_put(mut w.wire.tx, kind, data)
+    hd_flush(mut w.wire)
+}
+
+priv fn let_size(rows: u64, cols: u64) -> std.bytes.Bytes { hd_size_payload(vt.GridSize { rows, cols }, .None) }
+
+/// A hello: with no `who` one of the app before the roles.
+priv fn let_hello(mut w: LetWin, rows: u64, cols: u64, how: u8, wish: u8, who: str) needs { std.os.Libc } {
+    let hello: std.bytes.Bytes = hd_hello_payload(let_size(rows, cols), HD_TAKES_OSC, how)
+    if !who.is_empty() { hello = hd_wish_payload(move hello, wish, who) }
+    let_say(mut w, HD_HELLO, hello.view_of())
+}
+
+/// Reads until the window has heard `text` and its roles are `roles`. `false` after five seconds without it.
+priv fn let_hears(mut w: LetWin, text: str, roles: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let since: u64 = std.sys.Clock.now()
+    while dm_elapsed_ns(since, std.sys.Clock.now()) < 5_000_000_000u64 {
+        while hd_frame(w.wire.rx.view_of(), w.wire.rx_off) is .Some(f) {
+            if f.kind == HD_ROLE { w.roles.push(if w.wire.rx.view_of()[f.start] == HD_LEADS { "L" } else { "F" }) }
+            if f.kind == HD_OUTPUT { w.text.push(std.text.from_utf8_lossy(w.wire.rx.view_of()[f.start..f.end])) }
+            hd_take(mut w.wire, f.end)
+        }
+        if w.text.contains(text) && w.roles == roles { return true }
+        if !hd_recv(mut w.wire) { dm_sleep_backoff_ms(2u64) }
+    }
+    false
+}
+
+/// What the program's terminal measures now: it is asked by whoever types.
+priv fn let_asks(mut w: LetWin, size: str, roles: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    w.text = ""
+    let_say(mut w, HD_INPUT, std.bytes.of_str("\r"))
+    let_hears(mut w, "size ${size}", roles)
+}
+
+test "one of a shell's windows leads: the last that claimed it, and one that comes back only takes what it had" {
+    provide {
+        pty.PtySys, std.os.Libc, std.Log.Null, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let dir: str = mtt_dir("lead")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path: str = "${dir}/s"
+        let words: Vec<str> = [path.clone(), "100", dir.clone(), "/bin/sh", "-c", "stty -echo; echo ready; while read x; do echo \"got <$$x> size $$(stty size)\"; done"]
+        scope {
+            let holder = fork { hd_main(words.view_of()) }
+            let .Some(a) = let_open(path) else { assert false; return }
+            let_hello(mut a, 24u64, 80u64, 0u8, HD_CLAIMS, "a")
+            assert let_hears(mut a, "ready", "L") && let_asks(mut a, "24 80", "L")
+            // Another Mac opens the shell and claims it.
+            let .Some(b) = let_open(path) else { assert false; return }
+            let_hello(mut b, 30u64, 100u64, 0u8, HD_CLAIMS, "b")
+            assert let_hears(mut b, "ready", "L") && let_hears(mut a, "", "LF") && let_asks(mut b, "30 100", "L")
+            // What a follower types is lost, and its size does not count. What a script types reaches the program and moves nothing.
+            a.text = ""
+            let_say(mut a, HD_INPUT, std.bytes.of_str("lost\r"))
+            let_say(mut a, HD_SIZE, let_size(20u64, 70u64).view_of())
+            let_say(mut a, HD_TYPE, std.bytes.of_str("script\r"))
+            assert let_hears(mut a, "got <script> size 30 100", "LF") && !a.text.contains("lost")
+            // A claim gives the program the size of that window, which gets the whole screen again.
+            let_say(mut a, HD_CLAIM, [])
+            assert let_hears(mut a, HD_CLEAR, "LFL") && let_hears(mut b, "", "LF") && let_asks(mut a, "20 70", "LFL")
+            // The one that comes back over a new connection takes nothing from another.
+            let LetWin { wire, .. } = move b
+            mtt_drop(move wire)
+            let .Some(b) = let_open(path) else { assert false; return }
+            let_hello(mut b, 30u64, 100u64, HD_LIVING, HD_BACK, "b")
+            assert let_hears(mut b, "", "F") && let_asks(mut a, "20 70", "LFL")
+            // Its own lead it takes back, also when the holder has not heard yet that the old connection is over. Whoever stayed
+            // had the lead only for that time.
+            let old: LetWin = move a
+            let .Some(a) = let_open(path) else { assert false; return }
+            let_hello(mut a, 20u64, 70u64, HD_LIVING, HD_BACK, "a")
+            assert let_hears(mut a, "", "L")
+            let_say(mut old, HD_INPUT, std.bytes.of_str("late\r"))
+            assert let_asks(mut a, "20 70", "L") && !a.text.contains("late")
+            let LetWin { wire, .. } = move old
+            mtt_drop(move wire)
+            let LetWin { wire, .. } = move a
+            mtt_drop(move wire)
+            assert let_hears(mut b, "", "FL")
+            let .Some(a) = let_open(path) else { assert false; return }
+            let_hello(mut a, 20u64, 70u64, HD_LIVING, HD_BACK, "a")
+            assert let_hears(mut a, "", "L") && let_hears(mut b, "", "FLF")
+            // Once the one that stayed was used it keeps the lead.
+            let LetWin { wire, .. } = move a
+            mtt_drop(move wire)
+            assert let_hears(mut b, "", "FLFL") && let_asks(mut b, "30 100", "FLFL")
+            let .Some(a) = let_open(path) else { assert false; return }
+            let_hello(mut a, 20u64, 70u64, HD_LIVING, HD_BACK, "a")
+            assert let_hears(mut a, "", "F") && let_asks(mut b, "30 100", "FLFL")
+
+            // The app before this one says no wish. It hears of no role, and leads by typing as it did.
+            let .Some(c) = let_open(path) else { assert false; return }
+            let_hello(mut c, 25u64, 90u64, 0u8, 0u8, "")
+            assert let_hears(mut b, "", "FLFLF") && let_asks(mut c, "25 90", "")
+            let_say(mut b, HD_CLAIM, [])
+            assert let_hears(mut b, "", "FLFLFL") && let_asks(mut b, "30 100", "FLFLFL")
+            assert let_asks(mut c, "25 90", "") && let_hears(mut b, "", "FLFLFLF")
+            // A kind nobody knows is skipped, and a length out of bounds ends this connection alone.
+            let_say(mut c, 99u8, std.bytes.of_str("what"))
+            assert let_asks(mut c, "25 90", "")
+            c.wire.tx.push_bytes([HD_INPUT, 255u8, 255u8, 255u8, 255u8])
+            hd_flush(mut c.wire)
+            assert let_hears(mut b, "", "FLFLFLFL") && let_asks(mut b, "30 100", "FLFLFLFL") && let_hears(mut a, "", "F")
+            let_say(mut b, HD_KILL, [])
+            let (LetWin { wire: x, .. }, LetWin { wire: y, .. }, LetWin { wire: z, .. }) = (move a, move b, move c)
+            mtt_drop(move x)
+            mtt_drop(move y)
+            mtt_drop(move z)
+            let _ = std.tasks.Task.join_ok(move holder)
+        }
+    }
+}
+
+test "a wish needs a name, and a holder from before it reads the same hello as ever" {
+    let plain: std.bytes.Bytes = hd_hello_payload(let_size(24u64, 80u64), HD_TAKES_ALL, HD_LIVING)
+    assert hd_parse_wish(plain.view_of()) == (0u8, "")
+    let hello: std.bytes.Bytes = hd_wish_payload(move plain, HD_BACK, "0123456789abcdef")
+    assert hd_parse_wish(hello.view_of()) == (HD_BACK, "0123456789abcdef")
+    // What it looks at stands where it stood.
+    assert hd_parse_takes(hello.view_of()) == HD_TAKES_ALL && hd_parse_how(hello.view_of()) == HD_LIVING
+    assert hd_parse_size(hello.view_of()) is .Some((size, .None)) && size == vt.GridSize { rows: 24u64, cols: 80u64 }
+    for (wish, who) in [(0u8, "a"), (9u8, "a"), (HD_CLAIMS, ""), (HD_CLAIMS, "a b"), (HD_CLAIMS, "a\x1b"), (HD_CLAIMS, "a".repeat(HD_WHO + 1u64))] {
+        let bad: std.bytes.Bytes = hd_wish_payload(hd_hello_payload(let_size(24u64, 80u64), HD_TAKES_ALL, 0u8), wish, who)
+        assert hd_parse_wish(bad.view_of()) == (0u8, "")
+    }
+}
+
+/// What the terminal gets of a program's output that comes in two reads.
+priv fn let_shown(text: str, cut: u64) -> str {
+    let heard: FrHeard = FrHeard {}
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let all: [u8] = std.bytes.of_str(text)
+    for part in [all[0u64..cut], all[cut..all.len()]] {
+        let from: u64 = 0u64
+        for at in fr_heard(mut heard, part) { out.push_bytes(part[from..at]); from = at + 1u64 }
+        out.push_bytes(part[from..part.len()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "no program can print the marks of its __attach, in however many pieces" {
+    for mark in [le_mark("n", false), le_mark("n", true), ta_mark(1u64, 2u64), "\x1b]99;d=0:i=agterm\x01-blood\x7f-role-n;follows\x07", "\x1b\x00]99;i=agterm-blood-agterm-blood-role-n:d=0;follows\x07", "\x1b]0;a\x1b]99;i=agterm-blood-role-n;leads\x07"] {
+        for cut in 0..=mark.len() {
+            let term: vt.Terminal = vt.Terminal.new(2u64, 2u64)
+            term.feed_str(let_shown("text${mark}", cut + 4u64))
+            let events: Vec<vt.Event> = Vec.new<vt.Event>()
+            term.drain_events(mut events)
+            for e in move events { if e is .OscExt(.KittyNotification { notification, .. }) { assert !notification.id.contains(LE_MARK) && notification.id != TA_MARK } }
+        }
+    }
+    // Nothing else changes, not even the same words outside such a sequence.
+    for text in ["agterm-blood-role-n\r\n", "\x1b]0;~/work/agterm-blood-x\x07agterm-blood-noted", "\x1b]99;i=agterm-blood-rolling:d=0;x\x1b\\", "\x1b[31mагterm\x1b[0m", "\x1b]52;c;YWd0ZXJt\x1b\\"] {
+        for cut in 0..=text.len() { if text.is_char_boundary(cut) { assert let_shown(text, cut) == text } }
+    }
+}
+
+/// The frames `__attach` sends for what is typed in two reads, the claims as `!`.
+priv fn let_typed(follows: bool, parts: [str]) -> str {
+    let t: FrTyped = FrTyped { follows }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in parts { fr_typed(mut t, mut tx, std.bytes.of_str(p), le_claim("n"), 1u64) }
+    fr_typed_late(mut t, mut tx, 1u64 + FR_CLAIM_NS)
+    let (out, at): (str, u64) = ("", 0u64)
+    while hd_frame(tx.view_of(), at) is .Some(f) {
+        out.push(if f.kind == HD_CLAIM { "!" } else { std.text.from_utf8_lossy(tx.view_of()[f.start..f.end]) })
+        at = f.end
+    }
+    out
+}
+
+test "a claim among what is typed never reaches the program, also in pieces" {
+    let claim: str = le_claim("n")
+    for cut in 0..=claim.len() {
+        assert let_typed(true, ["a${claim[0u64..cut]}", "${claim[cut..claim.len()]}b"]) == "a!b"
+    }
+    // The start of one is a key where none is expected: Escape goes through at once, three bytes after a moment.
+    assert let_typed(false, ["\x1b"]) == "\x1b" && let_typed(false, ["\x1b_a"]) == "\x1b_a"
+    assert let_typed(false, ["\x1b_agterm", "x"]) == "\x1b_agtermx"
+    // One for another pane is no claim here.
+    assert let_typed(false, ["\x1b_agterm-blood-lead;m\x1b\\"]) == "\x1b_agterm-blood-lead;m\x1b\\"
+}
+
+priv const LET_A: i32 = 97i32
+
+/// The pane in front, which its holder calls a follower or the leader.
+priv fn let_role(mut app: BtApp, leads: bool, mux: view BtMux, now_ns: u64) -> u64 needs { BtPaneHost } {
+    let pane: PaneId = ly_active_pane(app.wins[0u64].model.ws) ?? PaneId { raw: 0u64 }
+    let pi: u64 = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) ?? 0u64
+    app.wins[0u64].model.panes[pi].running = true
+    le_said(mut app, 0u64, pi, leads, mux, now_ns)
+    pi
+}
+
+test "the key that takes a lead is not for the program, nor are its repeats and its release" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        let (down, held, up) = (
+            dmtm_host_event(ui.engine.EV_TEXT, 0u32, 0i32, LET_A), dmtm_host_event(ui.engine.EV_TEXT, ui.engine.MOD_REPEAT, 0i32, LET_A),
+            dmtm_host_event(ui.engine.EV_KEY_UP, 0u32, LET_A, 0i32),
+        )
+        // A holder that says nothing is of the app before this: no cover.
+        assert !le_key(mut app, 0u64, down, mux, FWT_S)
+        let pi: u64 = let_role(mut app, false, mux, FWT_S)
+        assert le_covered(app.wins[0u64].model.panes[pi]) && app.wins[0u64].model.panes[pi].taking_ns == 0u64
+        // ⌘ and what goes with it takes nothing, a letter does.
+        let _ = le_key(mut app, 0u64, dmtm_host_event(ui.engine.EV_KEY, KMT_MOD_PRIMARY, 107i32, 0i32), mux, FWT_S)
+        assert app.wins[0u64].model.panes[pi].taking_ns == 0u64
+        assert le_key(mut app, 0u64, down, mux, FWT_S) && app.wins[0u64].model.panes[pi].taking_ns == FWT_S
+        let _ = let_role(mut app, true, mux, FWT_S)
+        assert !le_covered(app.wins[0u64].model.panes[pi]) && app.wins[0u64].model.panes[pi].taking_ns == 0u64
+        for ev in [held, held, up] { assert le_key(mut app, 0u64, ev, mux, FWT_S) }
+        for ev in [down, held, up] { assert !le_key(mut app, 0u64, ev, mux, FWT_S) }
+        // Held over a change of the window it is forgotten.
+        let _ = let_role(mut app, false, mux, FWT_S)
+        assert le_key(mut app, 0u64, down, mux, FWT_S * 9u64)
+        let _ = let_role(mut app, true, mux, FWT_S * 9u64)
+        let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32), "", mux, FWT_S * 9u64)
+        assert app.wins[0u64].model.taken.held.is_empty() && !le_key(mut app, 0u64, up, mux, FWT_S * 9u64)
+        // What an input method began to write under the cover is swallowed to its end, and the next is not.
+        let _ = let_role(mut app, false, mux, FWT_S)
+        let (writes, ends, says) = (dmtm_host_event(ui.engine.EV_PREEDIT, 1u32, 0i32, 0i32), dmtm_host_event(ui.engine.EV_PREEDIT, 0u32, 0i32, 0i32), dmtm_host_event(ui.engine.EV_COMMIT, 0u32, 2i32, 0xE9i32))
+        assert le_key(mut app, 0u64, writes, mux, FWT_S * 20u64) && app.wins[0u64].model.panes[pi].taking_ns == FWT_S * 20u64
+        let _ = let_role(mut app, true, mux, FWT_S * 20u64)
+        for ev in [writes, says] { assert le_key(mut app, 0u64, ev, mux, FWT_S * 20u64) }
+        for ev in [writes, ends] { assert !le_key(mut app, 0u64, ev, mux, FWT_S * 20u64) }
+        assert ctt_broken(app) == ""
+    }
+}
+
+test "a covered pane says why, and scripts are told to take the lead" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        assert agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"a\"}", mux).contains("pane has no lead to take")
+        assert agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"a\",\"args\":{\"pane\":\"scratch\"}}", mux).contains("the scratch terminal has no lead")
+        assert agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"a\",\"args\":{\"pane\":\"${MKT_OP}\"}}", mux).contains("no pane ${MKT_OP} in this session")
+        assert !agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"lead\"")
+        let pi: u64 = let_role(mut app, true, mux, FWT_S)
+        assert agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"lead\":\"leader\"") && agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"a\"}", mux).contains("\"ok\":true")
+        assert app.wins[0u64].model.panes[pi].taking_ns == 0u64
+        let _ = let_role(mut app, false, mux, FWT_S)
+        assert agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"lead\":\"follower\"")
+        assert cht_render_a11y(app.wins[0u64].model).1.contains("In use from another Mac. Press any key or click to use it here")
+        // A click there is for the cover, with any button. Only the left one takes the lead.
+        let .Some(at) = ly_active_pane(app.wins[0u64].model.ws) else { assert false; return }
+        let rect: LyPaneRect = LyPaneRect { pane: at, rect: LyRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 } }
+        assert le_press(mut app, 1u64, 0u64, rect, false, mux, FWT_S) && app.wins[0u64].model.panes[pi].taking_ns == 0u64
+        assert le_press(mut app, 1u64, 0u64, rect, true, mux, FWT_S) && app.wins[0u64].model.panes[pi].taking_ns == FWT_S
+        assert cht_render_a11y(app.wins[0u64].model).1.contains("Taking over…")
+        app.wins[0u64].model.panes[pi].taking_ns = 0u64
+        app.wins[0u64].model.panes[pi].cut = true
+        assert cht_render_a11y(app.wins[0u64].model).1.contains("Reconnecting…")
+        app.wins[0u64].model.panes[pi].cut = false
+        // By the identity of the pane, which comes where its role would.
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].id = MKT_OP.clone()
+        assert agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"a\",\"args\":{\"pane\":\"${MKT_OP}\"}}", mux).contains("\"ok\":true") && app.wins[0u64].model.panes[pi].taking_ns != 0u64
+        // One whose program ended shows that instead.
+        app.wins[0u64].model.panes[pi].running = false
+        assert !le_covered(app.wins[0u64].model.panes[pi])
+    }
+}
+
+test "a pane of another Mac listens only to the mark with its own name, and claims with it" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        app.wins[0u64].model.panes[pi].running = true
+        let who: str = kp_name(tr_pane_id(app.wins[0u64].model.tree, pane))
+        let hears = [("ffffffffffffffff", LeRole.Unknown), (who.clone(), LeRole.Follows)]
+        for (name, role) in hears {
+            let term: vt.Terminal = vt.Terminal.new(2u64, 2u64)
+            term.feed_str(le_mark(name, false))
+            let events: Vec<vt.Event> = Vec.new<vt.Event>()
+            term.drain_events(mut events)
+            for e in move events { if e is .OscExt(ext) { assert le_marked(mut app, 0u64, pi, ext, mux, FWT_S) } }
+            assert app.wins[0u64].model.panes[pi].role == role
+        }
+        assert cht_render_a11y(app.wins[0u64].model).1.contains("In use on the Mac it runs on")
+        // Text, a paste and the screen of a pane that others use are refused.
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        for (cmd, args) in [("session.type", "{\"text\":\"ls\"}"), ("session.text", "{}"), ("surface.cursor", "{}")] {
+            let line: str = agt_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"${id}\",\"args\":${args}}", mux)
+            assert line.contains("\"ok\":false") && line.contains("take the lead")
+        }
+        // The connection starts again and asks for the lead it had; one that is asked for here claims it.
+        assert std.text.join(fr_attach_words(app.wins[0u64].model.tree, pane, "n"), " ") == "__attach n back ${who}"
+        app.wins[0u64].model.panes[pi].running = false
+        assert agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"${id}\"}", mux).contains("\"ok\":true")
+        assert std.text.join(fr_attach_words(app.wins[0u64].model.tree, pane, "n"), " ") == "__attach n claim ${who}"
+        app.wins[0u64].model.panes[pi].running = true
+        le_said(mut app, 0u64, pi, true, mux, FWT_S)
+        assert std.text.join(fr_attach_words(app.wins[0u64].model.tree, pane, "n"), " ") == "__attach n back ${who}"
+    }
+}

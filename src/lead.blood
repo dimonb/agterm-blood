@@ -1,0 +1,250 @@
+/// Who uses a shell that windows of several Macs show. One of them leads: the shell has its size, and only it types. In the
+/// others a cover says so, for their terminals are laid out for another size, and a key or a click there takes the lead.
+///
+/// The shell's holder decides (see `HD_ROLE`). It tells a pane here over the pane's connection. A pane of another Mac hears
+/// it from its `__attach`, in a mark among the output, and answers with one among what is typed. Both carry the pane's name,
+/// and `__attach` alone writes the first, for it breaks one the program printed, and takes the second out before the shell sees it.
+namespace bterm
+
+@derive(Copy, Eq, Show)
+priv enum LeRole {
+    /// No holder said a word: there is none, or it is of an app before this. The pane is used as if it led.
+    Unknown,
+    Leads,
+    Follows,
+}
+
+/// Keys whose press only took a lead. Neither their repeats nor their release is for the program.
+priv struct LeKeys {
+    priv held: Vec<i32> = Vec.new<i32>(),
+    /// Another key went to a pane since, so a repeat or a release without a known key is that one's.
+    priv passed: bool = false,
+    /// An input method began to compose under a cover. What comes of it took the lead too.
+    priv composing: bool = false,
+}
+
+priv const LE_MARK: str = "agterm-blood-role-"
+priv const LE_KEYS: u64 = 16u64
+/// How long a claim is given before a key sends another.
+priv const LE_CLAIM_NS: u64 = 2_000_000_000u64
+priv const LE_COVERED: str = "pane is covered while another device leads it; take the lead first (session lead)"
+priv const LE_AWAY: str = "pane is in use on another device; take the lead to drive it from here"
+
+/// What `__attach` tells the terminal it runs in: a notification that is never complete, so nothing shows it.
+priv fn le_mark(who: str, leads: bool) -> str { "\x1b]99;i=${LE_MARK}${who}:d=0;${if leads { "leads" } else { "follows" }}\x1b\\" }
+
+/// What a pane sends its `__attach` to take the lead.
+priv fn le_claim(who: str) -> str { "\x1b_agterm-blood-lead;${who}\x1b\\" }
+
+/// Whether this is such a mark; one of the pane's own `__attach` is also taken in. That lets none of a program through (see
+/// `fr_heard`), and here a pane listens only to its own name, so one of a shell of this Mac says nothing either.
+priv fn le_marked(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent, mux: view BtMux, now_ns: u64) -> bool needs { BtPaneHost } {
+    let .KittyNotification { notification, .. } = ext else { return false }
+    if !notification.id.starts_with(LE_MARK) { return false }
+    let text: str = notification.payload
+    let pane: PaneId = app.wins[wi].model.panes[pi].id
+    let who: str = kp_name(tr_pane_id(app.wins[wi].model.tree, pane))
+    if (rm_pane(app.wins[wi].model.tree, pane) is .Some(_)) && !who.is_empty() && notification.id == "${LE_MARK}${who}" && (text == "leads" || text == "follows") {
+        le_said(mut app, wi, pi, text == "leads", mux, now_ns)
+    }
+    true
+}
+
+/// The holder said what the pane is now.
+priv fn le_said(mut app: BtApp, wi: u64, pi: u64, leads: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let role: LeRole = if leads { .Leads } else { .Follows }
+    let pane: PaneId = app.wins[wi].model.panes[pi].id
+    let was: LeRole = app.wins[wi].model.panes[pi].role
+    app.wins[wi].model.panes[pi].role = role
+    app.wins[wi].model.panes[pi].taking_ns = 0u64
+    app.wins[wi].model.panes[pi].cut = false
+    app.wins[wi].model.dirty = true
+    let retry: RhRetry = rh_retry_of(app.wins[wi].model.tree, pane)
+    if retry.lead {
+        // What was asked for before the pane was connected.
+        rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { lead: false, ..retry })
+        if !leads { le_take(mut app, wi, pi, mux, now_ns) }
+    }
+    if was == role { return }
+    tr_touch(mut app.wins[wi].model.tree)
+    if leads { return }
+    // Nothing that began here goes on under the cover.
+    if app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_) { app.wins[wi].model.panes[pi].state.overlay = ui.terminal.Overlay.None }
+    if app.wins[wi].pane_capture_id == .Some(pane) { bt_clear_win_pointer_state(mut app.wins[wi]) }
+}
+
+/// Whether a cover hides the pane.
+priv fn le_covered(p: BtPaneEntry) -> bool { p.role == .Follows && p.running && p.far_end is .None }
+
+priv fn le_covers(m: BtWinModel, pane: PaneId) -> bool {
+    match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => le_covered(m.panes[pi]), .None => false }
+}
+
+/// Asks for the lead of a pane that follows. Its holder answers with the role.
+priv fn le_take(mut app: BtApp, wi: u64, pi: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let since: u64 = app.wins[wi].model.panes[pi].taking_ns
+    if since != 0u64 && dm_elapsed_ns(since, now_ns) < LE_CLAIM_NS { return }
+    app.wins[wi].model.panes[pi].taking_ns = std.num.max(now_ns, 1u64)
+    app.wins[wi].model.dirty = true
+    let (pane, mux_id): (PaneId, u64) = (app.wins[wi].model.panes[pi].id, app.wins[wi].model.panes[pi].mux_id)
+    if rm_pane(app.wins[wi].model.tree, pane) is .Some(_) {
+        let claim: std.bytes.Bytes = std.bytes.Bytes.new()
+        claim.push_str(le_claim(kp_name(tr_pane_id(app.wins[wi].model.tree, pane))))
+        bt_send_pty_bytes(mut app, mux_id, move claim, mux)
+    } else { bt_claim_pty(mut app, mux_id, mux) }
+}
+
+/// Somebody here just asked for this pane, so it takes the lead: now, or when it is connected.
+priv fn le_want(mut app: BtApp, wi: u64, pane: PaneId, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    if rm_pane(app.wins[wi].model.tree, pane) is .None { return }
+    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) && app.wins[wi].model.panes[pi].running {
+        match app.wins[wi].model.panes[pi].role { .Leads => return, .Follows => { le_take(mut app, wi, pi, mux, now_ns); return }, .Unknown => {} }
+    }
+    rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { lead: true, ..rh_retry_of(app.wins[wi].model.tree, pane) })
+}
+
+/// The same for the panes of a row of another Mac. Its scratch terminal is left to whoever uses it, as in agterm.
+priv fn le_want_row(mut app: BtApp, wi: u64, id: str, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(si) = tr_find_session(app.wins[wi].model.tree, id) else { return }
+    let panes: Vec<PaneId> = app.wins[wi].model.tree.sessions[si].panes.map(|p| p.pane)
+    for p in panes { le_want(mut app, wi, p, mux, now_ns) }
+}
+
+/// Keys and unfinished text for a covered pane, and the rest of a key that took the lead. `true` when they end here.
+priv fn le_key(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64) -> bool needs { BtPaneHost } {
+    let presses: bool = ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT
+    if !presses && ev.kind != ui.engine.EV_KEY_UP && ev.kind != ui.engine.EV_PREEDIT { return false }
+    let covered: Option<u64> = match ly_active_pane(app.wins[wi].model.ws) {
+        .Some(pane) => match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) if le_covered(app.wins[wi].model.panes[pi]) => .Some(pi), _ => .None },
+        .None => .None,
+    }
+    if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
+        let began: bool = app.wins[wi].model.taken.composing
+        app.wins[wi].model.taken.composing = ev.kind == ui.engine.EV_PREEDIT && ev.mods != 0u32 && (began || (covered is .Some(_)))
+        if began && covered is .None { return true }
+    }
+    let held: bool = !app.wins[wi].model.taken.held.is_empty()
+    if ev.kind == ui.engine.EV_KEY_UP {
+        let at: Option<u64> = .None
+        for i in 0..app.wins[wi].model.taken.held.len() { if app.wins[wi].model.taken.held[i] == ev.a { at = .Some(i) } }
+        // A letter comes as the text it types, which can be another than the name of its key.
+        if at is .None && held && !app.wins[wi].model.taken.passed { at = .Some(0u64) }
+        if at is .Some(i) { let _ = app.wins[wi].model.taken.held.try_remove(i) }
+        return (at is .Some(_)) || (covered is .Some(_))
+    }
+    // The flags of a commit are no modifier keys, but it has this one.
+    let again: bool = presses && ev.mods & ui.engine.MOD_REPEAT != 0u32
+    let .Some(pi) = covered else {
+        if again && held && !app.wins[wi].model.taken.passed { return true }
+        if presses && !again { app.wins[wi].model.taken.passed = true }
+        return false
+    }
+    // Whatever ⌘ goes with is for the app, or for nobody.
+    if again || (ev.kind == ui.engine.EV_KEY && ui.terminal.mods_from_host_for(ev.mods, app.platform).super_key) || (ev.kind == ui.engine.EV_PREEDIT && ev.mods == 0u32) { return true }
+    if presses {
+        if app.wins[wi].model.taken.passed { app.wins[wi].model.taken = LeKeys {} }
+        if app.wins[wi].model.taken.held.len() < LE_KEYS { app.wins[wi].model.taken.held.push(le_code(ev)) }
+    }
+    le_take(mut app, wi, pi, mux, now_ns)
+    true
+}
+
+/// The key as its release names it: a letter without Shift.
+priv fn le_code(ev: ui.engine.HostEvent) -> i32 {
+    let c: i32 = if ev.kind == ui.engine.EV_KEY { ev.a } else { ev.b }
+    if c >= 65i32 && c <= 90i32 { c + 32i32 } else { c }
+}
+
+/// A press on a covered pane. Only the left button takes the lead, and none reaches the program.
+priv fn le_press(mut app: BtApp, win_id: u64, wi: u64, at: LyPaneRect, left: bool, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), at.pane) else { return false }
+    if !le_covered(app.wins[wi].model.panes[pi]) { return false }
+    if left {
+        le_take(mut app, wi, pi, mux, now_ns)
+        if ly_active_pane(app.wins[wi].model.ws) != .Some(at.pane) && ly_focus_pane(mut app.wins[wi].model.ws, at.pane) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
+    }
+    true
+}
+
+priv struct LeCover { priv title: str, priv hint: str }
+
+/// What the cover of pane `pi` says. `keys` is false where neither a key nor a click would reach the pane.
+priv fn le_cover(m: BtWinModel, pi: u64, keys: bool) -> Option<LeCover> {
+    let p: view BtPaneEntry = m.panes[pi]
+    if !le_covered(p) { return .None }
+    let title: str = if p.taking_ns != 0u64 { "Taking over…" } else if p.cut { "Reconnecting…" }
+        else if rm_pane(m.tree, p.id) is .Some(_) { "In use on the Mac it runs on" } else { "In use from another Mac" }
+    .Some(LeCover { title, hint: if keys && p.taking_ns == 0u64 { "Press any key or click to use it here" } else { "" } })
+}
+
+priv fn le_draw(m: BtWinModel, pal: ChPalette, pi: u64, width: f32, keys: bool, mut v: ui.View<BtMsg>) {
+    let .Some(c) = le_cover(m, pi, keys) else { return }
+    let room: u64 = (ch_clamp_f32(width - 24.0, 14.0, 4000.0) / 7.0).to_u64()
+    v.col("lead_cover", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ch_bg(pal, 1.0)) }) }) { mut v =>
+        v.describe(0u8, if c.hint.is_empty() { c.title } else { "${c.title}. ${c.hint}" })
+        ch_symbol(mut v, "rectangle.on.rectangle.slash", 34.0, 28.0, ch_ink(pal), false)
+        v.col("text", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.decorative()
+            v.text("title", ch_truncate_utf8(c.title, room), ch_text_style(mut v, ch_ink(pal), 14.0, ui.FACE_MEDIUM))
+            if !c.hint.is_empty() { v.text("hint", ch_truncate_utf8(c.hint, room), ch_text_style(mut v, ch_quiet(pal), 12.0, ui.FACE_REGULAR)) }
+        }
+    }
+}
+
+/// The pane's role in `tree`, once its holder said one.
+priv fn le_node(mut w: std.json.Writer, m: BtWinModel, pane: PaneId) {
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pane) else { return }
+    match m.panes[pi].role { .Unknown => {}, .Leads => w.field_str("lead", "leader"), .Follows => w.field_str("lead", "follower") }
+}
+
+/// `session.lead`: what a key on the cover does. One that leads already is fine.
+priv fn le_command(mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtPaneHost } {
+    let s: view TrSession = app.wins[at.wi].model.tree.sessions[at.i]
+    let id: str = s.id.clone()
+    let role: str = ca_str(args, "pane") ?? ""
+    // As in agterm, `--pane-id` comes in place of a role.
+    let named: str = if ms_is_uuid(role) { role.clone() } else { ca_str(args, "paneID") ?? "" }
+    let scratch: bool = named.is_empty() && role == "scratch"
+    let own: Option<PaneId> = .None
+    for p in s.panes { if tr_lower(p.id) == tr_lower(named) { own = .Some(p.pane) } }
+    for c in s.covers { if c.kind == .Scratch && (scratch || tr_lower(c.id) == tr_lower(named)) { own = .Some(c.pane) } }
+    if scratch && (own is .None) { return .Fail("the scratch terminal has no lead") }
+    if !named.is_empty() && (own is .None) { return .Fail("no pane ${named} in this session") }
+    let pane: PaneId = match own { .Some(p) => p, .None => match ca_pane(app.wins[at.wi].model, at.i, args, .Main) { .Ok(p) => p, .Err(e) => return .Fail(e) } }
+    let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
+    match app.wins[at.wi].model.panes[pi].role {
+        .Unknown => return .Fail(if scratch { "the scratch terminal has no lead" } else { "pane has no lead to take" }),
+        .Leads => {}
+        .Follows => if app.wins[at.wi].model.panes[pi].running { le_take(mut app, at.wi, pi, mux, now_ns) } else { le_want(mut app, at.wi, pane, mux, now_ns) },
+    }
+    .Id(id)
+}
+
+/// Why a command cannot work with the terminal of this pane as it is drawn here: under a cover it holds what was laid out for
+/// another size, and the holder takes no input from it.
+priv fn le_refused(m: BtWinModel, pane: PaneId) -> Option<str> { if le_covers(m, pane) { .Some(LE_COVERED) } else { .None } }
+
+/// What the holder of a covered pane has: its text as `args` ask for it, or the column of its cursor. `.None` for a pane that
+/// answers itself.
+priv fn le_ask(app: BtApp, wi: u64, pane: PaneId, args: std.json.DocNode, cursor: bool) -> Option<Result<str, str>>
+    needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock }
+{
+    if !le_covers(app.wins[wi].model, pane) { return .None }
+    if rm_pane(app.wins[wi].model.tree, pane) is .Some(_) { return .Some(.Err(LE_AWAY)) }
+    let (lines, all): (Option<u64>, bool) = (ca_u64(args, "lines"), ca_bool(args, "all"))
+    let what: u8 = if cursor { HD_ASK_CURSOR } else if all { 3u8 } else if lines is .Some(_) { 2u8 } else { 1u8 }
+    let probes: Vec<ZxProbe> = Vec.new<ZxProbe>()
+    if zx_open(kp_dir(app.agent.state_dir), kp_name(tr_pane_id(app.wins[wi].model.tree, pane)), what, lines ?? 0u64) is .Some(p) { probes.push(move p) }
+    zx_wait(mut probes, ZX_ANSWER_NS)
+    let said: Option<str> = .None
+    for p in move probes {
+        if p.clients is .Some(_) { said = .Some(std.text.from_utf8_lossy(p.text.view_of())) }
+        zx_close(move p)
+    }
+    let .Some(text) = said else { return .Some(.Err(if cursor { "failed to read cursor position" } else { "failed to read surface buffer" })) }
+    if all && lines is .Some(n) {
+        let rows: Vec<str> = text.split("\n")
+        text = std.text.join(rows.slice(rows.len().saturating_sub(n), rows.len()), "\n")
+    }
+    .Some(.Ok(text))
+}
