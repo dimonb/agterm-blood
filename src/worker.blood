@@ -306,6 +306,8 @@ priv struct BtMuxSlot {
     closed_sent: bool,
     last_pw: bool,
     last_pw_check_ns: u64,
+    /// What was sent since its connection failed, before that is found out by reading; see `BtMuxAdrift`.
+    left: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>(),
 }
 
 /// Allocates heap-boxed shared state for the multiplexed PTY worker (single-element `Vec`
@@ -618,6 +620,7 @@ priv fn bt_mux_send_tx_slot(
     if data.len == 0u64 {
         return
     }
+    if slot.left.len() > 0u64 { bt_mux_leave(mut slot.left, data); return }
     if slot.tx_off < slot.tx_buf.len() {
         bt_mux_queue_tx_bytes(mut slot, data)
         bt_mux_flush_tx_slot(mut slot)
@@ -627,7 +630,7 @@ priv fn bt_mux_send_tx_slot(
         let flush_err: bool = io_flush(mut slot.local)
         if flush_err {
             io_clear_tx(mut slot.local)
-            if io_is_kept(slot.local) { bt_mux_queue_tx_bytes(mut slot, data) }
+            if io_is_kept(slot.local) { bt_mux_leave(mut slot.left, data) }
             return
         }
     }
@@ -650,7 +653,7 @@ priv fn bt_mux_send_tx_slot(
             sent += take_now
         } else if hard_err {
             io_clear_tx(mut slot.local)
-            if io_is_kept(slot.local) { bt_mux_queue_tx_bytes(mut slot, data[sent..data.len]) }
+            if io_is_kept(slot.local) { bt_mux_leave(mut slot.left, data[sent..data.len]) }
             return
         } else {
             break
@@ -736,20 +739,28 @@ priv fn bt_mux_pw_every(slot: BtMuxSlot, now_ns: u64) -> u64 {
 /// What was not sent to a pane whose connection is lost.
 priv struct BtMuxAdrift {
     mux_id: u64,
-    tx: std.bytes.Bytes,
-    /// See `hd_drops`.
-    cut: u8 = 0u8,
+    /// Each send by itself, for the holder judges every piece by its start: an answer of the terminal, or typing.
+    left: Vec<std.bytes.Bytes>,
 }
 
-/// Takes what waits for this pane, `.None` when its connection is not lost.
-priv fn bt_mux_take_adrift(mut adrift: Vec<BtMuxAdrift>, mux_id: u64) -> Option<std.bytes.Bytes> {
+priv fn bt_mux_leave(mut left: Vec<std.bytes.Bytes>, bytes: [u8]) {
+    let size: u64 = bytes.len()
+    for b in left { size += b.len() }
+    if size > bt_MUX_MAX_TX_PER_PANE { return }
+    let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+    piece.push_bytes(bytes)
+    left.push(move piece)
+}
+
+/// Takes what waits for this pane.
+priv fn bt_mux_take_adrift(mut adrift: Vec<BtMuxAdrift>, mux_id: u64) -> Vec<std.bytes.Bytes> {
     for i in 0..adrift.len() {
         if adrift[i].mux_id != mux_id { continue }
-        let .Some(a) = adrift.try_remove(i) else { return .None }
-        let BtMuxAdrift { tx, .. } = move a
-        return .Some(move tx)
+        let .Some(a) = adrift.try_remove(i) else { break }
+        let BtMuxAdrift { left, .. } = move a
+        return move left
     }
-    .None
+    Vec.new<std.bytes.Bytes>()
 }
 
 priv fn bt_mux_send(
@@ -758,10 +769,7 @@ priv fn bt_mux_send(
     if bytes.len() == 0u64 { return }
     for i in 0..adrift.len() {
         if adrift[i].mux_id != mux_id { continue }
-        // It all goes out as one piece, which the holder judges by its start. So the terminal's own answers, by then too
-        // late for the program, must not take the typing with them.
-        let answer: bool = hd_drops(mut adrift[i].cut, bytes, false)
-        if !answer && adrift[i].tx.len() + bytes.len() <= bt_MUX_MAX_TX_PER_PANE { adrift[i].tx.push_bytes(bytes) }
+        bt_mux_leave(mut adrift[i].left, bytes)
         return
     }
     if bt_mux_find_slot(slots, mux_id) is .Some(idx) && !slots[idx].draining {
@@ -842,10 +850,11 @@ priv fn bt_mux_worker_main(
                 .Add { mux_id, local } => {
                     bt_mux_remove_slot(mut slots, mut poller, mux_id)
                     let pty_fd: i32 = io_raw_fd(local)
+                    let left: Vec<std.bytes.Bytes> = bt_mux_take_adrift(mut adrift, mux_id)
                     slots.push(BtMuxSlot {
                         mux_id,
                         local: move local,
-                        tx_buf: bt_mux_take_adrift(mut adrift, mux_id) ?? std.bytes.Bytes.new(),
+                        tx_buf: std.bytes.Bytes.new(),
                         tx_off: 0u64,
                         fd: pty_fd,
                         reg_state: 0u8,
@@ -857,6 +866,8 @@ priv fn bt_mux_worker_main(
                         last_pw: false,
                         last_pw_check_ns: 0u64,
                     })
+                    let at: u64 = slots.len() - 1u64
+                    for b in left { bt_mux_send_tx_slot(mut slots[at], b.view_of()) }
                 }
                 .Remove { mux_id } => {
                     bt_mux_remove_slot(mut slots, mut poller, mux_id)
@@ -978,9 +989,11 @@ priv fn bt_mux_worker_main(
                 }
             }
             if slots[i].draining && io_is_lost(slots[i].local) {
-                let tx: std.bytes.Bytes = std.bytes.Bytes.new()
-                if slots[i].tx_off < slots[i].tx_buf.len() { tx.push_bytes(slots[i].tx_buf.view_of()[slots[i].tx_off..slots[i].tx_buf.len()]) }
-                adrift.push(BtMuxAdrift { mux_id: slot_id, tx: move tx })
+                let left: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+                if slots[i].tx_off < slots[i].tx_buf.len() { bt_mux_leave(mut left, slots[i].tx_buf.view_of()[slots[i].tx_off..slots[i].tx_buf.len()]) }
+                let later: Vec<std.bytes.Bytes> = std.mem.replace(mut slots[i].left, Vec.new<std.bytes.Bytes>())
+                for b in move later { left.push(move b) }
+                adrift.push(BtMuxAdrift { mux_id: slot_id, left: move left })
                 out_events.push(BtMuxEvent.Lost { mux_id: slot_id })
                 bt_mux_remove_slot(mut slots, mut poller, slot_id)
                 removed = true
