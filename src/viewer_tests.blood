@@ -98,8 +98,9 @@ test "an Esc a page leaves unused closes or hides it, while it is on screen" {
 test "the tree tells what Esc does to a web page, and a page session takes no --esc" {
     for (esc, there) in [("hide", true), ("", false)] {
         let w: std.json.Writer = std.json.Writer.new()
-        pg_node(mut w, PgPage { view: 1u64, kind: .Url, source: "https://example.com", grant: "", flags: 0u64, esc: esc.clone() }, "a", "", false)
-        assert w.finish().contains("\"esc\":\"hide\"") == there
+        pg_node(mut w, PgPage { view: 1u64, kind: .Url, source: "https://example.com", grant: "", flags: 0u64, esc: esc.clone() }, "a", "", false, 1.15)
+        let said: str = w.finish()
+        assert said.contains("\"esc\":\"hide\"") == there && said.contains("\"zoom\":1.15,")
     }
     provide {
         NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
@@ -113,5 +114,105 @@ test "the tree tells what Esc does to a web page, and a page session takes no --
         bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
         let said: str = agt_run(mut app, "{\"cmd\":\"session.page\",\"args\":{\"url\":\"https://example.com\",\"esc\":\"close\"}}", mux)
         assert said.contains("a page session takes no --esc")
+    }
+}
+
+priv fn vwt_page(kind: PgKind, source: str, title: str) -> PgPage {
+    PgPage { view: 1u64, kind, source: source.clone(), grant: "", flags: 0u64, state: "loaded", title: title.clone() }
+}
+
+test "a page's strip names its file or site after the title, and never a login" {
+    assert pg_label(vwt_page(.Html, "/w/report.html", "Q3")) == ("Q3", "report.html", "/w/report.html")
+    assert pg_label(vwt_page(.Html, "/w/report.html", "")) == ("report.html", "", "/w/report.html")
+    assert pg_label(vwt_page(.Url, "https://me:pw@Example.com:443/a?b#c", "Hi")) == ("Hi", "https://example.com", "https://example.com/a?b#c")
+    assert pg_name(vwt_page(.Url, "http://me:pw@box:80/a", "")) == "http://box"
+    // A site of this Mac goes by its title, but not without one, nor when it failed.
+    let near: PgPage = vwt_page(.Url, "http://localhost:3000/", "Dev")
+    assert pg_label(near) == ("Dev", "", "http://localhost:3000/")
+    assert pg_label(vwt_page(.Url, "http://localhost:3000/", "")).0 == "http://localhost:3000"
+    assert pg_label(PgPage { state: "failed", error: "refused", ..near }) == ("refused", "http://localhost:3000", "http://localhost:3000/")
+    // Only a page that may browse names the site it went on to; a file names the file.
+    let far: PgPage = PgPage { url: "https://other.org/x", ..vwt_page(.Url, "https://example.com/", "T") }
+    assert pg_label(far).1 == "https://example.com"
+    assert pg_label(PgPage { flags: NV_BROWSE, ..far }).1 == "https://other.org"
+    assert pg_label(PgPage { url: "file:///w/two%20b.html#x", ..vwt_page(.Html, "/w/one.html", "T") }) == ("T", "two b.html", "/w/two b.html")
+    assert pg_label(PgPage { url: "about:blank", ..vwt_page(.Markdown, "/w/a.md", "") }).0 == "a.md"
+}
+
+test "--url over plain http is only for this Mac and its network" {
+    assert vwt_spec("{\"url\":\"http://example.com\"}") is .Err(e) && e == "session.overlay.open: plain http is only for this Mac and its network; use https"
+    assert vwt_spec("{\"url\":\"http://192.168.1.4:8080/\"}") is .Ok(.Some(_)) && vwt_spec("{\"url\":\"https://example.com\"}") is .Ok(.Some(_))
+    assert vwt_spec("{\"url\":\"http://[1/\"}") is .Err(bad) && bad.contains("must be an absolute http or https URL")
+    // A login before the host, or a backslash after it, does not make a site loopback.
+    assert vwt_spec("{\"url\":\"http://127.0.0.1:80/\",\"chromeless\":true}") is .Ok(.Some(_))
+    for u in ["https://localhost@evil.com/", "https://evil.com\\\\@localhost/", "http://me@localhost/", "http://10.0.0.1/"] {
+        assert vwt_spec("{\"url\":\"${u}\",\"chromeless\":true}") is .Err(_)
+    }
+    // One saved before is not loaded either.
+    provide { NvSys, std.sys.Fs.Empty } { assert pg_load(vwt_page(.Url, "http://example.com/", "")) == PG_EXPOSED }
+}
+
+test "the zoom of pages goes by its steps and stops at the ends" {
+    let z: f32 = 1.0
+    for _ in 0u64..20u64 { z = pg_zoom_step(z, 1i32) }
+    assert z == 3.0
+    for _ in 0u64..20u64 { z = pg_zoom_step(z, -1i32) }
+    assert z == 0.5 && pg_zoom_step(z, 0i32) == 1.0
+    assert pg_zoom_step(1.0, 1i32) == 1.15 && pg_zoom_step(1.1499, 1i32) == 1.25 && pg_zoom_step(1.1, -1i32) == 1.0
+}
+
+test "font zooms the page that hides the terminal it names, and changes the font otherwise" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let (t, ws) = trt_make(["a", "b"])
+        ws.active = 0u64
+        let left: PaneId = ws.tabs[0u64].focused
+        app.wins[0u64].model.tree = move t
+        app.wins[0u64].model.ws = move ws
+        let size: f32 = app.cfg.font_size
+        let _ = agt_run(mut app, "{\"cmd\":\"font.inc\"}", mux)
+        assert app.cfg.font_size == size + 1.0 && app.cfg.page_zoom == 1.0
+        assert agt_run(mut app, "{\"cmd\":\"font.inc\",\"args\":{\"pane\":\"right\"}}", mux).contains("no split")
+        assert agt_run(mut app, "{\"cmd\":\"font.inc\",\"target\":\"nobody\"}", mux).contains("\"ok\":false")
+        assert app.cfg.font_size == size + 1.0
+
+        // Over the left pane alone, a page takes the command for it and the key, not those for the right one.
+        let .Some(right) = ly_split(mut app.wins[0u64].model.ws, SplitDir.Horizontal) else { assert false; return }
+        app.wins[0u64].model.tree.sessions[0u64].panes = [TrPane { pane: left, id: "p1", cwd: "" }, TrPane { pane: right, id: "p2", cwd: "" }]
+        let over: PaneId = PaneId { raw: 901u64 }
+        app.wins[0u64].model.ws.tabs[0u64].over.push(LyOver { base: left, front: over, hidden: false })
+        app.wins[0u64].model.tree.sessions[0u64].covers.push(dmtm_page(.Pane, app.wins[0u64].model.ws.tabs[0u64].id, over, .Some(left)))
+        assert agt_run(mut app, "{\"cmd\":\"font.inc\"}", mux).contains("\"id\":\"a\"")
+        assert app.cfg.page_zoom == 1.15 && app.wins[0u64].model.cfg.page_zoom == 1.15 && app.cfg.font_size == size + 1.0
+        let _ = agt_run(mut app, "{\"cmd\":\"font.dec\",\"args\":{\"pane\":\"right\"}}", mux)
+        assert app.cfg.page_zoom == 1.15 && app.cfg.font_size == size
+        assert ly_focus_pane(mut app.wins[0u64].model.ws, left)
+        bt_exec_action(mut app, 1u64, .FontIncrease, mux, 0u64)
+        assert app.cfg.page_zoom == 1.25 && app.cfg.font_size == size
+        assert ly_focus_pane(mut app.wins[0u64].model.ws, right)
+        bt_exec_action(mut app, 1u64, .FontIncrease, mux, 0u64)
+        assert app.cfg.page_zoom == 1.25 && app.cfg.font_size == size + 1.0
+        // The session in front is not the one meant.
+        let _ = agt_run(mut app, "{\"cmd\":\"font.dec\",\"target\":\"b\"}", mux)
+        assert app.cfg.page_zoom == 1.25 && app.cfg.font_size == size
+        // The dashboard's terminals are in front of the page.
+        assert ly_focus_pane(mut app.wins[0u64].model.ws, over) || ly_focus_pane(mut app.wins[0u64].model.ws, left)
+        assert pg_zooms(app.wins[0u64].model)
+        app.wins[0u64].model.dash = .Some(DsGrid { panes: [left, right] })
+        assert !pg_zooms(app.wins[0u64].model)
+        app.wins[0u64].model.dash = .None
+        assert ds_cover(app.wins[0u64].model, app.wins[0u64].model.tree.sessions[0u64], left) == .Some(("HTML overlay", "", "https://example.com"))
+        assert ds_cover(app.wins[0u64].model, app.wins[0u64].model.tree.sessions[0u64], right) is .None
+        // A page put away hides nothing.
+        app.wins[0u64].model.tree.sessions[0u64].covers[0u64].hidden = true
+        let _ = agt_run(mut app, "{\"cmd\":\"font.reset\"}", mux)
+        assert app.cfg.page_zoom == 1.25 && app.cfg.font_size == dm_FONT_SIZE_PT
     }
 }
