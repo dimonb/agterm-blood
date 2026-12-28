@@ -115,7 +115,7 @@ uint64_t agb_key_base(uint64_t vk) {
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512, AgbFar = 1024, AgbAway = 2048,
 };
 
 void agb_insert_track(WKUserContentController *ucc);
@@ -334,26 +334,41 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     return !host.length || ([host containsString:@"."] && ![host hasSuffix:@".local"] && ![host hasSuffix:@".localhost"]);
 }
 
+/// Whether a page of another Mac leads to this one's loopback: `fp_loopback`, for where a redirect, a script, a link or a
+/// frame goes: change both together.
+- (BOOL)astray:(NSURL *)url {
+    if (!(self.flags & AgbAway) || url.isFileURL) return NO;
+    NSString *host = [url.host.lowercaseString ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
+    struct in_addr four;
+    struct in6_addr six;
+    if (inet_pton(AF_INET, host.UTF8String, &four) == 1) return ntohl(four.s_addr) >> 24 == 127 || four.s_addr == 0;
+    if (inet_pton(AF_INET6, host.UTF8String, &six) == 1)
+        return IN6_IS_ADDR_LOOPBACK(&six) || IN6_IS_ADDR_UNSPECIFIED(&six) ||
+               (IN6_IS_ADDR_V4MAPPED(&six) && (six.s6_addr[12] == 127 || !(six.s6_addr[12] | six.s6_addr[13] | six.s6_addr[14] | six.s6_addr[15])));
+    if ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
+    return [host isEqual:@"localhost"] || [host hasSuffix:@".localhost"];
+}
+
 /// Asks whether to open the link in the browser, and returns whether it does. The question takes the keyboard, and a
 /// script can press a link too, so only the user's own press in a page on screen gets it, and Return does not open
-/// the link.
-- (BOOL)offer:(WKNavigationAction *)a {
+/// the link. One that leads `astray` is only named.
+- (BOOL)offer:(WKNavigationAction *)a astray:(BOOL)astray {
     NSURL *url = a.request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     NSWindow *window = self.box.window;
     if (a.navigationType != WKNavigationTypeLinkActivated) return NO;
     if ([a respondsToSelector:@selector(_isUserInitiated)] && !a._isUserInitiated) return NO;
     if (!([scheme isEqual:@"http"] || [scheme isEqual:@"https"])) return NO;
-    if (self.web.refused || !window.isVisible || window.attachedSheet || self.web.isHiddenOrHasHiddenAncestor) return NO;
+    if ((self.web.refused && !astray) || !window.isVisible || window.attachedSheet || self.web.isHiddenOrHasHiddenAncestor) return NO;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"Open this link in the browser?";
+    alert.messageText = astray ? @"A page of another Mac cannot open this Mac's loopback" : @"Open this link in the browser?";
     alert.informativeText = [NSString stringWithFormat:@"%@://%@", scheme, url.host ?: @""];
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert addButtonWithTitle:@"Open"];
+    [alert addButtonWithTitle:astray ? @"OK" : @"Cancel"];
+    if (!astray) [alert addButtonWithTitle:@"Open"];
     __weak AgbWebView *web = self.web;
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse r) {
         if (r == NSAlertSecondButtonReturn) [NSWorkspace.sharedWorkspace openURL:url];
-        else web.refused = YES;
+        else if (!astray) web.refused = YES;
     }];
     return YES;
 }
@@ -365,8 +380,10 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     // A frame may show what an image could: any web page, but only files inside the grant.
     BOOL ok = a.targetFrame && ([self allows:a.request.URL] || (frame && !a.request.URL.isFileURL));
     BOOL exposed = ok && [self exposed:a.request.URL];
-    if (exposed) ok = NO;
-    BOOL asked = !ok && [self offer:a];
+    BOOL astray = [self astray:a.request.URL];
+    if (exposed || astray) ok = NO;
+    BOOL asked = !ok && [self offer:a astray:astray];
+    if (astray && a.targetFrame && !frame && !asked) emit(self, @"failed", @{ @"error" : @"a page of another Mac cannot open this Mac's loopback" });
     if (exposed && !frame && !asked) emit(self, @"failed", @{ @"error" : [NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host] });
     done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
 }
@@ -386,10 +403,10 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     [self report];
     emit(self, @"failed", @{ @"error" : @"the page's process ended" });
 }
-- (void)webViewDidClose:(WKWebView *)w { emit(self, @"close", nil); }
+- (void)webViewDidClose:(WKWebView *)w { emit(self, @"closed", nil); }
 - (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c
     forNavigationAction:(WKNavigationAction *)a windowFeatures:(WKWindowFeatures *)f {
-    [self offer:a];
+    [self offer:a astray:[self astray:a.request.URL]];
     return nil;
 }
 - (void)webView:(WKWebView *)w runOpenPanelWithParameters:(WKOpenPanelParameters *)p initiatedByFrame:(WKFrameInfo *)f
@@ -589,7 +606,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             if (flags & (AgbNavigation | AgbRow)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             [views addObjectsFromArray:@[ p.label, p.source, rest ]];
             // Only a file's or a site's own page can do without the app, not one made here of markdown.
-            if ((flags & AgbNavigation) && !(flags & AgbViewer)) {
+            if ((flags & AgbNavigation) && !(flags & (AgbViewer | AgbFar))) {
                 [views addObject:strip_button(p, @"safari", @"Open in Browser", @selector(browserTapped))];
                 [views addObject:(flags & AgbBridge) ? strip_button(p, @"arrow.up.forward.app", @"Show in Finder", @selector(finderTapped))
                                                      : strip_button(p, @"link", @"Copy Link", @selector(linkTapped))];

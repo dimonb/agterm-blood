@@ -1,0 +1,237 @@
+/// Which notifications of a session on another Mac were counted here already. Each one has a number: the holder of a shell
+/// numbers those of its programs and tells every window that attaches how far it is, so that the pane here and the host's
+/// report mean the same one by the same number. The others of a session, such as those of `notify`, its host numbers. A
+/// holder and each start of an app have a name of their own in `key`, so a number is never used twice.
+namespace bterm
+
+/// Numbers from `a` to `b`, both included.
+@derive(Copy, Eq, Show)
+priv struct TaRange { priv a: u64, priv b: u64 }
+
+/// What a host tells of one source of notifications: it knows them after number `from`, up to `last`. Those in `quiet` it
+/// did not count, as its user was typing there or they came too soon after another.
+@derive(Eq, Show)
+priv struct TaSent {
+    priv session: str,
+    priv key: str,
+    priv from: u64,
+    priv last: u64,
+    priv quiet: Vec<TaRange> = Vec.new<TaRange>(),
+}
+
+/// What was counted here of one source: all up to `floor`, and `above`.
+@derive(Eq, Show)
+priv struct TrTally {
+    priv key: str,
+    priv floor: u64,
+    priv above: Vec<TaRange> = Vec.new<TaRange>(),
+}
+
+/// The bounds of what another Mac can make this one keep, and of what is kept for others.
+priv const TA_KEYS: u64 = 64u64
+priv const TA_LISTED: u64 = 24u64
+priv const TA_RANGES: u64 = 64u64
+priv const TA_SENT: u64 = 1_024u64
+priv const TA_KEY_MAX: u64 = 64u64
+
+/// The name of the notification by which `__attach` tells the pane here its numbers. It is never complete, so nothing else
+/// shows it.
+priv const TA_MARK: str = "agterm-blood-noted"
+
+priv fn ta_key(daemon: str, born: u64) -> str { "${daemon}-${born}" }
+
+priv fn ta_mark(born: u64, last: u64) -> str { "\x1b]99;i=${TA_MARK}:d=0;${born}-${last}\x1b\\" }
+
+/// The numbers of an `HD_NOTED` or of a mark: when the holder began, and its last notification.
+priv fn ta_parse(text: str) -> Option<(u64, u64)> {
+    let at: u64 = text.find("-") ?? return .None
+    let (.Some(born), .Some(last)) = (dm_parse_u64(text[0u64..at]), dm_parse_u64(text[at + 1u64..text.len()])) else { return .None }
+    .Some((born, last))
+}
+
+/// Adds `n` to the ranges. `false` when it was there. Over the bound the oldest go.
+priv fn ta_add(mut r: Vec<TaRange>, n: u64) -> bool {
+    for x in r { if x.a <= n && n <= x.b { return false } }
+    for i in 0..r.len() {
+        if r[i].b.saturating_add(1u64) == n { r[i] = TaRange { b: n, ..r[i] }; return true }
+        if n.saturating_add(1u64) == r[i].a { r[i] = TaRange { a: n, ..r[i] }; return true }
+    }
+    if r.len() >= TA_RANGES { let _ = r.try_remove(0u64) }
+    r.push(TaRange { a: n, b: n })
+    true
+}
+
+/// How many numbers after `lo` up to `hi` are in none of `taken`. They can be anything, so nothing counts them one by one.
+priv fn ta_free(lo: u64, hi: u64, taken: [TaRange]) -> u64 {
+    let (at, out): (u64, u64) = (lo, 0u64)
+    while at < hi {
+        // The next number is taken as far as `end`, or free up to the next range.
+        let (end, next): (u64, u64) = (at, hi)
+        for x in taken {
+            if x.b <= at || x.a > hi { continue }
+            if x.a <= at + 1u64 { end = std.num.max(end, std.num.min(x.b, hi)) } else { next = std.num.min(next, x.a - 1u64) }
+        }
+        if end > at { at = end } else { out = out.saturating_add(next - at); at = next }
+    }
+    out
+}
+
+/// The source `key` of a session here, made when there is none. The one used last stands last.
+priv fn ta_sent(mut agent: BtAgent, session: str, key: str, from: u64) -> u64 {
+    let at: Option<u64> = .None
+    for i in 0..agent.tallies.len() { if agent.tallies[i].key == key && agent.tallies[i].session == session { at = .Some(i) } }
+    let t: TaSent = TaSent { session: session.clone(), key: key.clone(), from, last: from }
+    if at is .Some(i) { if agent.tallies.try_remove(i) is .Some(had) { t = move had } } else if agent.tallies.len() >= TA_SENT { let _ = agent.tallies.try_remove(0u64) }
+    agent.tallies.push(move t)
+    agent.tallies.len() - 1u64
+}
+
+/// A notification of a session here that no holder numbers. `quiet`: other Macs do not count it either.
+priv fn ta_own(mut agent: BtAgent, session: str, quiet: bool) {
+    // One count for all sessions: a source that went over the bound comes back above the numbers it had.
+    let i: u64 = ta_sent(mut agent, session, "own-${agent.run_id}", agent.own_last)
+    agent.own_last = agent.own_last.saturating_add(1u64)
+    let n: u64 = agent.tallies[i].last.saturating_add(1u64)
+    agent.tallies[i].last = n
+    if quiet { let _ = ta_add(mut agent.tallies[i].quiet, n) }
+}
+
+/// The session that `pane` belongs to, as a pane or its scratch terminal, the name of its holder, and whether that is on
+/// another Mac.
+priv fn ta_holder(m: BtWinModel, pane: PaneId) -> Option<(u64, str, bool)> {
+    for si in 0..m.tree.sessions.len() {
+        let s: view TrSession = m.tree.sessions[si]
+        for p in s.panes { if p.pane == pane { return .Some((si, if p.far.is_empty() { kp_name(p.id) } else { p.far.clone() }, !p.far.is_empty())) } }
+        for c in s.covers { if c.pane == pane { return .Some((si, if c.far.is_empty() { kp_name(c.id) } else { c.far.clone() }, !c.far.is_empty())) } }
+    }
+    .None
+}
+
+/// The holder of pane `pi` said how far its numbers are.
+priv fn ta_noted(mut app: BtApp, wi: u64, pi: u64, born: u64, last: u64) {
+    app.wins[wi].model.panes[pi].noted = .Some((born, last))
+    let .Some((si, daemon, far)) = ta_holder(app.wins[wi].model, app.wins[wi].model.panes[pi].id) else { return }
+    if far { return }
+    let i: u64 = ta_sent(mut app.agent, app.wins[wi].model.tree.sessions[si].id, ta_key(daemon, born), last)
+    app.agent.tallies[i].last = std.num.max(app.agent.tallies[i].last, last)
+}
+
+/// What is left to do here for a notification: all of it, all but the count, which the host's report brings, or nothing, as
+/// it was counted before.
+@derive(Copy, Eq, Show)
+priv enum TaTurn { Count, Tell, Skip }
+
+/// A program in pane `pi` sent a notification, which is `quiet` when it is not counted here.
+priv fn ta_pass(mut app: BtApp, wi: u64, pi: u64, quiet: bool) -> TaTurn {
+    let of: Option<(u64, u64)> = match app.wins[wi].model.panes[pi].noted {
+        .Some((born, last)) => .Some((born, last.saturating_add(1u64))),
+        .None => .None,
+    }
+    app.wins[wi].model.panes[pi].noted = of
+    let .Some((si, daemon, far)) = ta_holder(app.wins[wi].model, app.wins[wi].model.panes[pi].id) else { return .Count }
+    if far {
+        let .Some(row) = app.wins[wi].model.tree.sessions[si].far.clone() else { return .Count }
+        // A holder from before the numbers: the host counts what it sends among its own.
+        let .Some((born, n)) = of else { return if row.link == .Connected { .Tell } else { .Count } }
+        let k: u64 = ta_known(mut row, ta_key(daemon, born), 0u64)
+        let fresh: bool = n > row.tallies[k].floor && ta_add(mut row.tallies[k].above, n)
+        app.wins[wi].model.tree.sessions[si].far = .Some(move row)
+        return if fresh { .Count } else { .Skip }
+    }
+    let session: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    let .Some((born, n)) = of else {
+        // A holder from before the numbers: the pane of another Mac may have shown this one, and leaves the count to the
+        // report. An overlay shows nowhere else, so what was seen there is no news.
+        let over: bool = tr_find_cover(app.wins[wi].model.tree, app.wins[wi].model.panes[pi].id) is .Some((s, k)) && app.wins[wi].model.tree.sessions[s].covers[k].kind != .Scratch
+        ta_own(mut app.agent, session, quiet && over)
+        return .Count
+    }
+    let i: u64 = ta_sent(mut app.agent, session, ta_key(daemon, born), n - 1u64)
+    app.agent.tallies[i].last = std.num.max(app.agent.tallies[i].last, n)
+    if quiet { let _ = ta_add(mut app.agent.tallies[i].quiet, n) }
+    .Count
+}
+
+/// The mark of `__attach` in a pane of another Mac. Only the first one of a connection counts: a program there could send
+/// the same.
+priv fn ta_marked(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent) -> bool {
+    let .KittyNotification { notification, .. } = ext else { return false }
+    if notification.id != TA_MARK { return false }
+    if app.wins[wi].model.panes[pi].noted is .None && ta_holder(app.wins[wi].model, app.wins[wi].model.panes[pi].id) is .Some((_, _, far)) && far {
+        if ta_parse(notification.payload) is .Some((born, last)) { ta_noted(mut app, wi, pi, born, last) }
+    }
+    true
+}
+
+/// The sources of a session in its entry of the listing, those of panes that are gone too.
+priv fn ta_node(mut w: std.json.Writer, agent: BtAgent, session: str) {
+    let mine: Vec<u64> = Vec.new<u64>()
+    for i in 0..agent.tallies.len() { if agent.tallies[i].session == session { mine.push(i) } }
+    w.key("tallies")
+    w.begin_array()
+    for k in mine.len().saturating_sub(TA_LISTED)..mine.len() {
+        let t: view TaSent = agent.tallies[mine[k]]
+        w.begin_object()
+        w.field_str("key", t.key)
+        w.field_u64("from", t.from)
+        w.field_u64("last", t.last)
+        if !t.quiet.is_empty() {
+            w.key("quiet")
+            w.begin_array()
+            for r in t.quiet { w.begin_object(); w.field_u64("a", r.a); w.field_u64("b", r.b); w.end_object() }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// The place of `key` in what was counted of a row, made when there is none. The one used last stands last.
+priv fn ta_known(mut far: TrFar, key: str, floor: u64) -> u64 {
+    let at: Option<u64> = .None
+    for i in 0..far.tallies.len() { if far.tallies[i].key == key { at = .Some(i) } }
+    let t: TrTally = TrTally { key: key.clone(), floor }
+    if at is .Some(i) { if far.tallies.try_remove(i) is .Some(had) { t = move had } } else if far.tallies.len() >= TA_KEYS { let _ = far.tallies.try_remove(0u64) }
+    far.tallies.push(move t)
+    far.tallies.len() - 1u64
+}
+
+/// The sources of the panes of row `si` that are connected, and the last number each pane has shown. What a report has
+/// beyond that is on its way through the pane, or counts once the pane has ended without it.
+priv fn ta_live(m: BtWinModel, si: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    for pane in rm_far_panes(m.tree.sessions[si]) {
+        let (.Some(pi), .Some((_, daemon, _))) = (bt_find_pane_idx(m.panes.view_of(), pane), ta_holder(m, pane)) else { continue }
+        if m.panes[pi].running && (m.panes[pi].noted is .Some((born, last))) { out.push((ta_key(daemon, born), last)) }
+    }
+    out
+}
+
+/// How many notifications the entry of a row brings that were not counted here. The first report of a link says where the
+/// host is: as in agterm, those from before do not count.
+priv fn ta_report(mut far: TrFar, e: std.json.DocNode, live: [(str, u64)]) -> u64 {
+    let begun: bool = far.begun
+    far.begun = true
+    let .Some(list) = e.get("tallies") else { return 0u64 }
+    let more: u64 = 0u64
+    for i in 0..std.num.min(list.len(), TA_LISTED) {
+        let .Some(t) = list.at(i) else { continue }
+        let (.Some(key), .Some(last)) = (ca_str(t, "key"), ca_u64(t, "last")) else { continue }
+        if key.is_empty() || key.len() > TA_KEY_MAX { continue }
+        let from: u64 = ca_u64(t, "from") ?? 0u64
+        for l in live { if l.0 == key { last = std.num.min(last, l.1) } }
+        let k: u64 = ta_known(mut far, key, from)
+        if begun {
+            let taken: Vec<TaRange> = far.tallies[k].above.clone()
+            if t.get("quiet") is .Some(quiet) {
+                for q in 0..std.num.min(quiet.len(), TA_RANGES) { if quiet.at(q) is .Some(r) { taken.push(TaRange { a: ca_u64(r, "a") ?? 0u64, b: ca_u64(r, "b") ?? 0u64 }) } }
+            }
+            more = more.saturating_add(ta_free(std.num.max(far.tallies[k].floor, from), last, taken.view_of()))
+        }
+        // An answer can be older than the last report, and takes nothing back.
+        let floor: u64 = std.num.max(far.tallies[k].floor, last)
+        far.tallies[k].floor = floor
+        far.tallies[k].above.retain(|r| r.b > floor)
+    }
+    more
+}
