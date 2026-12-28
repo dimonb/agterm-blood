@@ -84,10 +84,12 @@ priv fn pg_str(from: buf<u8>, len: u64) -> str {
 priv fn pg_escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
 
 /// Reads the page's source again and shows it. Returns why it could not.
-priv fn pg_load(p: PgPage) -> str needs { NvSys, std.sys.Fs } {
+priv fn pg_load(shown: PgPage) -> str needs { NvSys, std.sys.Fs } {
+    let p: PgPage = fp_here(shown)
     if p.kind == .Url {
         let .Some(url) = pg_parse(p.source) else { return "invalid URL: ${p.source}" }
         if pg_exposed(url) { return PG_EXPOSED }
+        if p.far is .Some(f) && !fp_barred(f.host, url).is_empty() { return fp_barred(f.host, url) }
         // As it was read here, so that WebKit cannot take the address for another one.
         return if NvSys.page_load(p.view, 2u64, nv(url.text).view_of(), []) == 1u64 { "" } else { "invalid URL: ${p.source}" }
     }
@@ -113,15 +115,27 @@ priv fn pg_load(p: PgPage) -> str needs { NvSys, std.sys.Fs } {
     ""
 }
 
-/// Loads the page at `at` from its source. A page that cannot be read says why in its place.
+/// Shows `text` in the middle of a view, in place of its page.
+priv fn pg_say(view: u64, text: str) needs { NvSys } {
+    let html: str = "<style>body{margin:0;height:100vh;display:grid;place-items:center;text-align:center;opacity:.7}</style><p style='padding:12px;overflow-wrap:anywhere'>${pg_escape(text)}</p>"
+    let _ = NvSys.page_load(view, 0u64, nv(html).view_of(), [])
+}
+
+/// Loads the page at `at` from its source again. One of another Mac's files has to be fetched first, and shows later.
 priv fn pg_reload(mut app: BtApp, at: PgAt) -> str needs { NvSys, std.sys.Fs } {
+    let .Some(p) = pg_get(app, at) else { return "" }
+    if fp_filed(p) { fp_want(mut app, at); return "" }
+    pg_show(mut app, at)
+}
+
+/// Loads the page at `at` from what is on this Mac. A page that cannot be read says why in its place.
+priv fn pg_show(mut app: BtApp, at: PgAt) -> str needs { NvSys, std.sys.Fs } {
     let .Some(p) = pg_get(app, at) else { return "" }
     let bad: str = pg_load(p)
     if bad.is_empty() {
         pg_set(mut app, at, PgPage { state: "loading", error: "", note: false, ..p })
     } else {
-        let html: str = "<style>body{margin:0;height:100vh;display:grid;place-items:center;text-align:center;opacity:.7}</style><p style='padding:12px;overflow-wrap:anywhere'>${pg_escape(bad)}</p>"
-        let _ = NvSys.page_load(p.view, 0u64, nv(html).view_of(), [])
+        pg_say(p.view, bad)
         pg_set(mut app, at, PgPage { state: "failed", error: bad.clone(), note: true, ..p })
     }
     pg_relabel(app, at)
@@ -271,9 +285,10 @@ priv fn pg_source(p: PgPage) -> (str, str) {
         if moved && p.url.starts_with("file://") && pg_parse(p.url) is .Some(url) {
             let path: str = ""
             try { std.url.decode_segment(url.path, mut path)? } catch { std.Malformed { .. } => { path = url.path.clone() } }
-            return (pg_file_name(path), path)
+            path = fp_there(p, path)
+            return (pg_file_name(path), if p.far is .Some(f) { "${f.host}:${path}" } else { path })
         }
-        return (pg_file_name(p.source), p.source.clone())
+        return (pg_file_name(p.source), if p.far is .Some(f) { "${f.host}:${p.source}" } else { p.source.clone() })
     }
     let at: str = if moved && p.flags & NV_BROWSE != 0u64 { p.url.clone() } else { p.source.clone() }
     let .Some(url) = pg_parse(at) else { return (at.clone(), at) }
@@ -350,7 +365,7 @@ priv fn pg_in_sight(s: TrSession, at: Option<u64>) -> bool {
 
 /// What the view of a page has to know about the cover it is in.
 priv fn pg_place_flags(p: PgPage, cover: TrCoverKind) -> u64 {
-    if cover == .Page { NV_ROW } else if pg_on_esc(p, cover).is_empty() { 0u64 } else { NV_ESC }
+    if cover == .Page { if fp_filed(p) { NV_ROW | NV_FAR } else { NV_ROW } } else if pg_on_esc(p, cover).is_empty() { 0u64 } else { NV_ESC }
 }
 
 /// Makes the web view of the page at `at`, which has none yet, and loads it. Returns why it could not.
@@ -376,7 +391,7 @@ priv fn pg_attach(mut app: BtApp, at: PgAt) -> str needs { NvSys, ui.WindowHost,
         pg_set(mut app, at, PgPage { state: "failed", error: "the window cannot show pages", ..p })
         return "the window cannot show pages"
     }
-    NvSys.page_home(number, nv(session).view_of(), nv(app.wins[wi].model.uuid).view_of(), nv(if p.kind == .Url { "" } else { p.source.clone() }).view_of())
+    NvSys.page_home(number, nv(session).view_of(), nv(app.wins[wi].model.uuid).view_of(), nv(if p.kind == .Url || p.far is .Some(_) { "" } else { p.source.clone() }).view_of())
     app.agent.page_live.push((number, id))
     pg_set(mut app, at, PgPage { view: number, ..p })
     pg_reload(mut app, at)
@@ -456,6 +471,12 @@ priv fn pg_close(
                 (c.kind, c.pane, c.tab)
             }
             if kind != .Page { bt_close_pane_force(mut app, win_id, pane, mux, now_ns); return }
+            // As ⌘W there: the session goes on on its own Mac.
+            if app.wins[wi].model.tree.mirror is .Some(_) {
+                let id: str = app.wins[wi].model.tree.sessions[i].id.clone()
+                mi_todo(mut app, wi, "session.detach", id, [])
+                return
+            }
             if tr_tab_index(app.wins[wi].model.ws, tab) is .Some(ti) { bt_close_tab_force(mut app, win_id, ti, mux, now_ns) }
         }
     }
@@ -495,6 +516,7 @@ priv fn pg_command(
                 let word: str = match page.kind { .Markdown => "a markdown", .Text => "a text", .Pdf => "a pdf", _ => "" }
                 if !word.is_empty() { return .Fail("${word} page opens only in its overlay") }
             }
+            if op > 2u64 && fp_filed(page) { return .Fail("the page's file is on ${if page.far is .Some(f) { f.host.clone() } else { "" }}") }
             if op > 2u64 && app.agent.hidden { return .Fail("${cmd} ${to} does not work under AGTERM_BLOOD_HIDDEN=1") }
             if NvSys.page_do(page.view, op) != 1u64 { return .Fail("the page cannot go ${to}") }
         }

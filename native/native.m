@@ -100,7 +100,7 @@ uint64_t agb_typed_key(uint64_t scalar) {
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512, AgbFar = 1024,
 };
 
 void agb_insert_track(WKUserContentController *ucc);
@@ -572,7 +572,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             if (flags & (AgbNavigation | AgbRow)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             [views addObjectsFromArray:@[ p.label, p.source, rest ]];
             // Only a file's or a site's own page can do without the app, not one made here of markdown.
-            if ((flags & AgbNavigation) && !(flags & AgbViewer)) {
+            if ((flags & AgbNavigation) && !(flags & (AgbViewer | AgbFar))) {
                 [views addObject:strip_button(p, @"safari", @"Open in Browser", @selector(browserTapped))];
                 [views addObject:(flags & AgbBridge) ? strip_button(p, @"arrow.up.forward.app", @"Show in Finder", @selector(finderTapped))
                                                      : strip_button(p, @"link", @"Copy Link", @selector(linkTapped))];

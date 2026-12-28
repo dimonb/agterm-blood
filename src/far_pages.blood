@@ -1,0 +1,358 @@
+/// Page sessions of another Mac: its listing says what a row shows, and the page is loaded here, in a view of this Mac. A web
+/// address is opened from here. The files of a page are fetched by a helper into a folder of their own, all of them before
+/// the page is shown, and again at each reload. `__page ID` gives them out there, `__getpage` takes them here.
+///
+/// The host is not trusted with this Mac: a page of its files has no `agterm` object, reads no file but its own copies, and
+/// an address that would mean this Mac is refused.
+namespace bterm
+
+/// What a page may bring: the files under its `--cwd` without those whose names begin with a dot, or its one file.
+priv const FP_MAX_FILES: u64 = 1_000u64
+priv const FP_MAX_BYTES: u64 = 33_554_432u64
+/// The same in the answer, where three bytes take four letters and each file has its name.
+priv const FP_MAX_ANSWER: u64 = 50_331_648u64
+priv const FP_RETRY_NS: u64 = 5_000_000_000u64
+/// What of a page's flags its host decides.
+priv const FP_FLAGS: u64 = 31u64
+
+/// The page of a row whose session is on another Mac.
+@derive(Eq, Show)
+priv struct PgFar {
+    priv host: str,
+    /// The folder with the copies, and in it the page's file; "" before the first one is here.
+    priv folder: str = "",
+    priv file: str = "",
+    /// To be fetched, not before `due_ns`.
+    priv wanted: bool = true,
+    priv due_ns: u64 = 0u64,
+    /// The request under way, 0 for none.
+    priv job: u64 = 0u64,
+}
+
+priv fn fp_folder(state_dir: str) -> str { "${state_dir}/far-pages" }
+
+/// Whether the page is a file of another Mac.
+priv fn fp_filed(p: PgPage) -> bool { p.far is .Some(_) && p.kind != .Url }
+
+/// Whether an address means the Mac that opens it.
+priv fn fp_loopback(url: std.url.Url) -> bool {
+    let bare: str = if url.host.starts_with("[") { url.host[1u64..url.host.len() - 1u64].clone() } else { url.host.clone() }
+    match http.parse_ip(bare) {
+        .Some(.V4 { addr }) => addr >> 24u32 == 127u32 || addr == 0u32,
+        .Some(.V6 { hi, lo }) => hi == 0u64 && (lo <= 1u64 || (lo >> 32u64 == 0xffffu64 && ((lo >> 24u64) & 0xffu64 == 127u64 || lo & 0xffff_ffffu64 == 0u64))),
+        .None => bare == "localhost" || bare.ends_with(".localhost") || bare == "localhost." || bare.ends_with(".localhost."),
+    }
+}
+
+/// Why the page of `host` at `url` is not opened here; "" when it is.
+priv fn fp_barred(host: str, url: std.url.Url) -> str { if fp_loopback(url) { "a page on ${host}'s loopback cannot be shown on this Mac" } else { "" } }
+
+/// The page of a session's entry in the listing.
+priv fn fp_node(mut w: std.json.Writer, s: TrSession) {
+    let .Some(k) = tr_cover_of(s, .Page) else { return }
+    let .Some(p) = s.covers[k].page else { return }
+    let it: SsPage = pr_save(s.covers[k].id, p)
+    w.field_str("content", "page")
+    w.key("page")
+    w.begin_object()
+    w.field_str("id", it.id)
+    w.field_str("kind", it.kind)
+    w.field_str("source", it.source)
+    if !it.grant.is_empty() { w.field_str("grant", it.grant) }
+    w.field_u64("flags", it.flags & FP_FLAGS)
+    if !it.color.is_empty() { w.field_str("color", it.color) }
+    w.end_object()
+}
+
+/// What a row here shows of the page in a host's entry. `.None` when it has none, or none that can be shown.
+priv fn fp_of(entry: std.json.DocNode) -> Option<SsPage> {
+    if ca_str(entry, "content") != .Some("page") { return .None }
+    let .Some(e) = entry.get("page") else { return .None }
+    let (id, kind, source): (str, str, str) = (ca_str(e, "id") ?? "", ca_str(e, "kind") ?? "", ca_str(e, "source") ?? "")
+    if !ms_is_uuid(id) || source.is_empty() || !(kind == "url" || kind == "html" || kind == "markdownFile") { return .None }
+    let color: str = ca_str(e, "color") ?? ""
+    // Only a page of this Mac's own server goes without the strip that says where it comes from.
+    let most: u64 = if kind == "url" { FP_FLAGS & ~NV_CHROMELESS } else { NV_SCRIPT | NV_NAVIGATION | NV_CHROMELESS }
+    let grant: str = if kind == "html" { ca_str(e, "grant") ?? "" } else { "" }
+    .Some(SsPage { id, kind, source, grant, flags: (ca_u64(e, "flags") ?? 0u64) & most, color: if bk_is_color(color) { color } else { "" } })
+}
+
+/// The page to load for `p`: a file of another Mac is read from its copy.
+priv fn fp_here(p: PgPage) -> PgPage {
+    match p.far { .Some(f) if p.kind != .Url => PgPage { source: f.file.clone(), grant: if p.grant.is_empty() { "" } else { f.folder.clone() }, ..p.clone() }, _ => p.clone() }
+}
+
+/// Where the file at `path` in the copies is on its own Mac.
+priv fn fp_there(p: PgPage, path: str) -> str {
+    let .Some(f) = p.far else { return path.clone() }
+    if f.folder.is_empty() || p.grant.is_empty() { return p.source.clone() }
+    for root in [f.folder.clone(), "/private${f.folder}"] { if path.starts_with("${root}/") { return "${p.grant}${path[root.len()..]}" } }
+    p.source.clone()
+}
+
+/// The page's files are asked for again.
+priv fn fp_want(mut app: BtApp, at: PgAt) needs { NvSys } {
+    let .Some(p) = pg_get(app, at) else { return }
+    let .Some(f) = p.far.clone() else { return }
+    pg_set(mut app, at, PgPage { far: .Some(PgFar { wanted: true, due_ns: 0u64, ..f }), ..p })
+}
+
+/// Says `text` in the page's place.
+priv fn fp_say(mut app: BtApp, at: PgAt, text: str, state: str) needs { NvSys } {
+    let .Some(p) = pg_get(app, at) else { return }
+    if p.note && p.error == text && p.state == state { return }
+    pg_say(p.view, text)
+    pg_set(mut app, at, PgPage { state: state.clone(), error: text.clone(), note: true, ..p })
+    pg_relabel(app, at)
+}
+
+/// Asks the hosts for the files of the pages that want them, and removes the copies of those that are gone.
+priv fn fp_tick(mut app: BtApp, now_ns: u64) needs { BtHost } {
+    let used: Vec<str> = Vec.new<str>()
+    let due: Vec<(PgAt, str, str, PgFar)> = Vec.new<(PgAt, str, str, PgFar)>()
+    for wi in 0..app.wins.len() {
+        for i in 0..app.wins[wi].model.tree.sessions.len() {
+            let s: view TrSession = app.wins[wi].model.tree.sessions[i]
+            for k in 0..s.covers.len() {
+                let .Some(p) = s.covers[k].page else { continue }
+                let .Some(f) = p.far else { continue }
+                if !f.folder.is_empty() { used.push(f.folder.clone()) }
+                if p.kind == .Url || p.view == 0u64 || !f.wanted || f.job != 0u64 || now_ns < f.due_ns { continue }
+                due.push((.Cover { wi, i, k }, if s.far is .Some(o) { o.session.clone() } else { "" }, s.covers[k].id.clone(), f.clone()))
+            }
+        }
+    }
+    let k: u64 = 0u64
+    while k < app.agent.copies.len() {
+        let folder: str = app.agent.copies[k].1.clone()
+        let waits: bool = false
+        for j in app.agent.remote.jobs { if j.id == app.agent.copies[k].0 { waits = true } }
+        if waits || used.contains(folder) { k += 1u64; continue }
+        fp_remove(folder)
+        let _ = app.agent.copies.try_remove(k)
+    }
+    for d in due {
+        let (at, session, page, f): (PgAt, str, str, PgFar) = (d.0, d.1.clone(), d.2.clone(), d.3.clone())
+        if rh_link(app.agent, f.host) != .Some(.Connected) { fp_say(mut app, at, "waiting for ${f.host}", "loading"); continue }
+        if f.folder.is_empty() { fp_say(mut app, at, "getting the page from ${f.host}", "loading") }
+        let job: RmJob = rm_job(mut app.agent, .Page, 0u64, f.host, page)
+        job.conn = 0u64
+        let id: u64 = job.id
+        let folder: str = "${fp_folder(app.agent.state_dir)}/${bt_fresh_id()}"
+        let words: Vec<str> = [app.agent.jobs.exe.clone(), "__getpage", ct_socket_path(app.agent.state_dir), "${id}", folder.clone(), fr_ssh(f.host, false, ["__page", session])]
+        if app.agent.jobs.exe.is_empty() || !kp_detach([], words.view_of(), "") {
+            fp_say(mut app, at, "cannot start ssh", "failed")
+            if pg_get(app, at) is .Some(p) { pg_set(mut app, at, PgPage { far: .Some(PgFar { wanted: false, ..f }), ..p }) }
+            continue
+        }
+        job.reply = folder.clone()
+        app.agent.remote.jobs.push(move job)
+        app.agent.copies.push((id, folder))
+        if pg_get(app, at) is .Some(p) { pg_set(mut app, at, PgPage { far: .Some(PgFar { wanted: false, job: id, ..f }), ..p }) }
+    }
+}
+
+/// The helper has the files, or knows why not. `heard`: the host itself refused.
+priv fn fp_done(mut app: BtApp, job: RmJob, root: std.json.DocNode, why: str, heard: bool, now_ns: u64) needs { BtHost } {
+    let found: Option<PgAt> = .None
+    for wi in 0..app.wins.len() {
+        for i in 0..app.wins[wi].model.tree.sessions.len() {
+            for k in 0..app.wins[wi].model.tree.sessions[i].covers.len() {
+                if app.wins[wi].model.tree.sessions[i].covers[k].page is .Some(p) && p.far is .Some(f) && f.job == job.id { found = .Some(PgAt.Cover { wi, i, k }) }
+            }
+        }
+    }
+    let .Some(at) = found else { return }
+    let .Some(p) = pg_get(app, at) else { return }
+    let .Some(f) = p.far.clone() else { return }
+    if !why.is_empty() {
+        // One that was not reached is asked again, the refusal of the host or of this Mac's ssh agent stands.
+        let again: bool = !heard && why != FR_REFUSED
+        pg_set(mut app, at, PgPage { far: .Some(PgFar { wanted: again || f.wanted, due_ns: now_ns + FP_RETRY_NS, job: 0u64, ..f }), ..p })
+        fp_say(mut app, at, if again { "${job.host} cannot be reached (${why}), retrying" } else { "${job.host}: ${why}" }, "failed")
+        return
+    }
+    let file: str = match root.get("result") { .Some(r) => ca_str(r, "file") ?? "", .None => "" }
+    pg_set(mut app, at, PgPage { far: .Some(PgFar { folder: job.reply.clone(), file: "${job.reply}/${file}", job: 0u64, ..f }), ..p })
+    let _ = pg_show(mut app, at)
+}
+
+/// Removes a folder of copies.
+priv fn fp_remove(folder: str) needs { std.sys.Fs, std.Log } {
+    try { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } } catch { e => dm_report_io("the copies of a page were not removed", e) }
+}
+
+/// Removes all copies: those of a run that ended early at the start, and this one's at its end.
+priv fn fp_clear(state_dir: str) needs { std.sys.Fs, std.Log } { if !state_dir.is_empty() { fp_remove(fp_folder(state_dir)) } }
+
+/// A file under the page's folder by its path from there, which comes from another Mac: `.None` for one that leads out.
+priv fn fp_safe(path: str) -> bool {
+    if path.is_empty() || path.len() > 1_024u64 { return false }
+    for i in 0..path.len() { if path.byte(i) < 0x20u8 { return false } }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// The files of a page by their paths from its folder, the page itself first. `.Err` says why there are none.
+priv fn fp_gather(kind: str, source: str, grant: str) -> Result<Vec<(str, Vec<u8>)>, str> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    let (main, root): (str, str) = try { (std.sys.Fs.resolve(source)?, if grant.is_empty() { "" } else { std.sys.Fs.resolve(grant)? }) } catch { _ => return .Err("cannot read ${source}") }
+    let left: u64 = FP_MAX_BYTES
+    let first: str = if grant.is_empty() { pg_file_name(main) } else if main.starts_with("${root}/") { main[root.len() + 1u64..].clone() } else { return .Err("cannot read ${source}") }
+    match fp_take(main, mut left) { .Some(data) => out.push((first.clone(), move data)), .None => return .Err("cannot read ${source}, or it is over ${FP_MAX_BYTES} bytes") }
+    if kind == "markdownFile" {
+        // The pictures a viewer would show, and it shows those beside the file only.
+        let folder: str = main[0u64..main.rfind("/") ?? 0u64].clone()
+        let text: str = std.text.from_utf8_lossy(out[0u64].1.view_of())
+        for src in vw_sources(md.to_html_with(text, md.Options { flavor: .Gfm })) {
+            let path: str = ""
+            std.enc.push_percent_decode_lossy(mut path, src)
+            if !fp_safe(path) || out.any(|o| o.0 == path) || out.len() > VW_PICTURES { continue }
+            let real: str = try { std.sys.Fs.resolve("${folder}/${path}")? } catch { _ => continue }
+            if !real.starts_with("${folder}/") { continue }
+            if fp_take(real, mut left) is .Some(data) { out.push((path, move data)) }
+        }
+        return .Ok(move out)
+    }
+    if grant.is_empty() { return .Ok(move out) }
+    let large: str = "${grant} holds more than ${FP_MAX_FILES} files or ${FP_MAX_BYTES} bytes; give --cwd a smaller folder"
+    let folders: Vec<str> = [""]
+    let at: u64 = 0u64
+    while at < folders.len() {
+        let folder: str = folders[at].clone()
+        at += 1u64
+        let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("${root}/${folder}")? } catch { _ => continue }
+        for e in list {
+            if e.name.starts_with(".") { continue }
+            let path: str = if folder.is_empty() { e.name.clone() } else { "${folder}/${e.name}" }
+            if !fp_safe(path) || path == first { continue }
+            // A link could lead anywhere, also round in a circle.
+            let st: std.sys.Stat = try { std.sys.Fs.lstat("${root}/${path}")? } catch { _ => continue }
+            if st.kind is .Dir { folders.push(path); if folders.len() > FP_MAX_FILES { return .Err(large) }; continue }
+            if !(st.kind is .File) { continue }
+            if out.len() >= FP_MAX_FILES || st.len > left { return .Err(large) }
+            if fp_take("${root}/${path}", mut left) is .Some(data) { out.push((path, move data)) }
+        }
+    }
+    .Ok(move out)
+}
+
+/// The contents of a regular file, when there is room for them in `left`.
+priv fn fp_take(path: str, mut left: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len > left { return .None }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        if data.len() > left { return .None }
+        left -= data.len()
+        .Some(move data)
+    } catch { _ => .None }
+}
+
+/// `__page ID`: the files of the page session ID of the app here, on stdout.
+priv fn fp_page_main(words: [str]) -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    if words.is_empty() { return 2u8 }
+    let line: str = fr_ask(ct_socket_path(fr_state_dir()), RM_LIST) ?? ct_error_line("agterm-blood is not running on this host")
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { let _ = fr_print("${ct_error_line("the app gave no answer")}\n"); return 1u8 }
+    let page: Option<SsPage> = .None
+    if doc.root().get("result") is .Some(r) && r.get("remote") is .Some(m) && m.get("sessions") is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(e) && ca_str(e, "id") == .Some(words[0u64].clone()) { page = fp_of(e) } }
+    }
+    let .Some(p) = page else { let _ = fr_print("${ct_error_line(ca_str(doc.root(), "error") ?? "not a page session")}\n"); return 1u8 }
+    let files: Vec<(str, Vec<u8>)> = match fp_gather(p.kind, p.source, p.grant) {
+        .Ok(f) => f.clone(),
+        .Err(why) => { let _ = fr_print("${ct_error_line(why)}\n"); return 1u8 }
+    }
+    if fr_print("${fp_answer(files.view_of())}\n") { 0u8 } else { 1u8 }
+}
+
+priv fn fp_answer(files: [(str, Vec<u8>)]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("files")
+    w.begin_array()
+    for f in files {
+        w.begin_object()
+        w.field_str("path", f.0)
+        w.field_str("data", std.enc.base64_str(f.1.view_of(), .Standard))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Writes the files of an answer into the new folder `folder`. Returns the path of the page there.
+priv fn fp_store(folder: str, root: std.json.DocNode) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(list) = root.get("files") else { return .Err("the answer cannot be read") }
+    if list.len() == 0u64 || list.len() > FP_MAX_FILES + 1u64 { return .Err("the answer cannot be read") }
+    let first: str = ""
+    try {
+        std.sys.Fs.make_dir_all(folder[0u64..(folder.rfind("/") ?? 0u64)])?
+        std.sys.Fs.create_dir_mode(folder, 0o700u32)?
+        for i in 0..list.len() {
+            let .Some(e) = list.at(i) else { continue }
+            let path: str = ca_str(e, "path") ?? ""
+            if !fp_safe(path) { return .Err("the answer cannot be read") }
+            let coded: Vec<u8> = std.bytes.of_str(ca_str(e, "data") ?? "")
+            let data: Vec<u8> = try { std.enc.base64_decode_vec(coded.view_of(), .Standard)? } catch { std.Malformed { .. } => return .Err("the answer cannot be read") }
+            std.sys.Fs.make_dir_all("${folder}/${path[0u64..(path.rfind("/") ?? 0u64)]}")?
+            // The folder is new, so nothing in it can lead out of it.
+            let fd: std.os.Fd = std.sys.Fs.open("${folder}/${path}", .CreateNew)?
+            defer std.os.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data.view_of())?
+            if i == 0u64 { first = path }
+        }
+        .Ok(first)
+    } catch { e => .Err("the page's files cannot be written: ${e}") }
+}
+
+/// `__getpage SOCKET ID FOLDER COMMAND`: runs the ssh command, a `__page` on a host, puts the files into FOLDER and reports it.
+priv fn fp_getpage_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Fs, std.Log } {
+    if words.len() < 4u64 { return 2u8 }
+    let (ok, text) = try {
+        let child: std.sys.IoChild = fr_shell(words[3u64])?
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (large, silent): (bool, bool) = (false, false)
+        loop {
+            let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, FR_LOGIN_NS)
+            match n { .Ok(count) => { if count == 0u64 { break } }, .Err(_) => { silent = true; break } }
+            if got.len() > FP_MAX_ANSWER { large = true; break }
+        }
+        if large || silent {
+            child.abort()
+            if large { (true, ct_error_line("the page is too large")) } else { (false, "no answer") }
+        } else {
+            let out: std.sys.Output = child.close()?
+            let line: str = std.text.from_utf8_lossy(got.view_of()).trim().clone()
+            if line.starts_with("{") { (true, fp_stored(words[2u64], line)) } else { (false, fr_reason(out.stderr)) }
+        }
+    } catch { _ => (false, "cannot start ssh") }
+    if fr_report(words[0u64], "remote.done", words[1u64], if ok { .Ok } else { .Failed }, text) { return 0u8 }
+    // Nobody waits for it any more.
+    fp_remove(words[2u64])
+    1u8
+}
+
+/// The host's answer `line` in the terms of this Mac: the page's file in `folder`, or why there is none.
+priv fn fp_stored(folder: str, line: str) -> str needs { std.sys.Fs, std.os.Libc, std.Log } {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { return ct_error_line("the answer cannot be read") }
+    if !ca_bool(doc.root(), "ok") { return ct_error_line(ca_str(doc.root(), "error") ?? "the host refused") }
+    match fp_store(folder, doc.root()) {
+        .Ok(file) => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.key("result")
+            w.begin_object()
+            w.field_str("file", file)
+            w.end_object()
+            w.end_object()
+            std.json.Writer.finish(move w)
+        }
+        .Err(why) => { fp_remove(folder); ct_error_line(why) }
+    }
+}
