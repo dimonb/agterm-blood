@@ -1,4 +1,4 @@
-/// Closed sessions: the list behind `recent.*`, and `session.undo` while their shells still run.
+/// Closed sessions and deleted workspaces: the list behind `recent.*`, and `session.undo` while their shells still run.
 namespace bterm
 
 priv const RC_KEPT: u64 = 20u64
@@ -17,6 +17,10 @@ priv struct RcEntry {
     priv focused: bool = false,
     /// What was counted of its sessions from another Mac, by their ids, and the link to that Mac which they had.
     priv counted: Vec<RcCounted> = Vec.new<RcCounted>(),
+    /// With a deleted workspace: its top-level sessions in their order, with those that have an entry of their own, and its
+    /// place among the workspaces.
+    priv order: Vec<str> = Vec.new<str>(),
+    priv at: u64 = 0u64,
 }
 
 priv struct RcCounted {
@@ -66,18 +70,22 @@ priv fn rc_closed(app: BtApp, wi: u64, now_ns: u64) -> RcClosed {
 /// shells run. In the quick terminal it is about the window behind, as the other actions are.
 priv fn rc_undoable(app: BtApp, wi: u64, now_ns: u64) -> Option<str> {
     let at: u64 = if app.wins[wi].model.is_quick && ca_front_window(app) is .Some(id) { bt_find_win_idx(app.wins.view_of(), id) ?? wi } else { wi }
-    let last: Option<str> = .None
+    let (last, batch): (Option<str>, str) = (.None, "")
     if app.wins[at].model.tree.mirror is .Some(m) {
         // One that is back in the tree was reopened some other way.
-        for u in m.undo { if u.until_ns > now_ns && tr_find_session(app.wins[at].model.tree, u.id) is .None { last = .Some(u.id.clone()) } }
+        for u in m.undo { if u.until_ns > now_ns && tr_find_session(app.wins[at].model.tree, u.id) is .None && tr_find_workspace(app.wins[at].model.tree, u.id) is .None { last = .Some(u.id.clone()) } }
         return last
     }
     for r in app.agent.recent {
         let open: bool = false
         for w in app.wins { if w.model.uuid == r.window { open = true } }
-        if r.live_until_ns > now_ns && (!open || r.window == app.wins[at].model.uuid) { last = .Some(r.saved.id.clone()) }
+        if r.live_until_ns > now_ns && (!open || r.window == app.wins[at].model.uuid) { last = .Some(r.saved.id.clone()); batch = r.batch.clone() }
     }
-    last
+    if batch.is_empty() { return last }
+    // Of those that closed together it names the one that was on screen, else the first.
+    let first: Option<str> = .None
+    for r in app.agent.recent { if r.batch == batch && r.live_until_ns > now_ns && ((first is .None) || !r.saved.selected.is_empty()) { first = .Some(r.saved.id.clone()) } }
+    first
 }
 
 /// Notes the session at `si` and its companions before they close.
@@ -91,7 +99,12 @@ priv fn rc_capture(mut app: BtApp, wi: u64, si: u64, now_ns: u64) {
             if m.tree.sessions[k].far is .Some(f) && f.begun {
                 counted.push(RcCounted { id: m.tree.sessions[k].id.clone(), host: f.host.clone(), link: rc_link(app.agent, f.host), tallies: f.tallies.clone() })
             }
-            if tr_tab_index(m.ws, m.tree.sessions[k].tab) is .Some(ti) { sessions.push(ss_session(m.tree.sessions[k], m.ws.tabs[ti])) }
+            if tr_tab_index(m.ws, m.tree.sessions[k].tab) is .Some(ti) {
+                let s: SsSession = ss_session(m.tree.sessions[k], m.ws.tabs[ti])
+                if og_scratch_at(m, k) is .None { s.scratch = .None }
+                kp_settle_scratch(app.agent, mut s)
+                sessions.push(move s)
+            }
         }
         let (place, focused, root): (str, bool, bool) = match tr_find_workspace(m.tree, m.tree.sessions[si].workspace) { .Some(w) => (m.tree.workspaces[w].name.clone(), m.tree.workspaces[w].focused, m.tree.workspaces[w].root), .None => ("", false, false) }
         RcEntry {
@@ -105,9 +118,90 @@ priv fn rc_capture(mut app: BtApp, wi: u64, si: u64, now_ns: u64) {
     if entry.saved.sessions.is_empty() { return }
     // A reopened session runs only what is pinned to it.
     for s in 0..entry.saved.sessions.len() { for n in 0..entry.saved.sessions[s].nodes.len() { entry.saved.sessions[s].nodes[n].again.ran = "" } }
+    // The list is trimmed once all that closes together is in it.
     rc_forget(mut app.agent, entry.saved.id.clone())
     app.agent.recent.push(move entry)
+}
+
+/// A workspace about to be deleted, its place among the others and its session on screen.
+priv struct RcGone {
+    priv window: str,
+    priv at: u64,
+    priv place: SsWorkspace,
+    priv selected: str,
+}
+
+priv fn rc_gone(m: BtWinModel, w: u64) -> RcGone {
+    let p: view TrWorkspace = m.tree.workspaces[w]
+    let selected: str = ""
+    if tr_active_session(m.tree, m.ws) is .Some(i) && m.tree.sessions[i].workspace == p.id { selected = m.tree.sessions[i].id.clone() }
+    RcGone { window: m.uuid.clone(), at: w, place: SsWorkspace { id: p.id.clone(), name: p.name.clone(), collapsed: p.collapsed, focused: p.focused, tint: p.tint.clone(), tint_on: p.tint_on }, selected }
+}
+
+/// Makes the entries of the sessions that `closed` with their workspace one, which is there for an empty workspace too.
+/// A row of another Mac keeps its own, as in agterm. Returns the ids of the entries. An older entry of the same workspace
+/// goes, but not its sessions while their shells still run: a delete that can be undone takes them in, and next to one
+/// that is final it stays.
+priv fn rc_gather(mut app: BtApp, gone: RcGone, closed: [str], undoable: bool, now_ns: u64) -> Vec<str> needs { std.sys.Random } {
+    if app.agent.state_dir.is_empty() { return Vec.new<str>() }
+    let id: str = bt_fresh_id()
+    let out: Vec<str> = [id.clone()]
+    let (sessions, counted, order): (Vec<SsSession>, Vec<RcCounted>, Vec<str>) = (Vec.new<SsSession>(), Vec.new<RcCounted>(), Vec.new<str>())
+    for c in closed {
+        let k: u64 = 0u64
+        while k < app.agent.recent.len() {
+            if app.agent.recent[k].saved.id != c || app.agent.recent[k].saved.place is .Some(_) { k += 1u64; continue }
+            order.push(c.clone())
+            if app.agent.recent[k].saved.sessions[0u64].host.is_empty() {
+                for s in app.agent.recent[k].saved.sessions { sessions.push(s.clone()) }
+                for n in app.agent.recent[k].counted { counted.push(n.clone()) }
+                let _ = app.agent.recent.try_remove(k)
+            } else {
+                out.push(c.clone())
+                k += 1u64
+            }
+        }
+    }
+    let place: SsWorkspace = gone.place.clone()
+    let live_until_ns: u64 = now_ns + bh_grace(app.cfg)
+    let k: u64 = 0u64
+    while k < app.agent.recent.len() {
+        let same: bool = app.agent.recent[k].saved.place is .Some(p) && p.id == place.id
+        let live: bool = app.agent.recent[k].live_until_ns > now_ns
+        if !same || (live && !undoable) { k += 1u64; continue }
+        let .Some(old) = app.agent.recent.try_remove(k) else { break }
+        if !live { continue }
+        if old.saved.place is .Some(p) && p.focused { place.focused = true }
+        for s in old.saved.sessions { if !rc_open(app, s.id) && !sessions.any(|n| n.id == s.id) { sessions.push(s.clone()) } }
+        for c in old.counted { if !counted.any(|n| n.id == c.id) { counted.push(c.clone()) } }
+        for o in old.order { if !order.contains(o) { order.push(o.clone()) } }
+        if old.batch.is_empty() { continue }
+        for r in 0..app.agent.recent.len() {
+            if app.agent.recent[r].batch != old.batch { continue }
+            app.agent.recent[r].live_until_ns = live_until_ns
+            out.push(app.agent.recent[r].saved.id.clone())
+        }
+    }
+    app.agent.recent.push(RcEntry {
+        saved: SsRecent {
+            id, title: gone.place.name.clone(), workspace_name: "", closed_ms: 0u64, sessions: move sessions,
+            place: .Some(move place), selected: gone.selected.clone(),
+        },
+        window: gone.window.clone(), live_until_ns, counted: move counted, order: move order, at: gone.at,
+    })
     rc_trim(mut app.agent, now_ns)
+    out
+}
+
+/// The entry that holds the closed session `id`, by itself, with its parent or with its workspace.
+priv fn rc_holder(agent: BtAgent, id: str) -> Option<u64> {
+    for k in 0..agent.recent.len() { if agent.recent[k].saved.id == id || agent.recent[k].saved.sessions.any(|s| s.id == id) { return .Some(k) } }
+    .None
+}
+
+/// Whether the session is in one of the windows, a closed one too: its shell is still in use there.
+priv fn rc_open(app: BtApp, id: str) -> bool {
+    app.wins.any(|w| tr_find_session(w.model.tree, id) is .Some(_)) || app.agent.closed.any(|w| w.sessions.any(|s| s.id == id))
 }
 
 /// One that can still be undone does not make room: a command may close more than the list keeps.
@@ -121,16 +215,70 @@ priv fn rc_end(mut agent: BtAgent, ids: [str], now_ns: u64) {
     rc_trim(mut agent, now_ns)
 }
 
-/// The window the closed session `id` comes back to: the one with its parent, else with its workspace, else
+/// The last steps of a run: what is running and open is noted for the next start, and the shells of closed sessions end.
+priv fn rc_leave(mut app: BtApp, now_ns: u64) needs { BtHost } {
+    rp_tick(mut app, now_ns, true)
+    bt_save_state(mut app, now_ns, true)
+    rc_end_shells(app, now_ns)
+}
+
+/// The app is about to go: the shells of closed sessions end now, as nothing comes by to end them later and no undo outlives
+/// the app. One whose close can be undone goes on when the next start opens it, which is so with the last session of all.
+priv fn rc_end_shells(app: BtApp, now_ns: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let back: Set<str> = Set.new<str>()
+    for w in rc_on_disk(app.agent) { for s in w.sessions { let _ = back.insert(s.id.clone()) } }
+    for r in app.agent.recent {
+        for s in r.saved.sessions {
+            if rc_open(app, s.id) || (r.live_until_ns > now_ns && back.contains(s.id)) { continue }
+            for name in ss_holders(s) { if app.agent.kept.contains(name) { let _ = kp_end("${kp_dir(app.agent.state_dir)}/${name}") } }
+        }
+    }
+}
+
+/// The windows of the last saved state.
+priv fn rc_on_disk(agent: BtAgent) -> Vec<SsWindow> {
+    let parsed: Result<SsFile, std.json.Bad> = try std.json.decode<SsFile>(agent.saved)
+    match parsed { .Ok(file) => file.windows.clone(), .Err(_) => Vec.new<SsWindow>() }
+}
+
+/// What the next start opens after the last window went with its session: what was saved, without the sessions whose close
+/// was final. `.None` when there is none of those.
+priv fn rc_left(agent: BtAgent, now_ns: u64) -> Option<Vec<SsWindow>> {
+    let gone: Set<str> = Set.new<str>()
+    for r in agent.recent { if r.live_until_ns <= now_ns { for s in r.saved.sessions { let _ = gone.insert(s.id.clone()) } } }
+    if gone.is_empty() { return .None }
+    let hit: bool = false
+    let out: Vec<SsWindow> = Vec.new<SsWindow>()
+    for w in rc_on_disk(agent) {
+        let one: SsWindow = w.clone()
+        let stay: Vec<SsSession> = Vec.new<SsSession>()
+        for s in w.sessions { if gone.contains(s.id) { hit = true } else { stay.push(s.clone()) } }
+        one.sessions = move stay
+        out.push(move one)
+    }
+    if hit { .Some(move out) } else { .None }
+}
+
+/// The window the closed session or workspace `id` comes back to: the one with its parent, else with its workspace, else
 /// `asked` when the request `named` it, else the one it was closed in, else `asked`. A companion whose parent is closed
-/// too goes where that one does. Never a remote window.
+/// too goes where that one does, and a workspace first to the window that has one of its sessions. Never a remote window.
 priv fn rc_home(app: BtApp, id: str, asked: u64, named: bool) -> Option<u64> {
     let local: fn(BtWin) -> bool = |w| !w.model.is_quick && w.model.tree.mirror is .None
     let (parent, place, window): (str, str, str) = ("", "", "")
-    for r in app.agent.recent { if r.saved.id == id && !r.saved.sessions.is_empty() { parent = r.saved.sessions[0u64].parent.clone(); place = r.saved.sessions[0u64].workspace.clone(); window = r.window.clone() } }
+    for r in app.agent.recent {
+        if r.saved.id != id { continue }
+        let .Some(p) = r.saved.place else { continue }
+        for s in r.saved.sessions { for i in 0..app.wins.len() { if local(app.wins[i]) && tr_find_session(app.wins[i].model.tree, s.id) is .Some(_) { return .Some(i) } } }
+        place = p.id.clone()
+        window = r.window.clone()
+    }
+    for r in app.agent.recent { if r.saved.id == id && (r.saved.place is .None) && !r.saved.sessions.is_empty() { parent = r.saved.sessions[0u64].parent.clone(); place = r.saved.sessions[0u64].workspace.clone(); window = r.window.clone() } }
     if !parent.is_empty() {
         for i in 0..app.wins.len() { if local(app.wins[i]) && tr_find_session(app.wins[i].model.tree, parent) is .Some(_) { return .Some(i) } }
-        for r in app.agent.recent { if r.saved.id == parent && !r.saved.sessions.is_empty() { place = r.saved.sessions[0u64].workspace.clone(); window = r.window.clone() } }
+        if rc_holder(app.agent, parent) is .Some(k) && !app.agent.recent[k].saved.sessions.is_empty() {
+            place = app.agent.recent[k].saved.sessions[0u64].workspace.clone()
+            window = app.agent.recent[k].window.clone()
+        }
     }
     for i in 0..app.wins.len() { if local(app.wins[i]) && tr_find_workspace(app.wins[i].model.tree, place) is .Some(_) { return .Some(i) } }
     if named && asked < app.wins.len() && local(app.wins[asked]) { return .Some(asked) }
@@ -140,30 +288,51 @@ priv fn rc_home(app: BtApp, id: str, asked: u64, named: bool) -> Option<u64> {
     .None
 }
 
-/// Makes the closed sessions `ids` one to undo, those of each window by themselves.
-priv fn rc_join(mut agent: BtAgent, ids: [str]) needs { std.sys.Random } {
-    if ids.len() < 2u64 { return }
-    let one: str = bt_fresh_id()
-    for k in 0..agent.recent.len() { if bk_known(ids, agent.recent[k].saved.id) { agent.recent[k].batch = "${agent.recent[k].window} ${one}" } }
+/// The session on screen in each window.
+priv fn rc_shown(app: BtApp) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for w in app.wins { if tr_active_session(w.model.tree, w.model.ws) is .Some(i) { out.push(w.model.tree.sessions[i].id.clone()) } }
+    out
 }
 
-/// Undoes the close of all sessions that closed together, in their order.
+/// Makes the closed sessions `ids` one to undo, those of each window by themselves. `shown` were on screen before.
+priv fn rc_join(mut agent: BtAgent, ids: [str], shown: [str]) needs { std.sys.Random } {
+    if ids.len() < 2u64 { return }
+    let one: str = bt_fresh_id()
+    for k in 0..agent.recent.len() {
+        if !bk_known(ids, agent.recent[k].saved.id) { continue }
+        agent.recent[k].batch = "${agent.recent[k].window} ${one}"
+        for id in shown { if agent.recent[k].saved.sessions.any(|s| s.id == id) { agent.recent[k].saved.selected = id.clone() } }
+    }
+}
+
+/// Undoes the close of all sessions that closed together, in their order. As in agterm only the one that comes on screen
+/// wakes: the one that was there before, else the first, whichever of them `id` names.
 priv fn rc_undo_batch(
     mut app: BtApp, id: str, batch: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
-    let ids: Vec<str> = Vec.new<str>()
-    for k in 0..app.agent.recent.len() {
-        if app.agent.recent[k].batch != batch || app.agent.recent[k].live_until_ns <= now_ns { continue }
-        app.agent.recent[k].batch = ""
-        ids.push(app.agent.recent[k].saved.id.clone())
+    let (ids, order, first): (Vec<str>, Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
+    // The workspace comes before the rows that were in it.
+    for places in [true, false] {
+        for k in 0..app.agent.recent.len() {
+            let r: view RcEntry = app.agent.recent[k]
+            if r.batch != batch || r.live_until_ns <= now_ns || (r.saved.place is .Some(_)) != places { continue }
+            if places { order = r.order.clone() }
+            first.push(r.saved.selected.clone())
+            ids.push(r.saved.id.clone())
+        }
     }
+    for k in 0..app.agent.recent.len() { if ids.contains(app.agent.recent[k].saved.id) { app.agent.recent[k].batch = "" } }
     let why: Option<str> = .None
     for one in ids {
         // A companion that closed before its parent has brought that one back already.
-        let waits: bool = false
-        for r in app.agent.recent { if r.saved.id == one { waits = true } }
-        if waits && rc_command(mut app, "session.undo", .Some(one.clone()), args, mux, now_ns) is .Fail(e) { why = .Some(e.clone()) }
+        let at: Option<u64> = .None
+        for k in 0..app.agent.recent.len() { if app.agent.recent[k].saved.id == one { at = .Some(k) } }
+        if at is .Some(k) && rc_bring(mut app, k, true, false, args, mux, now_ns) is .Fail(e) { why = .Some(e.clone()) }
     }
+    for one in order { for wi in 0..app.wins.len() { let _ = tr_reorder(mut app.wins[wi].model.tree, one, "bottom") } }
+    for some in [order, ids] { for one in some { first.push(one.clone()) } }
+    for one in first { if rc_open(app, one) { rc_show(mut app, one, mux, now_ns); break } }
     match why { .Some(e) => .Fail(e), .None => .Id(id.clone()) }
 }
 
@@ -172,18 +341,31 @@ priv fn rc_forget(mut agent: BtAgent, id: str) {
     while k < agent.recent.len() { if agent.recent[k].saved.id == id { let _ = agent.recent.try_remove(k) } else { k += 1u64 } }
 }
 
-priv fn rc_saved(agent: BtAgent) -> Vec<SsRecent> {
+/// The closed sessions as they are saved, without those that the next start opens anyway, from the windows `back`.
+priv fn rc_saved(agent: BtAgent, back: [SsWindow]) -> Vec<SsRecent> {
     let out: Vec<SsRecent> = Vec.new<SsRecent>()
-    for r in agent.recent { out.push(r.saved.clone()) }
+    for r in agent.recent {
+        if r.saved.place is .None && back.any(|w| w.sessions.any(|s| s.id == r.saved.id)) { continue }
+        let one: SsRecent = r.saved.clone()
+        // Its shell is gone by the next start.
+        for k in 0..one.sessions.len() { one.sessions[k].scratch = .None }
+        out.push(move one)
+    }
     out
 }
 
-/// The closed sessions as a menu lists them, the last one first.
+/// What an entry says after its title: where a session was, or how much a workspace had.
+priv fn rc_place(r: SsRecent) -> str {
+    if r.place is .None { return r.workspace_name.clone() }
+    if r.sessions.len() == 1u64 { "1 session" } else { "${r.sessions.len()} sessions" }
+}
+
+/// The closed sessions and workspaces as a menu lists them, the last one first.
 priv fn rc_list(agent: BtAgent) -> Vec<TrClosed> {
     let out: Vec<TrClosed> = Vec.new<TrClosed>()
     for k in 0..agent.recent.len() {
         let r: view SsRecent = agent.recent[agent.recent.len() - 1u64 - k].saved
-        out.push(TrClosed { id: r.id.clone(), title: r.title.clone(), place: r.workspace_name.clone() })
+        out.push(TrClosed { id: r.id.clone(), title: r.title.clone(), place: rc_place(r), workspace: r.place is .Some(_) })
     }
     out
 }
@@ -191,27 +373,128 @@ priv fn rc_list(agent: BtAgent) -> Vec<TrClosed> {
 priv fn rc_write(mut w: std.json.Writer, r: SsRecent) {
     w.begin_object()
     w.field_str("id", r.id)
-    w.field_str("kind", "session")
+    w.field_str("kind", if r.place is .Some(_) { "workspace" } else { "session" })
     w.field_str("title", r.title)
-    if !r.workspace_name.is_empty() { w.field_str("subtitle", r.workspace_name) }
+    if !rc_place(r).is_empty() { w.field_str("subtitle", rc_place(r)) }
     w.field_f64("closedAt", r.closed_ms.to_f64() / 1000.0f64)
-    w.field_str("workspaceID", r.sessions[0u64].workspace)
+    w.field_str("workspaceID", if r.place is .Some(p) { p.id.clone() } else { r.sessions[0u64].workspace.clone() })
     let ids: Vec<str> = Vec.new<str>()
     for s in r.sessions { ids.push(s.id.clone()) }
     ms_write_strings(mut w, "sessionIDs", ids.view_of())
     w.end_object()
 }
 
+/// The answer to `recent.open`.
+priv fn rc_opened(saved: SsRecent, window: str, complete: bool) -> CaRes {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("recentOpen")
+    w.begin_object()
+    w.key("item")
+    rc_write(mut w, saved)
+    w.field_str("window", window)
+    w.field_bool("complete", complete)
+    w.end_object()
+    w.end_object()
+    .Result(std.json.Writer.finish(move w))
+}
+
+/// Waits until the shells of closed sessions are gone: on their way out they would take the reopened session along.
+priv fn rc_let_go(app: BtApp, sessions: [SsSession]) -> bool needs { BtHost } {
+    if app.agent.holder.is_empty() { return true }
+    for s in sessions {
+        if rc_open(app, s.id) { continue }
+        for n in s.nodes {
+            let name: str = kp_name(n.pane)
+            if !name.is_empty() && n.far.is_empty() && !zx_end(kp_dir(app.agent.state_dir), name, true) { return false }
+        }
+    }
+    true
+}
+
+/// Sessions that came back and are not on the screen are met like the ones of a start.
+priv fn rc_meet(mut app: BtApp, wi: u64, sessions: [SsSession]) {
+    if app.agent.holder.is_empty() { return }
+    for s in sessions { if tr_find_session(app.wins[wi].model.tree, s.id) is .Some(i) { for id in mt_ids(app.wins[wi].model.tree.sessions[i]) { app.agent.meet.names.push(id.clone()) } } }
+}
+
+/// The deleted workspace `id` as a session that comes back alone finds it: as in agterm it looks as it did when it was
+/// deleted, if that is still known, else it has only its `name`.
+priv fn rc_place_of(agent: BtAgent, id: str, name: str) -> SsWorkspace {
+    let was: SsWorkspace = SsWorkspace { id: id.clone(), name: name.clone(), collapsed: false }
+    for r in agent.recent { if r.saved.place is .Some(p) && p.id == id { was = p.clone() } }
+    was
+}
+
+/// Adds the workspace to window `wi`, unless it is there.
+priv fn rc_add_place(mut app: BtApp, wi: u64, was: SsWorkspace) -> bool {
+    if tr_find_workspace(app.wins[wi].model.tree, was.id) is .Some(_) { return false }
+    let at: u64 = tr_add_workspace(mut app.wins[wi].model.tree, was.id, was.name, was.collapsed)
+    app.wins[wi].model.tree.workspaces[at].tint = was.tint.clone()
+    app.wins[wi].model.tree.workspaces[at].tint_on = was.tint_on
+    app.wins[wi].model.tree.workspaces[at].focused = was.focused
+    true
+}
+
+/// Shows the session `id` as if the user had opened it.
+priv fn rc_show(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    for wi in 0..app.wins.len() {
+        let .Some(i) = tr_find_session(app.wins[wi].model.tree, id) else { continue }
+        let win_id: u64 = app.wins[wi].model.win_id
+        sn_open(mut app.wins[wi].model.tree, i)
+        let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
+        bt_show_tab(mut app, win_id, tab, mux, now_ns)
+        bt_realize_active(mut app, win_id, mux, now_ns)
+        return
+    }
+}
+
+/// Brings the deleted workspace of entry `k` back in window `wi`, with those of its sessions that are not open anywhere. One
+/// that is there again takes them in. What finds no room stays in the list.
+priv fn rc_open_place(mut app: BtApp, k: u64, wi: u64, undo: bool, show: bool, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } {
+    let saved: SsRecent = app.agent.recent[k].saved.clone()
+    let counted: Vec<RcCounted> = app.agent.recent[k].counted.clone()
+    let live: bool = app.agent.recent[k].live_until_ns > now_ns
+    let .Some(place) = saved.place.clone() else { return .Fail("not a workspace") }
+    if !live && !rc_let_go(app, saved.sessions.view_of()) { return .Fail("the shells of the deleted workspace did not end") }
+    // As in agterm it goes where it was for as long as that can be undone.
+    if rc_add_place(mut app, wi, place) && live { let (last, seat): (u64, u64) = (app.wins[wi].model.tree.workspaces.len() - 1u64, app.agent.recent[k].at); tr_seat_workspace(mut app.wins[wi].model.tree, last, seat) }
+    if place.focused && tr_find_workspace(app.wins[wi].model.tree, place.id) is .Some(at) { app.wins[wi].model.tree.workspaces[at].focused = true }
+    let (back, left): (Vec<SsSession>, Vec<SsSession>) = (Vec.new<SsSession>(), Vec.new<SsSession>())
+    for s in saved.sessions {
+        if rc_open(app, s.id) { continue }
+        let one: SsSession = s.clone()
+        if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { left.push(move one); continue }
+        if !live { one.scratch = .None }
+        // As in agterm, what is reopened is there to be seen, and an undo changes nothing.
+        if !undo { one.snooze_ms = 0u64; one.snooze_wake = "" }
+        let _ = ss_put_back(one, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
+        back.push(move one)
+    }
+    rc_recount(mut app, wi, counted.view_of())
+    let complete: bool = left.is_empty()
+    if complete { rc_forget(mut app.agent, saved.id) } else { app.agent.recent[k].saved.sessions = move left }
+    tr_touch(mut app.wins[wi].model.tree)
+    let first: Option<str> = .None
+    if tr_find_session(app.wins[wi].model.tree, saved.selected) is .Some(_) { first = .Some(saved.selected.clone()) }
+    for s in saved.sessions { if first is .None && tr_find_session(app.wins[wi].model.tree, s.id) is .Some(_) { first = .Some(s.id.clone()) } }
+    if show && first is .Some(id) { rc_show(mut app, id, mux, now_ns) }
+    app.wins[wi].model.dirty = true
+    rc_meet(mut app, wi, back.view_of())
+    if undo { return if complete { .Id(saved.id.clone()) } else { .Fail("too many sessions") } }
+    rc_opened(saved, app.wins[wi].model.uuid, complete)
+}
+
 priv fn rc_command(
     mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
-    let w: std.json.Writer = std.json.Writer.new()
     match cmd {
         "recent.clear" => {
             app.agent.recent.clear()
             return .Done
         }
         "recent.list" => {
+            let w: std.json.Writer = std.json.Writer.new()
             w.begin_object()
             w.key("recent")
             w.begin_array()
@@ -226,6 +509,16 @@ priv fn rc_command(
     if undo && target is .None { return .Fail("session.undo requires a target") }
     let hits: Vec<u64> = Vec.new<u64>()
     for k in 0..app.agent.recent.len() { if target is .Some(id) && app.agent.recent[k].saved.id.starts_with(id) { hits.push(k) } }
+    // A whole id is no prefix of another one. A remote window knows a workspace it deleted by the last session in it, and an
+    // empty one by its own id. The answer names the same, and that window goes there.
+    let inside: Option<str> = .None
+    if undo && target is .Some(id) {
+        for k in 0..app.agent.recent.len() {
+            let r: view RcEntry = app.agent.recent[k]
+            if r.live_until_ns > now_ns && r.saved.place is .Some(p) && (p.id == id || r.saved.sessions.any(|s| s.id == id)) { hits = [k]; inside = .Some(id.clone()) }
+        }
+    }
+    for k in 0..app.agent.recent.len() { if target is .Some(id) && app.agent.recent[k].saved.id == id { hits = [k]; inside = .None } }
     if target is .None && app.agent.recent.len() > 0u64 { hits.push(app.agent.recent.len() - 1u64) }
     if hits.len() > 1u64 { return .Fail("ambiguous recent item: ${target ?? ""}") }
     if hits.is_empty() {
@@ -235,69 +528,51 @@ priv fn rc_command(
     if undo && app.agent.recent[k].live_until_ns <= now_ns { return .Fail("the close is no longer undoable") }
     if undo && !app.agent.recent[k].batch.is_empty() {
         let (id, batch): (str, str) = (app.agent.recent[k].saved.id.clone(), app.agent.recent[k].batch.clone())
-        return rc_undo_batch(mut app, id, batch, args, mux, now_ns)
+        let all: CaRes = rc_undo_batch(mut app, id, batch, args, mux, now_ns)
+        return if inside is .Some(one) && all is .Id(_) { .Id(one.clone()) } else { all }
     }
+    let res: CaRes = rc_bring(mut app, k, undo, true, args, mux, now_ns)
+    if inside is .Some(one) && res is .Id(_) { .Id(one.clone()) } else { res }
+}
+
+/// Brings back what entry `k` has, with `show` also on screen.
+priv fn rc_bring(
+    mut app: BtApp, k: u64, undo: bool, show: bool, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } {
     let asked: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => bt_find_win_idx(app.wins.view_of(), id) ?? 0u64, .Err(e) => return .Fail(e) }
     let .Some(wi) = rc_home(app, app.agent.recent[k].saved.id, asked, ca_str(args, "window") is .Some(_)) else { return .Fail("no open window of this Mac") }
-    let win_id: u64 = app.wins[wi].model.win_id
+    if app.agent.recent[k].saved.place is .Some(_) { return rc_open_place(mut app, k, wi, undo, show, mux, now_ns) }
     let saved: SsRecent = app.agent.recent[k].saved.clone()
     let live: bool = app.agent.recent[k].live_until_ns > now_ns
     let counted: Vec<RcCounted> = app.agent.recent[k].counted.clone()
     let focused: bool = app.agent.recent[k].focused
-    for s in saved.sessions {
-        for o in app.wins { if tr_find_session(o.model.tree, s.id) is .Some(_) { return .Fail("the session is already open") } }
-    }
+    for s in saved.sessions { if rc_open(app, s.id) { return .Fail("the session is already open") } }
+    if !live { for n in 0..saved.sessions.len() { saved.sessions[n].scratch = .None } }
     let up: str = saved.sessions[0u64].parent.clone()
     if !up.is_empty() && tr_find_session(app.wins[wi].model.tree, up) is .None {
-        // A lone companion comes back under its parent, which has to be there first.
-        let there: bool = false
-        for r in app.agent.recent { if r.saved.id == up { there = true } }
-        if !there { return .Fail("parent session is not open or in Recent Closed") }
-        match rc_command(mut app, "recent.open", .Some(up), args, mux, now_ns) { .Fail(e) => return .Fail(e), _ => {} }
+        // A lone companion comes back under its parent, which has to be there first, with its workspace if that went too.
+        let .Some(h) = rc_holder(app.agent, up) else { return .Fail("parent session is not open or in Recent Closed") }
+        match rc_bring(mut app, h, undo, show, args, mux, now_ns) { .Fail(e) => return .Fail(e), _ => {} }
     }
-    // Shells of a final close may still be on their way out, and would take the session along.
-    if !live && !app.agent.holder.is_empty() {
-        for s in saved.sessions { for n in s.nodes {
-            let name: str = kp_name(n.pane)
-            if !name.is_empty() && n.far.is_empty() && !zx_end(kp_dir(app.agent.state_dir), name, true) { return .Fail("the closed session's shell did not end") }
-        } }
-    }
+    if !live && !rc_let_go(app, saved.sessions.view_of()) { return .Fail("the closed session's shell did not end") }
     let place: str = saved.sessions[0u64].workspace.clone()
     if saved.root && tr_root(app.wins[wi].model.tree) is .Some(r) {
         place = app.wins[wi].model.tree.workspaces[r].id.clone()
         for s in 0..saved.sessions.len() { saved.sessions[s].workspace = place.clone() }
     }
-    if tr_find_workspace(app.wins[wi].model.tree, place) is .None {
-        let w: u64 = tr_add_workspace(mut app.wins[wi].model.tree, place, saved.workspace_name, false)
-        app.wins[wi].model.tree.workspaces[w].focused = focused
-    }
-    let ids: Vec<str> = Vec.new<str>()
-    let tab: Option<TabId> = .None
+    let was: SsWorkspace = rc_place_of(app.agent, place, saved.workspace_name)
+    was.focused = focused
+    let _ = rc_add_place(mut app, wi, was)
     for s in saved.sessions {
         if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { return .Fail("too many sessions") }
         let _ = ss_put_back(s, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
-        if tab is .None { tab = .Some(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.tabs.len() - 1u64].id) }
-        ids.push(s.id.clone())
     }
     rc_recount(mut app, wi, counted.view_of())
-    rc_forget(mut app.agent, saved.id.clone())
+    rc_forget(mut app.agent, saved.id)
     tr_touch(mut app.wins[wi].model.tree)
-    if tab is .Some(t) {
-        if tr_find_tab(app.wins[wi].model.tree, t) is .Some(i) { sn_open(mut app.wins[wi].model.tree, i) }
-        bt_show_tab(mut app, win_id, t, mux, now_ns)
-        bt_realize_active(mut app, win_id, mux, now_ns)
-    }
-    // Those not on the screen are met like the ones of a start.
-    if !app.agent.holder.is_empty() { for s in saved.sessions { if tr_find_session(app.wins[wi].model.tree, s.id) is .Some(i) { for p in app.wins[wi].model.tree.sessions[i].panes { app.agent.meet.names.push(p.id.clone()) } } } }
+    if show { rc_show(mut app, saved.id, mux, now_ns) }
+    app.wins[wi].model.dirty = true
+    rc_meet(mut app, wi, saved.sessions.view_of())
     if undo { return .Id(saved.id.clone()) }
-    w.begin_object()
-    w.key("recentOpen")
-    w.begin_object()
-    w.key("item")
-    rc_write(mut w, saved)
-    w.field_str("window", app.wins[wi].model.uuid)
-    w.field_bool("complete", true)
-    w.end_object()
-    w.end_object()
-    .Result(std.json.Writer.finish(move w))
+    rc_opened(saved, app.wins[wi].model.uuid, true)
 }
