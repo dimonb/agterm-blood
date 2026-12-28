@@ -322,8 +322,8 @@ to wake.
 
 ⌃⇥ opens the switcher: up to ten sessions of the window, the last used first, already on the one before the current.
 While Control is held ⇥ steps on and ⇧⇥ back; letting Control go goes there, Esc stays. It lists what the sidebar
-does, less the snoozed ones, and knows the order from before a restart. The chord is its own: neither `keymap.conf` nor
-`[keys]` can bind Control with Tab, and no program gets it.
+does, less the snoozed ones, and knows the order from before a restart. The chord is its own: no program gets it, and
+neither `map` and `command` lines nor `[keys]` can bind Control with Tab. Only `global-hotkey` can take it.
 
 `edit_flagged_sessions` lists every session of the window to flag and unflag, and `edit_focused_workspaces` the
 workspaces to put in focus and take out. Return toggles a row and leaves the list open; neither has a key of its own.
