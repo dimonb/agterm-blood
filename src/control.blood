@@ -730,13 +730,17 @@ priv fn ca_split(
         return .Id(id)
     }
     let shown: bool = panes.len() > 1u64 && !hidden
+    let dir: SplitDir = if ca_str(args, "axis") == .Some("horizontal") { .Vertical } else { .Horizontal }
+    // Asked for the other way, a split that is there turns. Hiding it leaves it as it is.
+    let turns: bool = panes.len() > 1u64 && ca_str(args, "axis") is .Some(_) && ly_first_split(app.wins[at.wi].model.ws.tabs[ti]) != .Some(dir)
     // From a Mac that shows this session too: the focus here is not its user's.
     let keep: bool = ca_str(args, "focus") == .Some("keep")
-    let .Some(want) = ca_toggle(ca_str(args, "mode"), "on", "off", shown) else { return .Fail("invalid split mode: ${ca_str(args, "mode") ?? ""}") }
-    if want == shown { return .Id(id) }
-    if !want || hidden {
+    let .Some(want) = ca_toggle(ca_str(args, "mode"), "on", "off", shown && !turns) else { return .Fail("invalid split mode: ${ca_str(args, "mode") ?? ""}") }
+    if want == shown && !(want && turns) { return .Id(id) }
+    if !want || panes.len() > 1u64 {
         if app.wins[at.wi].model.tree.sessions[at.i].far is .Some(f) && f.link != .Connected { return .Fail("the origin of this session is not connected") }
-        ec_put_away(mut app.wins[at.wi].model, at.i, ti, !want, !keep)
+        if want && turns && ly_turn(mut app.wins[at.wi].model.ws.tabs[ti], dir) { tr_touch(mut app.wins[at.wi].model.tree) }
+        if want != shown { ec_put_away(mut app.wins[at.wi].model, at.i, ti, !want, !keep) }
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
         ec_tell_split(mut app, at.wi, at.i)
         return .Id(id)
@@ -747,7 +751,6 @@ priv fn ca_split(
     let before: u64 = app.wins[at.wi].model.ws.active
     let _ = ly_select_tab(mut app.wins[at.wi].model.ws, ti)
     bt_realize_active(mut app, win_id, mux, now_ns)
-    let dir: SplitDir = if ca_str(args, "axis") == .Some("horizontal") { .Vertical } else { .Horizontal }
     bt_exec_split(mut app, win_id, dir, mux, now_ns)
     if keep { app.wins[at.wi].model.ws.tabs[ti].focused = panes[0u64] }
     if before != ti || keep {
@@ -826,19 +829,31 @@ priv fn ca_close_all(
     closed
 }
 
+/// Whether the request names more than one session.
+priv fn ca_several(named: [(u64, str)]) -> bool {
+    for n in named { if n != named[0u64] { return true } }
+    false
+}
+
+/// Closes the sessions. The shells of one that closes alone end at once, unless the request says `undoable`. Those of
+/// several wait to be undone as one either way, as in agterm, and only who asked is told.
 priv fn ca_close(
-    mut app: BtApp, named: [(u64, str)], mux: view BtMux, now_ns: u64,
+    mut app: BtApp, named: [(u64, str)], undoable: bool, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtPaneHost, std.sys.Clock } {
     let closed: Vec<str> = ca_close_all(mut app, named, mux, now_ns)
+    let several: bool = ca_several(named)
+    if !undoable && !several { rc_end(mut app.agent, closed.view_of(), now_ns) }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     if named.len() == 1u64 { w.field_str("id", named[0u64].1) }
     if closed.len() > 1u64 || named.len() > 1u64 { w.field_u64("affected", closed.len()) }
     ms_write_strings(mut w, "closed", closed.view_of())
-    if closed.len() > 0u64 && app.agent.recent.len() > 0u64 {
-        let last: view RcEntry = app.agent.recent[app.agent.recent.len() - 1u64]
-        w.field_str("undoID", last.saved.id)
-        w.field_str("recentID", last.saved.id)
+    let kept: Option<(str, bool)> = .None
+    for r in app.agent.recent { if !closed.is_empty() && r.saved.id == closed[0u64] { kept = .Some((r.saved.id.clone(), r.live_until_ns > now_ns)) } }
+    if undoable { w.field_bool("undoable", if kept is .Some((_, live)) { live } else { false }) }
+    if kept is .Some((id, live)) {
+        if undoable && live { w.field_str("undoID", id) }
+        if !several { w.field_str("recentID", id) }
     }
     w.end_object()
     .Result(std.json.Writer.finish(move w))
@@ -960,7 +975,7 @@ priv fn ca_regroup(
     if convert && !app.wins[wi].model.tree.sessions[at.i].parent.is_empty() { return .Fail("already a companion") }
     let place: TrPlace = tr_place_default()
     place.workspace = app.wins[wi].model.tree.sessions[at.i].workspace.clone()
-    let cwd: str = ca_session_cwd(app, at)
+    let cwd: str = ca_focused_cwd(app, at)
     let made: str = match bt_create_session(mut app, win_id, place, cwd, "", !convert, mux, now_ns) { .Ok(m) => m.clone(), .Err(e) => return .Fail(e.clone()) }
     let _ = tr_move_beside(mut app.wins[wi].model.tree, made, id, !convert)
     if !convert { return .Id(made) }
@@ -987,6 +1002,8 @@ priv fn ca_input(
     mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     if !app.agent.hidden { return .Fail("window.input works only under AGTERM_BLOOD_HIDDEN=1") }
+    // It stands in for the user.
+    app.agent.scripted = false
     let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
     let list: std.bytes.Bytes = std.bytes.Bytes.new()
     for thing in ca_strings(args, "things") { list.push_str(thing); list.push_byte(0u8) }
@@ -1062,6 +1079,7 @@ priv fn ca_keep_visible(
     let .Some(from) = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) else { return }
     if tr_visible_instead(app.wins[wi].model.tree, from) is .Some(i) {
         let (win_id, tab): (u64, TabId) = (app.wins[wi].model.win_id, app.wins[wi].model.tree.sessions[i].tab)
+        app.wins[wi].model.unasked = true
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
         ca_unhide_selected(mut app.wins[wi].model)
     }
@@ -1146,8 +1164,8 @@ priv fn ca_go(
     let back: bool = to == "back"
     if back || to == "forward" {
         let .Some((at, i)) = xt_step_back(app.wins[wi].model, back) else { return .Fail("no session to go ${to} to") }
-        app.wins[wi].model.visit_at = at
-        app.wins[wi].model.stepped = true
+        app.wins[wi].model.visit_at = at.to_i64()
+        app.wins[wi].model.unasked = true
         let (tab, id): (TabId, str) = (app.wins[wi].model.tree.sessions[i].tab, app.wins[wi].model.tree.sessions[i].id.clone())
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
         return .Id(id)
@@ -1268,7 +1286,9 @@ priv fn ca_workspace(
             let named: Vec<(u64, str)> = Vec.new<(u64, str)>()
             for i in tr_workspace_sessions(app.wins[at.wi].model.tree, id) { named.push((win_id, app.wins[at.wi].model.tree.sessions[i].id.clone())) }
             if named.len() == app.wins[at.wi].model.tree.sessions.len() { return .Fail("cannot delete the workspace holding every session") }
-            let _ = ca_close(mut app, named.view_of(), mux, now_ns)
+            // `undoable` is this app's own: its menus and keys say it, also to the host of a remote window.
+            let closed: Vec<str> = ca_close_all(mut app, named.view_of(), mux, now_ns)
+            if ca_bool(args, "undoable") { rc_join(mut app.agent, closed.view_of()) } else { rc_end(mut app.agent, closed.view_of(), now_ns) }
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 tr_remove_workspace(mut app.wins[wi].model.tree, id)
                 ca_keep_visible(mut app, wi, mux, now_ns)
@@ -1303,7 +1323,7 @@ priv fn ca_session(
     if cmd == "session.close" || cmd == "session.terminate" || cmd == "session.move" {
         let named: Vec<(u64, str)> = match ca_batch(app, target, args) { .Ok(v) => v.clone(), .Err(e) => return .Fail(e) }
         if cmd == "session.move" { return ca_move(mut app, named.view_of(), args) }
-        let res: CaRes = if cmd == "session.close" { ca_close(mut app, named.view_of(), mux, now_ns) } else { rh_terminate(mut app, named.view_of(), mux, now_ns) }
+        let res: CaRes = if cmd == "session.close" { ca_close(mut app, named.view_of(), ca_bool(args, "undoable"), mux, now_ns) } else { rh_terminate(mut app, named.view_of(), ca_bool(args, "undoable"), mux, now_ns) }
         let ids: Vec<str> = Vec.new<str>()
         for n in named { ids.push(n.1.clone()) }
         rc_join(mut app.agent, ids.view_of())
@@ -1473,6 +1493,17 @@ priv fn ca_follow(
     let win_id: u64 = app.wins[at.wi].model.win_id
     let tab: TabId = app.wins[at.wi].model.tree.sessions[at.i].tab
     bt_show_tab(mut app, win_id, tab, mux, now_ns)
+}
+
+/// The directory of the session's pane in focus, under whatever covers it.
+priv fn ca_focused_cwd(app: BtApp, at: CaAt) -> str {
+    let (m, s): (view BtWinModel, view TrSession) = (app.wins[at.wi].model, app.wins[at.wi].model.tree.sessions[at.i])
+    let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return ca_session_cwd(app, at) }
+    let pane: PaneId = ly_base(m.ws.tabs[ti], m.ws.tabs[ti].focused)
+    // The tree follows the terminals with every pass, which may be still to come.
+    if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) && !m.panes[pi].cwd.is_empty() { return m.panes[pi].cwd.clone() }
+    for p in s.panes { if p.pane == pane { return p.cwd.clone() } }
+    ca_session_cwd(app, at)
 }
 
 priv fn ca_session_cwd(app: BtApp, at: CaAt) -> str {
@@ -2027,10 +2058,12 @@ priv fn bt_serve_control(
     }
     for req in bt_ctl_take(ctl) {
         app.agent.asking = req.conn
+        app.agent.scripted = true
         let res: CaRes = match mt_before(mut app, req.line, mux) { .Some(why) => .Fail(why), .None => ca_run(mut app, req.line, mux, now_ns) }
         app.agent.asking = 0u64
         if !(res is .Later) { bt_ctl_reply(ctl, req.conn, ca_line(res)) }
         while app.agent.remote.replies.try_remove(0u64) is .Some(late) { bt_ctl_reply(ctl, late.0, late.1.clone()) }
         bt_sync_tree(mut app, mux, now_ns)
+        app.agent.scripted = false
     }
 }
