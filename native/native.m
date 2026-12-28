@@ -288,9 +288,10 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     alert.informativeText = [NSString stringWithFormat:@"%@://%@", scheme, url.host ?: @""];
     [alert addButtonWithTitle:@"Cancel"];
     [alert addButtonWithTitle:@"Open"];
+    __weak AgbWebView *web = self.web;
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse r) {
         if (r == NSAlertSecondButtonReturn) [NSWorkspace.sharedWorkspace openURL:url];
-        else self.web.refused = YES;
+        else web.refused = YES;
     }];
     return YES;
 }
