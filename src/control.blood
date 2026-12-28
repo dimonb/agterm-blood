@@ -250,20 +250,14 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
         w.field_bool("realized", false)
     }
     w.field_bool("active", active)
-    pg_overlays_node(mut w, s)
+    pg_overlays_node(mut w, s, m.cfg.page_zoom)
     let scratch: Option<u64> = tr_cover_of(s, .Scratch)
     w.field_bool("scratch", if scratch is .Some(k) { !s.covers[k].hidden } else { false })
     if scratch is .Some(k) { w.field_str("scratchPaneID", s.covers[k].id) }
     if s.hud is .Some(h) {
         w.key("hud")
         w.begin_object()
-        w.field_str("message", h.message)
-        if !h.detail.is_empty() { w.field_str("detail", h.detail) }
-        w.field_str("spinner", if h.spinner.is_empty() { "none" } else { h.spinner.clone() })
-        if !h.background.is_empty() { w.field_str("backgroundColor", h.background) }
-        if !h.ink.is_empty() { w.field_str("textColor", h.ink) }
-        w.field_str("position", TR_HUD_POSITIONS[h.position])
-        w.field_f64("hideAfter", h.hide_after)
+        ec_hud_node(mut w, h)
         w.field_bool("markdown", false)
         w.end_object()
     }
@@ -282,6 +276,7 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
     if s.far is .Some(f) {
         w.field_str("remoteHost", f.host)
         w.field_str("remoteSessionID", f.session)
+        if f.heard && (f.followed is .Some(_)) && s.parent.is_empty() && t.mirror is .None { w.field_bool("followsCompanions", true) }
         rh_node(mut w, f)
     }
     if !(s.mark.status is .Idle) {
@@ -618,14 +613,15 @@ priv fn ca_split(
         return .Id(id)
     }
     let shown: bool = panes.len() > 1u64 && !hidden
+    // From a Mac that shows this session too: the focus here is not its user's.
+    let keep: bool = ca_str(args, "focus") == .Some("keep")
     let .Some(want) = ca_toggle(ca_str(args, "mode"), "on", "off", shown) else { return .Fail("invalid split mode") }
     if want == shown { return .Id(id) }
     if !want || hidden {
-        app.wins[at.wi].model.tree.sessions[at.i].split_hidden = !want
-        app.wins[at.wi].model.ws.tabs[ti].zoomed = if want { .None } else { .Some(panes[0u64]) }
-        app.wins[at.wi].model.ws.tabs[ti].focused = panes[if want { 1u64 } else { 0u64 }]
-        tr_touch(mut app.wins[at.wi].model.tree)
+        if app.wins[at.wi].model.tree.sessions[at.i].far is .Some(f) && f.link != .Connected { return .Fail("the origin of this session is not connected") }
+        ec_put_away(mut app.wins[at.wi].model, at.i, ti, !want, !keep)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        ec_tell_split(mut app, at.wi, at.i)
         return .Id(id)
     }
     if app.wins[at.wi].model.tree.sessions[at.i].far is .Some(_) { return rm_session(mut app, at, .Some(if ca_str(args, "axis") == .Some("horizontal") { "horizontal" } else { "vertical" }), mux, now_ns) }
@@ -636,7 +632,8 @@ priv fn ca_split(
     bt_realize_active(mut app, win_id, mux, now_ns)
     let dir: SplitDir = if ca_str(args, "axis") == .Some("horizontal") { .Vertical } else { .Horizontal }
     bt_exec_split(mut app, win_id, dir, mux, now_ns)
-    if before != ti {
+    if keep { app.wins[at.wi].model.ws.tabs[ti].focused = panes[0u64] }
+    if before != ti || keep {
         let _ = ly_select_tab(mut app.wins[at.wi].model.ws, before)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
     }
@@ -1234,7 +1231,12 @@ priv fn ca_session(
                 match ca_pane(app.wins[wi].model, at.i, args, .Focused) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             }
             sn_open(mut app.wins[wi].model.tree, at.i)
+            let away: bool = tr_split_hidden(app.wins[wi].model.tree.sessions[at.i], app.wins[wi].model.ws.tabs[ti])
             let _ = ly_focus_pane(mut app.wins[wi].model.ws, pane)
+            if away && !tr_split_hidden(app.wins[wi].model.tree.sessions[at.i], app.wins[wi].model.ws.tabs[ti]) {
+                app.wins[wi].model.tree.sessions[at.i].split_hidden = false
+                ec_shown(mut app, wi, at.i)
+            }
             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             .Id(id)
         }
@@ -1339,12 +1341,21 @@ priv fn ca_overlay(
                 if app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden { return .Fail("overlay hidden") }
                 return .Fail(if over_pane { "pane overlay already open" } else { "overlay already open" })
             }
-            if hud { return .Fail("overlay already open") }
+            // The host's gives way.
+            let aside: Option<TrHud> = if hud { ec_yield(mut app.wins[at.wi].model.tree.sessions[at.i]) } else { .None }
+            if hud && aside is .None { return .Fail("overlay already open") }
             let laid_out: bool = match slot { .Session => true, .Pane(p) => !tr_put_away(app.wins[at.wi].model.tree.sessions[at.i], p), .Nowhere => false }
             if !laid_out { return .Fail("pane not visible") }
-            if spec is .Some(page) { return pg_open(mut app, at, slot, page, args, percent, mux, now_ns) }
+            if spec is .Some(page) {
+                let opened: CaRes = pg_open(mut app, at, slot, page, args, percent, mux, now_ns)
+                if (opened is .Fail(_)) && aside is .Some(_) { app.wins[at.wi].model.tree.sessions[at.i].hud = aside.clone() }
+                return opened
+            }
             let cwd: str = ca_str(args, "cwd") ?? ca_session_cwd(app, at)
-            if !ca_open_slot(mut app, at, slot, cwd, ca_str(args, "command") ?? "", ca_bool(args, "wait"), percent, mux, now_ns) { return .Fail("failed to start the overlay's program") }
+            if !ca_open_slot(mut app, at, slot, cwd, ca_str(args, "command") ?? "", ca_bool(args, "wait"), percent, mux, now_ns) {
+                if aside is .Some(_) { app.wins[at.wi].model.tree.sessions[at.i].hud = aside.clone() }
+                return .Fail("failed to start the overlay's program")
+            }
             if ca_str(args, "color") is .Some(c) && tr_cover_in(app.wins[at.wi].model.tree.sessions[at.i], slot) is .Some(k) {
                 app.wins[at.wi].model.tree.sessions[at.i].covers[k].back = .Some(TrBack { kind: "color", colorHex: c, opacity: .None })
             }
@@ -1749,7 +1760,18 @@ priv fn ca_run(
         "theme.set" | "theme.list" => ca_theme(mut app, cmd, args, mux, now_ns),
         "font.inc" | "font.dec" | "font.reset" => {
             let .Some(win_id) = ca_front_window(app) else { return .Fail("no open window") }
-            bt_exec_action(mut app, win_id, if cmd == "font.inc" { .FontIncrease } else if cmd == "font.dec" { .FontDecrease } else { .FontReset }, mux, now_ns)
+            let dir: i32 = if cmd == "font.inc" { 1i32 } else if cmd == "font.dec" { -1i32 } else { 0i32 }
+            // A page in the terminal's place zooms. Only then does the command mind which one it names: the terminals share a size.
+            let id: str = match ca_resolve(app, false, to, ca_str(args, "window")) {
+                .Ok(at) => {
+                    if ca_str(args, "pane") is .Some(_) && ca_pane(app.wins[at.wi].model, at.i, args, .Main) is .Err(e) { return .Fail(e.clone()) }
+                    let s: view TrSession = app.wins[at.wi].model.tree.sessions[at.i]
+                    if pg_hides(s, ca_str(args, "pane") ?? "") { s.id.clone() } else { "" }
+                }
+                .Err(e) => if target is .Some(_) { return .Fail(e.clone()) } else { "" },
+            }
+            if !id.is_empty() { pg_zoom(mut app, win_id, dir, mux, now_ns); return .Id(id) }
+            bt_font_step(mut app, win_id, dir, mux, now_ns)
             .Done
         }
         "config.reload" => {

@@ -11,6 +11,8 @@ priv const FR_POLL_MS: u64 = 1_000u64
 /// How often the host's state goes out unchanged, so a dead connection or a closed app shows.
 priv const FR_BEAT_NS: u64 = 10_000_000_000u64
 priv const FR_REPLY_NS: u64 = 20_000_000_000u64
+/// How long a login may wait for an answer, as for Touch ID. The same as sshd gives it.
+priv const FR_LOGIN_NS: u64 = 120_000_000_000u64
 
 /// `s` as one word of a shell command.
 priv fn fr_quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
@@ -90,7 +92,15 @@ priv fn fr_ctl_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Env, st
         }
     }
     let line: str = fr_ask(path, words[0u64]) ?? ct_error_line("agterm-blood is not running on this host")
-    if fr_print("${line.trim()}\n") { 0u8 } else { 1u8 }
+    if fr_print("${fr_dated(line)}\n") { 0u8 } else { 1u8 }
+}
+
+/// An answer of the app with the time here, against which the other Mac reads the times in it. The app leaves it out:
+/// `__follow` could not tell a changed answer then.
+priv fn fr_dated(line: str) -> str needs { std.sys.Clock } {
+    let whole: str = line.trim().clone()
+    if !whole.starts_with("{\"") { return whole }
+    "{\"now\":${std.sys.Clock.now()},${whole[1u64..whole.len()]}"
 }
 
 /// `__follow`: a `zmx.tree` answer per line until stdout closes.
@@ -102,7 +112,7 @@ priv fn fr_follow_main() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, s
         let line: str = fr_ask(path, "{\"cmd\":\"zmx.tree\"}") ?? ct_error_line("agterm-blood is not running on this host")
         let now: u64 = std.sys.Clock.now()
         if line != last || dm_elapsed_ns(told, now) > FR_BEAT_NS {
-            if !fr_print("${line.trim()}\n") { return 0u8 }
+            if !fr_print("${fr_dated(line)}\n") { return 0u8 }
             last = line
             told = now
         }
@@ -194,13 +204,15 @@ priv enum FrSays {
     Failed,
     /// The ssh agent refused, and the watcher ends here.
     Paused,
+    /// Between two tries.
+    Waiting,
     /// About to connect again.
     Trying,
 }
 
 /// `false` when the app is gone or no longer waits for this.
 priv fn fr_report(socket: str, cmd: str, id: str, says: FrSays, text: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let state: str = match says { .Ok => "ok", .Failed => "failed", .Paused => "paused", .Trying => "trying" }
+    let state: str = match says { .Ok => "ok", .Failed => "failed", .Paused => "paused", .Waiting => "waiting", .Trying => "trying" }
     let answer: str = fr_ask(socket, mn_request(cmd, "", [("id", id.clone()), ("state", state), ("text", text.clone())])) ?? ""
     answer.starts_with("{\"ok\":true")
 }
@@ -217,12 +229,26 @@ priv fn fr_fetch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
     if fr_report(words[0u64], "remote.done", words[1u64], if ok { .Ok } else { .Failed }, text) { 0u8 } else { 1u8 }
 }
 
+/// agterm's schedule: how long to wait after so many failures in a row. The limit is 30 seconds, and five minutes after
+/// the eighth, so that a Mac out of reach for the night is not asked all the time, and never given up either.
+priv fn fr_delay_ms(failures: u64) -> u64 {
+    let most: u64 = if failures > 8u64 { 300u64 } else { 30u64 }
+    std.num.min(1u64 << std.num.min(failures.saturating_sub(1u64), 30u64), most) * 1_000u64
+}
+
+/// How often a waiting watcher asks whether it is still wanted.
+priv const FR_ASK_MS: u64 = 10_000u64
+
+/// How long a watcher waits for the next line of the host: for the first one the user may have to answer a question.
+priv fn fr_patience(said: bool) -> u64 { if said { FR_BEAT_NS * 4u64 } else { FR_LOGIN_NS } }
+
 /// `__watch SOCKET ID COMMAND`: reports each line of the host's `__follow`, and connects again when it
 /// drops. Ends when the app is gone or no longer wants this watcher, and when the ssh agent refused the login:
-/// each try could put the same question on the screen again.
+/// each try could put the same question on the screen again. An agent that gives up on a question nobody answered
+/// refuses too. A question still open after two minutes is a lost link like any other, as in agterm.
 priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     if words.len() < 3u64 { return 2u8 }
-    let pause_ms: u64 = 1_000u64
+    let failures: u64 = 0u64
     loop {
         let why: str = "cannot start ssh"
         let wanted: bool = true
@@ -232,11 +258,15 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
             let got: std.bytes.Bytes = std.bytes.Bytes.new()
             let open: bool = true
             let said: bool = false
+            let silent: u64 = 0u64
             while open && wanted {
-                let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, FR_BEAT_NS * 4u64)
+                let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, fr_patience(said))
                 match n {
                     .Ok(count) => { if count == 0u64 { open = false } }
-                    .Err(_) => { open = false }
+                    .Err(_) => {
+                        open = false
+                        silent = fr_patience(said)
+                    }
                 }
                 let from: u64 = 0u64
                 for i in 0..got.len() {
@@ -244,7 +274,7 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
                     let line: str = std.text.from_utf8_lossy(got.view_of()[from..i])
                     from = i + 1u64
                     if !line.starts_with("{") || !wanted { continue }
-                    pause_ms = 1_000u64
+                    failures = 0u64
                     said = true
                     wanted = fr_report(words[0u64], "remote.state", words[1u64], .Ok, line)
                 }
@@ -260,14 +290,20 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
                 match more { .Ok(n) => { if n == 0u64 { break } }, .Err(_) => break }
             }
             let heard: str = std.text.from_utf8_lossy(err.view_of())
-            why = fr_reason(heard)
+            why = if silent > 0u64 && heard.trim().is_empty() { "no answer for ${silent / 1_000_000_000u64} seconds" } else { fr_reason(heard) }
             refused = !said && fr_refused(heard)
             child.abort()
         } catch { _ => {} }
         if !wanted || !fr_report(words[0u64], "remote.state", words[1u64], if refused { .Paused } else { .Failed }, why) || refused { return 0u8 }
-        dm_sleep_backoff_ms(pause_ms)
+        failures += 1u64
+        let left: u64 = fr_delay_ms(failures)
+        while left > FR_ASK_MS {
+            dm_sleep_backoff_ms(FR_ASK_MS)
+            left -= FR_ASK_MS
+            if !fr_report(words[0u64], "remote.state", words[1u64], .Waiting, "") { return 0u8 }
+        }
+        dm_sleep_backoff_ms(left)
         // Another watcher may have taken over meanwhile.
         if !fr_report(words[0u64], "remote.state", words[1u64], .Trying, "") { return 0u8 }
-        pause_ms = std.num.min(pause_ms * 2u64, 30_000u64)
     }
 }
