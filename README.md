@@ -120,12 +120,23 @@ own link between Macs, which this app replaces: `zmx.present` `catalog.op` `cata
 
 ## Title bar
 
-It names the workspace, the session and, when you gave it a name, the window; a session of another Mac has a cloud and
-the name of its host behind it. The context of the session follows; without one the high bar shows what its terminal
-says of itself, else its directory. On the left are the buttons for the sidebar and for going back and forward through
-the sessions you visited, on the right those for the scratch terminal, the split, the overlays, the dashboard and the
-quick terminal. The pictures show what is on screen and what is only hidden. A bar with no room for all of it drops the
-title first, then buttons from the left.
+It names the session and, when you gave it a name, the window; a session of another Mac has a cloud and the name of its
+host behind it. The context of the session follows; without one the high bar shows what its terminal says of itself,
+else its directory. On the left is the button for the sidebar, on the right those for the recent sessions, the scratch
+terminal, the split, the dashboard and the quick terminal. The pictures show what is on screen and what is only hidden.
+A bar with no room for all of it drops the title first, then buttons from the left.
+
+More can be switched on, see [What the window shows](#what-the-window-shows): the workspace's name, the steps back and
+forward through the sessions you visited, the overlays, and three more lists. A button with nothing to list is dimmed.
+
+| Button | Its list |
+|---|---|
+| Recent sessions | The last ten other sessions of the window, as ⌃Tab has them |
+| Snoozed sessions | Those of every window and when each is back. The row under the pointer has a button that wakes it, a right click opens the menu of its snooze |
+| Attention | The sessions of every window that have a status, as ⌃⇧I has them. The bell is filled and colored while one is blocked |
+| Custom commands | Those of `keymap.conf`. Of more than five, the five run most stand first; `custom-command-usage.json` in the state directory counts the runs |
+
+A click on a row goes to the session or runs the command. The arrow keys, Return and Escape work too.
 
 `toolbar` in `config.toml`, or Settings ▸ Appearance, sets its size on a Mac:
 
@@ -135,6 +146,25 @@ toolbar = "compact"   # one line; "normal" is higher and has the context on a li
 
 A hidden bar takes the window's own three buttons with it, and they come back in full screen. The three points at the
 top edge still move the window.
+
+## What the window shows
+
+Settings ▸ Interface has a switch for each part of the title bar and the sidebar, and Settings ▸ Notifications one for the
+attention button. In `config.toml` they are two lists, of what is hidden although it shows by default, and the reverse:
+
+```toml
+hidden_elements = ["split", "sessionIcons"]
+shown_elements = ["workspaceName", "backForward"]
+attention_button = true
+```
+
+| Where | Shown by default | Hidden by default |
+|---|---|---|
+| Title | `sessionName` `windowName` `sessionContext` `remoteHost` | `workspaceName` |
+| Title bar | `sidebarToggle` `recentSessions` `scratch` `split` `dashboard` `quickTerminal` | `backForward` `snoozed` `overlayToggle` `customCommands` |
+| Sidebar | `newWorkspace` `newSession` `flaggedView` `focusFilter` `workspaceAddSession` `workspaceIcons` `sessionIcons` `workspaceChevrons` `sessionProgress` | |
+
+What is hidden still has its key, its menu item and its command.
 
 ## Sidebar
 
@@ -153,7 +183,7 @@ move` puts a session elsewhere. A remote window has its order on this Mac.
 `session info --markdown` takes bold, code, links without their target, and `^[text](color: "green")` or `^[text](dim:
 true)` for the twelve colors of a tint.
 
-The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
+Two buttons at the end of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
 
 A double click on a session, or on the name of a workspace, or **Rename** in its menu, opens the name for typing in its

@@ -1,0 +1,384 @@
+/// The lists under the buttons of the title bar, as agterm's: the sessions used last, those that need attention or are
+/// snoozed in every window, and the commands of `keymap.conf`. They show what the switcher and the palettes list, for the
+/// mouse. Also how often each command was run: those run most stand first in their list.
+namespace bterm
+
+@derive(Copy, Eq, Show)
+priv enum PoList { Recent, Snoozed, Attention, Commands }
+
+priv struct PoRow {
+    priv entry: BtPaletteEntry,
+    /// When a snoozed session is back, and what its button says.
+    priv back: str = "",
+    priv wake: str = "",
+}
+
+/// What the open list shows.
+priv struct PoState {
+    priv rows: Vec<PoRow> = Vec.new<PoRow>(),
+    /// How many rows stand over the rule, 0 for none.
+    priv top: u64 = 0u64,
+    /// Changes whenever a row stands for something else, so that a click on what was drawn before does nothing.
+    priv rev: u64 = 0u64,
+}
+
+priv const PO_ROW_H_PT: f32 = 44.0
+priv const PO_COMMAND_H_PT: f32 = 28.0
+priv const PO_PAD_PT: f32 = 6.0
+/// How many of the commands run most stand over the rest, when there are more than that.
+priv const PO_TOP: u64 = 5u64
+priv const PO_RUNS_NAME: str = "custom-command-usage.json"
+
+/// The other sessions of the window that were used last: those of the switcher.
+priv fn po_recent(m: BtWinModel) -> Vec<u64> {
+    let (active, listed): (Option<u64>, Vec<u64>) = (tr_active_session(m.tree, m.ws), tr_order(m.tree))
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in tr_recent(m.tree) { if active != .Some(i) && listed.contains(i) && out.len() < SW_MAX { out.push(i) } }
+    out
+}
+
+/// What a list needs to be there at all: nothing opens over a question.
+priv fn po_ready(m: BtWinModel, what: PoList) -> bool {
+    if ak_shown(m) is .Some(_) { return false }
+    match what {
+        .Recent => !po_recent(m).is_empty(),
+        .Snoozed => m.around.snoozed,
+        .Attention => m.around.waits > 0u8,
+        .Commands => m.around.commands && tr_active_session(m.tree, m.ws) is .Some(_),
+    }
+}
+
+priv fn po_button(m: BtWinModel, what: PoList) -> SbButton {
+    let enabled: bool = po_ready(m, what)
+    let msg: BtMsg = .PopOpen(what)
+    match what {
+        .Recent => {
+            let keys: str = km_format_chord_display(BtChord { key: ui.engine.HOST_KEY_TAB, ctrl: true, alt: false, shift: false, super_key: false }, m.platform)
+            SbButton { key: "recent", icon: "clock.arrow.circlepath", size: 13.0, label: "Recent Sessions", tip: "Recent sessions (${keys})", action: .Unbound, msg, enabled }
+        }
+        .Snoozed => SbButton {
+            key: "snoozed", icon: "moon.zzz", size: 13.0, label: "Snoozed Sessions", tip: if m.around.snoozed { "Show snoozed sessions" } else { "No snoozed sessions" },
+            action: .OpenSnoozed, msg, enabled,
+        },
+        .Attention => {
+            let blocked: bool = m.around.waits > 1u8
+            SbButton {
+                key: "attention", icon: if blocked { "bell.fill" } else { "bell" }, size: 13.0, label: "Attention: ${if blocked { "blocked" } else if m.around.waits > 0u8 { "waiting" } else { "none" }}",
+                tip: if m.around.waits > 0u8 { "Show sessions that need attention" } else { "No sessions need attention" }, action: .OpenAttention, msg, enabled,
+                hot: if blocked { .Some(sb_mark_ink(ch_palette(m), sb_look(m.cfg, TrMark { status: .Blocked }), false)) } else { .None },
+            }
+        }
+        .Commands => SbButton { key: "commands", icon: "ellipsis.circle", size: 14.0, label: "Custom Commands", tip: "Custom commands", action: .OpenCustom, msg, enabled },
+    }
+}
+
+/// The rows of `what` for window `wi`, and how many of them stand over the rule.
+priv fn po_rows(app: BtApp, wi: u64, what: PoList) -> (Vec<PoRow>, u64) needs { NvSys, std.sys.Clock } {
+    let out: Vec<PoRow> = Vec.new<PoRow>()
+    let m: view BtWinModel = app.wins[wi].model
+    match what {
+        .Recent => for i in po_recent(m) { out.push(PoRow { entry: sb_palette_entry(m, i, sb_session_place(m, i)) }) },
+        .Attention => for e in move pl_attention(app) {
+            let off: bool = po_covered(app, wi, e)
+            out.push(PoRow { entry: BtPaletteEntry { off, ..e } })
+        },
+        .Snoozed => {
+            let wall: u64 = bt_wall_ms()
+            for e in move pl_snoozed(app, wall) {
+                let .Some((w, i)) = pl_find(app, e.window, e.session) else { continue }
+                let (sub, back): (str, str) = pl_snoozed_parts(app, w, i, wall)
+                let (off, wake): (bool, str) = (po_covered(app, wi, e), pl_unsnooze(app.wins[w].model.tree, i))
+                out.push(PoRow { entry: BtPaletteEntry { off, sub, ..e }, back: if back.starts_with("back ") { back[5u64..back.len()].clone() } else { back }, wake })
+            }
+        }
+        .Commands => {
+            let top: Vec<u64> = po_most(app.keymap.commands.view_of(), app.agent.runs.view_of())
+            for i in top { out.push(PoRow { entry: km_command_row(app.keymap, "", i) }) }
+            for i in 0..app.keymap.commands.len() { if !top.contains(i) { out.push(PoRow { entry: km_command_row(app.keymap, "", i) }) } }
+            return (out, top.len())
+        }
+    }
+    (out, 0u64)
+}
+
+/// What is open over another window's sessions stays there, and the session would come up under it.
+priv fn po_covered(app: BtApp, wi: u64, e: BtPaletteEntry) -> bool {
+    match pl_find(app, e.window, e.session) { .Some((w, _)) => w != wi && fw_covered(app.wins[w].model), .None => true }
+}
+
+/// The commands run most, the first of them first; those run as often keep the order of the file. None while there are so
+/// few that all are in sight anyway.
+priv fn po_most(commands: [KfCommand], runs: [(str, u64)]) -> Vec<u64> {
+    let found: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    if commands.len() <= PO_TOP { return Vec.new<u64>() }
+    for i in 0..commands.len() { for r in runs { if r.0 == commands[i].name && r.1 > 0u64 { found.push((r.1, i)) } } }
+    found.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    let out: Vec<u64> = Vec.new<u64>()
+    for f in found { if out.len() < PO_TOP { out.push(f.1) } }
+    out
+}
+
+priv fn po_open(mut app: BtApp, win_id: u64, what: PoList, now_ns: u64) needs { NvSys, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    // The right button of the mouse is for menus, and the bar has none.
+    if app.wins[wi].menu_at is .Some(_) || !(app.wins[wi].model.overlay is BtOverlay.None) || !po_ready(app.wins[wi].model, what) { return }
+    fw_act(mut app.wins[wi].model, now_ns)
+    app.wins[wi].model.overlay = BtOverlay.Pop { what, picked: .None }
+    app.wins[wi].model.dirty = true
+    po_fill(mut app, wi, what)
+}
+
+priv fn po_close(mut m: BtWinModel) {
+    m.overlay = BtOverlay.None
+    m.dirty = true
+}
+
+/// Whether two rows stand for the same thing.
+priv fn po_same(a: BtPaletteEntry, b: BtPaletteEntry) -> bool { a.session == b.session && a.window == b.window && a.action == b.action && (!a.session.is_empty() || a.title == b.title) }
+
+/// Lists again what the open list shows, or closes it when nothing is left or its button is gone. The row that was picked
+/// stays so where it goes.
+priv fn po_fill(mut app: BtApp, wi: u64, what: PoList) needs { NvSys, std.sys.Clock } {
+    let (rows, top): (Vec<PoRow>, u64) = po_rows(app, wi, what)
+    let gone: bool = rows.is_empty() || !po_ready(app.wins[wi].model, what) || tb_mid(app.wins[wi].model, po_button(app.wins[wi].model, what).key) is .None
+    if gone { po_close(mut app.wins[wi].model); return }
+    let was: view PoState = app.wins[wi].model.pop
+    let (moved, changed): (bool, bool) = (rows.len() != was.rows.len(), top != was.top)
+    if !moved {
+        for i in 0..rows.len() {
+            let (a, b): (view PoRow, view PoRow) = (rows[i], was.rows[i])
+            if !po_same(a.entry, b.entry) { moved = true }
+            if a.entry.title != b.entry.title || a.entry.sub != b.entry.sub || a.entry.mark != b.entry.mark || a.entry.off != b.entry.off
+                || a.entry.icon != b.entry.icon || a.entry.shortcut != b.entry.shortcut || a.back != b.back || a.wake != b.wake { changed = true }
+        }
+    }
+    if !moved && !changed { return }
+    let rev: u64 = was.rev + (if moved { 1u64 } else { 0u64 })
+    if moved && app.wins[wi].model.overlay is .Pop { picked, .. } && picked is .Some(p) {
+        let next: Option<u64> = .None
+        if p < was.rows.len() { for i in 0..rows.len() { if po_same(rows[i].entry, was.rows[p].entry) { next = .Some(i) } } }
+        app.wins[wi].model.overlay = BtOverlay.Pop { what, picked: next }
+    }
+    app.wins[wi].model.pop = PoState { rows: move rows, top, rev }
+    app.wins[wi].model.dirty = true
+}
+
+/// Tells every window what its buttons go by, and keeps the open lists true.
+priv fn po_tick(mut app: BtApp) needs { NvSys, std.sys.Clock } {
+    let (snoozed, waits, commands): (bool, u8, bool) = (pl_any_snoozed(app), 0u8, !app.keymap.commands.is_empty())
+    for w in app.wins {
+        if w.model.is_quick { continue }
+        for i in 0..w.model.tree.sessions.len() {
+            let status: TrStatus = w.model.tree.sessions[i].mark.status
+            if !(status is .Idle) && !tr_snoozed(w.model.tree, i) { waits = std.num.max(waits, if status is .Blocked { 2u8 } else { 1u8 }) }
+        }
+    }
+    for wi in 0..app.wins.len() {
+        let next: PlAround = PlAround { snoozed, waits, commands, ..app.wins[wi].model.around }
+        if next != app.wins[wi].model.around { app.wins[wi].model.around = next; app.wins[wi].model.dirty = true }
+        if app.wins[wi].model.overlay is .Pop { what, .. } { po_fill(mut app, wi, what) }
+    }
+}
+
+/// Goes to the session of row `row` or runs its command, or with `wake` ends its snooze and leaves the list open.
+priv fn po_pick(
+    mut app: BtApp, win_id: u64, row: u64, rev: u64, wake: bool, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let what: PoList = match app.wins[wi].model.overlay { .Pop { what, .. } => what, _ => return }
+    if rev != app.wins[wi].model.pop.rev || row >= app.wins[wi].model.pop.rows.len() { return }
+    let (window, id, title, action): (str, str, str, BtAction) = {
+        let e: view BtPaletteEntry = app.wins[wi].model.pop.rows[row].entry
+        (e.window.clone(), e.session.clone(), e.title.clone(), e.action)
+    }
+    if what is .Commands {
+        // The file may have been read again since.
+        let there: bool = match action { .Command(c) => c < app.keymap.commands.len() && app.keymap.commands[c].name == title, _ => false }
+        if !there { return }
+    } else if po_covered(app, wi, app.wins[wi].model.pop.rows[row].entry) { return }
+    fw_act(mut app.wins[wi].model, now_ns)
+    if wake {
+        if what is .Snoozed { bt_run_request(mut app, win_id, mn_request("session.unsnooze", id, [("window", window)]), mux, now_ns) }
+        return
+    }
+    po_close(mut app.wins[wi].model)
+    if what is .Commands { bt_exec_action(mut app, win_id, action, mux, now_ns) } else { pl_go(mut app, win_id, window, id, what is .Attention, mux, now_ns) }
+}
+
+/// The next row that can act, round the end.
+priv fn po_step(rows: [PoRow], from: Option<u64>, back: bool) -> Option<u64> {
+    let n: u64 = rows.len()
+    let at: u64 = match from { .Some(i) => i, .None => if back { 0u64 } else { std.num.max(n, 1u64) - 1u64 } }
+    for _ in 0..n {
+        at = (at + (if back { n - 1u64 } else { 1u64 })) % n
+        if !rows[at].entry.off { return .Some(at) }
+    }
+    .None
+}
+
+/// A key of the open list: the arrows move, Return goes and Escape closes.
+priv fn po_key(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let (what, picked): (PoList, Option<u64>) = match app.wins[wi].model.overlay { .Pop { what, picked } => (what, picked), _ => return }
+    match ev.a {
+        ui.engine.HOST_KEY_ESCAPE => po_close(mut app.wins[wi].model),
+        ui.engine.HOST_KEY_UP | ui.engine.HOST_KEY_DOWN => {
+            let next: Option<u64> = po_step(app.wins[wi].model.pop.rows.view_of(), picked, ev.a == ui.engine.HOST_KEY_UP)
+            app.wins[wi].model.overlay = BtOverlay.Pop { what, picked: next }
+            app.wins[wi].model.dirty = true
+            if next is .Some(row) { bt_scroll_to(mut app.wins[wi], po_panel_id().child("list"), po_panel_id().child("list").index(row)) }
+        }
+        ui.engine.HOST_KEY_ENTER if ev.mods & ui.engine.MOD_REPEAT == 0u32 => if picked is .Some(row) { po_pick(mut app, win_id, row, app.wins[wi].model.pop.rev, false, mux, now_ns) },
+        _ => {}
+    }
+}
+
+/// The pointer moved: the row under it is the picked one.
+priv fn po_hover(mut win: BtWin) {
+    let (what, picked): (PoList, Option<u64>) = match win.model.overlay { .Pop { what, picked } => (what, picked), _ => return }
+    let next: Option<u64> = match po_row_at(win) { .Some(i) if !win.model.pop.rows[i].entry.off => .Some(i), _ => .None }
+    if next != picked { win.model.overlay = BtOverlay.Pop { what, picked: next }; win.model.dirty = true }
+}
+
+priv fn po_row_at(win: BtWin) -> Option<u64> {
+    let (x, y): (f32, f32) = (win.pointer_x, win.pointer_y)
+    if !(win.scene.rect_of(po_panel_id()) is .Some(p) && p.contains(x, y)) { return .None }
+    let rows: ui.Id = po_panel_id().child("list")
+    for i in 0..win.model.pop.rows.len() { if win.scene.rect_of(rows.index(i)) is .Some(r) && r.contains(x, y) { return .Some(i) } }
+    .None
+}
+
+/// A right click: on a snoozed session it opens what can be done to its snooze, in place of the list.
+priv fn po_menu(mut app: BtApp, wi: u64) {
+    if !(app.wins[wi].model.overlay is .Pop { what, .. } && what is .Snoozed) { return }
+    let .Some(row) = po_row_at(app.wins[wi]) else { return }
+    if app.wins[wi].model.pop.rows[row].entry.off { return }
+    let (window, id): (str, str) = (app.wins[wi].model.pop.rows[row].entry.window.clone(), app.wins[wi].model.pop.rows[row].entry.session.clone())
+    let items: Vec<MnItem> = pl_menu_items(app, window, id)
+    if items.is_empty() { return }
+    app.wins[wi].model.overlay = BtOverlay.Menu(MnOpen { workspace: false, id, x: app.wins[wi].pointer_x, y: app.wins[wi].pointer_y, items: move items })
+    app.wins[wi].model.dirty = true
+}
+
+/// The height of the first `n` rows, with the rule once a row stands under it.
+priv fn po_rows_h(what: PoList, n: u64, top: u64) -> f32 {
+    n.to_f32() * (if what is .Commands { PO_COMMAND_H_PT } else { PO_ROW_H_PT }) + (if top > 0u64 && n > top { MN_RULE_H_PT } else { 0.0 })
+}
+
+/// Where the open list is: under the middle of its button, within the window, and no higher than ten rows or so.
+priv fn po_rect(m: BtWinModel, what: PoList) -> Option<LyRect> {
+    let .Some(mid) = tb_mid(m, po_button(m, what).key) else { return .None }
+    let (wide, most): (f32, f32) = match what {
+        .Recent | .Attention => (320.0, 440.0),
+        .Snoozed => (360.0, 440.0),
+        .Commands => {
+            let text: f32 = 0.0
+            for r in m.pop.rows { text = std.f32.max(text, tb_text_w(r.entry.title) + tb_text_w(r.entry.shortcut) + (if r.entry.shortcut.is_empty() { 0.0 } else { 16.0 })) }
+            (ch_clamp_f32(text + 2.0 * PO_PAD_PT + 20.0, 180.0, 320.0), 400.0)
+        }
+    }
+    let w: f32 = std.f32.max(80.0, std.f32.min(wide, m.win_w - 16.0))
+    let y: f32 = bt_chrome_bar_height(m) + 2.0
+    let h: f32 = std.f32.min(std.f32.min(po_rows_h(what, m.pop.rows.len(), m.pop.top), most) + 2.0 * PO_PAD_PT, std.f32.max(m.win_h - y - 8.0, PO_ROW_H_PT + 2.0 * PO_PAD_PT))
+    .Some(LyRect { x: std.f32.max(4.0, std.f32.min(mid - w * 0.5, m.win_w - w - 8.0)), y, w, h })
+}
+
+priv fn po_panel_id() -> ui.Id { ui.key("bt_root").child("bt_pop").child("at").child("panel") }
+
+priv fn po_draw(m: BtWinModel, pal: ChPalette, what: PoList, picked: Option<u64>, mut v: ui.View<BtMsg>) {
+    let .Some(at) = po_rect(m, what) else { return }
+    v.stack("bt_pop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("panel", ui.Box {
+                w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, pad: ui.Insets.all(PO_PAD_PT),
+                style: v.style(ui.Style { overlay: true, blocks_input: true, radius: 10.0, bg: .Some(ch_panel(pal)), border: .Some(ch_line(pal, 0.16)), border_w: 1.0 }),
+            }) { mut v =>
+                v.describe_dialog()
+                v.describe(0u8, match what { .Recent => "Recent Sessions", .Snoozed => "Snoozed Sessions", .Attention => "Sessions Needing Attention", .Commands => "Custom Commands" })
+                v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    for i in 0..m.pop.rows.len() {
+                        if i > 0u64 && i == m.pop.top { v.row("rule", ui.Box { h: .Fixed { pt: MN_RULE_H_PT }, align: .Center }) { mut v => ch_hairline_h(mut v, "line", pal, 0.12) } }
+                        po_draw_row(m, pal, what, i, picked == .Some(i), mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn po_draw_row(m: BtWinModel, pal: ChPalette, what: PoList, i: u64, on: bool, mut v: ui.View<BtMsg>) {
+    let r: view PoRow = m.pop.rows[i]
+    let off: bool = r.entry.off
+    let (ink, soft): (ui.Color, ui.Color) = (if off { ch_muted(pal) } else { ch_ink(pal) }, if off { ch_muted(pal) } else { ch_quiet(pal) })
+    let fills: ui.Style = if off { ui.Style {} } else { press_fills(pal, ch_panel(pal), if on { .Selected } else { .Idle }) }
+    v.row_ix(i, ui.Box {
+        w: .Fill, h: .Fixed { pt: if what is .Commands { PO_COMMAND_H_PT } else { PO_ROW_H_PT } }, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+        style: v.style(ui.Style { radius: 6.0, clip_children: true, ..fills }),
+    }) { mut v =>
+        v.on_click(BtMsg.PopPick { row: i, rev: m.pop.rev, wake: false })
+        v.describe(ch_selection(on) | (if off { ui.DISABLED } else { 0u8 }), sb_and(sb_row_spoken(m, r.entry), r.back))
+        if what is .Commands {
+            v.text_box("title", r.entry.title, .Fill, .Hug, ch_text_style(mut v, ink, 13.0, ui.FACE_REGULAR))
+            draw_shortcut(mut v, pal, r.entry.shortcut, m.platform, off)
+            return
+        }
+        v.col("lines", ui.Box.col(4.0)) { mut v =>
+            v.text_box("title", r.entry.title, .Fill, .Hug, ch_text_style(mut v, ink, 13.0, ui.FACE_REGULAR))
+            if !r.entry.sub.is_empty() { v.text_box("sub", r.entry.sub, .Fill, .Hug, ch_text_style(mut v, soft, 11.0, ui.FACE_REGULAR)) }
+        }
+        if r.entry.icon == "cloud" || r.entry.icon == "icloud.slash" { ch_symbol(mut v, r.entry.icon, 16.0, 11.0, soft, false) }
+        if !r.wake.is_empty() && on && !off {
+            // The row takes the click beside it.
+            v.row("wake", small_button_box(mut v, pal)) { mut v =>
+                v.on_click(BtMsg.PopPick { row: i, rev: m.pop.rev, wake: true })
+                v.describe(0u8, r.wake)
+                v.text("label", r.wake, ch_text_style(mut v, ch_ink(pal), 12.0, ui.FACE_MEDIUM))
+                v.decorative()
+            }
+        } else if !r.back.is_empty() { v.text("back", r.back, ch_text_style(mut v, soft, 11.0, ui.FACE_REGULAR)) }
+        sb_draw_marks(mut v, pal, TrBadge { mark: sb_look(m.cfg, sb_row_mark(m, r.entry)), unseen: 0u64 }, m.mark_dim)
+    }
+}
+
+/// What `custom-command-usage.json` counts, by the names of the commands. It is agterm's file, beside the saved windows. A
+/// broken one or one of another version counts nothing.
+priv fn po_parse_runs(text: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    let .Ok(file) = move parsed else { return out }
+    if !(file.get_view("version") is .Some(v) && v.as_u64() == .Some(1u64)) { return out }
+    let .Some(counts) = file.get_view("counts") else { return out }
+    if counts is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].as_u64() is .Some(n) { out.push((keys[i].clone(), n)) } }
+    }
+    out
+}
+
+priv fn po_runs_json(runs: [(str, u64)]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1u64)
+    w.key("counts")
+    w.begin_object()
+    for r in runs { w.field_u64(r.0, r.1) }
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn po_load_runs(mut agent: BtAgent) needs { std.sys.Fs, std.Log } {
+    let path: str = "${agent.state_dir}/${PO_RUNS_NAME}"
+    if cio_path_exists(path) { agent.runs = po_parse_runs(dm_read_text(path, "cannot read how often the commands were run") ?? "") }
+}
+
+/// Counts a run of the command `name`.
+priv fn po_ran(mut agent: BtAgent, name: str) needs { std.sys.Fs, std.Log } {
+    let known: bool = false
+    for i in 0..agent.runs.len() { if agent.runs[i].0 == name { agent.runs[i].1 = agent.runs[i].1.saturating_add(1u64); known = true } }
+    if !known { agent.runs.push((name.clone(), 1u64)) }
+    if agent.state_dir.is_empty() { return }
+    try { std.sys.Fs.write_atomic("${agent.state_dir}/${PO_RUNS_NAME}", std.bytes.of_str(po_runs_json(agent.runs.view_of())))? } catch {
+        err => dm_report_io("cannot save how often the commands were run", err)
+    }
+}
