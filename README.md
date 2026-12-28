@@ -131,9 +131,9 @@ over the session shows in a zoom too, unlike in agterm. With `style: gui` it is 
 shares its place with `pick.open`, so while one is open the other is refused. With a `target` that has to be the session
 on screen, and the question ends when another one comes there. `follow` raises the window and selects nothing. The text
 of a question is a field with a caret, a selection, undo and the clipboard; one of several lines grows from 5 rows to
-15, and ⌘Return answers there. Without a default button Return presses the first one that is not the destructive one. In
-its first half second a question takes no answer: the key may have been meant for the shell. `ask.result`, `ask.cancel`,
-`pick.result` and `pick.cancel` with a `window` know only what was open in that one.
+15, and ⌘Return answers there. Without a default button Return presses the first one that is not the destructive one.
+For half a second after it comes up or gets the keys a question takes no answer: the key may have been meant for the
+shell. `ask.result`, `ask.cancel`, `pick.result` and `pick.cancel` with a `window` know only what was open in that one.
 
 `version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
 A binary from `make build` has no bundle and tells only its version.
