@@ -1,0 +1,213 @@
+/// Input methods and dead keys in the app's own text fields: that of a palette, prompt or dialog that asks for a name, that
+/// in a sidebar row, and that of a question. The field keeps the unfinished text beside its own, as `ui.TextField` has it. A
+/// field of one line is drawn by the scene, which gets a copy; one of several lines draws it in its rows.
+namespace bterm
+
+/// Who has the keys of a window, and so the input method.
+@derive(Eq, Show)
+priv enum CmPlace {
+    /// A terminal, or nothing that takes text.
+    Shell,
+    /// The palette or a prompt.
+    List,
+    /// The name in a sidebar row.
+    Row,
+    /// The question with this id.
+    Ask(str),
+}
+
+/// What is known of the unfinished text in a window.
+priv struct CmState {
+    /// Where the input method has unfinished text, as its events tell.
+    priv at: Option<CmPlace> = .None,
+    /// The field the scene drew last, and the revision of its text.
+    priv drawn: u64 = 0u64,
+    priv rev: u64 = 0u64,
+    /// The scene has a copy of unfinished text.
+    priv shown: bool = false,
+}
+
+priv fn cm_place(m: BtWinModel) -> CmPlace {
+    if bt_field_shown(m) { return if pl_menu_shown(m) { .Shell } else { .List } }
+    if !(m.overlay is BtOverlay.None) || (m.dash is .Some(_) && m.ask is .None) { return .Shell }
+    if m.rename is .Some(_) { return .Row }
+    let .Some(at) = ak_shown(m) else { return .Shell }
+    match ak_of(m, at) { .Some(a) if ak_takes_text(a) => .Ask(a.id.clone()), _ => .Shell }
+}
+
+/// The unfinished text of a field, "" without one.
+priv fn cm_text(f: ui.TextField) -> str { f.marked_line[f.marked.start()..f.marked.end()].clone() }
+
+/// The unfinished text of a place.
+priv fn cm_text_at(m: BtWinModel, place: CmPlace) -> str {
+    match place {
+        .Shell => "",
+        .List => cm_text(m.field),
+        .Row => cm_text(m.rename_field),
+        .Ask(id) => match ak_find(m, id) {
+            .Some(at) => match ak_of(m, at) { .Some(a) => cm_text(a.field), .None => "" },
+            .None => "",
+        },
+    }
+}
+
+/// Whether the field that has the keys has unfinished text.
+priv fn cm_composing(m: BtWinModel) -> bool { !cm_text_at(m, cm_place(m)).is_empty() }
+
+/// Puts unfinished text in the place of the field's selection, without changing its own text. "" ends it.
+priv fn cm_mark(mut f: ui.TextField, text: str, ev: ui.engine.HostEvent) {
+    f.preedit(text, std.num.max(ev.a, 0i32).to_u64(), std.num.max(ev.b, 0i32).to_u64())
+}
+
+priv fn cm_mark_at(mut m: BtWinModel, place: CmPlace, text: str, ev: ui.engine.HostEvent) {
+    match place {
+        .Shell => return,
+        .List => cm_mark(mut m.field, text, ev),
+        .Row => cm_mark(mut m.rename_field, text, ev),
+        .Ask(id) => {
+            let .Some(at) = ak_find(m, id) else { return }
+            let .Some(ask) = ak_take(mut m, at) else { return }
+            let a: AkAsk = move ask
+            // As in agterm, what the field would refuse is not shown in it either.
+            let refused: bool = ak_forbidden(text, a.input is .Multiline) || ak_grown(a, text) > AK_MAX_TEXT
+            cm_mark(mut a.field, if refused { "" } else { text }, ev)
+            a.lines.goal = .None
+            ak_put(mut m, at, move a)
+        }
+    }
+    m.dirty = true
+}
+
+/// Finishes what an input method began in a place, as native fields do when they lose the keys. The input method forgets it
+/// with the next frame.
+priv fn cm_settle(mut win: BtWin, place: CmPlace, now_ns: u64) needs { NvSys } {
+    let text: str = cm_text_at(win.model, place)
+    if text.is_empty() { return }
+    match place {
+        .Shell => return,
+        .List => {
+            bt_palette_insert(mut win, text, now_ns)
+            win.model.field.unmark()
+        }
+        .Row => cm_settle_row(mut win, now_ns),
+        .Ask(id) => {
+            let .Some(at) = ak_find(win.model, id) else { return }
+            let .Some(ask) = ak_take(mut win.model, at) else { return }
+            let a: AkAsk = move ask
+            let _ = ak_insert(mut a, ln_text(text), now_ns)
+            a.field.unmark()
+            ak_put(mut win.model, at, move a)
+        }
+    }
+    win.model.dirty = true
+}
+
+priv fn cm_settle_row(mut win: BtWin, now_ns: u64) {
+    let text: str = cm_text(win.model.rename_field)
+    if text.is_empty() { return }
+    rn_insert(mut win, text, now_ns)
+    win.model.rename_field.unmark()
+}
+
+/// The same for the field that has the keys.
+priv fn cm_finish(mut win: BtWin, now_ns: u64) needs { NvSys } { cm_settle(mut win, cm_place(win.model), now_ns) }
+
+/// What an event means for unfinished text, before anyone else gets it. `true` for one that ends here: unfinished text, and
+/// while there is some the keys that would end the field.
+priv fn cm_event(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, text: str, now_ns: u64) -> bool needs { NvSys } {
+    let place: CmPlace = cm_place(app.wins[wi].model)
+    if ev.kind == ui.engine.EV_PREEDIT {
+        let none: bool = ev.mods == 0u32 || text.is_empty()
+        app.wins[wi].compose.at = if none { .None } else { .Some(place.clone()) }
+        if place is .Shell { return false }
+        cm_mark_at(mut app.wins[wi].model, place, if none { "" } else { text }, ev)
+        return true
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        app.wins[wi].compose.at = .None
+        // The end of the unfinished text may not have come by itself. What follows is an undo step of its own.
+        if cm_composing(app.wins[wi].model) { cm_mark_at(mut app.wins[wi].model, place, "", ev) }
+        return false
+    }
+    if (ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_DOWN) || !cm_composing(app.wins[wi].model) { return false }
+    if ev.kind == ui.engine.EV_KEY {
+        let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+        let chord: bool = mods.ctrl || mods.super_key
+        if ev.a == ui.engine.HOST_KEY_ENTER && chord { return true }
+        if !chord && ev.a == ui.engine.HOST_KEY_ESCAPE {
+            cm_mark_at(mut app.wins[wi].model, place, "", ev)
+            return true
+        }
+        if !chord && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_TAB) {
+            cm_finish(mut app.wins[wi], now_ns)
+            return true
+        }
+        if place is .Ask(_) && chord && bt_match_key(app, wi, ev, now_ns) is .Matched(.CloseTab) { return false }
+    }
+    cm_finish(mut app.wins[wi], now_ns)
+    false
+}
+
+/// Before an action of the app, from a key or a menu: finishes the text. As in agterm the one that would close a question does
+/// nothing while an input method composes in it, see `cl_close`.
+priv fn cm_action(mut app: BtApp, win_id: u64, action: BtAction, now_ns: u64) needs { NvSys } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if action is .CloseTab && cm_place(app.wins[wi].model) is .Ask(_) { return }
+    cm_finish(mut app.wins[wi], now_ns)
+}
+
+/// Before a frame: finishes the text in a field that has lost the keys to something else.
+priv fn cm_tidy(mut win: BtWin) needs { NvSys } {
+    let .Some(at) = win.compose.at.clone() else { return }
+    if at != cm_place(win.model) { cm_settle(mut win, at, 0u64) }
+}
+
+/// Whether the input method has to forget its text: it is not that of the field that has the keys now.
+priv fn cm_stale(win: BtWin) -> bool {
+    let .Some(at) = win.compose.at else { return false }
+    at != cm_place(win.model) || (!(at is .Shell) && !cm_composing(win.model))
+}
+
+/// Gives the scene the unfinished text for its field `field`, which it has to draw with the text of the field as it is: a
+/// new text there ends what it has. So the copy goes there before the frame, or when the text changed after it and `true`
+/// asks for another one.
+priv fn cm_sketch(mut win: BtWin, field: ui.Id, after: bool) -> bool {
+    let place: CmPlace = cm_place(win.model)
+    let (text, from, to, rev): (str, u64, u64, u64) = match place {
+        .List => cm_copy(win.model.field),
+        .Row => cm_copy(win.model.rename_field),
+        .Ask(id) => match ak_find(win.model, id) {
+            .Some(at) => match ak_of(win.model, at) { .Some(a) if !(a.input is .Multiline) => cm_copy(a.field), _ => ("", 0u64, 0u64, 0u64) },
+            .None => ("", 0u64, 0u64, 0u64),
+        },
+        .Shell => ("", 0u64, 0u64, 0u64),
+    }
+    let ready: bool = !field.is_none() && win.scene.focused() == field
+    let known: bool = win.compose.drawn == field.bits && win.compose.rev == rev
+    if after {
+        win.compose.drawn = field.bits
+        win.compose.rev = rev
+        if !ready || known || text.is_empty() { return false }
+    } else {
+        if !ready || !known { text = "" }
+        if text.is_empty() && !win.compose.shown { return false }
+    }
+    win.compose.shown = !text.is_empty()
+    win.scene.input_with(mut win.model, ui.Input.Preedit { text, cursor_start: from.to_u32(), cursor_end: to.to_u32() }, bt_draw_window, bt_on_msg)
+    after
+}
+
+/// The unfinished text of a field, the part of it that the input method is at, and the revision of the field's own text.
+priv fn cm_copy(f: ui.TextField) -> (str, u64, u64, u64) {
+    let at: u64 = f.marked.start()
+    (cm_text(f), f.clause.start().saturating_sub(at), f.clause.end().saturating_sub(at), f.rev)
+}
+
+/// Where the input method shows its candidates: at the caret of the field that has the keys.
+priv fn cm_cursor(win: BtWin) -> ui.ImeCursor {
+    let .Ask(id) = cm_place(win.model) else { return win.sh.core.ime_cursor }
+    let .Some(at) = ak_find(win.model, id) else { return ui.ImeCursor.inactive() }
+    let .Some(a) = ak_of(win.model, at) else { return ui.ImeCursor.inactive() }
+    if !(a.input is .Multiline) { return win.sh.core.ime_cursor }
+    match win.scene.rect_of(av_field_id(win.model, at)) { .Some(r) => ln_ime(a.field, a.lines, r), .None => ui.ImeCursor.inactive() }
+}

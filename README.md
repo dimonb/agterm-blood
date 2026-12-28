@@ -145,7 +145,8 @@ Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
-the Dock's menu, gives the app folders and an appearance, answers its folder dialog and reads the dialog of an install.
+the Dock's menu, gives the app folders and an appearance, answers its folder dialog and reads the dialog of an install,
+and stands in for an input method with `compose` and `commit`.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -690,12 +691,12 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `font` with a target,
   window or pane when no page is there, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It
   refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
-- A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
-  written as e and an accent in the `search` text of a row.
-- Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
+- A picker of a session that another Mac shows opens on this Mac only.
+- On Linux an é typed as one character does not find one written as e and an accent.
 - `open` lines in `keymap.conf`; zooming the quick terminal. The action `attach_remote_attention`. The hook
   kind `opener.run`.
-- No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
+- No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
+  presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
