@@ -14,6 +14,8 @@ priv const MT_STILL_NS: u64 = 250_000_000u64
 /// A holder that has not answered by then is asked less often, and one that has not by `MT_GONE_NS` is left alone.
 priv const MT_SLOW_NS: u64 = 200_000_000u64
 priv const MT_GONE_NS: u64 = 30_000_000_000u64
+/// How long a program may take to draw again for a new size.
+priv const MT_REDRAW_NS: u64 = 500_000_000u64
 /// How long a command waits for a holder that accepted.
 priv const MT_WAIT_NS: u64 = 2_000_000_000u64
 
@@ -115,23 +117,23 @@ priv fn mt_join(mut app: BtApp, move l: MtLink, mux: view BtMux, now_ns: u64) ne
     let .Some((wi, _, pane)) = mt_find(app, l.pane_id) else { mt_hang_up(move l); return }
     let MtLink { link, size, replay, .. } = move l
     link.told = false
+    let missed: str = std.mem.replace(mut link.missed, "")
+    let quiet_until_ns: u64 = if link.resized { now_ns + MT_REDRAW_NS } else { 0u64 }
     let have: MtHave = if link.more { .Screen } else { .All }
     let cwd: str = ""
     if rp_find(app.wins[wi].model.tree, pane) is .Some((si, k)) {
         cwd = app.wins[wi].model.tree.sessions[si].panes[k].cwd.clone()
-        // Its program never ended, so there is none to start again.
-        app.wins[wi].model.tree.sessions[si].panes[k].again.ran = ""
-        app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = ""
     }
     let state: ui.terminal.PaneState = bt_pane_state(app, wi, size)
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     state.feed(replay.view_of(), now_ns, mut actions)
-    let _ = bt_add_kept(mut app, wi, pane, move state, move link, cwd, mux)
+    let mux_id: u64 = bt_add_kept(mut app, wi, pane, move state, move link, cwd, mux)
     let win_id: u64 = app.wins[wi].model.win_id
     app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].have = have
-    app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].unshown = true
+    app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].quiet_until_ns = quiet_until_ns
     app.wins[wi].model.dirty = true
     if actions.len() > 0u64 { bt_dispatch_pane_actions(mut app, win_id, pane, mut actions, mux, now_ns, false, false) }
+    if !missed.is_empty() { mt_missed(mut app, mux_id, missed, now_ns) }
 }
 
 /// The panes to connect to: the restored ones that left a holder behind, in the order of the windows and their sessions.
@@ -181,30 +183,30 @@ priv fn mt_step(mut app: BtApp, mux: view BtMux) -> bool needs { BtHost } {
     }
 }
 
-/// Connects to these panes now. It waits for holders that accepted, `MT_WAIT_NS` at most; the rest is as it was.
+/// Connects to these panes now. It waits for holders that accepted, `MT_WAIT_NS` after `now_ns` at most; the rest is as it
+/// was.
 priv fn mt_now(mut app: BtApp, ids: [str], mux: view BtMux, now_ns: u64) needs { BtHost } {
     let waits: Vec<str> = Vec.new<str>()
     for id in ids { if mt_dial(mut app, id, now_ns) { waits.push(id.clone()) } }
     if waits.is_empty() { return }
-    let since_ns: u64 = std.sys.Clock.now()
     loop {
         let at_ns: u64 = std.sys.Clock.now()
         let moved: bool = mt_listen(mut app, mux, at_ns)
-        if !app.meeting.any(|l| waits.contains(l.pane_id)) || dm_elapsed_ns(since_ns, at_ns) > MT_WAIT_NS { return }
+        if !app.meeting.any(|l| waits.contains(l.pane_id)) || dm_elapsed_ns(now_ns, at_ns) > MT_WAIT_NS { return }
         if !moved { dm_sleep_backoff_ms(1u64) }
     }
 }
 
 /// These panes of a window are about to be shown. One the background has already spoken to becomes that connection's,
-/// for the holder gave it what was missed.
-priv fn mt_settle(mut app: BtApp, wi: u64, panes: [PaneId], mux: view BtMux, now_ns: u64) needs { BtHost } {
-    if app.meeting.is_empty() { return }
+/// for the holder gave it what was missed. Returns whether there was one.
+priv fn mt_settle(mut app: BtApp, wi: u64, panes: [PaneId], mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    if app.meeting.is_empty() { return false }
     let ids: Vec<str> = Vec.new<str>()
     for p in panes {
         let id: str = tr_pane_id(app.wins[wi].model.tree, p)
         if app.meeting.any(|l| l.pane_id == id) { ids.push(id) }
     }
-    if ids.is_empty() { return }
+    if ids.is_empty() { return false }
     mt_now(mut app, ids.view_of(), mux, now_ns)
     // One that does not answer is opened like any other.
     let i: u64 = 0u64
@@ -212,17 +214,28 @@ priv fn mt_settle(mut app: BtApp, wi: u64, panes: [PaneId], mux: view BtMux, now
         if !ids.contains(app.meeting[i].pane_id) { i += 1u64; continue }
         if app.meeting.try_remove(i) is .Some(l) { mt_hang_up(move l) }
     }
+    true
 }
 
-/// Asks for the history of a pane that has only its screen. `shown`: someone looks at it, and for the first time that
-/// takes the lead from another window, as opening it does, whether there is a history or not.
-priv fn mt_fetch(mut app: BtApp, wi: u64, pane: PaneId, shown: bool, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+/// Asks for the history of a pane that has only its screen. `shown`: someone looks at it, so it gets the size of its place
+/// and takes the lead, as a session that is opened does.
+priv fn mt_fetch(mut app: BtApp, wi: u64, pane: PaneId, shown: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
-    let first: bool = shown && app.wins[wi].model.panes[pi].unshown
-    if (app.wins[wi].model.panes[pi].have != .Screen && !first) || !app.wins[wi].model.panes[pi].running { return }
-    if shown { app.wins[wi].model.panes[pi].unshown = false }
+    if app.wins[wi].model.panes[pi].have != .Screen || !app.wins[wi].model.panes[pi].running { return }
     app.wins[wi].model.panes[pi].have = .Coming
-    bt_mux_send_cmd(mux, BtMuxCmd.History { mux_id: app.wins[wi].model.panes[pi].mux_id, size: app.wins[wi].model.panes[pi].state.term.size(), shown })
+    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+    if shown && (bt_find_pane_session(app.wins[wi].model, pane) is .Some((_, ti))) {
+        let rect: LyRect = bt_pane_rect(app.wins[wi].model, ti, pane)
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[wi].model.panes[pi].state.handle_input(ui.terminal.PaneInput.Resize { width_pt: rect.w, height_pt: rect.h }, now_ns, mut actions)
+        // Now, not a moment later: the replay is laid out for this size.
+        app.wins[wi].model.panes[pi].state.tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+        let win_id: u64 = app.wins[wi].model.win_id
+        if actions.len() > 0u64 { bt_dispatch_pane_actions(mut app, win_id, pane, mut actions, mux, now_ns, false, false) }
+    }
+    for p in app.wins[wi].model.panes {
+        if p.mux_id == mux_id { bt_mux_send_cmd(mux, BtMuxCmd.History { mux_id, size: p.state.term.size(), shown }) }
+    }
 }
 
 priv fn mt_whole(mut app: BtApp, mux_id: u64) {
@@ -257,14 +270,14 @@ priv fn mt_missed(mut app: BtApp, mux_id: u64, text: str, now_ns: u64) needs { B
 priv fn mt_needs_pane(cmd: str) -> bool {
     match cmd {
         "session.type" | "session.text" | "session.copy" | "session.paste" | "session.paste.text" | "session.selectall" | "session.search"
-            | "session.progress" | "session.restart" | "session.companion.duplicate" | "surface.cursor" => true,
+            | "session.progress" | "session.restart" | "session.companion.duplicate" | "surface.cursor" | "keymap.run" | "keymap.run.pane" => true,
         _ => false,
     }
 }
 
-/// Before a command runs: connects to the panes of the session it is about, and gets their history if it needs that.
-/// Returns why the command cannot be answered, for a history that did not come.
-priv fn mt_before(mut app: BtApp, line: str, mux: view BtMux, now_ns: u64) -> Option<str> needs { BtHost, ui.terminal.KittyTransferSys } {
+/// Before a command runs: connects to the pane it is about, and gets its history if the command needs that. It takes
+/// `MT_WAIT_NS` at most. Returns why the command cannot be answered, for a history that did not come.
+priv fn mt_before(mut app: BtApp, line: str, mux: view BtMux) -> Option<str> needs { BtHost, ui.terminal.KittyTransferSys } {
     if app.agent.holder.is_empty() { return .None }
     let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
     let doc: std.json.Doc = match move parsed { .Ok(d) => move d, .Err(_) => return .None }
@@ -274,24 +287,41 @@ priv fn mt_before(mut app: BtApp, line: str, mux: view BtMux, now_ns: u64) -> Op
     let args: std.json.DocNode = match root.get("args") { .Some(a) => a, .None => root }
     let target: str = ca_str(root, "target") ?? "active"
     // `surface:<session>:<kind>`
-    if target.starts_with("surface:") { target = (target.split(":")[1u64]).clone() }
-    let .Ok(at) = ca_resolve(app, false, target, ca_str(args, "window")) else { return .None }
+    let surface: bool = target.starts_with("surface:")
+    let session: str = if surface { (target.split(":")[1u64]).clone() } else { target.clone() }
+    let .Ok(at) = ca_resolve(app, false, session, ca_str(args, "window")) else { return .None }
+    // As the commands themselves choose it.
+    let bare: CaBare = match cmd {
+        "session.text" | "session.search" => .OnScreen,
+        "surface.cursor" | "keymap.run" | "keymap.run.pane" => .Focused,
+        _ => .Main,
+    }
+    let named: Result<PaneId, str> = if surface {
+        match zm_find(app, target, ca_str(args, "window")) { .Ok(z) => .Ok(z.pane), .Err(e) => .Err(e) }
+    } else { ca_pane(app.wins[at.wi].model, at.i, args, bare) }
+    let .Ok(pane) = named else { return .None }
     let ids: Vec<str> = Vec.new<str>()
-    for p in app.wins[at.wi].model.tree.sessions[at.i].panes { if mt_find(app, p.id) is .Some(_) { ids.push(p.id.clone()) } }
-    if !ids.is_empty() { mt_now(mut app, ids.view_of(), mux, now_ns) }
-    let bare: CaBare = if cmd == "session.selectall" { .Main } else { .OnScreen }
-    let .Ok(pane) = ca_pane(app.wins[at.wi].model, at.i, args, bare) else { return .None }
+    for p in app.wins[at.wi].model.tree.sessions[at.i].panes {
+        // A copy takes both halves.
+        let about: bool = p.pane == pane || cmd == "session.companion.duplicate"
+        if about && (mt_find(app, p.id) is .Some(_)) { ids.push(p.id.clone()) }
+    }
+    let since_ns: u64 = std.sys.Clock.now()
+    if !ids.is_empty() { mt_now(mut app, ids.view_of(), mux, since_ns) }
     let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .None }
-    if app.wins[at.wi].model.panes[pi].have == .All { return .None }
+    let have: MtHave = app.wins[at.wi].model.panes[pi].have
+    if have == .All { return .None }
     let needs: bool = match cmd {
         "session.selectall" | "session.search" => true,
-        "session.text" => ca_bool(args, "all") || (ca_u64(args, "lines") ?? 0u64) > mt_rows(app.wins[at.wi].model.panes[pi].state.term),
+        // The terminal is half full while the history comes.
+        "session.text" => have == .Coming || ca_bool(args, "all") || (ca_u64(args, "lines") ?? 0u64) > mt_rows(app.wins[at.wi].model.panes[pi].state.term),
+        "session.copy" | "surface.cursor" => have == .Coming,
         _ => false,
     }
     if !needs { return .None }
-    mt_fetch(mut app, at.wi, pane, false, mux)
+    // A search shows the session.
+    mt_fetch(mut app, at.wi, pane, cmd == "session.search", mux, since_ns)
     let mux_id: u64 = app.wins[at.wi].model.panes[pi].mux_id
-    let since_ns: u64 = std.sys.Clock.now()
     loop {
         let at_ns: u64 = std.sys.Clock.now()
         let events: Vec<BtMuxEvent> = lv_take_events(mut app, mux)

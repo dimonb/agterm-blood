@@ -141,7 +141,7 @@ Of the programs' notifications those less than a second after the last one are d
 and for five seconds one that only repeats it. `notify` has no such limit.
 
 What programs send while the app is closed waits with their shells, the last 16 of each pane, and counts at the next
-start, without a sound.
+start, all of it and without a sound.
 
 The pane you type in posts none, except through `notify`. A snoozed session shows no banner and its count is in no
 total until it wakes; `tree` reports it as `unseen` all the same. Coming to a session, its other pane or its window
