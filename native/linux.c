@@ -23,6 +23,8 @@ uint64_t agb_page_run(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)
 void agb_page_send(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
 uint64_t agb_file_mark(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_file_tail(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+uint64_t agb_path_look(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_path_open(const void *a0, size_t a1, uint64_t a2, uint64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_picture(const void *a0, size_t a1, const void *a2, size_t a3, uint64_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
 uint64_t agb_page_take(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_snapshot(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }

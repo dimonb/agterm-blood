@@ -1,0 +1,579 @@
+/// Links clicked in a terminal: what is under the pointer, which file, address or session it names, and how that opens.
+/// A program picks the text of a link. So nothing here starts anything: a file is shown by a page of the app or selected in
+/// Finder, and a path is judged by its text before the disk is asked about it. The rules are those of agterm's `LinkPolicy`.
+namespace bterm
+
+/// A click on a link, as it waits for `lk_clicks`.
+priv struct LiClick {
+    priv win: u64,
+    priv pane: PaneId,
+    /// As the program wrote it.
+    priv text: str,
+    /// The line of the file, where the terminal read it out of the text around the name; 0 for none.
+    priv line: u64 = 0u64,
+    /// Where the shell of the pane is, for a relative path; empty when nobody knows.
+    priv cwd: str = "",
+    priv how: LiHow = .Plain,
+}
+
+/// What the keys held with a click ask for: the way of the setting, the browser, or Finder.
+@derive(Copy, Eq, Show)
+priv enum LiHow { Plain, Browser, Reveal }
+
+/// Where a link leads.
+@derive(Eq, Show)
+priv enum LiRoute {
+    Nothing,
+    /// A path that is not looked at: it could mount a disk of another machine.
+    Barred,
+    Web(str),
+    /// The id of a session.
+    Session(str),
+    /// The files it may name. The first that is there counts.
+    Files(Vec<LiPlace>),
+}
+
+@derive(Eq, Show)
+priv struct LiPlace { priv path: str, priv line: u64 }
+
+/// A link under the pointer: its cells in the row, and its text and line as in `LiClick`.
+priv struct LiFound {
+    priv row: u64,
+    priv from: u64,
+    priv to: u64,
+    priv text: str,
+    priv line: u64,
+}
+
+/// What `NvSys.path_look` and `path_open` answer.
+priv const LI_MISSING: u64 = 0u64
+priv const LI_FILE: u64 = 1u64
+priv const LI_BARRED: u64 = 4u64
+
+/// The largest files that a click opens as a page, agterm's limits: text, markdown and HTML, and pictures and PDFs.
+priv const LI_MAX_TEXT: u64 = 4_194_304u64
+priv const LI_MAX_MEDIA: u64 = 67_108_864u64
+/// Longer than any path the system takes.
+priv const LI_MAX_LINK: u64 = 4_096u64
+
+/// The folders where macOS mounts a disk of another machine as soon as somebody looks into them.
+priv const LI_AUTO: [str; 6] = [
+    "/net", "/network", "/home", "/system/volumes/data/home", "/system/volumes/data/net", "/system/volumes/data/network/servers",
+]
+/// Names in / that lead to a file by its number, or change how the rest of the path is looked up.
+priv const LI_MAGIC: [str; 4] = ["/.vol", "/.file", "/.nofollow", "/.resolve"]
+
+/// Endings of files shown as text, and whole names of others. As in agterm.
+priv const LI_TEXT: str = " swift go py rb rs js mjs cjs ts c h cc cpp cxx hpp m mm java kt kts cs php pl pm lua r sql css scss less graphql sh bash zsh json jsonl ndjson yaml yml toml ini cfg conf xml plist csv tsv diff patch mk vb jsx tsx mts cts hh hxx c++ h++ gql jsonc mak gemspec podspec pyi pyw wat txt text log out env lock dart scala sc groovy gradle ex exs erl hrl hs clj cljs edn zig nim jl ml mli fs fsx elm vue svelte astro sass fish ps1 psm1 bat cmd cmake nix tf tfvars hcl proto sol properties s asm tex blood "
+priv const LI_NAMES: str = " Makefile GNUmakefile .bashrc .zshrc .profile .bash_profile .zprofile .gitconfig .editorconfig Dockerfile LICENSE README CHANGELOG Procfile .gitignore .env "
+
+priv const LI_SESSION: str = "agterm://session/"
+
+/// The id in a link to a session. The link is exactly this and nothing after it, so no other form gets a meaning by chance.
+priv fn li_session(text: str) -> Option<str> {
+    let lead: u64 = LI_SESSION.len()
+    if text.len() != lead + 36u64 || !text.is_char_boundary(lead) || !std.text.eq_ignore_ascii_case(text[0u64..lead], LI_SESSION) { return .None }
+    let id: str = text[lead..].clone()
+    if xt_uuid(id) { .Some(id) } else { .None }
+}
+
+/// Whether a text has characters that show as nothing or turn the ones around them about, controls among them.
+priv fn li_masked(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if d.len == 0u64 || ui.tokens.is_hidden_or_control(d.c) { return true }
+        i += d.len
+    }
+    false
+}
+
+/// An absolute path with its `.` and `..` taken out by the text alone.
+priv fn li_flat(path: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for p in path.split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." { let _ = parts.try_pop() } else { parts.push(p.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// Whether `path` is one of `roots` or lies in it. The disk of a Mac does not tell upper from lower case.
+priv fn li_under(path: str, roots: [str]) -> bool {
+    let low: str = tr_lower(path)
+    for r in roots { if low == r || low.starts_with("${r}/") { return true } }
+    false
+}
+
+/// The path as it may be looked at, `.None` for one that is not to be touched at all. `//` starts the name of a server.
+priv fn li_guard(path: str) -> Option<str> {
+    if !path.starts_with("/") || path.starts_with("//") || path.len() > LI_MAX_LINK || li_masked(path) { return .None }
+    let flat: str = li_flat(path)
+    if li_under(flat, LI_AUTO) || li_under(flat, LI_MAGIC) { .None } else { .Some(flat) }
+}
+
+/// The name of a host without what one Mac may add to it and another leave out.
+priv fn li_bare(name: str) -> str {
+    let low: str = tr_lower(name)
+    if low.ends_with(".") { low = low[0u64..low.len() - 1u64].clone() }
+    if low.ends_with(".local") { low = low[0u64..low.len() - 6u64].clone() }
+    low
+}
+
+/// Whether the host of a `file:` link is this Mac.
+priv fn li_here(host: str, own: str) -> bool {
+    host.is_empty() || li_bare(host) == "localhost" || (!li_bare(own).is_empty() && li_bare(host) == li_bare(own))
+}
+
+/// The path in a link, joined to `cwd` when it is relative. `.None` for a link that is no path of this Mac. A path is never read
+/// as an address, so `%`, `#` and `?` stay in its name.
+priv fn li_path(c: LiClick, home: str, own: str) -> Option<str> {
+    if c.text.starts_with("/") { return .Some(c.text.clone()) }
+    if c.text.starts_with("~/") { return if home.is_empty() { .None } else { .Some("${home}${c.text[1u64..]}") } }
+    let first: str = c.text[0u64..c.text.find("/") ?? c.text.len()].clone()
+    let named: bool = first.len() < c.text.len() || c.line > 0u64
+    if named && !first.is_empty() && !first.contains(":") && !first.starts_with("~") {
+        return if c.cwd.starts_with("/") { .Some("${c.cwd}/${c.text}") } else { .None }
+    }
+    if c.text.len() < 7u64 || !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(c.text[0u64..c.text.floor_char_boundary(7u64)]), "file://") { return .None }
+    let rest: str = c.text[7u64..].clone()
+    let slash: u64 = rest.find("/") ?? rest.len()
+    if slash == rest.len() || !li_here(rest[0u64..slash].clone(), own) { return .None }
+    let path: str = rest[slash..].clone()
+    for end in ["#", "?"] { path = path[0u64..path.find(end) ?? path.len()].clone() }
+    let out: str = ""
+    try { std.url.decode_segment(path, mut out)?; .Some(out) } catch { std.Malformed { .. } => .None }
+}
+
+/// The number that all of `s` is, `.None` for anything else.
+priv fn li_number(s: str) -> Option<u64> {
+    for i in 0..s.len() { if s.byte(i) < 48u8 || s.byte(i) > 57u8 { return .None } }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// The path and line of `path:line` or `path:line:column`.
+priv fn li_split(path: str) -> Option<LiPlace> {
+    let at: u64 = path.rfind(":") ?? 0u64
+    if at == 0u64 { return .None }
+    let .Some(last) = li_number(path[at + 1u64..]) else { return .None }
+    let (line, end): (u64, u64) = (last, at)
+    let front: str = path[0u64..at].clone()
+    let before: u64 = front.rfind(":") ?? at
+    if before < at && li_number(front[before + 1u64..]) is .Some(n) && n > 0u64 { line = n; end = before }
+    if line == 0u64 || end == 0u64 || path.byte(end - 1u64) == 47u8 { return .None }
+    .Some(LiPlace { path: path[0u64..end].clone(), line })
+}
+
+/// The files that a path may mean, the likeliest first: the path as it stands, so that a file with a colon in its name wins,
+/// then without a line number, then the same without the marks that end a sentence, one at a time.
+priv fn li_places(path: str, line: u64) -> Vec<LiPlace> {
+    let out: Vec<LiPlace> = Vec.new<LiPlace>()
+    if line > 0u64 {
+        for p in [LiPlace { path: "${path}:${line}", line: 0u64 }, LiPlace { path: path.clone(), line }] {
+            if li_guard(p.path) is .Some(flat) { out.push(LiPlace { path: flat, line: p.line }) }
+        }
+        return out
+    }
+    let rest: str = path.clone()
+    for _ in 0u64..4u64 {
+        if li_guard(rest) is .Some(flat) { out.push(LiPlace { path: flat, line: 0u64 }) }
+        if li_split(rest) is .Some(s) && li_guard(s.path) is .Some(flat) { out.push(LiPlace { path: flat, line: s.line }) }
+        let n: u64 = rest.len()
+        if n < 2u64 || !(rest.ends_with(".") || rest.ends_with("?") || rest.ends_with("!") || rest.ends_with(";")) { break }
+        rest = rest[0u64..n - 1u64].clone()
+        // Never a folder in place of a file: `/x/..` is not `/x/.`.
+        let name: str = rest[(rest.rfind("/") ?? 0u64) + 1u64..].clone()
+        if name.replace(".", "").replace("?", "").replace("!", "").replace(";", "").is_empty() { break }
+    }
+    out
+}
+
+/// Where a link leads. The disk is not asked.
+priv fn li_route(c: LiClick, home: str, own: str) -> LiRoute {
+    if c.text.is_empty() || c.text.len() > LI_MAX_LINK { return .Nothing }
+    if li_session(c.text) is .Some(id) { return .Session(id) }
+    if li_path(c, home, own) is .Some(path) {
+        // A guard that refuses the path itself refuses all its shorter forms too.
+        if li_guard(path) is .None { return .Barred }
+        return .Files(li_places(path, c.line))
+    }
+    if !ui.terminal.is_safe_uri_scheme(c.text) || (c.text.len() >= 5u64 && std.text.eq_ignore_ascii_case(c.text[0u64..c.text.floor_char_boundary(5u64)], "file:")) { return .Nothing }
+    .Web(c.text.clone())
+}
+
+/// What the keys held with a click ask for. In a program that follows the mouse, ⇧ is what gets a click past the program, so
+/// there it asks for nothing more.
+priv fn li_how(mods: vt.KeyMods, links: str, captured: bool) -> LiHow {
+    if !mods.super_key || mods.ctrl { return .Plain }
+    if mods.alt { return if !mods.shift || captured { .Reveal } else { .Plain } }
+    if mods.shift && !captured && links != "browser" { .Browser } else { .Plain }
+}
+
+/// The ending of a file's name in lower case; none for a name that only starts with a dot.
+priv fn li_ending(name: str) -> str {
+    let dot: u64 = name.rfind(".") ?? 0u64
+    if dot == 0u64 { "" } else { tr_lower(name[dot + 1u64..].clone()) }
+}
+
+/// The page a file opens as, by its name; `.None` for one that is only selected in Finder.
+priv fn li_kind(path: str) -> Option<PgKind> {
+    let name: str = pg_file_name(path)
+    let end: str = li_ending(name)
+    if !end.is_empty() && !end.contains(" ") {
+        match end {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" => return .Some(.Image),
+            "md" | "markdown" => return .Some(.Markdown),
+            "html" | "htm" => return .Some(.Html),
+            "pdf" => return .Some(.Pdf),
+            _ => if LI_TEXT.contains(" ${end} ") { return .Some(.Text) },
+        }
+    }
+    if !name.contains(" ") && LI_NAMES.contains(" ${name} ") { .Some(.Text) } else { .None }
+}
+
+/// How `path_open` looks at the file of a page, and how large it may be.
+priv fn li_form(p: PgPage) -> (u64, u64) {
+    if p.log { return (3u64, LI_MAX_TEXT) }
+    match p.kind { .Image => (1u64, LI_MAX_MEDIA), .Pdf => (2u64, LI_MAX_MEDIA), _ => (0u64, LI_MAX_TEXT) }
+}
+
+/// Why `path_open` did not take the file of a page, "" when it did.
+priv fn li_refused(code: u64, p: PgPage) -> str {
+    match code & 255u64 {
+        LI_FILE => "",
+        LI_BARRED => "not opened: ${p.source} is on a disk of another machine",
+        5u64 => "not opened: ${p.source} is not on this Mac yet",
+        6u64 => "${p.source} is too large to show",
+        7u64 => "${p.source} is not what its name says",
+        _ => "cannot read ${p.source}",
+    }
+}
+
+/// Reads the file of a clicked page and shows it. A program chose the file, so it is looked at anew each time, and its text can
+/// load nothing from anywhere. Returns why it could not.
+priv fn li_load(p: PgPage) -> str needs { NvSys } {
+    let (form, most): (u64, u64) = li_form(p)
+    let code: u64 = NvSys.path_open(nv(p.source).view_of(), form, most)
+    let why: str = li_refused(code, p)
+    if !why.is_empty() { return why }
+    if p.kind == .Image || p.kind == .Pdf {
+        let _ = NvSys.page_load(p.view, 1u64, nv(p.source).view_of(), nv(p.source).view_of())
+        return ""
+    }
+    let text: str = vw_take(if p.log { NvSys.file_tail(nv(p.source).view_of(), VW_LOG_BYTES) } else { code >> 8u64 })
+    let _ = NvSys.page_load(p.view, 3u64, nv(li_sealed(if p.kind == .Html { text } else { pg_html(p, text) })).view_of(), [])
+    ""
+}
+
+/// Lets a document use only what is in it. No script runs in a page anyway.
+priv const LI_POLICY: str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; media-src data:\">"
+
+/// The document with `LI_POLICY` before all else, except a doctype: after a tag that would not count, and without it the page
+/// would be laid out as one of the nineties.
+priv fn li_sealed(html: str) -> str {
+    let at: u64 = 0u64
+    while at < html.len() && " \t\n\r\u{c}".contains(html[at..html.floor_char_boundary(at + 1u64)]) && html.byte(at) < 128u8 { at += 1u64 }
+    let head: str = html[at..html.floor_char_boundary(std.num.min(html.len(), at + 9u64))].clone()
+    if !std.text.eq_ignore_ascii_case(head, "<!doctype") { return std.text.concat(LI_POLICY, html) }
+    let end: u64 = html.find_from(">", at) ?? html.len()
+    if end == html.len() { return std.text.concat(LI_POLICY, html) }
+    std.text.concat(std.text.concat(html[0u64..end + 1u64], LI_POLICY), html[end + 1u64..])
+}
+
+/// The page of a file, for a click. A log without a line shows its end and goes on with the file.
+priv fn li_page(kind: PgKind, place: LiPlace) -> PgPage {
+    let end: str = li_ending(pg_file_name(place.path))
+    let log: bool = kind == .Text && place.line == 0u64 && (end == "log" || end == "out")
+    let flags: u64 = match kind { .Text => NV_VIEWER, .Markdown => NV_VIEWER | NV_NAVIGATION, _ => 0u64 }
+    let page: PgPage = PgPage {
+        view: 0u64, kind, source: place.path.clone(), grant: "", flags, clicked: true, log,
+        line: if kind == .Text { place.line } else { 0u64 }, tail: if log { VW_TAIL } else { 0u64 },
+    }
+    let form: VwForm = vw_form(page)
+    PgPage { look: VwState { following: log, expand: !log && (form == .Csv || form == .Tsv) }, ..page }
+}
+
+/// How much of the session a page of a clicked file takes, 0 for all. A picture leaves some of the session in sight.
+priv fn li_percent(kind: PgKind, links: str) -> u64 {
+    if kind == .Image { return 80u64 }
+    if links == "browser" { return 95u64 }
+    for l in LK_LINKS { if l.0 == links { return l.1 } }
+    0u64
+}
+
+/// The session whose own pane or scratch terminal `pane` is. A program over a session opens nothing over it, as in agterm.
+priv fn li_under_pane(t: TrTree, pane: PaneId) -> Option<u64> {
+    if rp_find(t, pane) is .Some((i, _)) { return .Some(i) }
+    match tr_find_cover(t, pane) { .Some((i, k)) if t.sessions[i].covers[k].kind == .Scratch => .Some(i), _ => .None }
+}
+
+/// Follows a click on a link.
+priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), c.win) else { return }
+    let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, c.pane)
+    let route: LiRoute = li_route(if far is .Some(_) { LiClick { cwd: "/", ..c.clone() } } else { c.clone() }, app.home, app.local_host)
+    match route {
+        .Nothing => {}
+        .Session(id) => {
+            if c.how == .Reveal || app.wins[wi].model.is_quick || li_under_pane(app.wins[wi].model.tree, c.pane) is .None { return }
+            let why: str = li_go(mut app, id, if far is .Some(f) { f.0.clone() } else { "" }, mux, now_ns)
+            if !why.is_empty() { bt_set_toast(mut app, c.win, why, now_ns) }
+        }
+        .Web(url) => {
+            if c.how == .Browser || app.agent.look.links == "browser" || !lk_open(mut app, c.win, c.pane, url, mux, now_ns) { li_out(mut app, .Url(url.clone())) }
+        }
+        .Barred => bt_set_toast(mut app, c.win, "Not opened: the path can lead to another machine", now_ns),
+        .Files(places) => {
+            if far is .Some(f) { bt_set_toast(mut app, c.win, "The file is on ${f.0}", now_ns); return }
+            for place in places {
+                let is: u64 = NvSys.path_look(nv(place.path).view_of())
+                if is == LI_MISSING { continue }
+                if is == LI_BARRED { bt_set_toast(mut app, c.win, "Not opened: the file is on a disk of another machine", now_ns); return }
+                if is == LI_FILE && c.how != .Reveal && li_open(mut app, wi, c.pane, place, mux, now_ns) { return }
+                li_out(mut app, .File { path: place.path.clone(), line: .None, col: .None })
+                return
+            }
+            if places.len() > 0u64 { bt_set_toast(mut app, c.win, "No such file: ${ch_sanitize_long_middle(places[places.len() - 1u64].path, 80u64)}", now_ns) }
+        }
+    }
+}
+
+/// Gives an address to the browser or shows a file in Finder. A hidden test run only notes what it would do.
+priv fn li_out(mut app: BtApp, target: ui.terminal.LinkTarget) needs { ui.desktop.Host, std.Log } {
+    app.agent.outside = match target { .Url(url) => url.clone(), .File { path, .. } => path.clone() }
+    if !app.agent.hidden { dm_open_link(target) }
+}
+
+/// Shows a file over the session of `pane`. `false` when no page shows such a file, or there is no room for one.
+priv fn li_open(mut app: BtApp, wi: u64, pane: PaneId, place: LiPlace, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let .Some(kind) = li_kind(place.path) else { return false }
+    let page: PgPage = li_page(kind, place)
+    let (form, most): (u64, u64) = li_form(page)
+    // Before a page that was left hidden gives way for it.
+    if NvSys.path_open(nv(page.source).view_of(), form, most) & 255u64 != LI_FILE { return false }
+    lk_show(mut app, wi, pane, page, li_percent(kind, app.agent.look.links), mux, now_ns)
+}
+
+/// Goes to the session that a link names, and returns why not. In a pane of another Mac the id is one of that Mac's, `host`, and
+/// means the row here that shows it. A name for two rows is none.
+priv fn li_go(mut app: BtApp, id: str, host: str, mux: view BtMux, now_ns: u64) -> str needs { BtPaneHost } {
+    let found: Vec<(u64, u64)> = li_rows(app, id, host)
+    if found.len() != 1u64 { return "The session of this link is not open" }
+    let (wi, i): (u64, u64) = found[0u64]
+    if fw_covered(app.wins[wi].model) { return "Something is open over the window of this session" }
+    sn_open(mut app.wins[wi].model.tree, i)
+    fw_raise(mut app, wi, i, mux, now_ns)
+    ""
+}
+
+/// The rows with session `id`: those of this Mac's own ids for no `host`.
+priv fn li_rows(app: BtApp, id: str, host: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for wi in 0..app.wins.len() {
+        if app.wins[wi].model.is_quick { continue }
+        for i in 0..app.wins[wi].model.tree.sessions.len() {
+            let s: view TrSession = app.wins[wi].model.tree.sessions[i]
+            let same: bool = if host.is_empty() { std.text.eq_ignore_ascii_case(s.id, id) } else {
+                match s.far { .Some(f) => f.host == host && std.text.eq_ignore_ascii_case(f.session, id), .None => false }
+            }
+            if same { out.push((wi, i)) }
+        }
+    }
+    out
+}
+
+/// How long a link from outside waits for its session: at launch the windows of other Macs come after the rest.
+priv const LI_WAIT_NS: u64 = 10_000_000_000u64
+
+/// A link from another app, which may have started this one.
+priv fn li_given(mut app: BtApp, link: str, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(id) = li_session(link) else { return }
+    app.agent.awaited = .Some((id, now_ns.saturating_add(LI_WAIT_NS)))
+    li_await(mut app, mux, now_ns)
+}
+
+/// Goes to the session of the last link from outside once it is there. As in agterm this comes to the front for a session alone,
+/// so a link with a made-up id does nothing.
+priv fn li_await(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some((id, until)) = app.agent.awaited.clone() else { return }
+    let found: Vec<(u64, u64)> = li_rows(app, id, "")
+    if found.len() == 1u64 {
+        app.agent.awaited = .None
+        // Later it would take the user away from what they went on to.
+        if fw_covered(app.wins[found[0u64].0].model) { return }
+        mb_raise(mut app, found[0u64].0)
+        let _ = li_go(mut app, id, "", mux, now_ns)
+    } else if now_ns >= until {
+        app.agent.awaited = .None
+    }
+}
+
+/// Whether cell `col` of a row holds concealed text.
+priv fn li_hidden(row: vt.RowSnapshot, col: u64) -> bool {
+    for run in row.runs { if col >= run.start_col && col < run.end_col { return run.style.has_attr(vt.ATTR_HIDDEN) } }
+    false
+}
+
+/// The link at a cell of a pane. The terminal finds addresses and `path:line` by itself; this also takes a path without a line
+/// and a link to a session. Concealed text is no part of one, so that nobody follows what they cannot see.
+priv fn li_at(s: ui.terminal.PaneState, row: u64, col: u64) -> Option<LiFound> {
+    if row >= s.snap.rows.len() || col >= s.snap.size.cols || li_hidden(s.snap.rows[row], col) { return .None }
+    for l in s.snap.rows[row].links {
+        if col < l.start_col || col >= l.end_col { continue }
+        let (from, to): (u64, u64) = (col, col + 1u64)
+        while from > l.start_col && !li_hidden(s.snap.rows[row], from - 1u64) { from -= 1u64 }
+        while to < l.end_col && !li_hidden(s.snap.rows[row], to) { to += 1u64 }
+        return .Some(LiFound { row, from, to, text: l.uri.clone(), line: 0u64 })
+    }
+    let (top, end): (u64, u64) = (row, row)
+    while top > 0u64 && s.snap.rows[top - 1u64].wrapped { top -= 1u64 }
+    while end + 1u64 < s.snap.rows.len() && s.snap.rows[end].wrapped { end += 1u64 }
+    let line: str = ""
+    let (rows, starts, ends): (Vec<u64>, Vec<u64>, Vec<u64>) = (Vec.new<u64>(), Vec.new<u64>(), Vec.new<u64>())
+    for r in top..end + 1u64 {
+        ui.terminal.snap_row_text_and_cols(
+            s.snap.rows[r], r, s.snap.size.cols, s.snap_width_method, s.snap_unmerged_ri.view_of(), s.snap_wide_pua.view_of(),
+            mut line, mut rows, mut starts, mut ends)
+    }
+    let at: u64 = rows.len()
+    for b in 0..rows.len() { if rows[b] == row && col >= starts[b] && col < ends[b] { at = b; break } }
+    if at == rows.len() { return .None }
+    // All bytes of a character lie in the same cells, so these ends are ends of characters.
+    let (lo, hi): (u64, u64) = (at, at)
+    while lo > 0u64 && !li_hidden(s.snap.rows[rows[lo - 1u64]], starts[lo - 1u64]) { lo -= 1u64 }
+    while hi < rows.len() && !li_hidden(s.snap.rows[rows[hi]], starts[hi]) { hi += 1u64 }
+    let .Some((a, z, text, number)) = li_in(line[lo..hi].clone(), at - lo) else { return .None }
+    let (from, to): (u64, u64) = (col, col + 1u64)
+    for b in lo + a..lo + z { if rows[b] == row { from = std.num.min(from, starts[b]); to = std.num.max(to, ends[b]) } }
+    .Some(LiFound { row, from, to, text, line: number })
+}
+
+/// The link around byte `at` of a line: where it starts and ends, its text, and the line of the file.
+priv fn li_in(line: str, at: u64) -> Option<(u64, u64, str, u64)> {
+    if ui.terminal.detect_link_at(line, "", at) is .Some(l) {
+        return match l.target {
+            .Url(url) => .Some((l.start_byte, l.end_byte, url.clone(), 0u64)),
+            .File { path, line: number, .. } => .Some((l.start_byte, l.end_byte, path.clone(), number ?? 0u64)),
+        }
+    }
+    let .Some((a, z)) = li_scan(line, at) else { return .None }
+    .Some((a, z, line[a..z].clone(), 0u64))
+}
+
+/// Whether a character can stand in a path that nothing marks as one: Ghostty's set, letters of all alphabets among them. Lines
+/// of boxes, arrows and quotes are not letters.
+priv fn li_letter(c: u32) -> bool {
+    if c < 128u32 {
+        return (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32
+    }
+    !(c < 0xC0u32 || (c >= 0x2000u32 && c <= 0x2BFFu32) || (c >= 0x3000u32 && c <= 0x303Fu32) || (c >= 0xE000u32 && c <= 0xF8FFu32)
+        || (c >= 0xFE00u32 && c <= 0xFE6Fu32) || (c >= 0xFF00u32 && c <= 0xFF0Fu32) || c == 0xFFFDu32 || c >= 0xE0000u32)
+}
+
+priv fn li_path_char(c: u32) -> bool {
+    li_letter(c) || (c < 128u32 && "-.~:/?#@!$&*+;=%".contains(std.text.from_scalar(c)))
+}
+
+/// The path, or the link to a session, around byte `at` of a line, by the rules of Ghostty: one that starts with `/`, `./`,
+/// `../` or `~/`, or a relative one with a folder and a dot in it. Unlike there, a path ends at a space.
+priv fn li_scan(line: str, at: u64) -> Option<(u64, u64)> {
+    let (from, i): (u64, u64) = (0u64, 0u64)
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        if d.len == 0u64 { return .None }
+        if !li_path_char(d.c) {
+            if i > at { break }
+            from = i + d.len
+        }
+        i += d.len
+    }
+    let to: u64 = i
+    // What ends a sentence is no part of it, but `/.` and `/..` are folders.
+    while to > from && ":.;!?".contains(line[line.floor_char_boundary(to - 1u64)..to]) && !line[from..to].ends_with("/.") && !line[from..to].ends_with("/..") { to -= 1u64 }
+    if at < from || at >= to { return .None }
+    let a: u64 = from + (tr_lower(line[from..to].clone()).find(LI_SESSION) ?? to - from)
+    if a < to {
+        return if at >= a && li_session(line[a..to].clone()) is .Some(_) { .Some((a, to)) } else { .None }
+    }
+    let k: u64 = from
+    // The character before, `/` for none that matters.
+    let was: u32 = 32u32
+    while k < to && k <= at {
+        let d = std.text.decode_char(line, k)
+        if li_starts(line[k..to].clone(), was) {
+            // A scheme that is none of ours names no file here.
+            return if line[from..k].ends_with("://") { .None } else { .Some((k, to)) }
+        }
+        let c: u32 = d.c
+        was = c
+        k += d.len
+    }
+    .None
+}
+
+/// Whether `rest`, up to its end, is a path when `was` is the character before it.
+priv fn li_starts(rest: str, was: u32) -> bool {
+    if li_letter(was) { return false }
+    if rest.starts_with("/") { return rest.len() > 1u64 && rest.byte(1u64) != 47u8 && was != 47u32 && was != 126u32 }
+    if was == 46u32 || was == 36u32 { return false }
+    if rest.starts_with("./") || rest.starts_with("../") || rest.starts_with("~/") { return true }
+    let slash: u64 = rest.find("/") ?? 0u64
+    if slash == 0u64 { return false }
+    let folder: str = rest[0u64..slash].clone()
+    let dotted: bool = folder.starts_with(".")
+    let i: u64 = if dotted { 1u64 } else { 0u64 }
+    if i == folder.len() || !li_letter(std.text.decode_char(folder, i).c) { return false }
+    while i < folder.len() {
+        let d = std.text.decode_char(folder, i)
+        if !li_letter(d.c) && d.c != 45u32 && d.c != 46u32 { return false }
+        i += d.len
+    }
+    dotted || rest.contains(".")
+}
+
+/// Whether the pointer in a pane is for its text: nothing of the app lies over it, and nothing is dragged.
+priv fn li_open_to(s: ui.terminal.PaneState) -> bool {
+    s.overlay is ui.terminal.Overlay.None && s.drag is ui.terminal.DragState.None && !s.bidi_enabled
+}
+
+/// The link that a press with ⌘ is on, `.None` to leave the press to the terminal.
+priv fn li_pressed(app: BtApp, wi: u64, pi: u64, input: ui.terminal.PaneInput) -> Option<LiClick> {
+    let .PointerDown { button: .Left, col, row, mods, .. } = input else { return .None }
+    let s: view ui.terminal.PaneState = app.wins[wi].model.panes[pi].state
+    if !mods.super_key || !li_open_to(s) { return .None }
+    let .Some(found) = li_at(s, row, col) else { return .None }
+    let c: LiClick = LiClick {
+        win: app.wins[wi].model.win_id, pane: app.wins[wi].model.panes[pi].id, text: found.text.clone(), line: found.line,
+        cwd: li_cwd(app, wi, pi), how: li_how(mods, app.agent.look.links, !(s.term.modes().mouse_tracking is vt.MouseTracking.None)),
+    }
+    if li_route(LiClick { cwd: "/", ..c.clone() }, app.home, app.local_host) is .Nothing { .None } else { .Some(c) }
+}
+
+/// Where the shell of a pane is, by its own word. One that is on another machine now, over ssh, is nowhere here.
+priv fn li_cwd(app: BtApp, wi: u64, pi: u64) -> str {
+    let said: str = app.wins[wi].model.panes[pi].state.snap_cwd.clone()
+    if said.is_empty() { return app.wins[wi].model.panes[pi].cwd.clone() }
+    bt_decode_osc7_cwd(said, false, app.local_host) ?? ""
+}
+
+/// Shows where a link leads that the terminal does not see by itself, while ⌘ is held over it: the same hint as for the rest.
+priv fn li_hint(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64) {
+    let s: view ui.terminal.PaneState = app.wins[wi].model.panes[pi].state
+    if s.hover is .Some(_) || !li_open_to(s) { return }
+    let .Some(found) = li_at(s, row, col) else { return }
+    let c: LiClick = LiClick { win: 0u64, pane: app.wins[wi].model.panes[pi].id, text: found.text.clone(), line: found.line, cwd: li_cwd(app, wi, pi) }
+    let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, c.pane)
+    let shown: str = match li_route(c, app.home, app.local_host) {
+        .Nothing => return,
+        .Session(id) => {
+            let rows: Vec<(u64, u64)> = li_rows(app, id, if far is .Some(f) { f.0.clone() } else { "" })
+            if rows.len() == 1u64 { "Session: ${sb_session_label(app.wins[rows[0u64].0].model, app.wins[rows[0u64].0].model.tree.sessions[rows[0u64].1])}" } else { found.text.clone() }
+        }
+        .Files(places) if far is .None && places.len() > 0u64 => places[0u64].path.clone(),
+        _ => found.text.clone(),
+    }
+    app.wins[wi].model.panes[pi].state.hover = .Some(ui.terminal.HoverLink {
+        row: found.row, start_col: found.from, end_col: found.to, target: .File { path: shown, line: .None, col: .None },
+    })
+    app.wins[wi].model.panes[pi].state.dirty = true
+}

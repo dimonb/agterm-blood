@@ -145,7 +145,8 @@ Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
-the Dock's menu, gives the app folders and an appearance, answers its folder dialog and reads the dialog of an install.
+the Dock's menu, gives the app folders and an appearance, answers its folder dialog and reads the dialog of an install
+or what went to the browser or Finder, which such an instance leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -519,7 +520,28 @@ in Settings, or `right_click_paste = false`, turns that off.
 
 The pointer on a link in the terminal shows where it leads, at the bottom of the pane, and a ⌘-click opens it. A program
 that follows every move of the mouse, as Claude Code does, shows links in its own way: there this comes only with ⌘ or
-Shift held.
+Shift held. A path without a line number and a link to a session are links too, and show it only with ⌘.
+
+## Links
+
+- A web address opens in the browser, or over the session: "Open links in" in Settings or `browser links` says where, and
+  at what size. ⌘⇧-click always takes the browser. In a program that follows the mouse, ⇧ gets the click past the program
+  and has no other meaning.
+- A file of this Mac opens as a page over the session: text and source at the line of `path:line`, the end of a `.log` or
+  `.out`, markdown, HTML, a picture or a PDF, by the ending of its name. Any other file, a folder, and all with ⌘⌥-click
+  are selected in Finder. Nothing that is clicked is ever started.
+- `agterm://session/<id>` goes to that session, from the terminal and from any other app: the app registers the scheme
+  `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
+
+A program in the terminal picks the text of a link, so the app does not trust it (`src/links.blood`). A path that could
+mount a disk of another machine, as in `/net` or `/home`, is not looked at, not even behind a symbolic link; neither is a
+file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture or a
+PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF. A clicked HTML file shows
+only what is in it: no scripts, no other files, no network.
+
+A path in plain text ends at a space; one with spaces can be linked with OSC 8. A file link in a session of another Mac
+opens nothing yet: the file is there. Links in an overlay's program or in the quick terminal only select a file in Finder
+or go to the browser.
 
 A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
 
