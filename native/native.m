@@ -841,7 +841,6 @@ static BOOL spin(BOOL *done, NSTimeInterval seconds) {
     return *done;
 }
 
-
 // 0 idle, 1 removing, 2 removed and not yet told.
 static uint64_t g_clear;
 
@@ -1088,8 +1087,8 @@ uint64_t agb_path_look(const uint8_t *path, size_t path_len) {
     }
 }
 
-/// Opens the regular file at `path` for reading, on a disk of this Mac and with its contents there. `why` says why not. Under
-/// `OFFLINE` only.
+/// Opens the regular file at `path` for reading, on a disk that may be read, `trusted` as in `mounts_now`, and with its contents
+/// there. `why` says why not. Under `OFFLINE` only.
 static int open_own(NSString *path, uint64_t most, NSString *trusted, struct stat *st, int *why) {
     Mounts m = mounts_now(trusted);
     NSString *real = nil;
@@ -1150,7 +1149,7 @@ static NSData *log_end(int fd, off_t size, uint64_t most) {
         if ((c >= 0xF0 && back < 4) || (c >= 0xE0 && c < 0xF0 && back < 3) || (c >= 0xC0 && c < 0xE0 && back < 2)) end = to - (size_t)back;
         break;
     }
-    return good_text(b + shown, end - shown) ? [d subdataWithRange:NSMakeRange(from, to - from)] : nil;
+    return good_text(b + shown, end - shown) ? [d subdataWithRange:NSMakeRange(from, end - from)] : nil;
 }
 
 /// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it

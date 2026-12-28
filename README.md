@@ -550,14 +550,14 @@ A session of another Mac takes no files and no pictures yet: they are on this on
   `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
 
 A program in the terminal picks the text of a link, so the app does not trust it (`src/links.blood`). A path that could
-mount a disk of another machine, as in `/net` or `/home`, is not looked at, not even behind a symbolic link; neither is a
-file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture or a
-PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF; of a log only the end is
-read, so it may have any length. Any other file is only selected in Finder. A clicked HTML file shows only what is in it:
-no scripts, no other files, no network.
+mount a disk of another machine, as in `/net` or `/home`, is not looked at, not even behind a symbolic link; neither is
+a file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture
+or a PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF; of a log clicked
+without a line only the end is read, so it may have any length. Any other file is only selected in Finder. A clicked
+HTML file shows only what is in it: no scripts, no other files, no network.
 
 A path in plain text ends at a space; one with spaces can be linked with OSC 8. While the find bar is open, only web
-addresses, OSC 8 links and `path:line` can be clicked. A file link in a session of another Mac
+addresses, `path:line` and OSC 8 links to the web or to a `file:` can be clicked. A file link in a session of another Mac
 opens nothing yet: the file is there. Links in an overlay's program or in the quick terminal only select a file in Finder
 or go to the browser.
 
