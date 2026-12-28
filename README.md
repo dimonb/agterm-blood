@@ -225,22 +225,33 @@ palette, or use the CLI:
 
 - ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
-- Name, status, context, badge and a split opened there show here too, the badge as far as it rose while connected. The
-  terminal takes the size of whoever typed last.
+- Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too, and the
+  badge as far as it rose while connected. An info line or a HUD of this Mac goes before the host's, and a HUD leaves
+  when its time is over there. The terminal takes the size of whoever typed last.
+- A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
+  yours. Hiding and showing it here does the same there and needs the connection. A pane closed here stays away until you
+  split again.
+- A companion made there later comes under the row by itself, without being selected. One you close here does not come
+  back, nor does one that was there when you attached the row without it, nor one that is a page without a terminal.
 - A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
   its status when that would end it there. A rename needs the connection; an empty name brings back the automatic one.
 - When the connection drops, the row's cloud is slashed, the line under it says why, and the pane keeps its last
-  screen under a panel with ssh's own message. It connects again by itself; any key, a click on the panel or
-  right-click ▸ Retry Connection does it at once. `tree` has the same under `presentation`.
-- When the ssh agent refuses to sign, as after a declined Touch ID prompt, nothing is tried again until you ask.
+  screen under a panel with ssh's own message. It connects again by itself after 1, 2, 4, 8 and 16 seconds, then every
+  30, and after eight failures about every five minutes; when the display wakes or the network changes, at once. So does
+  any key, a click on the panel or right-click ▸ Retry Connection. A pane that alone lost its connection comes back at
+  that Mac's next report, some ten seconds later. `tree` has the same under `presentation`.
+- When the ssh agent refuses to sign, as after a declined Touch ID prompt or one it gave up waiting for, nothing is tried
+  again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the schedule.
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
-  here until you ask or the connection is made anew.
+  here, nor of a split hidden or shown, until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
   `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
   only there, within its undo time.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
   `--name`, `--wait`, a tint and a place.
 - A new companion or scratch of such a row is a local shell.
+- `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
+  in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
   state, socket and commands, so its sessions show up in `agtermctl zmx tree HOST`.
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
@@ -291,7 +302,18 @@ so only the window here gets it.
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
 reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
-a web address gets no such bridge. Links leaving the page open in the browser after a question.
+a web address gets no such bridge. Links leaving the page open in the browser after a question, which only a press
+of the user brings up, not a script. A page gets the keyboard from a click or from the app, never by asking for it.
+
+`--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
+names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.
+
+The strip on top has the page's title and, dimmed, its file or site; a site of this Mac or its network goes by its title
+alone. `--navigation` on an HTML file or a web address adds Open in Browser and, for a file, Show in Finder, for an
+address, Copy Link. Open in Browser and Copy Link take the file the page was opened with, or the address it shows now.
+
+⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
+it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
@@ -305,7 +327,7 @@ Text and markdown pages have a viewer of their own (`src/viewer.blood`), with a 
 | `f` | the list of a diff's files or of a markdown page's headings; typing narrows it, arrows or ⌃J and ⌃K move, Return goes |
 | `[`, `]` | previous and next change of a diff, or heading of a markdown page |
 | `w` | wrap long lines |
-| `e` | lay out JSON Lines, CSV and TSV records, or show them as written |
+| `e` | lay out JSON Lines, CSV and TSV records, or show them as written; the first row of a laid-out table stays in view |
 | `F` | follow a log, or pause |
 | `G` or End, `g` or Home | in a log: go to the end and follow, go to the top and pause |
 | Esc, ⌘. | close the list, else Find, else the page |
@@ -375,14 +397,15 @@ default key.
 - Folders dropped on the sidebar.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD or an info line.
-- Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new, `workspace
-  new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close --undoable`,
-  `font` with a target, window or pane, `theme set NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when
-  it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`,
-  `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
-  lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
+- Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new,
+  `workspace new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close
+  --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick open
+  --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or
+  `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`, `--pane` or
+  `--pane-id`. It refuses `theme set` without a name, `session lead`, `session flag move`, `root` as a workspace,
+  `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+  `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress` and `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
   `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
