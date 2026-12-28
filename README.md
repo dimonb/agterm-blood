@@ -420,7 +420,7 @@ shell although the app quits with it, and the next start does not open that sess
 A deleted workspace, an empty one too, is one entry of kind `workspace` with all its sessions; rows of other Macs keep
 entries of their own. Reopened it brings back its name, tint and place in the focus filter, stands last, and shows the
 session that was selected in it. If it is there again, it takes in the sessions it misses. `workspace.delete` from a script
-is final too; a workspace deleted in the app comes back with one undo.
+is final too; a workspace deleted in the app comes back with one undo, where it was.
 
 A session comes back in the window that has its parent or its workspace, else in the one named by `--window`, else in
 the one it was closed in, else in the one in front; never in a remote window. Its scratch terminal comes back only while
@@ -649,8 +649,8 @@ repeat, and so do those for the font size, the size of a split, scrolling and te
 do not.
 
 ⌘D splits a session side by side and ⌘⇧D one above the other. In a split session the key of the way it stands hides or shows
-the second pane, and the other one turns it. Over the scratch terminal both only hide that, and under an overlay they do
-nothing; `session.split` acts under either. A double click on the divider makes both panes the same size. `session.swap` and
+the second pane, and the other one turns it. Over the scratch terminal both only hide that, and an overlay over the whole
+session stops them, with a message; `session.split` acts under either. A double click on the divider makes both panes the same size. `session.swap` and
 **Swap Panes** leave the divider where it is and, while one pane is hidden, the other one on screen.
 
 ⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.

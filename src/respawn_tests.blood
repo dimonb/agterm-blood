@@ -45,7 +45,7 @@ test "a session with companions gets a fresh shell when its own exits, and close
         assert snt_i(app, "a") == i && app.wins[0u64].model.tree.sessions[snt_i(app, "b")].parent == "a" && ctt_broken(app) == ""
         {
             let s: view TrSession = app.wins[0u64].model.tree.sessions[i]
-            assert s.panes.len() == 1u64 && s.panes[0u64].pane == second && s.panes[0u64].id == "p-a" && s.panes[0u64].again == TrAgain {} && s.panes[0u64].cwd == "/work"
+            assert s.panes.len() == 1u64 && s.panes[0u64].pane == second && s.panes[0u64].id == "p-a" && s.panes[0u64].again == TrAgain { pinned: true, pin: "top" } && s.panes[0u64].cwd == "/work"
             assert s.hud is .None && s.ask is .None && s.mark.status is .Active && s.mark.pane == .Some(scratch) && s.working.len() == 1u64 && s.covers.len() == 1u64
             let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), second) else { assert false; return }
             assert app.wins[0u64].model.panes[pi].mux_id != 77u64
@@ -57,6 +57,44 @@ test "a session with companions gets a fresh shell when its own exits, and close
         rst_exit(mut app, "a", mux, FWT_S * 5u64)
         assert app.wins[0u64].model.tree.sessions.len() == 1u64 && app.wins[0u64].model.tree.sessions[0u64].id == "x" && ctt_broken(app) == ""
         assert app.agent.recent.len() == 1u64 && app.agent.recent[0u64].saved.sessions.len() == 2u64 && app.agent.recent[0u64].live_until_ns == 0u64
+    }
+}
+
+test "what is pinned to a pane does not run in the fresh shell, and does in the next one" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+        ui.terminal.KittyTransferSys,
+    } {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: 1u64 })?
+        let mux: BtMux = BtMux.Active { shared: bt_mux_new_shared(move poller, 0u64), waker: move waker }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["x", "a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.restore_launch = "rerun"
+        assert agt_run(mut app, "{\"cmd\":\"session.companion.move\",\"target\":\"b\",\"args\":{\"parent\":\"a\"}}", mux).contains("\"ok\":true")
+        let a: u64 = snt_i(app, "a")
+        app.wins[0u64].model.tree.sessions[a].panes[0u64].again = TrAgain { pinned: true, pin: "make clean" }
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[a].panes[0u64].pane
+        let seen: u64 = 0u64
+        rst_exit(mut app, "a", mux, FWT_S)
+        assert !drt_sent(mux, mut seen).contains("make clean") && !app.wins[0u64].model.tree.sessions[snt_i(app, "a")].panes[0u64].bare
+        assert app.wins[0u64].model.tree.sessions[snt_i(app, "a")].panes[0u64].again == TrAgain { pinned: true, pin: "make clean" }
+        // The next one of the pane is told, unless it was said for that one too.
+        app.wins[0u64].model.tree.sessions[snt_i(app, "a")].panes[0u64].bare = true
+        for want in ["", "1:make clean\r"] {
+            rp_replay(mut app, 0u64, pane, 1u64, true, mux)
+            assert drt_sent(mux, mut seen) == want
+        }
+        // A pane that was not shown yet has no terminal, and the session stays without one.
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        rp_drop(mut app, 0u64, pi, mux)
+        fs_ended(mut app, 1u64, pane, mux, FWT_S * 9u64)
+        assert app.wins[0u64].model.tree.sessions[snt_i(app, "b")].parent == "a" && bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) is .None
+        snt_go(mut app, "a")
+        bt_realize_active(mut app, 1u64, mux, FWT_S * 9u64)
+        assert bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) is .Some(_) && !drt_sent(mux, mut seen).contains("make clean")
     }
 }
 
@@ -101,7 +139,7 @@ test "a scratch terminal is saved with its shell, comes back out of sight, and n
         let mux: BtMux = BtMux.None
         defer bt_mux_release(move mux)
         std.sys.Fs.make_dir_all("/state")?
-        for (kept, holder) in [(true, true), (true, false), (false, true)] {
+        for (kept, holder, away) in [(true, true, false), (true, true, true), (true, false, false), (false, true, false)] {
             let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
             defer bt_consume_app(move app)
             app.agent.state_dir = "/state"
@@ -129,8 +167,14 @@ test "a scratch terminal is saved with its shell, comes back out of sight, and n
             // The background connects to it like to any pane, and what is not connected yet starts when it is shown.
             next.agent.kept = ["0123456789abcdef"]
             assert mt_restored(next) == ["0123456789abcdef-s"] && mt_find(next, "0123456789abcdef-s") is .Some(_)
-            snt_go(mut next, "b")
+            snt_go(mut next, if away { "a" } else { "b" })
             assert agt_run(mut next, "{\"cmd\":\"session.scratch\",\"target\":\"b\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
+            if away {
+                // A script may use it though nobody looks.
+                let .Some(at) = bt_find_pane_idx(next.wins[0u64].model.panes.view_of(), s.covers[0u64].pane) else { assert false; return }
+                assert next.wins[0u64].model.panes[at].cwd == "/work" && fwt_at(next, 0u64) == "a" && next.wins[0u64].model.tree.sessions[snt_i(next, "b")].covers.len() == 1u64
+                continue
+            }
             bt_sync_tree(mut next, mux, FWT_S)
             let .Some(shown) = bt_find_pane_idx(next.wins[0u64].model.panes.view_of(), s.covers[0u64].pane) else { assert false; return }
             assert next.wins[0u64].model.panes[shown].cwd == "/work" && tr_active_session(next.wins[0u64].model.tree, next.wins[0u64].model.ws) == .Some(snt_i(next, "b"))
