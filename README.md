@@ -266,9 +266,17 @@ session outside of them, by a key, a command, or because the one on screen close
 `workspace go`, ⌘1-9 and the steps between sessions stay inside. `workspace go` and `workspace select` go to the first
 session of a workspace.
 
+Sessions need no workspace. **New Top-Level Session** in the File menu and the palette, `new_root_session` in
+`keymap.conf`, starts one outside of all: these stand above the workspaces, without a heading. **Move to ▸ Top-Level
+Sessions** in a session's menu, or a drop on the upper edge of the first workspace, takes a session there. For commands
+they are the workspace `root`: `session new --workspace root`, `session move --workspace root`, `workspace focus root`;
+selecting, renaming, moving, folding, tinting or deleting it is refused. `tree` lists it last, with `root` set and an empty name. `workspace go`
+passes it by. A window opened from one whose selected session is a top-level one starts with such a session, else in
+`workspace 1`.
+
 Any workspace can be deleted. A window never stays without a session, so with the workspace that holds all of them a new
-session starts first, in the workspace used last of those that stay, else in a new `workspace 1`. In agterm the window
-stays empty. Undo brings the deleted workspace back beside that session.
+session starts first, in the workspace used last of those that stay, else outside of any. In agterm the window stays
+empty. Undo brings the deleted workspace back beside that session.
 
 A ⌘-click adds a session to the selected ones or takes it out, a ⇧-click selects all rows up to it, and a plain click,
 a key or a command that goes to another session selects that one alone. The last one clicked is on screen. A right click
@@ -679,8 +687,16 @@ terminal open. In a remote window both are about the sessions of its host.
 **File ▸ Rename Window…** and **Delete Window**, the same rows of the palette and the actions `rename_window` and
 `delete_window` in `keymap.conf`, which have no key at first, are about the window in front, and do nothing from the quick
 terminal. A window without a name goes by what it shows. An empty name leaves the one it has, and `window rename` and
-`workspace rename` refuse one, while an empty `session rename` brings the session's automatic name back. Deleting a window
-closes it for good, as closing it does, except that the last window cannot be deleted.
+`workspace rename` refuse one, while an empty `session rename` brings the session's automatic name back.
+
+A window that you close, or `window close`, is kept with its sessions, whose shells run on. **File ▸ Open Window** lists all
+windows, with a mark at the open ones, and the palette has a row **Open Window: …** for each closed one. `window select`
+opens it too, connects it to its shells, and where one has ended starts a new one; what ran in that is not started
+again. `window list` has closed windows with `open: false`, `window rename` and `window delete` take them, and any other
+command about one says to select it first. Scratch terminals, overlays and closed sessions that could still be undone
+end with the close. After a start the windows that were open open again; when all were closed, the one closed last.
+**Delete Window** ends a window for good, with its shells. The last one, open or closed, cannot be deleted. A window whose
+last session ends is gone as well: here none is ever empty, unlike in agterm.
 
 `window new --minimized` opens a window in the Dock. After that, and after `window minimize`, commands without a target go
 to a window that is not in the Dock, if there is one.
@@ -702,7 +718,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
-  there. It refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+  there. It refuses `session lead`, `--op-id` and `--attach-pending`.
 - A link in a HUD is underlined, but a click does not open it. The spinner of a HUD stands still.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
@@ -713,6 +729,6 @@ remote window takes no folders, as its sessions run on the other Mac.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
-- `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
+- `recent.list` keeps sessions only, not deleted workspaces.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.

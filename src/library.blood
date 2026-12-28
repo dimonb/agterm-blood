@@ -1,0 +1,163 @@
+/// The windows of the app, the open and the closed ones, in the order they were made. A closed window keeps its sessions
+/// and their shells, and can be opened again. A window goes for good when it is deleted or its last session ends.
+namespace bterm
+
+/// What a command says that needs the window on screen.
+priv const LB_SHUT: str = "window not open — window.select it first"
+
+@derive(Eq, Show)
+priv struct LbWin {
+    priv id: str,
+    priv name: str,
+    /// 0 for a closed one.
+    priv win_id: u64,
+}
+
+priv fn lb_open_one(w: BtWin) -> LbWin {
+    LbWin { id: w.model.uuid.clone(), name: if w.model.tree.title.is_empty() { w.model.native_title.clone() } else { w.model.tree.title.clone() }, win_id: w.model.win_id }
+}
+
+priv fn lb_shut_one(w: SsWindow) -> LbWin { LbWin { id: w.id.clone(), name: if w.title.is_empty() { w.label.clone() } else { w.title.clone() }, win_id: 0u64 } }
+
+priv fn lb_windows(app: BtApp) -> Vec<LbWin> {
+    let out: Vec<LbWin> = Vec.new<LbWin>()
+    for id in app.agent.order {
+        let found: bool = false
+        for w in app.wins { if !found && !w.model.is_quick && w.model.uuid == id { found = true; out.push(lb_open_one(w)) } }
+        for w in app.agent.closed { if !found && w.id == id { found = true; out.push(lb_shut_one(w)) } }
+    }
+    for w in app.wins { if !w.model.is_quick && !app.agent.order.contains(w.model.uuid) { out.push(lb_open_one(w)) } }
+    out
+}
+
+/// The closed ones.
+priv fn lb_shut(app: BtApp) -> Vec<LbWin> {
+    let out: Vec<LbWin> = Vec.new<LbWin>()
+    for w in lb_windows(app) { if w.win_id == 0u64 { out.push(w.clone()) } }
+    out
+}
+
+/// The window that an id or its beginning names, open or closed.
+priv fn lb_find(app: BtApp, target: str) -> Result<LbWin, str> {
+    let all: Vec<LbWin> = lb_windows(app)
+    let ids: Vec<str> = Vec.new<str>()
+    for w in all { ids.push(w.id.clone()) }
+    match ca_find("window", ids.view_of(), target) { .Ok(i) => .Ok(all[i].clone()), .Err(e) => .Err(e) }
+}
+
+/// Takes the windows of the state file over, in its order. There is always one to open.
+priv fn lb_load(mut agent: BtAgent, move windows: Vec<SsWindow>) {
+    for w in move windows {
+        agent.order.push(w.id.clone())
+        if w.closed { agent.closed.push(move w) } else { agent.restore.push(move w) }
+    }
+    if agent.restore.is_empty() && agent.closed.try_remove(0u64) is .Some(w) { agent.restore.push(move w) }
+}
+
+/// What the state file keeps of all windows. With none open, the one closed last counts as open, so that the next start
+/// shows it.
+priv fn lb_capture(mut app: BtApp) -> Vec<SsWindow> needs { NvSys, ui.WindowHost } {
+    let out: Vec<SsWindow> = Vec.new<SsWindow>()
+    let none_open: bool = !bt_has_standard_win(app.wins.view_of())
+    let last: str = if none_open && !app.agent.closed.is_empty() { app.agent.closed[app.agent.closed.len() - 1u64].id.clone() } else { "" }
+    for w in lb_windows(app) {
+        if w.win_id != 0u64 {
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), w.win_id) else { continue }
+            nv_claim(mut app.wins[wi])
+            let frame: str = nv_frame(mut app.wins[wi])
+            let m: view BtWinModel = app.wins[wi].model
+            out.push(ss_capture(m.uuid, frame, m.tree, m.ws))
+            continue
+        }
+        for c in app.agent.closed { if c.id == w.id { out.push(SsWindow { closed: c.id != last, ..c.clone() }) } }
+    }
+    out
+}
+
+/// Closes a window that the user or a script is done with, and keeps it. Shells with a holder run on.
+priv fn lb_close(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].model.is_quick || app.wins[wi].model.tree.sessions.is_empty() { bt_close_window_force(mut app, win_id, mux); return }
+    // With the last one the app may end, and the next start runs again what ran in it.
+    if pl_windows(app) == 1u64 { rp_tick(mut app, now_ns, true) }
+    let order: Vec<str> = Vec.new<str>()
+    for w in lb_windows(app) { order.push(w.id.clone()) }
+    app.agent.order = move order
+    let uuid: str = app.wins[wi].model.uuid.clone()
+    // No undo reaches into a closed window, so what was closed there before is closed for good.
+    let past: Vec<str> = Vec.new<str>()
+    for r in app.agent.recent { if r.window == uuid && r.live_until_ns > now_ns { past.push(r.saved.id.clone()) } }
+    rc_end(mut app.agent, past.view_of(), now_ns)
+    nv_claim(mut app.wins[wi])
+    let frame: str = nv_frame(mut app.wins[wi])
+    let (kept, told): (SsWindow, Vec<(str, str, str, str, str)>) = {
+        let m: view BtWinModel = app.wins[wi].model
+        let told: Vec<(str, str, str, str, str)> = Vec.new<(str, str, str, str, str)>()
+        for s in m.tree.sessions {
+            let (host, origin): (str, str) = if s.far is .Some(f) { (f.host.clone(), f.session.clone()) } else { ("", "") }
+            told.push((s.id.clone(), s.workspace.clone(), sb_session_label(m, s), host, origin))
+        }
+        (SsWindow { closed: true, label: m.native_title.clone(), ..ss_capture(uuid, frame, m.tree, m.ws) }, move told)
+    }
+    bt_close_window_force(mut app, win_id, mux)
+    if !kept.sessions.is_empty() { app.agent.closed.push(move kept) }
+    for s in told {
+        bt_emit(mut app, "session.closed", uuid, s.1, s.0, bt_payload([("name", s.2.clone())]))
+        if !s.3.is_empty() { bt_emit(mut app, "remote.closed", uuid, s.1, s.0, bt_payload([("name", s.2.clone()), ("host", s.3.clone()), ("remoteSessionID", s.4.clone())])) }
+    }
+    bt_emit(mut app, "tree.changed", uuid, "", "", "{}")
+}
+
+/// Opens the closed window `id` again, in front, and connects it to the shells it left. What ran in one that has ended
+/// since is not started again by itself: only the next start of the app does that. A pinned command is.
+priv fn lb_open(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64) -> Result<(), str> needs { BtHost } {
+    let at: Option<u64> = .None
+    for k in 0..app.agent.closed.len() { if app.agent.closed[k].id == id { at = .Some(k) } }
+    let .Some(k) = at else { return .Err("no such window: ${id}") }
+    let saved: SsWindow = app.agent.closed[k].clone()
+    lb_forget_ran(mut saved)
+    let _ = app.agent.closed.try_remove(k)
+    // `bt_open_window` takes the first saved window for its own.
+    let waiting: Vec<SsWindow> = std.mem.replace(mut app.agent.restore, [saved.clone()])
+    let made: Option<u64> = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now_ns)
+    app.agent.restore = move waiting
+    let .Some(win_id) = made else { app.agent.closed.push(move saved); return .Err("cannot open a window") }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Err("cannot open a window") }
+    let panes: Vec<str> = Vec.new<str>()
+    for i in 0..app.wins[wi].model.tree.sessions.len() {
+        app.wins[wi].model.tree.sessions[i].announced = false
+        for p in app.wins[wi].model.tree.sessions[i].panes { panes.push(p.id.clone()) }
+    }
+    // They are met like those of a start, and so are the saved statuses.
+    if !app.agent.holder.is_empty() { for p in panes { app.agent.meet.names.push(p.clone()) } }
+    app.agent.done_settled = false
+    if !app.serving { bt_step_present_window(mut app.wins[wi], now_ns, false, true) }
+    .Ok(())
+}
+
+priv fn lb_forget_ran(mut w: SsWindow) {
+    for s in 0..w.sessions.len() { for n in 0..w.sessions[s].nodes.len() { w.sessions[s].nodes[n].again.ran = "" } }
+}
+
+/// Forgets the closed window. Its shells end with the next look at the holders.
+priv fn lb_forget(mut agent: BtAgent, id: str) {
+    let k: u64 = 0u64
+    while k < agent.closed.len() { if agent.closed[k].id == id { let _ = agent.closed.try_remove(k) } else { k += 1u64 } }
+}
+
+/// The window commands about a closed window.
+priv fn lb_command(mut app: BtApp, cmd: str, id: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } {
+    match cmd {
+        "window.select" => { if lb_open(mut app, id, mux, now_ns) is .Err(e) { return .Fail(e.clone()) } }
+        "window.close" => {}
+        "window.rename" => for k in 0..app.agent.closed.len() { if app.agent.closed[k].id == id { app.agent.closed[k].title = rn_clean(ca_str(args, "name") ?? "") } },
+        "window.delete" => {
+            if lb_windows(app).len() < 2u64 { return .Fail(LB_LAST.clone()) }
+            lb_forget(mut app.agent, id)
+        }
+        _ => return .Fail(LB_SHUT.clone()),
+    }
+    .Id(id.clone())
+}
+
+priv const LB_LAST: str = "cannot delete last window"

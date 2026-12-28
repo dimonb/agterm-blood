@@ -28,7 +28,11 @@ priv struct BtAgent {
     priv own_last: u64 = 0u64,
     priv events: Vec<AgEvent>,
     priv seq: u64,
+    /// The saved windows still to open, those that are closed, the one closed last at the end, and the ids of all in their
+    /// order.
     priv restore: Vec<SsWindow>,
+    priv closed: Vec<SsWindow> = Vec.new<SsWindow>(),
+    priv order: Vec<str> = Vec.new<str>(),
     priv saved: str,
     /// The state file could not be read, so nobody knows which shells still have a pane; and it is still in place.
     priv unread: bool = false,
@@ -148,7 +152,7 @@ priv fn bt_agent_load(mut agent: BtAgent) needs { std.sys.Fs, std.Log } {
             let SsFile { windows, recent, restore_mode, compact, weight, flagged_layout, links, .. } = move file
             agent.look = TrLook { compact, weight, layout: flagged_layout, links }
             agent.restore_mode = restore_mode
-            agent.restore = move windows
+            lb_load(mut agent, move windows)
             for r in move recent { agent.recent.push(RcEntry { saved: move r, window: "", live_until_ns: 0u64 }) }
         }
         _ => {
@@ -189,11 +193,19 @@ priv fn bt_window_uuid(snap: Option<SsWindow>) -> str needs { std.sys.Random } {
     if snap is .Some(s) && !s.id.is_empty() { s.id.clone() } else { bt_fresh_id() }
 }
 
-priv fn bt_initial_tree(app: BtApp, is_quick: bool, snap: Option<SsWindow>) -> TrTree needs { std.sys.Random } {
-    if snap is .Some(s) { return ss_restore_tree(s) }
+/// The tree of a window that opens: the saved one, or a new one, whose first session is in a workspace or, with `root`, a
+/// top-level one.
+priv fn bt_initial_tree(app: BtApp, is_quick: bool, snap: Option<SsWindow>, root: bool) -> TrTree needs { std.sys.Random } {
+    if snap is .Some(s) {
+        let t: TrTree = ss_restore_tree(s)
+        // One saved before windows had a root gets it now. A remote window has that of its host.
+        if t.mirror is .None { tr_ensure_root(mut t, bt_fresh_id()) }
+        return t
+    }
     let t: TrTree = tr_new()
     t.sidebar_visible = !is_quick && (!app.agent.state_dir.is_empty() || app.agent.demo_sidebar)
-    let _ = tr_add_workspace(mut t, bt_fresh_id(), "workspace 1", false)
+    if !root { let _ = tr_add_workspace(mut t, bt_fresh_id(), "workspace 1", false) }
+    if !is_quick { tr_ensure_root(mut t, bt_fresh_id()) }
     t
 }
 
@@ -691,6 +703,7 @@ priv fn bt_exec_session_action(
             return
         }
         .RenameWorkspace => {
+            if tr_in_root(app.wins[wi].model.tree) { bt_set_toast(mut app, win_id, CA_ROOT.clone(), now_ns); return }
             if tr_find_workspace(app.wins[wi].model.tree, app.wins[wi].model.tree.active_workspace) is .Some(w) {
                 rn_begin(mut app, win_id, true, app.wins[wi].model.tree.workspaces[w].id.clone(), now_ns)
             }
@@ -935,7 +948,7 @@ priv fn bt_handle_side_msg(
         .SideFlag if mi_of(app, wi) is .Some(_) => mi_todo(mut app, wi, "session.flag", "active", [("mode", "toggle")]),
         .SideNewWorkspace => {
             let id: str = bt_fresh_id()
-            let n: u64 = app.wins[wi].model.tree.workspaces.len() + 1u64
+            let n: u64 = tr_named_len(app.wins[wi].model.tree) + 1u64
             let _ = tr_add_workspace(mut app.wins[wi].model.tree, id, "workspace ${n}", false)
             tr_join_focus(mut app.wins[wi].model.tree, id)
             bt_hold_place(mut app.wins[wi].model, id)
@@ -1171,19 +1184,12 @@ priv fn bt_note_panes(mut app: BtApp, wi: u64, si: u64, win: str) needs { std.sy
     if scratch != ((was & 2u8) != 0u8) { bt_emit(mut app, "pane.scratch", win, place, id, bt_payload([("name", name), ("status", if scratch { "shown" } else { "hidden" })])) }
 }
 
-/// Writes the windows' state when it differs from the file. A run whose last window just closed keeps
-/// what it saved before, so closing the window and quitting restore the same thing.
+/// Writes the windows' state when it differs from the file. A run whose only window went with its last session keeps
+/// what it saved before.
 priv fn bt_save_state(mut app: BtApp, now_ns: u64, force: bool) needs { NvSys, ui.WindowHost, std.sys.Fs, std.Log } {
     if app.agent.state_dir.is_empty() || app.agent.frozen || (!force && dm_elapsed_ns(app.agent.checked_ns, now_ns) < AG_SAVE_EVERY_NS) { return }
     app.agent.checked_ns = now_ns
-    let windows: Vec<SsWindow> = Vec.new<SsWindow>()
-    for wi in 0..app.wins.len() {
-        if app.wins[wi].model.is_quick { continue }
-        nv_claim(mut app.wins[wi])
-        let frame: str = nv_frame(mut app.wins[wi])
-        let m: view BtWinModel = app.wins[wi].model
-        windows.push(ss_capture(m.uuid, frame, m.tree, m.ws))
-    }
+    let windows: Vec<SsWindow> = lb_capture(mut app)
     if windows.is_empty() { return }
     let text: str = std.json.encode<SsFile>(SsFile { version: SS_VERSION, windows: move windows, recent: rc_saved(app.agent), restore_mode: app.agent.restore_mode.clone(), compact: app.agent.look.compact, weight: app.agent.look.weight.clone(), flagged_layout: app.agent.look.layout.clone(), links: app.agent.look.links.clone() })
     app.agent.unsaved = false
@@ -1206,7 +1212,8 @@ priv fn bt_demo_tree(
     mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    app.wins[wi].model.tree.workspaces[0u64].name = "misc"
+    let first: u64 = tr_named_from(app.wins[wi].model.tree)
+    app.wins[wi].model.tree.workspaces[first].name = "misc"
     app.wins[wi].model.tree.sessions[0u64].name = "Counting lines"
     app.wins[wi].model.tree.sessions[0u64].flagged = true
     let ws: str = bt_fresh_id()
