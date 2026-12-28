@@ -1,4 +1,5 @@
-// What the program needs from any Unix: signals, the wait of a windowless run, the terminal of `__attach`.
+// What the program needs from any Unix: signals, the wait of a windowless run, the terminal of `__attach`. And the part of
+// proc.m that needs no Mac, so that it is tested everywhere.
 
 #include <fcntl.h>
 #include <poll.h>
@@ -6,6 +7,8 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
@@ -102,4 +105,78 @@ uint64_t agb_wait_two(int32_t fd, uint64_t want_write, int32_t ms) {
     if (poll(p, 2, ms) <= 0) return 0;
     const short in = POLLIN | POLLHUP | POLLERR | POLLNVAL;
     return (p[0].revents & in ? 1 : 0) | (p[1].revents & in ? 2 : 0) | (p[1].revents & POLLOUT ? 4 : 0);
+}
+
+static const char *base_of(const char *s) {
+    const char *slash = strrchr(s, '/');
+    return slash ? slash + 1 : s;
+}
+
+/// The length of a program's name without its version: `python3.12` is the program `Python`.
+static size_t bare(const char *name) {
+    const size_t all = strlen(name);
+    size_t n = all;
+    for (;;) {
+        size_t digits = 0;
+        while (n && name[n - 1] >= '0' && name[n - 1] <= '9') n--, digits++;
+        // A version has short numbers.
+        if (!n || !digits || digits > 2) return all;
+        if (name[n - 1] != '.') return n;
+        n--;
+    }
+}
+
+/// Whether `arg` is how the program at `path` is called, and no title that it gave itself.
+static bool names(const char *arg, const char *path) {
+    if (*arg == '-') arg++;
+    if (strcmp(arg, path) == 0) return true;
+    if (strchr(arg, ' ')) {
+        if (strncmp(arg, "./", 2) == 0) arg++;
+        size_t n = strlen(arg), m = strlen(path);
+        return n < m && strcmp(path + m - n, arg) == 0 && (*arg == '/' || path[m - n - 1] == '/');
+    }
+    arg = base_of(arg);
+    path = base_of(path);
+    // macOS starts the shell that /private/var/select/sh names in the place of `sh`.
+    if (strcmp(arg, "sh") == 0 && (strcmp(path, "bash") == 0 || strcmp(path, "dash") == 0 || strcmp(path, "zsh") == 0)) return true;
+    size_t n = bare(arg);
+    return n && n == bare(path) && strncasecmp(arg, path, n) == 0;
+}
+
+/// Finds the arguments in macOS's KERN_PROCARGS2: their number, the program's path, padding to 8 bytes, the arguments, and
+/// right after them the environment, where tokens are, with nothing to tell the two apart. A program that writes a title
+/// over its arguments leaves fewer of them than it had. So where the first one is no name of the program, or spaces follow
+/// it, and it is a title (it has a space) or something like `NAME=value` follows, the first is all that is told. A program that
+/// keeps its name and joins the arguments after it, or writes just its name over all of them, cannot be told from others. `out` gets where they start, and whether some
+/// were left out so. Returns their length, each with its NUL, and 0 when there are none.
+uint64_t agb_args_in(const uint8_t *raw, size_t size, uint64_t *out, size_t n) {
+    int32_t argc = 0;
+    if (size <= sizeof argc || n < 2) return 0;
+    memcpy(&argc, raw, sizeof argc);
+    if (argc < 1 || argc > 4096) return 0;
+    const char *path = (const char *)raw + sizeof argc, *end = (const char *)raw + size;
+    size_t taken = strnlen(path, (size_t)(end - path)) + 1;
+    taken = (taken + 7) & ~(size_t)7;
+    if (taken >= (size_t)(end - path)) return 0;
+    const char *from = path + taken, *p = from;
+    size_t first = 0;
+    bool known = false, doubtful = false;
+    for (int32_t i = 0; i < argc; i++) {
+        size_t length = strnlen(p, (size_t)(end - p));
+        if (length == (size_t)(end - p)) return 0;
+        if (i == 0) {
+            first = length + 1;
+            known = names(p, path);
+            doubtful = strchr(p, ' ') != NULL;
+        } else {
+            // Perl fills up with spaces behind its title.
+            if (i == 1 && length > 1 && strspn(p, " ") == length) known = false;
+            size_t name = strcspn(p, "= ");
+            if (name && *p != '-' && p[name] == '=') doubtful = true;
+        }
+        p += length + 1;
+    }
+    out[0] = (uint64_t)(from - (const char *)raw);
+    out[1] = !known && doubtful && argc > 1;
+    return out[1] ? first : (uint64_t)(p - from);
 }
