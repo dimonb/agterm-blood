@@ -1,0 +1,181 @@
+/// Settings ▸ Notifications, and what those settings decide: the unseen counts, the number and the bounce of the Dock
+/// icon, and what the user hears when macOS refuses the app's notifications.
+namespace bterm
+
+priv const BN_BOUNCES: [(BtDockBounce, str); 3] = [
+    (BtDockBounce.Off, "None"), (BtDockBounce.Once, "Once"), (BtDockBounce.UntilFocused, "Until focused"),
+]
+/// The most the Dock icon shows.
+priv const BN_DOCK_MAX: u64 = 99u64
+/// How long `notify` waits to hear whether macOS allows notifications.
+priv const BN_WAIT_MS: u64 = 250u64
+/// How often the settings look whether the user has allowed them meanwhile.
+priv const BN_WATCH_NS: u64 = 1_000_000_000u64
+/// How far apart notifications of programs are, and two that say the same.
+priv const BN_PACE_NS: u64 = 1_000_000_000u64
+priv const BN_SAME_NS: u64 = 5_000_000_000u64
+
+priv fn bn_clear(mut m: BtWinModel, si: u64) {
+    if m.tree.sessions[si].unseen == 0u64 { return }
+    m.tree.sessions[si].unseen = 0u64
+    m.dirty = true
+}
+
+/// The user came to session `si`: its count goes, and its notifications leave Notification Center.
+priv fn bn_seen(mut app: BtApp, wi: u64, si: u64) needs { NvSys, ui.desktop.Host, std.Log } {
+    bn_clear(mut app.wins[wi].model, si)
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    let keep: Vec<str> = Vec.new<str>()
+    for name in std.mem.replace(mut app.agent.notified, Vec.new<str>()) {
+        if dm_notif_session(name) == id { dm_run_notif(.Dismiss(name.clone()), "") } else { keep.push(name.clone()) }
+    }
+    app.agent.notified = move keep
+}
+
+/// Whether a program's notification goes through. As in agterm one that follows another too soon is dropped, whatever
+/// session it is from, so that a flood of them neither fills the event log nor stalls the window.
+priv fn bn_paced(mut agent: BtAgent, title: str, body: str, now_ns: u64) -> bool {
+    if agent.paced is .Some((at, last_title, last_body)) {
+        let apart: u64 = if last_title == title && last_body == body { BN_SAME_NS } else { BN_PACE_NS }
+        if dm_elapsed_ns(at, now_ns) < apart { return false }
+    }
+    agent.paced = .Some((now_ns, title.clone(), body.clone()))
+    true
+}
+
+/// The user, not a script, typed in `pane`. The session's banners stay: one that came meanwhile could not be read.
+priv fn bn_typed(mut app: BtApp, wi: u64, pane: PaneId, typed: TrTyped) {
+    let clears: bool = match app.cfg.badge_reset { .FirstKey => true, .Enter => typed == .Submit, .Never => false }
+    if !clears { return }
+    if bt_find_pane_session(app.wins[wi].model, pane) is .Some((si, _)) { bn_clear(mut app.wins[wi].model, si) }
+}
+
+/// The number for the Dock icon: the unseen notifications of all windows.
+priv fn bn_total(app: BtApp) -> u64 {
+    if !app.cfg.notification_badges { return 0u64 }
+    let n: u64 = 0u64
+    for w in app.wins {
+        if w.model.is_quick { continue }
+        for i in 0..w.model.tree.sessions.len() { n = n.saturating_add(tr_unseen(w.model.tree, i)) }
+    }
+    std.num.min(n, BN_DOCK_MAX)
+}
+
+/// Keeps the Dock icon's number. The icon is the app's, so a test instance leaves it alone.
+priv fn bn_dock(mut app: BtApp) needs { NvSys } {
+    if app.agent.hidden || app.is_headless || app.serving { return }
+    let n: u64 = bn_total(app)
+    if app.agent.docked == .Some(n) { return }
+    app.agent.docked = .Some(n)
+    NvSys.badge(n, 0u64)
+}
+
+priv fn bn_bounce(app: BtApp) needs { NvSys } {
+    if app.agent.hidden || app.is_headless { return }
+    match app.cfg.dock_bounce { .Off => {}, .Once => NvSys.bounce(0u64), .UntilFocused => NvSys.bounce(1u64) }
+}
+
+/// A command or a hook failed. In front its message in the window is enough, but the quick terminal does not show that.
+/// As in agterm it makes no sound.
+priv fn bn_failed(app: BtApp, name: str, title: str, body: str) needs { NvSys, ui.desktop.Host, std.Log } {
+    if !app.cfg.notification_banners { return }
+    for w in app.wins { if w.model.is_focused && !w.model.is_quick { return } }
+    if simple_notification(title, body) is .Post(ready) {
+        dm_run_notif(.Post(DmReadyNotif { title: ready.title.clone(), body: ready.body.clone(), identifier: .Some(name.clone()) }), "")
+    }
+}
+
+/// Why a `notify` shows no banner, or nothing when it does. `allowed` is the answer of `NvSys.notes_allowed`.
+priv fn bn_note(snoozed: bool, banners: bool, allowed: u64) -> str {
+    if snoozed { return "badge updated, but the session is snoozed here, so nothing was delivered on this host" }
+    if !banners { return "badge updated, but \"Show notification banners\" is off, so no banner was posted" }
+    if allowed == 2u64 { return "badge updated, but macOS does not allow notifications from AgtermBlood, so no banner was posted: allow them in System Settings > Notifications" }
+    ""
+}
+
+/// Looks while the page is open whether macOS refuses, so that it notices when the user allows them.
+priv fn bn_watch(mut app: BtApp, now_ns: u64) needs { NvSys } {
+    if app.agent.notes_ns > 0u64 && dm_elapsed_ns(app.agent.notes_ns, now_ns) < BN_WATCH_NS { return }
+    let open: Vec<u64> = Vec.new<u64>()
+    for wi in 0..app.wins.len() { if app.wins[wi].model.overlay is .Settings { tab } && tab == .Notifications { open.push(wi) } }
+    if open.is_empty() { return }
+    app.agent.notes_ns = now_ns
+    let refused: bool = NvSys.notes_allowed(0u64) == 2u64
+    for wi in open {
+        if refused != app.wins[wi].model.notes_refused { app.wins[wi].model.notes_refused = refused; app.wins[wi].model.dirty = true }
+    }
+}
+
+priv fn bn_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    if m.notes_refused {
+        v.row("refused", ui.Box {
+            gap: 8.0, align: .Center, pad: ui.Insets.xy(SETTINGS_ROW_PADDING_PT, 10.0), ..ch_group_box(mut v, pal)
+        }) { mut v =>
+            ch_symbol(mut v, "exclamationmark.triangle.fill", 16.0, 14.0, ch_tone_ink(pal, .Warning))
+            v.text_box("message", "macOS does not allow notifications from AgtermBlood", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(ch_ink(pal)), font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+            }))
+            draw_small_button(mut v, pal, "Open System Settings", "Open System Settings, Notifications", .OpenNoteSettings)
+        }
+    }
+    v.col("shown", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Notifications")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_toggle(mut v, "banners", pal, "Show notification banners", m.cfg.notification_banners, .ToggleNoteBanners)
+            ch_inset_divider(mut v, "before_badges", pal)
+            ch_settings_toggle(mut v, "badges", pal, "Show notification badges", m.cfg.notification_badges, .ToggleNoteBadges)
+        }
+    }
+    v.col("reset", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Badge reset")
+        let names: Vec<str> = Vec.new<str>()
+        let on: u64 = 0u64
+        for i in 0..ST_RESETS.len() {
+            names.push(ST_RESETS[i].1.clone())
+            if ST_RESETS[i].0 == m.cfg.badge_reset { on = i }
+        }
+        st_choices(mut v, pal, names.view_of(), on, |i| BtMsg.PickBadgeReset(ST_RESETS[i].0))
+    }
+    v.col("bounce", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Bounce Dock icon")
+        let names: Vec<str> = Vec.new<str>()
+        let on: u64 = 0u64
+        for i in 0..BN_BOUNCES.len() {
+            names.push(BN_BOUNCES[i].1.clone())
+            if BN_BOUNCES[i].0 == m.cfg.dock_bounce { on = i }
+        }
+        st_choices(mut v, pal, names.view_of(), on, |i| BtMsg.PickDockBounce(BN_BOUNCES[i].0))
+    }
+    v.col("sound", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Notification sound")
+        st_draw_sounds(mut v, pal, m.cfg.notification_sound, |i| BtMsg.PickNoteSound(i))
+    }
+}
+
+/// Carries out a control of this page.
+priv fn bn_change(mut app: BtApp, win_id: u64, msg: BtMsg, now_ns: u64) needs { BtHost } {
+    match msg {
+        .ToggleNoteBanners => {
+            app.cfg.notification_banners = !app.cfg.notification_banners
+            bt_persist_field(mut app, win_id, "notification_banners", "${app.cfg.notification_banners}", false, now_ns)
+        }
+        .ToggleNoteBadges => {
+            app.cfg.notification_badges = !app.cfg.notification_badges
+            bt_persist_field(mut app, win_id, "notification_badges", "${app.cfg.notification_badges}", false, now_ns)
+        }
+        .PickBadgeReset(reset) => {
+            app.cfg.badge_reset = reset
+            bt_persist_field(mut app, win_id, "badge_reset", cfg_status_reset_str(reset), true, now_ns)
+        }
+        .PickDockBounce(bounce) => {
+            app.cfg.dock_bounce = bounce
+            bt_persist_field(mut app, win_id, "dock_bounce", cfg_dock_bounce_str(bounce), true, now_ns)
+        }
+        .PickNoteSound(i) => if i <= ST_SOUNDS.len() {
+            app.cfg.notification_sound = st_pick_sound(app, i)
+            bt_persist_field(mut app, win_id, "notification_sound", app.cfg.notification_sound.clone(), true, now_ns)
+        },
+        .OpenNoteSettings => if !app.agent.hidden { NvSys.notes_settings() },
+        _ => {}
+    }
+}
