@@ -1003,6 +1003,91 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
     return 1;
 }
 
+// MARK: - the title bar
+
+/// Lies over the terminal's first rows where they are in the title bar's band: there a press moves the window, unless a
+/// view says no. It takes no click itself, so they reach the terminal.
+@interface AgbStill : NSView
+@end
+
+@implementation AgbStill
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+/// What AppKit asks a view under the title bar. It is not in the headers; browsers' views answer it for the same reason.
+- (NSRect)_opaqueRectForWindowMoveWhenInTitlebar { return self.bounds; }
+@end
+
+/// How much of the top edge still moves a window without a title bar.
+static const CGFloat BAR_STRIP = 3;
+
+/// A window's title bar, put right again after full screen, for which AppKit and the library set up their own.
+@interface AgbBar : NSObject
+@property(weak) NSWindow *window;
+@property uint64_t mode;
+@property(strong) NSToolbar *toolbar;
+@property(strong) AgbStill *still;
+@end
+
+@implementation AgbBar
+- (void)again:(NSNotification *)note {
+    // The library puts its toolbar back in the same notification, maybe after this.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self apply]; });
+}
+
+- (void)put:(NSToolbar *)toolbar {
+    NSWindow *w = self.window;
+    NSRect f = w.frame;
+    w.toolbar = toolbar;
+    if (!NSEqualRects(w.frame, f)) [w setFrame:f display:NO];
+}
+
+- (void)apply {
+    NSWindow *w = self.window;
+    if (!w) return;
+    BOOL full = (w.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    if (!full && self.mode != 0 && w.toolbar) {
+        self.toolbar = w.toolbar;
+        [self put:nil];
+    } else if (!full && self.mode == 0 && !w.toolbar && self.toolbar) {
+        [self put:self.toolbar];
+    }
+    BOOL bare = self.mode == 2 && !full;
+    for (NSNumber *b in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)])
+        [w standardWindowButton:b.unsignedIntegerValue].hidden = bare;
+    // Its material would lie over the terminal, where the app draws no bar.
+    for (NSView *c in w.contentView.superview.subviews)
+        if ([NSStringFromClass(c.class) isEqualToString:@"NSTitlebarContainerView"])
+            for (NSView *v in c.subviews)
+                if ([NSStringFromClass(v.class) isEqualToString:@"_NSTitlebarDecorationView"]) v.hidden = bare;
+    [self.still removeFromSuperview];
+    self.still = nil;
+    CGFloat band = NSHeight(w.frame) - NSMaxY(w.contentLayoutRect);
+    if (!bare || band <= BAR_STRIP) return;
+    NSRect b = w.contentView.bounds;
+    self.still = [[AgbStill alloc] initWithFrame:NSMakeRect(0, NSMaxY(b) - band, NSWidth(b), band - BAR_STRIP)];
+    self.still.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [w.contentView addSubview:self.still];
+}
+@end
+
+/// `mode`: 0 the bar of a window with a toolbar, 1 the lower one without, 2 that one with no buttons. 0 no such window.
+uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
+    static const char key;
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return 0;
+    AgbBar *bar = objc_getAssociatedObject(w, &key);
+    if (!bar) {
+        bar = [AgbBar new];
+        bar.window = w;
+        objc_setAssociatedObject(w, &key, bar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
+            [NSNotificationCenter.defaultCenter addObserver:bar selector:@selector(again:) name:name object:w];
+    }
+    bar.mode = mode;
+    [bar apply];
+    return 1;
+}
+
 // MARK: - what is dropped, and the clipboard of a test run
 
 /// Where a window takes what is dropped, kept on the view that draws its terminals.
