@@ -472,7 +472,7 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
     }
     NSString *want = str(title, title_len);
     for (NSWindow *w in NSApp.windows) {
-        if (![w.title isEqualToString:want]) continue;
+        if (![w.title isEqualToString:want] || [g_windows.objectEnumerator.allObjects containsObject:w]) continue;
         [g_windows setObject:w forKey:@(win)];
         // The app keeps its own state; AppKit would encode the window over and over for nothing.
         w.restorable = NO;
@@ -1018,7 +1018,7 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
 @end
 
 /// How much of the top edge still moves a window without a title bar.
-static const CGFloat BAR_STRIP = 3;
+static const CGFloat kBarStrip = 3;
 
 /// A window's title bar, put right again after full screen, for which AppKit and the library set up their own.
 @interface AgbBar : NSObject
@@ -1062,9 +1062,9 @@ static const CGFloat BAR_STRIP = 3;
     [self.still removeFromSuperview];
     self.still = nil;
     CGFloat band = NSHeight(w.frame) - NSMaxY(w.contentLayoutRect);
-    if (!bare || band <= BAR_STRIP) return;
+    if (!bare || band <= kBarStrip) return;
     NSRect b = w.contentView.bounds;
-    self.still = [[AgbStill alloc] initWithFrame:NSMakeRect(0, NSMaxY(b) - band, NSWidth(b), band - BAR_STRIP)];
+    self.still = [[AgbStill alloc] initWithFrame:NSMakeRect(0, NSMaxY(b) - band, NSWidth(b), band - kBarStrip)];
     self.still.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     [w.contentView addSubview:self.still];
 }
