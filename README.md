@@ -464,12 +464,14 @@ and `hooks reload` apply an edit. `keymap list`, `hooks list` and Settings ▸ K
 was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
-default key. A key is a name, `f1` to `f20`, or any one character that a keyboard types, such as `cmd+é`.
+default key. A key is a name, `f1` to `f20`, or any one character that a keyboard types, such as `cmd+é`. Unlike in agterm, a
+character needs a modifier in every `map` line: alone it would no longer reach the shell.
 
 A sequence waits a second and a half for its next key, then ends, as it does when the app loses the keyboard. Esc ends it
 and goes nowhere; another key ends it and goes to the shell. After a `--repeat` line its last key fires again alone while it is
-held, and until half a second after it is let go. Held down, the keys that go to another session, pane or tab repeat; those
-that open, close or switch something do not.
+held, and until half a second after it is let go. Held down, the keys that go to another session, workspace, window or pane
+repeat, and so do those for the font size, the size of a split, scrolling and text; those that open, close or switch something
+do not.
 
 ⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
 
@@ -478,8 +480,8 @@ hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides),
 session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
 
 A command starts in the directory of its pane. When that is on another Mac, or gone, it starts in the home folder, and
-`AGT_SESSION_PWD` still has the path. `AGT_SESSION_HOST` is the host of a session from another Mac, and `AGT_EVENT_HOST` that
-of a hook's event; both are empty for one of this Mac.
+`AGT_SESSION_PWD` still has the path. `AGT_SESSION_HOST` is the host of a session from another Mac, and empty for one of this
+Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
 
 The event `pane.focused` tells of a session whose focus went to its other pane and stayed there for a tenth of a second.
 `progress` tells when the bar of a terminal starts, pauses, fails, resumes or goes away, and why it went; not of each

@@ -37,7 +37,16 @@ test "a sequence that is not finished ends after a while, and its next key is a 
         assert app.wins[0u64].model.tree.sessions[0u64].flagged
         // Too late.
         assert ldt_ctrl(mut app, mux, 'a', 0i32, 10_000u64)
-        assert bt_compute_due_ms(app, true, 10_500u64 * LDT_MS).0 <= 1_001u64
+        // The loop sleeps until then, and no shorter.
+        for wi in 0..app.wins.len() {
+            for pi in 0..app.wins[wi].model.panes.len() { app.wins[wi].model.panes[pi].state.cursor_blink_on = true }
+            app.wins[wi].model.dirty = false
+            app.wins[wi].input_dirty = false
+            app.wins[wi].first_frame = false
+            app.wins[wi].pending_show = false
+        }
+        let due: u64 = bt_compute_due_ms(app, true, 10_500u64 * LDT_MS).0
+        assert due > 900u64 && due <= 1_001u64
         assert !ldt_type(mut app, mux, 'f', 11_501u64) && !ld_open(app.leader)
         // Time alone ends it too, and gives the input method back.
         assert ldt_ctrl(mut app, mux, 'a', 0i32, 20_000u64)
@@ -76,11 +85,11 @@ test "the keys of a sequence are nobody else's while they are held" {
         assert !ld_open(app.leader)
         // The app lost the keyboard for longer than a change of windows takes.
         assert ldt_ctrl(mut app, mux, 'b', 11i32, 1_000u64)
-        ld_away(mut app.leader, 1_000u64 * LDT_MS)
-        ld_back(mut app, 1_050u64 * LDT_MS)
+        ld_away(mut app.leader, 1_000u64 * LDT_MS, 1_000u64 * LDT_MS)
+        ld_back(mut app, 1_050u64 * LDT_MS, 1_050u64 * LDT_MS)
         assert ld_open(app.leader)
-        ld_away(mut app.leader, 1_100u64 * LDT_MS)
-        ld_back(mut app, 1_400u64 * LDT_MS)
+        ld_away(mut app.leader, 1_100u64 * LDT_MS, 1_100u64 * LDT_MS)
+        ld_back(mut app, 1_400u64 * LDT_MS, 1_400u64 * LDT_MS)
         assert !ld_open(app.leader) && !ldt_up(mut app, mux, 'b', 11i32, 1_500u64)
     }
 }
@@ -113,6 +122,59 @@ test "the last key of a repeating sequence goes on alone until half a second aft
     }
 }
 
+/// The next window got the keyboard at `ms`, and the last one lost it just before, which is read only then.
+priv fn ldt_switch(mut app: BtApp, mux: view BtMux, ms: u64) needs { BtHost } {
+    for (kind, at) in [(ui.engine.EV_FOCUS, ms * LDT_MS), (ui.engine.EV_BLUR, ms * LDT_MS - 1_000u64)] {
+        let _ = bt_handle_host_event(mut app, 1u64, ui.engine.HostEvent { kind, mods: 0u32, a: 0i32, b: 0i32, t_ns: at }, "", mux, ms * LDT_MS)
+    }
+}
+
+test "a repeating sequence goes on from window to window, whatever order their events are read in" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = swt_app(mux) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.keymap = cft_map("map ctrl+b>ctrl+l --repeat next_session\n")
+        assert ldt_ctrl(mut app, mux, 'b', 11i32, 100u64) && ldt_ctrl(mut app, mux, 'l', 37i32, 200u64)
+        ldt_switch(mut app, mux, 210u64)
+        // The held key repeats only after longer than a change of windows takes.
+        assert ldt_ctrl(mut app, mux, 'l', 37i32, 700u64, ui.engine.MOD_REPEAT) && fwt_at(app, 0u64) == "c"
+        ldt_switch(mut app, mux, 710u64)
+        assert ldt_ctrl(mut app, mux, 'l', 37i32, 1_200u64, ui.engine.MOD_REPEAT) && ldt_up(mut app, mux, 'l', 37i32, 1_210u64)
+        // No other window took over, so the app was away.
+        assert ld_open(app.leader)
+        ld_away(mut app.leader, 1_220u64 * LDT_MS, 1_220u64 * LDT_MS)
+        ldt_switch(mut app, mux, 1_500u64)
+        assert !ld_open(app.leader)
+    }
+}
+
+test "one character from an input method is a key of a sequence, and a composed one is text" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = swt_app(mux) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.keymap = cft_map("map ctrl+a>f toggle_flag\n")
+        for (mods, bytes, taken) in [(0u32, 1i32, true), (ui.engine.COMMIT_COMPOSED, 1i32, false), (0u32, 3i32, false)] {
+            app.wins[0u64].model.tree.sessions[0u64].flagged = false
+            assert ldt_ctrl(mut app, mux, 'a', 0i32, 0u64)
+            let _ = ld_step(mut app, 1u64, dmtm_host_event(ui.engine.EV_COMMIT, mods, bytes, 'f'), false, mux, 100u64 * LDT_MS)
+            assert app.wins[0u64].model.tree.sessions[0u64].flagged == taken
+            app.leader = LdState {}
+        }
+        // The keypad's 1 has the code of the other one when typed, and its own when let go.
+        assert ld_same(LdKey { code: 18i32, key: '1' }, LdKey { code: 83i32, key: '1' }) && !ld_same(LdKey { code: 18i32, key: '1' }, LdKey { code: 19i32, key: '2' })
+    }
+}
+
 test "Control-1 and Control-2 go to a pane, wherever nothing else has them" {
     provide {
         NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
@@ -142,6 +204,9 @@ test "Control-1 and Control-2 go to a pane, wherever nothing else has them" {
         app.wins[0u64].model.ws.tabs[0u64].zoomed = .Some(panes[0u64])
         assert ldt_press(mut app, mux, '2', 19i32) && app.wins[0u64].model.ws.tabs[0u64].focused == panes[0u64]
         app.wins[0u64].model.ws.tabs[0u64].zoomed = .None
+        app.wins[0u64].model.tree.sessions[0u64].ask = .Some(agt_ask())
+        assert ldt_press(mut app, mux, '2', 19i32) && app.wins[0u64].model.ws.tabs[0u64].focused == panes[0u64]
+        app.wins[0u64].model.tree.sessions[0u64].ask = .None
         // Without a split the shell does not get them either.
         let _ = ly_select_tab(mut app.wins[0u64].model.ws, 1u64)
         assert ldt_press(mut app, mux, '2', 19i32)

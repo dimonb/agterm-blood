@@ -22,6 +22,13 @@ priv struct WtBar {
     priv bar: PaneProgress,
 }
 
+/// A change of a pane's bar since the last look: what it became, or why it went.
+priv struct WtChange {
+    priv id: str,
+    priv bar: Option<PaneProgress>,
+    priv why: str,
+}
+
 /// The pane with the focus in a session: the first or the second of its split. An overlay leaves it to the pane below.
 priv fn wt_focused(m: BtWinModel, s: TrSession) -> Option<u64> {
     let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return .None }
@@ -68,10 +75,27 @@ priv fn wt_step(was: Option<vt.ProgressState>, now: vt.ProgressState) -> str {
     if old == now { "" } else if now is .Error { "error" } else { "paused" }
 }
 
-/// Remembers why the bar of a pane goes, for the event that tells of it.
-priv fn wt_end(mut app: BtApp, wi: u64, pane: PaneId, why: str) {
+/// The most changes kept between two looks. A program that floods loses the oldest.
+priv const WT_LOG_CAP: u64 = 1_024u64
+
+priv fn wt_log(mut app: BtApp, wi: u64, pane: PaneId, bar: Option<PaneProgress>, why: str) {
     let id: str = tr_pane_id(app.wins[wi].model.tree, pane)
-    if !id.is_empty() { app.agent.bar_ends.push((id, why.clone())) }
+    if id.is_empty() || app.wins[wi].model.is_quick { return }
+    if app.agent.bar_log.len() >= WT_LOG_CAP { let _ = app.agent.bar_log.try_remove(0u64) }
+    app.agent.bar_log.push(WtChange { id, bar, why: why.clone() })
+}
+
+/// Remembers why the bar of a pane goes, for the event that tells of it.
+priv fn wt_end(mut app: BtApp, wi: u64, pane: PaneId, why: str) { wt_log(mut app, wi, pane, .None, why) }
+
+/// Remembers a program's report, which another may follow before anybody looks.
+priv fn wt_report(mut app: BtApp, wi: u64, pane: PaneId, state: vt.ProgressState, share: Option<u8>) {
+    let bar: Option<PaneProgress> = apply_progress(state, share)
+    wt_log(mut app, wi, pane, bar, if bar is .None { "remove" } else { "" })
+}
+
+priv fn wt_row(w: BtWin, s: TrSession, slot: str, id: str, bar: PaneProgress) -> WtBar {
+    WtBar { id: id.clone(), window: w.model.uuid.clone(), workspace: s.workspace.clone(), session: s.id.clone(), name: s.label.clone(), slot: slot.clone(), bar }
 }
 
 /// The bars on screen or behind it, by the id of their pane.
@@ -83,46 +107,70 @@ priv fn wt_bars(app: BtApp) -> Vec<WtBar> {
             for (slot, id, pane) in nt_slots(s) {
                 let own: Option<PaneProgress> = match bt_find_pane_idx(w.model.panes.view_of(), pane) { .Some(pi) => w.model.panes[pi].progress, .None => .None }
                 let .Some(bar) = (if own is .Some(_) { own } else { ec_pane_bar(s, pane) }) else { continue }
-                out.push(WtBar { id: id.clone(), window: w.model.uuid.clone(), workspace: s.workspace.clone(), session: s.id.clone(), name: s.label.clone(), slot: slot.clone(), bar })
+                out.push(wt_row(w, s, slot, id, bar))
             }
         }
     }
     move out
 }
 
-priv fn wt_lives(app: BtApp, id: str) -> bool {
-    for w in app.wins { for s in w.model.tree.sessions { for x in nt_slots(s) { if x.1 == id { return true } } } }
-    false
+/// Where the pane `id` is, as a row with this bar.
+priv fn wt_find(app: BtApp, id: str, bar: PaneProgress) -> Option<WtBar> {
+    for w in app.wins { for s in w.model.tree.sessions { for x in nt_slots(s) { if x.1 == id { return .Some(wt_row(w, s, x.0, id, bar)) } } } }
+    .None
 }
 
-/// Reports the bars that began, stopped, went on or went away.
+/// Reports the bars that began, stopped, went on or went away: each change that was noted, then what is there now.
 priv fn wt_progress(mut app: BtApp) needs { std.sys.Clock } {
-    let ends: Vec<(str, str)> = std.mem.replace(mut app.agent.bar_ends, Vec.new<(str, str)>())
+    let log: Vec<WtChange> = std.mem.replace(mut app.agent.bar_log, Vec.new<WtChange>())
     let now: Vec<WtBar> = wt_bars(app)
-    if now.is_empty() && app.agent.bars.is_empty() { return }
-    let was: Vec<WtBar> = std.mem.replace(mut app.agent.bars, Vec.new<WtBar>())
-    for b in now {
-        let old: Option<vt.ProgressState> = .None
-        for x in was { if x.id == b.id { old = .Some(x.bar.state) } }
-        let step: str = wt_step(old, b.bar.state)
-        if !step.is_empty() { wt_tell(mut app, b, step, "") }
+    if log.is_empty() && now.is_empty() && app.agent.bars.is_empty() { return }
+    let known: Vec<WtBar> = std.mem.replace(mut app.agent.bars, Vec.new<WtBar>())
+    for c in log {
+        if c.bar is .Some(bar) {
+            if wt_find(app, c.id, bar) is .Some(row) { wt_take(mut app, mut known, move row) }
+        } else { wt_drop(mut app, mut known, c.id, c.why) }
     }
-    for x in was {
+    for b in now { wt_take(mut app, mut known, b.clone()) }
+    let gone: Vec<str> = Vec.new<str>()
+    for k in known {
         let here: bool = false
-        for b in now { if b.id == x.id { here = true } }
-        if here { continue }
-        let why: str = if wt_lives(app, x.id) { "remove" } else { "closed" }
-        for e in ends { if e.0 == x.id { why = e.1.clone() } }
-        wt_tell(mut app, x, "cleared", why)
+        for b in now { if b.id == k.id { here = true } }
+        if !here { gone.push(k.id.clone()) }
     }
-    app.agent.bars = move now
+    for id in gone {
+        let lives: bool = wt_find(app, id, PaneProgress { state: .Normal, progress: .None }) is .Some(_)
+        wt_drop(mut app, mut known, id, if lives { "remove" } else { "closed" })
+    }
+    app.agent.bars = move known
+}
+
+/// Takes a bar as it is now, and tells of it when that is news.
+priv fn wt_take(mut app: BtApp, mut known: Vec<WtBar>, move row: WtBar) needs { std.sys.Clock } {
+    let old: Option<vt.ProgressState> = .None
+    for k in 0..known.len() { if known[k].id == row.id { old = .Some(known[k].bar.state); let _ = known.try_remove(k); break } }
+    let step: str = wt_step(old, row.bar.state)
+    if !step.is_empty() { wt_tell(mut app, row, step, "") }
+    known.push(move row)
+}
+
+priv fn wt_drop(mut app: BtApp, mut known: Vec<WtBar>, id: str, why: str) needs { std.sys.Clock } {
+    for k in 0..known.len() {
+        if known[k].id != id { continue }
+        if known.try_remove(k) is .Some(row) { wt_tell(mut app, row, "cleared", why) }
+        return
+    }
 }
 
 priv fn wt_tell(mut app: BtApp, b: WtBar, step: str, why: str) needs { std.sys.Clock } {
-    let gone: bool = step == "cleared"
-    let state: str = if gone { "" } else { ec_bar_word(b.bar.state) }
-    let percent: str = match b.bar.progress { .Some(n) if !gone => "${n}", _ => "" }
-    bt_emit(mut app, "progress", b.window, b.workspace, b.session, bt_payload([
-        ("name", b.name.clone()), ("pane", b.slot.clone()), ("state", state), ("transition", step.clone()), ("percent", percent), ("reason", why.clone()),
-    ]))
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", b.name)
+    w.field_str("pane", b.slot)
+    if step != "cleared" { w.field_str("state", ec_bar_word(b.bar.state)) }
+    w.field_str("transition", step)
+    if step != "cleared" && b.bar.progress is .Some(n) { w.field_u64("percent", n.to_u64()) }
+    if !why.is_empty() { w.field_str("reason", why) }
+    w.end_object()
+    bt_emit(mut app, "progress", b.window, b.workspace, b.session, std.json.Writer.finish(move w))
 }
