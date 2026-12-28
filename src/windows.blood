@@ -612,24 +612,29 @@ priv fn bt_spawn_pane(
     let login_shell: bool = !app.is_demo && std.os.target_os() == 1u8
     let enable_si: bool = app.cfg.shell_integration && !app.is_demo
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
-    let eff_cwd: str = cwd.clone()
+    let start: str = rp_cwd(app, wi, pane_id, cwd)
+    let gone: str = ""
+    if allow_cwd_fallback && cmd.is_empty() && !app.is_demo && far is .None {
+        let (there, missing) = bh_start(start, app.home)
+        if missing { gone = start; start = there }
+    }
     let socket: str = if bt_mux_is_active(mux) && far is .None { bt_keep_socket(app, wi, pane_id) } else { "" }
     let kept: Option<HdLink> = if socket.is_empty() { .None } else {
         let launch: DmLaunch = dm_local_launch(cmd, enable_si, login_shell, agent_env.view_of())
-        bt_keep_open(app.agent.holder, socket, launch, rp_cwd(app, wi, pane_id, eff_cwd), app.cfg.scrollback_lines, size)
+        bt_keep_open(app.agent.holder, socket, launch, start, app.cfg.scrollback_lines, size)
     }
     if move kept is .Some(link) {
         let fresh: bool = link.fresh
-        let mux_id: u64 = bt_add_kept(mut app, wi, pane_id, move state, move link, eff_cwd, mux)
+        let mux_id: u64 = bt_add_kept(mut app, wi, pane_id, move state, move link, if fresh { start } else { cwd.clone() }, mux)
         if !fresh { app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].have = .Coming }
-        if fresh { dn_new_shell(mut app, wi, pane_id) }
-        rp_replay(mut app, wi, pane_id, mux_id, fresh && cmd.is_empty(), mux)
+        if fresh { rp_settle(mut app, wi, pane_id, start, gone); dn_new_shell(mut app, wi, pane_id); bh_say_gone(mut app, win_id, gone, now_ns) }
+        rp_replay(mut app, wi, pane_id, mux_id, fresh && cmd.is_empty(), mux, if fresh { gone.clone() } else { "" })
         return true
     }
     let open_tr: Option<DmTransport> = dm_open_transport_in(
         mode,
         size,
-        eff_cwd,
+        start,
         enable_si,
         login_shell,
         agent_env.view_of(),
@@ -640,10 +645,11 @@ priv fn bt_spawn_pane(
     let tr: DmTransport = match move open_tr {
         .Some(t) => move t,
         .None => {
-            if !allow_cwd_fallback || eff_cwd.is_empty() || run.len() > 0u64 {
+            if !allow_cwd_fallback || start.is_empty() || run.len() > 0u64 {
                 return false
             }
-            eff_cwd = ""
+            if gone.is_empty() { gone = start.clone() }
+            start = if start == app.home { "" } else { app.home.clone() }
             actions.clear()
             let retry_mode: DmMode = if app.is_demo {
                 DmMode.Demo
@@ -653,7 +659,7 @@ priv fn bt_spawn_pane(
             let retry_tr: Option<DmTransport> = dm_open_transport_in(
                 retry_mode,
                 size,
-                "",
+                start,
                 enable_si,
                 login_shell,
                 agent_env.view_of(),
@@ -686,10 +692,12 @@ priv fn bt_spawn_pane(
         }
         .Static => {}
     }
-    app.wins[wi].model.panes.push(bt_pane_entry(pane_id, mux_id, move state, eff_cwd, is_running))
+    app.wins[wi].model.panes.push(bt_pane_entry(pane_id, mux_id, move state, start, is_running))
     if is_running {
         app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].shell = NvSys.child(0u64)
-        rp_replay(mut app, wi, pane_id, mux_id, cmd.is_empty(), mux)
+        rp_settle(mut app, wi, pane_id, start, gone)
+        rp_replay(mut app, wi, pane_id, mux_id, cmd.is_empty(), mux, gone)
+        bh_say_gone(mut app, win_id, gone, now_ns)
     }
     if actions.len() > 0u64 {
         bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, false, false)
@@ -834,6 +842,7 @@ priv fn bt_open_window(
     }
     if !is_quick {
         app.focused_win_id = win_id
+        let _ = bh_front(mut app, win_id, mux, now_ns)
     }
     bt_sync_mux_hosts(app, mux, 0u64)
     bt_sync_window_layout(mut app, win_id, mux, now_ns, app.is_headless)
@@ -1047,7 +1056,8 @@ priv fn bt_count_running_all(wins: [BtWin]) -> u64 {
     count
 }
 
-priv fn bt_focused_cwd(app: BtApp, win_id: u64) -> str {
+/// The directory of the pane in focus, "" when it is not known.
+priv fn bt_pane_cwd(app: BtApp, win_id: u64) -> str {
     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
         if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
             if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
@@ -1057,7 +1067,12 @@ priv fn bt_focused_cwd(app: BtApp, win_id: u64) -> str {
             }
         }
     }
-    app.initial_cwd.clone()
+    ""
+}
+
+priv fn bt_focused_cwd(app: BtApp, win_id: u64) -> str {
+    let cwd: str = bt_pane_cwd(app, win_id)
+    if cwd.is_empty() { app.initial_cwd.clone() } else { cwd }
 }
 
 priv fn bt_request_close_pane(
@@ -1185,7 +1200,7 @@ priv fn bt_request_quit(
         return
     }
     let running: u64 = bt_count_running_all(app.wins.view_of())
-    if !app.cfg.confirm_close || running == 0u64 {
+    if !cfg_asks_quit(app.cfg) || running == 0u64 {
         app.quitting = true
         return
     }
@@ -1197,6 +1212,7 @@ priv fn bt_request_quit(
     let owner_is_quick: bool = app.wins[wi].model.is_quick
     let owner_visible: bool = app.wins[wi].visible
     bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.confirm_always = false
     app.wins[wi].model.overlay = BtOverlay.Confirm {
         kind: BtConfirmKind.QuitApp,
         running_count: running,
@@ -1252,10 +1268,7 @@ priv fn bt_position_quick_window(mut win: BtWin) needs { ui.WindowHost } {
     if vis.w < 100.0 || vis.h < 100.0 {
         return
     }
-    let panel_w: f32 = ch_clamp_f32(vis.w * 0.68, 480.0, 1200.0)
-    let panel_h: f32 = ch_clamp_f32(vis.h * 0.45, 240.0, 620.0)
-    let eff_w: f32 = std.f32.min(panel_w, vis.w)
-    let eff_h: f32 = std.f32.min(panel_h, vis.h)
+    let (eff_w, eff_h): (f32, f32) = bh_quick_size(vis.w, vis.h, win.model.cfg.quick_size)
     let w_u32: u32 = dm_ceil_u32(eff_w)
     let h_u32: u32 = dm_ceil_u32(eff_h)
     let x: f32 = vis.x + (vis.w - w_u32.to_f32()) * 0.5
@@ -1440,8 +1453,16 @@ priv fn bt_exec_new_tab(
     now_ns: u64,
 ) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let cwd: str = bt_focused_cwd(app, win_id)
-    if mi_of(app, wi) is .Some(_) { mi_todo(mut app, wi, "session.new", "", [("cwd", cwd)]); return }
+    let cwd: str = bh_cwd(app, win_id)
+    let place: str = app.wins[wi].model.tree.active_workspace.clone()
+    let near: str = bh_beside(app, wi, place)
+    if mi_of(app, wi) is .Some(_) {
+        let args: Vec<(str, str)> = [("cwd", cwd)]
+        if !near.is_empty() { args.push(("after", near)) }
+        mi_todo(mut app, wi, "session.new", "", args.view_of())
+        return
+    }
+    cwd = bh_expand(cwd, app.home)
     let .Some(new_pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return }
     let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
@@ -1452,6 +1473,10 @@ priv fn bt_exec_new_tab(
         }
         bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
         return
+    }
+    if !near.is_empty() && bt_find_pane_session(app.wins[wi].model, new_pane) is .Some((si, _)) {
+        let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+        let _ = tr_move_beside(mut app.wins[wi].model.tree, id, near, true)
     }
     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
 }
