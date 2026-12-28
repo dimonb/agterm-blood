@@ -23,6 +23,10 @@ priv struct TrMirror {
     priv undo: Vec<TrUndo> = Vec.new<TrUndo>(),
     /// The ssh agent refused, and nothing is tried until the user asks.
     priv paused: bool = false,
+    /// The sessions the host has flagged, by its last list, those hidden here too. `.None` before the first one.
+    priv flags: Option<Vec<str>> = .None,
+    /// Closed from here with all their companions, and may come back.
+    priv gone: Vec<TrUndo> = Vec.new<TrUndo>(),
 }
 
 /// Requests a remote window passes on: about a session, a workspace, or the window.
@@ -67,7 +71,9 @@ priv fn mi_forward(
     if cmd == "session.flag" && ca_str(args, "mode") == .Some("move") { return .None }
     let word: str = " ${cmd} "
     let window: Option<str> = ca_str(args, "window")
-    let (on_session, on_workspace, on_window, barred): (bool, bool, bool, bool) = (MI_SESSION.contains(word), MI_WORKSPACE.contains(word), MI_WINDOW.contains(word), MI_BARRED.contains(word))
+    // Clearing the flags is about a window, whatever session it names.
+    let clears: bool = cmd == "session.flag" && nt_clears(args)
+    let (on_session, on_workspace, on_window, barred): (bool, bool, bool, bool) = (MI_SESSION.contains(word) && !clears, MI_WORKSPACE.contains(word), MI_WINDOW.contains(word) || clears, MI_BARRED.contains(word))
     if !on_session && !on_workspace && !on_window && !barred { return .None }
     let to: str = target ?? "active"
     // A new workspace stands beside a workspace, everything else beside a session.
@@ -86,11 +92,7 @@ priv fn mi_forward(
         wi = home ?? 0u64
     } else {
         let at: Option<u64> = .None
-        if cmd == "session.new" || beside {
-            for (key, place) in [("workspace", true), ("after", beside), ("before", beside)] {
-                if ca_str(args, key) is .Some(n) && ca_resolve(app, place, n, window) is .Ok(a) { at = .Some(a.wi) }
-            }
-        }
+        if cmd == "session.new" && ca_str(args, "workspace") is .Some(n) && ca_resolve(app, true, n, window) is .Ok(a) { at = .Some(a.wi) }
         wi = match at {
             .Some(w) => w,
             .None => match ca_window(app, window) { .Ok(id) => bt_find_win_idx(app.wins.view_of(), id) ?? 0u64, .Err(_) => return .None },
@@ -106,7 +108,6 @@ priv fn mi_forward(
         return .None
     }
     if barred { return .Some(.Fail("${cmd}: not available in a remote window")) }
-    if m.state != "connected" { return .Some(.Fail("${m.host} is not connected")) }
     let makes: bool = MI_MAKES.contains(word)
     let drop: str = " window target targets paneID "
     let more: Vec<(str, str)> = Vec.new<(str, str)>()
@@ -117,7 +118,8 @@ priv fn mi_forward(
         more.push(("pane", slot))
         drop.push("pane ")
     }
-    if on_window || (cmd == "session.flag" && nt_clears(args)) { more.push(("window", m.window.clone())) }
+    if m.state != "connected" { return .Some(.Fail("${m.host} is not connected")) }
+    if on_window { more.push(("window", m.window.clone())) }
     // A place named by a prefix or as `active` means one here.
     for (key, place) in [("workspace", true), ("after", beside), ("before", beside), ("parent", false)] {
         let .Some(n) = ca_str(args, key) else { continue }
@@ -131,7 +133,7 @@ priv fn mi_forward(
         more.push(("workspace", app.wins[wi].model.tree.active_workspace.clone()))
     }
     let aim: str = ""
-    if ids.len() == 1u64 { aim = ids[0u64].clone() } else if on_window && target is .Some(t) { aim = t.clone() }
+    if ids.len() == 1u64 { aim = ids[0u64].clone() } else if on_window && !clears && target is .Some(t) { aim = t.clone() }
     let line: str = mi_line(cmd, aim, args, drop, more.view_of(), makes)
     if ids.len() > 1u64 {
         let list: std.json.Writer = std.json.Writer.new()
@@ -161,7 +163,13 @@ priv fn mi_forward(
                 if app.wins[wi].model.tree.sessions[i].parent.is_empty() { undo.push(TrUndo { id: app.wins[wi].model.tree.sessions[i].id.clone(), until_ns }) }
             }
         }
-        app.wins[wi].model.tree.mirror = .Some(TrMirror { undo: move undo, ..m.clone() })
+        let gone: Vec<TrUndo> = Vec.new<TrUndo>()
+        for u in m.gone { if u.until_ns > now_ns { gone.push(u.clone()) } }
+        for s in app.wins[wi].model.tree.sessions {
+            // A list that has them again may be a moment late.
+            if ids.contains(s.id) || ids.contains(s.parent) || ids.contains(s.workspace) { gone.push(TrUndo { id: s.id.clone(), until_ns: now_ns + EC_GONE_NS }) }
+        }
+        app.wins[wi].model.tree.mirror = .Some(TrMirror { undo: move undo, gone: move gone, ..m.clone() })
     }
     if cmd == "session.undo" || cmd == "recent.clear" {
         let undo: Vec<TrUndo> = Vec.new<TrUndo>()
@@ -291,6 +299,14 @@ priv fn mi_sync(
     let .Some(windows) = r.get("windows") else { return }
     let .Some(node) = windows.at(k) else { return }
     let .Some(list) = r.get("sessions") else { return }
+    let flags: Vec<str> = Vec.new<str>()
+    for i in 0..list.len() {
+        if list.at(i) is .Some(e) && ca_bool(e, "flagged") && ca_str(e, "windowID") == .Some(m.window.clone()) && ca_str(e, "id") is .Some(id) { flags.push(id) }
+    }
+    if m.flags != .Some(flags.clone()) {
+        m.flags = .Some(move flags)
+        app.wins[wi].model.tree.mirror = .Some(m.clone())
+    }
     let (sessions, workspaces): (Vec<str>, Vec<str>) = (mi_still(mut app.agent, m.sessions.view_of(), list), if node.get("workspaces") is .Some(w) { mi_still(mut app.agent, m.workspaces.view_of(), w) } else { m.workspaces.clone() })
     if sessions.len() != m.sessions.len() || workspaces.len() != m.workspaces.len() {
         m.sessions = move sessions
