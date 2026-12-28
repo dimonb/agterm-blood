@@ -196,6 +196,22 @@ priv fn bt_pane_on_screen(m: BtWinModel, pane_id: PaneId) -> bool {
     ly_find_pane_in_tab(m.ws.tabs[ti], pane_id) is .Some(_)
 }
 
+/// The places in `m.panes` of all that `bt_pane_on_screen` is true for, at the price of asking once.
+priv fn bt_seen_panes(m: BtWinModel) -> Vec<u64> {
+    let ids: Vec<PaneId> = Vec.new<PaneId>()
+    if m.dash is .Some(d) {
+        for p in d.panes { ids.push(p) }
+    } else if m.ws.active < m.ws.tabs.len() {
+        for p in ly_tab_terminals(m.ws.tabs[m.ws.active]) { ids.push(p) }
+        if tr_floating(m.tree, m.ws) is .Some((si, _)) && tr_tab_index(m.ws, tr_under_tab(m.tree.sessions[si])) is .Some(ti) {
+            for p in ly_tab_terminals(m.ws.tabs[ti]) { ids.push(p) }
+        }
+    }
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0..m.panes.len() { if ids.contains(m.panes[i].id) { out.push(i) } }
+    move out
+}
+
 priv fn bt_find_pane_by_raw(panes: [BtPaneEntry], raw: u64) -> Option<PaneId> {
     let i: u64 = 0u64
     while i < panes.len() {
@@ -524,6 +540,7 @@ priv fn bt_spawn_pane(
     let bold_italic_face: u8 = app.wins[wi].bold_italic_face
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, reg_face, app.is_headless)
     let font_size: f32 = ch_clamp_f32(app.cfg.font_size, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32())
+    state.term.feed_str(HD_CURSOR_BLINKS)
     state.set_metrics(metrics, font_size)
     state.set_custom_theme(move theme, theme_kind)
     state.bg_alpha = bt_effective_bg_alpha(app.cfg)
@@ -1456,8 +1473,12 @@ priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.Windo
     let asks: bool = bt_field_shown(win.model)
     // The scene scrolls a long line itself, so the field measures its glyphs on an endless one.
     if asks { win.model.field.layout(win.sh.host_handle(), ui.FieldFont { size: PALETTE_FIELD_FONT_PT, face: ui.FACE_REGULAR }, 1_000_000.0) }
+    let at: f32 = win.scene.scroll_of(sb_list_id())
+    if at != win.model.side_at { win.model.side_at = at; win.model.look_rev += 1u64 }
     win.scene.invalidate()
     let kind: ui.engine.FrameKind = win.scene.step_host_with(win.model, mut win.sh, bt_draw_window)
+    // A list that got shorter moves by itself, and rows drawn as far away may be in sight now.
+    if win.scene.scroll_of(sb_list_id()) != at { win.model.dirty = true }
     // Only a field already on screen takes the focus, so a new palette shows its caret from the next frame.
     if asks && win.scene.focused() != ch_palette_field_id() {
         win.scene.input_with(mut win.model, ui.Input.Focus { id: ch_palette_field_id() }, bt_draw_window, bt_on_msg)
@@ -1488,13 +1509,17 @@ priv fn bt_reveal_row(mut win: BtWin) {
         if rows[r] is .Session { idx, .. } && (idx == active || (t.sessions[idx].id == t.sessions[active].parent && at is .None)) { at = .Some(r) }
     }
     let .Some(r) = at else { return }
-    let list: ui.Id = ui.Id.root().child("bt_root").child("bt_columns").child("bt_sidebar").child("side_main").child("side_scroll")
+    let list: ui.Id = sb_list_id()
     let .Some(area) = win.scene.rect_of(list) else { return }
     let .Some(row) = win.scene.rect_of(list.index(r)) else { return }
     let dy: f32 = if row.y < area.y { row.y - area.y } else if row.y + row.h > area.y + area.h { row.y + row.h - area.y - area.h } else { 0.0 }
     if dy == 0.0 { return }
     win.scene.input_with(mut win.model, ui.Input.Wheel { x: area.x + 20.0, y: area.y + area.h * 0.5, dy }, bt_draw_window, bt_on_msg)
     win.model.dirty = true
+}
+
+priv fn bt_cursor_blinks(p: ui.terminal.PaneState) -> bool {
+    if p.snap.cursor is .Visible { blink, .. } { blink } else { false }
 }
 
 priv fn bt_step_present_window(
@@ -1508,20 +1533,20 @@ priv fn bt_step_present_window(
     }
     let offscreen: bool = offscreen || win.hidden
     let any_pane_dirty: bool = false
-    let i: u64 = 0u64
-    while i < win.model.panes.len() {
-        if bt_pane_on_screen(win.model, win.model.panes[i].id) {
-            if win.model.panes[i].state.has_pending_snapshot() {
-                win.model.panes[i].state.flush_snapshot()
-            }
-            if win.model.panes[i].state.has_pending_media_sync() {
-                win.model.panes[i].state.sync_gpu_media(mut win.sh)
-            }
-            if win.model.panes[i].state.dirty {
-                any_pane_dirty = true
-            }
+    let seen: Vec<u64> = bt_seen_panes(win.model)
+    for i in seen {
+        if win.model.panes[i].state.has_pending_snapshot() {
+            win.model.panes[i].state.flush_snapshot()
         }
-        i += 1u64
+        if win.model.panes[i].state.has_pending_media_sync() {
+            win.model.panes[i].state.sync_gpu_media(mut win.sh)
+        }
+        // The library redraws in the beat of a blinking cursor for one that stands still too.
+        let blinks: bool = win.model.cfg.cursor_blink && bt_cursor_blinks(win.model.panes[i].state)
+        if blinks != win.model.panes[i].state.cursor_blink_enabled { win.model.panes[i].state.cursor_blink_enabled = blinks }
+        if win.model.panes[i].state.dirty {
+            any_pane_dirty = true
+        }
     }
     let submit_pending: bool = bt_submit_pending(win)
     let chrome_dirty: bool = win.model.dirty || win.input_dirty || win.first_frame || win.pending_show || force_draw
@@ -1535,17 +1560,14 @@ priv fn bt_step_present_window(
     let kind: ui.engine.FrameKind = ui.engine.FrameKind.Idle
     let announce: Option<str> = .None
     if need_draw {
+        let other: bool = bl_forget(mut win)
+        if chrome_dirty { win.model.look_rev += 1u64 }
         win.model.dirty = false
         win.input_dirty = false
         win.first_frame = false
-        let j: u64 = 0u64
-        while j < win.model.panes.len() {
-            if bt_pane_on_screen(win.model, win.model.panes[j].id) {
-                win.model.panes[j].state.dirty = false
-            }
-            j += 1u64
-        }
+        for j in seen { win.model.panes[j].state.dirty = false }
         kind = bt_win_step_host(mut win)
+        if other && kind is ui.engine.FrameKind.Idle { kind = .Paint }
         if win.model.side_reveal { bt_reveal_row(mut win) }
         if !offscreen && win.sh.has_cap(ui.CAP_A11Y) {
             if ly_active_pane(win.model.ws) is .Some(pid) {
@@ -1569,13 +1591,7 @@ priv fn bt_step_present_window(
         win.last_present_ns = now_ns
         win.has_presented = true
         if win.hidden || (!offscreen && !win.sh.has_pending_submit()) {
-            let k: u64 = 0u64
-            while k < win.model.panes.len() {
-                if bt_pane_on_screen(win.model, win.model.panes[k].id) {
-                    win.model.panes[k].state.mark_presented()
-                }
-                k += 1u64
-            }
+            for k in seen { win.model.panes[k].state.mark_presented() }
         }
     }
     if win.pending_show && win.sh.is_open() && !offscreen {
