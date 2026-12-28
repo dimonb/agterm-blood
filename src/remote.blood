@@ -22,7 +22,7 @@ priv enum RmKind {
     Rename,
     /// The end of the sessions, by id with blanks between.
     Terminate,
-    /// The session's status or badge was seen here. Nobody waits for the answer.
+    /// The session's status or badge was seen here, or its split hidden or shown. Nobody waits for the answer.
     Told,
     /// The listing that shows what a `Forward`, a `Rename` or a reattach did. The session it is about is then
     /// selected, when that was asked for.
@@ -43,10 +43,13 @@ priv struct RmJob {
     priv group: bool,
     /// With `Shown`, the answer already in hand.
     priv reply: str = "",
-    /// With `Rename` the row's id here, with `Terminate` the number of the `RmEnding`, with `Told` the reason.
+    /// With `Rename` the row's id here, with `Terminate` the number of the `RmEnding`, with `Told` the reason, which is
+    /// `split` for a split.
     priv row: str = "",
-    /// With `Told` the pane it is about, by the name of its holder there.
+    /// With `Told` the pane it is about, by the name of its holder there; for a split `on` or `off`.
     priv daemon: str = "",
+    /// The id here of the row whose split the host follows.
+    priv split_row: str = "",
 }
 
 priv struct RmHost {
@@ -59,9 +62,9 @@ priv struct RmHost {
     priv heard: bool = false,
     /// The ssh agent refused a request, so nothing goes there that the user did not ask for. See `rh_quiet`.
     priv quiet: bool = false,
-    /// Its watcher is about to connect again, or does. When the Mac woke meanwhile and this try fails too, the schedule
+    /// Since when its watcher tries to connect again. When the Mac woke meanwhile and this try fails too, the schedule
     /// starts over.
-    priv trying: bool = false,
+    priv trying: Option<u64> = .None,
     priv woken: bool = false,
 }
 
@@ -442,19 +445,22 @@ priv fn rm_report(
         for i in 0..app.agent.remote.hosts.len() { if app.agent.remote.hosts[i].watch == id { k = .Some(i) } }
         let .Some(h) = k else { return .Fail("not watched") }
         if word == "waiting" { return .Done }
-        if word == "trying" { app.agent.remote.hosts[h].trying = true; return .Done }
+        if word == "trying" { app.agent.remote.hosts[h].trying = .Some(now_ns); return .Done }
         let host: str = app.agent.remote.hosts[h].host.clone()
         app.agent.remote.hosts[h].state = if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }
         app.agent.remote.hosts[h].error = why.clone()
         let first: bool = ok && !app.agent.remote.hosts[h].heard
         app.agent.remote.hosts[h].heard = ok
-        app.agent.remote.hosts[h].trying = false
+        app.agent.remote.hosts[h].trying = .None
         let anew: bool = app.agent.remote.hosts[h].woken && word == "failed"
         app.agent.remote.hosts[h].woken = false
         if !ok { rh_reset_refused(mut app, host) }
         rm_mirror(mut app, host, root, why.is_empty(), mux, now_ns)
-        // The link is new. A pane refused just now still waits.
-        if first { rh_rearm(mut app, host) }
+        // The link is new, and whatever cut the panes off is over. A pane refused just now still waits.
+        if first {
+            rh_rearm(mut app, host)
+            rh_due_now(mut app, host)
+        }
         // Our own ssh came through, so panes that lost theirs can have it back, whatever the app there says.
         if ok { rm_revive(mut app, host, false, mux, now_ns) }
         if anew { rh_forget_host(mut app.agent, host) }
@@ -477,7 +483,7 @@ priv fn rm_report(
     }
     match job.kind {
         .Told => {
-            if job.row == "split" { if why.is_empty() { ec_split_heard(mut app, job) }; return .Done }
+            if job.row == "split" { if why.is_empty() { ec_split_heard(mut app, job) } else { ec_split_lost(mut app, job.host, job.session) }; return .Done }
             rh_told(mut app, job.host, job.session, job.row)
             // Not when the host itself refused: it would again.
             if !ok { rh_untold(mut app, job.host, job.session) }
@@ -780,6 +786,7 @@ priv fn rm_mirror(
     if list is .Some(l) {
         ec_follow(mut app, host, l)
         ec_close_gone(mut app, host, l, mux, now_ns)
+        ec_close_ended(mut app, host, l, mux, now_ns)
     }
     let clock: u64 = ca_u64(root, "now") ?? 0u64
     for wi in 0..app.wins.len() {
@@ -787,7 +794,10 @@ priv fn rm_mirror(
         for si in 0..app.wins[wi].model.tree.sessions.len() {
             let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
             if far.host != host { continue }
+            // A row made just now is told of before its status.
+            bt_announce(mut app, wi, si)
             let entry: Option<std.json.DocNode> = if list is .Some(l) { rm_entry(l, far.session) } else { .None }
+            if entry is .Some(_) || list is .None { far.gone_ns = .None } else if far.gone_ns is .None { far.gone_ns = .Some(now_ns) }
             let look: TrMark = if entry is .Some(e) { ec_mark(e) } else { TrMark {} }
             let status: TrStatus = look.status
             let context: str = if entry is .Some(e) { ca_str(e, "context") ?? "" } else { "" }
@@ -853,7 +863,6 @@ priv fn rm_mirror(
             }
             if ec_info(mut far, e) { tr_touch(mut app.wins[wi].model.tree) }
             if ec_hud(mut app.wins[wi].model.tree.sessions[si], mut far, e, clock, now_ns) { app.wins[wi].model.dirty = true }
-            far.lists = e.get("companions") is .Some(_)
             let name: str = ca_str(e, "name") ?? ""
             let unseen: u64 = ca_u64(e, "unseen") ?? 0u64
             if name != far.name {
@@ -1020,9 +1029,8 @@ priv fn rm_tick(
     while k < app.agent.remote.hosts.len() {
         if used.contains(app.agent.remote.hosts[k].host) { k += 1u64 } else { let _ = app.agent.remote.hosts.try_remove(k) }
     }
-    if !used.is_empty() && NvSys.woken() == 1u64 { rh_wake(mut app) }
+    if !used.is_empty() && NvSys.woken() == 1u64 { rh_wake(mut app, now_ns) }
     for host in used {
-        if rh_link(app.agent, host) == .Some(.Connected) && rh_due(app, host, now_ns) { rm_revive(mut app, host, false, mux, now_ns) }
         let has: bool = false
         for h in app.agent.remote.hosts { if h.host == host { has = true } }
         if has || !fr_host_ok(host) { continue }

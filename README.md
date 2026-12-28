@@ -210,17 +210,19 @@ palette, or use the CLI:
   badge as far as it rose while connected. An info line or a HUD of this Mac goes before the host's, and a HUD leaves
   when its time is over there. The terminal takes the size of whoever typed last.
 - A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
-  yours. Hiding and showing it here does the same there. A pane closed here stays away until you split again.
+  yours. Hiding and showing it here does the same there, and without the connection it goes back to what that Mac has.
+  A pane closed here stays away until you split again.
 - A companion made there later comes under the row by itself, without being selected. One you close here does not come
-  back, nor does one that was there when you attached the row without it.
+  back, nor does one that was there when you attached the row without it, nor one that is a page without a terminal.
 - A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
   its status when that would end it there. A rename needs the connection; an empty name brings back the automatic one.
 - When the connection drops, the row's cloud is slashed, the line under it says why, and the pane keeps its last
   screen under a panel with ssh's own message. It connects again by itself after 1, 2, 4, 8 and 16 seconds, then every
   30, and after eight failures about every five minutes; when the display wakes or the network changes, at once. So does
-  any key, a click on the panel or right-click ▸ Retry Connection. `tree` has the same under `presentation`.
+  any key, a click on the panel or right-click ▸ Retry Connection. A pane that alone lost its connection comes back at
+  that Mac's next report, some ten seconds later. `tree` has the same under `presentation`.
 - When the ssh agent refuses to sign, as after a declined Touch ID prompt or one it gave up waiting for, nothing is tried
-  again until you ask. A prompt still open when the host closes the connection counts as a lost link and is tried again.
+  again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the schedule.
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
   here until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.

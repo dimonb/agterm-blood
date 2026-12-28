@@ -101,8 +101,9 @@ priv fn rh_login_refused(t: vt.Terminal) -> bool {
 }
 
 /// A pane that loses its link this soon after it was attached again waits longer, so that a host which answers its
-/// watcher and fails the pane is not asked every second.
-priv const RH_SETTLE_NS: u64 = 60_000_000_000u64
+/// watcher and fails the pane is not asked at every report. More than the two minutes sshd leaves a login: one nobody
+/// answered never was a link.
+priv const RH_SETTLE_NS: u64 = 180_000_000_000u64
 
 /// When a pane whose link was lost may be attached again.
 @derive(Copy, Eq, Show)
@@ -114,18 +115,19 @@ priv struct RhRetry {
     priv due_ns: u64 = 0u64,
 }
 
+/// No wait is shorter than the schedule's first: a report handled right after the loss can be from before it, and would
+/// take the last screen away for nothing.
 priv fn rh_lost_again(r: RhRetry, now_ns: u64) -> RhRetry {
-    if r.up_ns == 0u64 || now_ns.saturating_sub(r.up_ns) >= RH_SETTLE_NS { return RhRetry {} }
-    RhRetry { tries: r.tries + 1u64, up_ns: 0u64, due_ns: now_ns + fr_delay_ms(r.tries + 1u64) * 1_000_000u64 }
+    let tries: u64 = if r.up_ns == 0u64 || now_ns.saturating_sub(r.up_ns) >= RH_SETTLE_NS { 0u64 } else { r.tries + 1u64 }
+    RhRetry { tries, up_ns: 0u64, due_ns: now_ns + fr_delay_ms(tries) * 1_000_000u64 }
 }
 
 priv fn rh_retry_of(t: TrTree, pane: PaneId) -> RhRetry {
-    for s in t.sessions { for p in s.panes { if p.pane == pane { return p.retry } } }
-    RhRetry {}
+    match rp_find(t, pane) { .Some((si, k)) => t.sessions[si].panes[k].retry, .None => RhRetry {} }
 }
 
 priv fn rh_set_retry(mut t: TrTree, pane: PaneId, r: RhRetry) {
-    for i in 0..t.sessions.len() { for k in 0..t.sessions[i].panes.len() { if t.sessions[i].panes[k].pane == pane { t.sessions[i].panes[k].retry = r } } }
+    if rp_find(t, pane) is .Some((si, k)) { t.sessions[si].panes[k].retry = r }
 }
 
 /// The schedule of the panes from `host` starts over, or of those from every host with "".
@@ -139,25 +141,20 @@ priv fn rh_due_now(mut app: BtApp, host: str) {
     }
 }
 
-/// Whether a pane from `host` has waited long enough.
-priv fn rh_due(app: BtApp, host: str, now_ns: u64) -> bool {
-    for w in app.wins {
-        for p in w.model.panes {
-            if p.far_end != .Some(.Lost) || !p.exited_banner || p.far_refused { continue }
-            if (rm_pane(w.model.tree, p.id) is .Some((h, _))) && h == host && rh_retry_of(w.model.tree, p.id).due_ns <= now_ns { return true }
-        }
-    }
-    false
-}
+/// How long a watcher can take for one try: ssh connects, and the login waits for an answer. A longer one has ended
+/// without a word.
+priv const RH_TRY_NS: u64 = FR_LOGIN_NS + 60_000_000_000u64
+
+priv fn rh_trying(h: RmHost, now_ns: u64) -> bool { h.trying is .Some(since) && now_ns.saturating_sub(since) < RH_TRY_NS }
 
 /// The Mac woke or its network changed: every link that waits for its next try has it now, and the schedule starts over.
 /// One the ssh agent refused goes on waiting for the user.
-priv fn rh_wake(mut app: BtApp) {
+priv fn rh_wake(mut app: BtApp, now_ns: u64) {
     let waits: Vec<str> = Vec.new<str>()
     for i in 0..app.agent.remote.hosts.len() {
         if app.agent.remote.hosts[i].state != .Failed { continue }
         // A try under way is not started twice: it may have a question of the ssh agent on the screen.
-        if app.agent.remote.hosts[i].trying { app.agent.remote.hosts[i].woken = true } else { waits.push(app.agent.remote.hosts[i].host.clone()) }
+        if rh_trying(app.agent.remote.hosts[i], now_ns) { app.agent.remote.hosts[i].woken = true } else { waits.push(app.agent.remote.hosts[i].host.clone()) }
     }
     for host in waits { rh_forget_host(mut app.agent, host) }
     rh_due_now(mut app, "")
@@ -309,7 +306,7 @@ priv fn rh_retry(
         .Some(.Connected) => rm_revive(mut app, host, true, mux, now_ns),
         _ => {
             for k in 0..app.agent.remote.hosts.len() {
-                if app.agent.remote.hosts[k].host == host && app.agent.remote.hosts[k].trying { app.agent.remote.hosts[k].woken = true; return }
+                if app.agent.remote.hosts[k].host == host && rh_trying(app.agent.remote.hosts[k], now_ns) { app.agent.remote.hosts[k].woken = true; return }
             }
             rh_forget_host(mut app.agent, host)
         }
@@ -392,6 +389,7 @@ priv fn rh_clear(
     let reason: str = ca_str(args, "reason") ?? ""
     let daemon: str = ca_str(args, "daemon") ?? ""
     if app.wins[at.wi].model.tree.sessions[at.i].far.clone() is .Some(far) {
+        if reason == "split" { ec_tell_split(mut app, at.wi, at.i); return .Done }
         if far.link != .Connected || (reason != "manual" && rh_quiet(app, far.host)) {
             rh_told(mut app, far.host, far.session, reason)
             rh_untold(mut app, far.host, far.session)

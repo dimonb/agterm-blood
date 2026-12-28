@@ -96,8 +96,12 @@ priv fn ec_hud(mut s: TrSession, mut far: TrFar, e: std.json.DocNode, clock: u64
     changed
 }
 
-/// The host's HUD gives way to what the user opens here in its place.
-priv fn ec_yield(mut s: TrSession) { if s.hud is .Some(h) && h.far { s.hud = .None } }
+/// The host's HUD gives way to what the user opens here in its place, and is handed over in case that fails.
+priv fn ec_yield(mut s: TrSession) -> Option<TrHud> {
+    let had: Option<TrHud> = if s.hud is .Some(h) && h.far { s.hud.clone() } else { .None }
+    if had is .Some(_) { s.hud = .None }
+    had
+}
 
 /// Takes the host's info line. One set here hides it.
 priv fn ec_info(mut far: TrFar, e: std.json.DocNode) -> bool {
@@ -137,9 +141,7 @@ priv fn ec_bars(mut m: BtWinModel, si: u64, panes: std.json.DocNode) {
 
 /// A bar set or taken away in the pane here, which the host's gives way to.
 priv fn ec_drop_bar(mut t: TrTree, pane: PaneId) {
-    for i in 0..t.sessions.len() {
-        for k in 0..t.sessions[i].panes.len() { if t.sessions[i].panes[k].pane == pane { t.sessions[i].panes[k].bar = .None } }
-    }
+    if rp_find(t, pane) is .Some((si, k)) { t.sessions[si].panes[k].bar = .None }
 }
 
 /// The bar of a row: one of its panes here, else the host's for the focused pane, else the first of the host's.
@@ -165,7 +167,6 @@ priv fn ec_withdraw(mut m: BtWinModel, si: u64, mut far: TrFar) {
     far.info = ""
     far.info_after = 0.0f64
     far.layout = ""
-    far.lists = false
     far.asked = false
     m.dirty = true
 }
@@ -220,11 +221,11 @@ priv fn ec_arrange(mut m: BtWinModel, si: u64, listed: [str], stacked: bool, hid
     changed
 }
 
-/// The holders an entry lists, first pane first.
+/// The holders an entry lists, first pane first. A session has two panes at most, whatever it says.
 priv fn ec_listed(e: std.json.DocNode) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     let .Some(panes) = e.get("panes") else { return out }
-    for k in 0..panes.len() { if panes.at(k) is .Some(p) && ca_str(p, "daemon") is .Some(name) && rm_name_ok(name) { out.push(name) } }
+    for k in 0..std.num.min(panes.len(), 2u64) { if panes.at(k) is .Some(p) && ca_str(p, "daemon") is .Some(name) && rm_name_ok(name) { out.push(name) } }
     out
 }
 
@@ -262,32 +263,94 @@ priv fn ec_split_told(agent: BtAgent, far: TrFar) -> bool {
 }
 
 /// The user hid or showed a row's split here, and the host follows. One word at a time, so that they arrive in order.
+/// Without a link the split goes back to what the host has at its next report.
 priv fn ec_tell_split(mut app: BtApp, wi: u64, si: u64) needs { std.sys.Env, std.sys.Process } {
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
-    if far.link != .Connected || rh_quiet(app, far.host) || ec_split_told(app.agent, far) { return }
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    if ec_split_told(app.agent, far) {
+        // Of several rows of the session the one changed last counts, and the others follow the host again.
+        ec_split_lost(mut app, far.host, far.session)
+        for k in 0..app.agent.remote.jobs.len() {
+            if (app.agent.remote.jobs[k].kind is .Told) && app.agent.remote.jobs[k].row == "split" && app.agent.remote.jobs[k].host == far.host && app.agent.remote.jobs[k].session == far.session {
+                app.agent.remote.jobs[k].win_id = app.wins[wi].model.win_id
+                app.agent.remote.jobs[k].split_row = id.clone()
+            }
+        }
+        return
+    }
+    if far.link != .Connected || rh_quiet(app, far.host) { ec_split_lost(mut app, far.host, far.session); return }
     let mode: str = if app.wins[wi].model.tree.sessions[si].split_hidden { "off" } else { "on" }
     let win_id: u64 = app.wins[wi].model.win_id
     let job: RmJob = rm_job(mut app.agent, .Told, win_id, far.host, far.session)
     job.conn = 0u64
     job.row = "split"
     job.daemon = mode.clone()
-    let _ = rm_send(mut app.agent, move job, mn_request("session.split", far.session, [("mode", mode), ("focus", "keep")]))
+    job.split_row = id
+    if rm_send(mut app.agent, move job, mn_request("session.split", far.session, [("mode", mode), ("focus", "keep")])) is .Fail(_) { ec_split_lost(mut app, far.host, far.session) }
 }
+
+/// A split of a row came back to the screen by itself, as when the user goes to its hidden pane.
+priv fn ec_shown(mut app: BtApp, wi: u64, si: u64) { if app.wins[wi].model.tree.sessions[si].far is .Some(_) { rh_ask(mut app, wi, si, "split", "") } }
 
 /// The host has the word about a split. What the user did meanwhile goes after it.
 priv fn ec_split_heard(mut app: BtApp, job: RmJob) needs { std.sys.Env, std.sys.Process } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return }
-    for si in 0..app.wins[wi].model.tree.sessions.len() {
-        let same: bool = if app.wins[wi].model.tree.sessions[si].far is .Some(f) { f.host == job.host && f.session == job.session } else { false }
-        if same && app.wins[wi].model.tree.sessions[si].panes.len() > 1u64 && app.wins[wi].model.tree.sessions[si].split_hidden != (job.daemon == "off") { ec_tell_split(mut app, wi, si); return }
+    let .Some(si) = tr_find_session(app.wins[wi].model.tree, job.split_row) else { return }
+    if app.wins[wi].model.tree.sessions[si].panes.len() > 1u64 && app.wins[wi].model.tree.sessions[si].split_hidden != (job.daemon == "off") { ec_tell_split(mut app, wi, si) }
+}
+
+/// The word about a split did not get there, so the next report arranges it as the host has it.
+priv fn ec_split_lost(mut app: BtApp, host: str, session: str) {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host != host || far.session != session { continue }
+            far.layout = ""
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+        }
     }
 }
+
+/// How long the host has to be without a session before a row that never connected goes: longer than a close there can
+/// be undone.
+priv const EC_GONE_NS: u64 = RC_GRACE_NS + 5_000_000_000u64
+
+/// Closes the rows of `host` whose session has ended there and that never connected here. The end of its ssh closes any
+/// other. One the host names as a companion lives on, though it may have no terminal to attach. A remote window follows
+/// the host's listing by itself.
+priv fn ec_close_ended(
+    mut app: BtApp, host: str, list: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let ended: Vec<(u64, TabId)> = Vec.new<(u64, TabId)>()
+    for w in app.wins {
+        if w.model.tree.mirror is .Some(_) { continue }
+        for s in w.model.tree.sessions {
+            let .Some(f) = s.far else { continue }
+            let .Some(since) = f.gone_ns else { continue }
+            if f.host != host || now_ns.saturating_sub(since) < EC_GONE_NS || rm_entry(list, f.session) is .Some(_) { continue }
+            let lives: bool = false
+            for p in s.panes { if bt_find_pane_idx(w.model.panes.view_of(), p.pane) is .Some(_) { lives = true } }
+            for i in 0..list.len() { if list.at(i) is .Some(e) && ec_companions(e) is .Some(ids) && ids.contains(f.session) { lives = true } }
+            if !lives { ended.push((w.model.win_id, s.tab)) }
+        }
+    }
+    for e in ended {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), e.0) else { continue }
+        let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, e.1) else { continue }
+        bt_close_tab_only(mut app, e.0, ti, mux, now_ns)
+        if bt_find_win_idx(app.wins.view_of(), e.0) is .Some(left) { bt_drop_closed(mut app, left) }
+    }
+}
+
+/// The most companions of a session to follow, and the longest id of one.
+priv const EC_COMPANIONS_MAX: u64 = 64u64
+priv const EC_ID_MAX: u64 = 64u64
 
 /// The ids of an entry's companions, `.None` for a companion's own entry.
 priv fn ec_companions(e: std.json.DocNode) -> Option<Vec<str>> {
     let .Some(all) = e.get("companions") else { return .None }
     let out: Vec<str> = Vec.new<str>()
-    for i in 0..all.len() { if all.at(i) is .Some(c) && ca_str(c, "id") is .Some(id) && !id.is_empty() { out.push(id) } }
+    for i in 0..std.num.min(all.len(), EC_COMPANIONS_MAX) { if all.at(i) is .Some(c) && ca_str(c, "id") is .Some(id) && !id.is_empty() && id.len() <= EC_ID_MAX { out.push(id) } }
     .Some(move out)
 }
 
@@ -333,12 +396,23 @@ priv fn ec_follow(mut app: BtApp, host: str, list: std.json.DocNode) needs { std
                 tr_touch(mut app.wins[wi].model.tree)
                 continue
             }
+            if seen.len() > RM_KNOWN_CAP {
+                // Those that ended there can go.
+                let used: Vec<str> = Vec.new<str>()
+                for id in seen { if ids.contains(id) { used.push(id.clone()) } }
+                seen = move used
+                far.followed = .Some(seen.clone())
+                app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+            }
             let place: str = app.wins[wi].model.tree.sessions[si].workspace.clone()
             for id in ids {
                 if seen.contains(id) { continue }
-                if ec_shows(app, host, id) { ec_handled(mut app, host, r.1, id); continue }
-                // One that has no shell to attach yet waits for a later report.
-                if rm_entry(list, id) is .Some(c) { let _ = rm_open(mut app, wi, host, c, bt_fresh_id(), r.0, place) }
+                if !ec_shows(app, host, id) {
+                    // One that has no shell to attach yet waits for a later report.
+                    let .Some(c) = rm_entry(list, id) else { continue }
+                    if ca_str(c, "id") != .Some(id.clone()) || rm_open(mut app, wi, host, c, bt_fresh_id(), r.0, place) is .Err(_) { continue }
+                }
+                ec_handled(mut app, host, r.1, id)
             }
         }
     }
