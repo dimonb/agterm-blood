@@ -1,0 +1,130 @@
+/// Links from one markdown file to another, which open in the same page, and the way back. As in agterm (`MarkdownLink`,
+/// `MarkdownHistory`): a page opened with navigation, as a click does, goes to markdown files in the folder of the file it
+/// was opened with and below it, by a link relative to the file it shows. Each is read as a clicked one is: checked, by its
+/// contents too, and shown with nothing that could load anything.
+namespace bterm
+
+/// A place that a page was at. `to` is the heading that a link named, `y` where it was scrolled to when it was left, and
+/// `folds` its open sections then.
+priv struct TlStop { priv path: str, priv to: Option<str> = .None, priv y: Option<f64> = .None, priv folds: Option<str> = .None }
+
+/// The places that a page went through, the first of them where it was opened.
+priv struct TlTrail { priv stops: Vec<TlStop>, priv at: u64 }
+
+/// No more places than this are kept, of which the oldest go.
+priv const TL_MOST: u64 = 100u64
+
+/// Whether the links of a page to other files work.
+priv fn tl_links(p: PgPage) -> bool { p.kind == .Markdown && p.flags & NV_NAVIGATION != 0u64 && p.far is .None && p.source.starts_with("/") }
+
+/// Where the page is, when it went on from the file it was opened with.
+priv fn tl_stop(p: PgPage) -> Option<TlStop> {
+    let .Some(t) = p.trail else { return .None }
+    if t.at < t.stops.len() { .Some(t.stops[t.at].clone()) } else { .None }
+}
+
+/// The file that the page shows.
+priv fn tl_path(p: PgPage) -> str { match tl_stop(p) { .Some(s) => s.path.clone(), .None => p.source.clone() } }
+
+/// The page as one of the file that it shows. Whoever wrote the first file chose the others, so they are read as clicked ones.
+priv fn tl_here(p: PgPage) -> PgPage {
+    let path: str = tl_path(p)
+    if path == p.source { p.clone() } else { PgPage { source: path, clicked: true, ..p.clone() } }
+}
+
+/// The address in a link of a markdown file, relative to the one at `from`: the file, and the heading in it. `.None` for one
+/// that leads to no markdown file.
+priv fn tl_target(link: str, from: str) -> Option<(str, Option<str>)> {
+    if link.len() > LI_MAX_LINK { return .None }
+    let hash: u64 = link.find("#") ?? link.len()
+    let to: Option<str> = if hash < link.len() { .Some(tl_decoded(link[hash + 1u64..].clone())) } else { .None }
+    let path: str = link[0u64..hash].clone()
+    if path.is_empty() { return if to is .Some(_) { .Some((from.clone(), to)) } else { .None } }
+    path = path[0u64..path.find("?") ?? path.len()].clone()
+    let end: str = tr_lower(path)
+    if path.starts_with("/") || link.contains("\\") || !(end.ends_with(".md") || end.ends_with(".markdown")) { return .None }
+    let folder: str = from[0u64..from.rfind("/") ?? 0u64].clone()
+    match li_guard("${folder}/${tl_decoded(path)}") { .Some(flat) => .Some((flat, to)), .None => .None }
+}
+
+priv fn tl_decoded(s: str) -> str {
+    let out: str = ""
+    try { std.url.decode_segment(s, mut out)?; out } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// The trail with `next` after the place it is at, which is left as the page reported it last. What was ahead goes.
+priv fn tl_push(p: PgPage, move next: TlStop) -> TlTrail {
+    let t: TlTrail = tl_left(p)
+    while t.stops.len() > t.at + 1u64 { let _ = t.stops.try_pop() }
+    t.stops.push(move next)
+    if t.stops.len() > TL_MOST { let _ = t.stops.try_remove(0u64) }
+    t.at = t.stops.len() - 1u64
+    move t
+}
+
+/// The trail with the place it is at as the page reported it last.
+priv fn tl_left(p: PgPage) -> TlTrail {
+    let t: TlTrail = match p.trail { .Some(was) => was.clone(), .None => TlTrail { stops: [TlStop { path: p.source.clone() }], at: 0u64 } }
+    if t.at < t.stops.len() { t.stops[t.at] = TlStop { y: .Some(p.look.y), folds: p.look.folds.clone(), ..t.stops[t.at].clone() } }
+    move t
+}
+
+/// Follows a link that the user pressed in the page at `at`.
+priv fn tl_follow(mut app: BtApp, at: PgAt, link: str) needs { NvSys, std.sys.Fs } {
+    let .Some(p) = pg_get(app, at) else { return }
+    if !tl_links(p) || p.state != "loaded" || p.note { return }
+    let .Some((path, to)) = tl_target(link, tl_path(p)) else { return }
+    let _ = tl_go(mut app, at, p, tl_push(p, TlStop { path, to }))
+}
+
+/// A step back or forward. `false` when there is nothing there.
+priv fn tl_step(mut app: BtApp, at: PgAt, back: bool) -> bool needs { NvSys, std.sys.Fs } {
+    let .Some(p) = pg_get(app, at) else { return false }
+    if p.trail is .None || !(if back { tl_back(p) } else { tl_forward(p) }) { return false }
+    let t: TlTrail = tl_left(p)
+    t.at = if back { t.at - 1u64 } else { t.at + 1u64 }
+    tl_go(mut app, at, p, move t)
+}
+
+priv fn tl_back(p: PgPage) -> bool { match p.trail { .Some(t) => t.at > 0u64, .None => false } }
+priv fn tl_forward(p: PgPage) -> bool { match p.trail { .Some(t) => t.at + 1u64 < t.stops.len(), .None => false } }
+
+/// Goes back to the file that the page was opened with, as a new place, for a reload that means that one.
+priv fn tl_home(mut app: BtApp, at: PgAt) -> bool needs { NvSys, std.sys.Fs } {
+    let .Some(p) = pg_get(app, at) else { return false }
+    if tl_path(p) == p.source { return false }
+    tl_go(mut app, at, p, tl_push(p, TlStop { path: p.source.clone() }))
+}
+
+/// Reads the file at `path` for the page `p` was opened as, see `NvSys.path_beside`.
+priv fn tl_read(p: PgPage, path: str) -> u64 needs { NvSys } {
+    NvSys.path_beside(nv(p.source).view_of(), nv(path).view_of(), if p.clicked { 1u64 } else { 0u64 }, LI_MAX_TEXT)
+}
+
+/// Shows the place that `next` is at. A file that cannot be shown leaves the page where it is and says why.
+priv fn tl_go(mut app: BtApp, at: PgAt, p: PgPage, move next: TlTrail) -> bool needs { NvSys, std.sys.Fs } {
+    let stop: TlStop = next.stops[next.at].clone()
+    if stop.path == tl_path(p) {
+        pg_set(mut app, at, PgPage { trail: .Some(move next), ..p.clone() })
+        let _ = vw_run(mut app, at, "V.stand(${tl_place(stop)})")
+        return true
+    }
+    if stop.path != p.source {
+        let why: str = li_refused(tl_read(p, stop.path), PgPage { source: stop.path.clone(), ..p.clone() })
+        // The page lies over what the window itself could say.
+        if !why.is_empty() { let _ = vw_run(mut app, at, "V.notice(${vw_quote(ch_sanitize_long_middle(why, 200u64))})"); return false }
+    }
+    pg_set(mut app, at, PgPage { trail: .Some(move next), look: VwState {}, title: "", ..p.clone() })
+    let _ = pg_show(mut app, at)
+    true
+}
+
+/// Where the page's script goes to when it starts at `stop`.
+priv fn tl_place(stop: TlStop) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if stop.folds is .Some(f) { w.field_str("folds", f) }
+    if stop.y is .Some(y) { w.field_f64("y", y) } else if stop.to is .Some(to) { w.field_str("to", to) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}

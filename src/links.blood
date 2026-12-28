@@ -60,10 +60,15 @@ priv const LI_BARRED: u64 = 4u64
 priv const LI_AWAY: u64 = 5u64
 priv const LI_LARGE: u64 = 6u64
 priv const LI_FALSE: u64 = 7u64
+priv const LI_OUTSIDE: u64 = 8u64
+priv const LI_CLIPPED: u64 = 128u64
 
-/// The cell of a pane where the pointer rests, and whether the hint there is from `li_hint`.
+/// The answer itself, without `LI_CLIPPED` and the length.
+priv fn li_code(code: u64) -> u64 { code & 127u64 }
+
+/// The cell of a pane where the pointer rests, `x` and `y` from the pane's top left in points, and whether the hint there is from `li_hint`.
 @derive(Copy)
-priv struct LiPointed { priv win: u64, priv pane: PaneId, priv row: u64, priv col: u64, priv ours: bool = false }
+priv struct LiPointed { priv win: u64, priv pane: PaneId, priv row: u64, priv col: u64, priv x: f32, priv y: f32, priv ours: bool = false }
 
 /// The largest files that a click opens as a page, agterm's limits: text, markdown and HTML, and pictures and PDFs.
 priv const LI_MAX_TEXT: u64 = 4_194_304u64
@@ -259,21 +264,22 @@ priv fn li_form(p: PgPage) -> (u64, u64) {
 
 /// Why `path_open` did not take the file of a page, "" when it did.
 priv fn li_refused(code: u64, p: PgPage) -> str {
-    match code & 255u64 {
+    match li_code(code) {
         LI_FILE => "",
         LI_BARRED => "not opened: ${p.source} is on a disk of another machine",
         LI_AWAY => "not opened: ${p.source} is not on this Mac yet",
         LI_LARGE => "${p.source} is too large to show",
         LI_FALSE => "${p.source} is not what its name says",
+        LI_OUTSIDE => "not opened: ${p.source} is not a markdown file in the folder of this page",
         _ => "cannot read ${p.source}",
     }
 }
 
 /// Reads the file of a clicked page and shows it. A program chose the file, so it is looked at anew each time, and its text can
-/// load nothing from anywhere. Returns why it could not.
-priv fn li_load(p: PgPage) -> str needs { NvSys } {
+/// load nothing from anywhere. `from` is the page as it was opened, when a link in it led to this file. Returns why it could not.
+priv fn li_load(p: PgPage, from: Option<PgPage>) -> str needs { NvSys } {
     let (form, most): (u64, u64) = li_form(p)
-    let code: u64 = NvSys.path_open(nv(p.source).view_of(), form, most)
+    let code: u64 = match from { .Some(first) => tl_read(first, p.source), .None => NvSys.path_open(nv(p.source).view_of(), form, most) }
     let why: str = li_refused(code, p)
     if !why.is_empty() { return why }
     if p.kind == .Image || p.kind == .Pdf {
@@ -381,7 +387,7 @@ priv fn li_open(mut app: BtApp, wi: u64, pane: PaneId, place: LiPlace, how: LiHo
     let page: PgPage = li_page(kind, place)
     let (form, most): (u64, u64) = li_form(page)
     // Before a page that was left hidden gives way for it.
-    if NvSys.path_open(nv(page.source).view_of(), form, most) & 255u64 != LI_FILE { return false }
+    if li_code(NvSys.path_open(nv(page.source).view_of(), form, most)) != LI_FILE { return false }
     lk_show(mut app, wi, pane, page, li_percent(kind, app.agent.look.links, how), mux, now_ns)
 }
 
@@ -562,16 +568,22 @@ priv fn li_starts(rest: str, was: u32) -> bool {
     dotted || rest.contains(".")
 }
 
-/// Whether the pointer in a pane is for its text: nothing of the app lies over it, and nothing is dragged.
-priv fn li_open_to(s: ui.terminal.PaneState) -> bool {
-    s.overlay is ui.terminal.Overlay.None && s.drag is ui.terminal.DragState.None && !s.bidi_enabled
+/// Whether the pointer at a point of a pane is for its text: nothing of the app lies there, and nothing is dragged. The find
+/// bar counts at its widest, since the library does not tell how wide it is.
+priv fn li_open_to(s: ui.terminal.PaneState, x: f32, y: f32) -> bool {
+    let free: bool = match s.overlay {
+        .None => true,
+        .Find(_) => y > DR_FIND_H_PT || x < s.snap.size.cols.to_f32() * s.metrics.cell_w - DR_FIND_W_PT,
+        _ => false,
+    }
+    free && s.drag is ui.terminal.DragState.None && !s.bidi_enabled
 }
 
 /// The link that a press with ⌘ is on, `.None` to leave the press to the terminal.
 priv fn li_pressed(app: BtApp, wi: u64, pi: u64, input: ui.terminal.PaneInput) -> Option<LiFound> {
-    let .PointerDown { button: .Left, col, row, mods, .. } = input else { return .None }
+    let .PointerDown { button: .Left, col, row, x_pt, y_pt, mods, .. } = input else { return .None }
     let s: view ui.terminal.PaneState = app.wins[wi].model.panes[pi].state
-    if !mods.super_key || !li_open_to(s) { return .None }
+    if !mods.super_key || !li_open_to(s, x_pt, y_pt) { return .None }
     li_at(s, row, col)
 }
 
@@ -593,8 +605,8 @@ priv fn li_click(mut app: BtApp, wi: u64, from: LiFrom, text: str, line: u64, mo
     true
 }
 
-/// Follows a link that the terminal itself found under a press at a cell, as it does while its find bar is open, with the keys
-/// held. The text comes from the cell: the terminal has made a full path of its own, also in a folder of another machine.
+/// Follows a link that the terminal itself found under a press at a cell, as it does where `li_pressed` leaves it the press,
+/// with the keys held. The text comes from the cell: the terminal has made a full path of its own, also in a folder of another machine.
 priv fn li_found(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64, mods: vt.KeyMods, mut actions: Vec<ui.terminal.PaneAction>) {
     let rest: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     for a in std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>()) {
@@ -614,9 +626,9 @@ priv fn li_cwd(app: BtApp, wi: u64, pi: u64) -> str {
 }
 
 /// Shows where a link leads that the terminal does not see by itself, while ⌘ is held over it: the same hint as for the rest.
-priv fn li_hint(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64) {
+priv fn li_hint(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64, x: f32, y: f32) {
     let s: view ui.terminal.PaneState = app.wins[wi].model.panes[pi].state
-    if s.hover is .Some(_) || !li_open_to(s) { return }
+    if s.hover is .Some(_) || !li_open_to(s, x, y) { return }
     let .Some(found) = li_at(s, row, col) else { return }
     let c: LiClick = LiClick { win: 0u64, pane: app.wins[wi].model.panes[pi].id, text: found.text.clone(), line: found.line, cwd: li_cwd(app, wi, pi) }
     let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, c.pane)
@@ -633,19 +645,27 @@ priv fn li_hint(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64) {
         row: found.row, start_col: found.from, end_col: found.to, target: .File { path: shown, line: .None, col: .None },
     })
     app.wins[wi].model.panes[pi].state.dirty = true
-    app.agent.pointed = .Some(LiPointed { win: app.wins[wi].model.win_id, pane: c.pane, row, col, ours: true })
+    app.agent.pointed = .Some(LiPointed { win: app.wins[wi].model.win_id, pane: c.pane, row, col, x, y, ours: true })
 }
 
 /// ⌘ went down or up while the pointer rests on a cell of a pane: the hint comes and goes with it. What the terminal shows by
-/// itself stays.
+/// itself stays. Another window than the one with the pointer may be the one that hears of the key.
 priv fn li_keys(mut app: BtApp, win_id: u64, held: bool) {
+    if !held { li_unhint(mut app); return }
     let .Some(p) = app.agent.pointed.clone() else { return }
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if p.win != win_id { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p.pane) else { return }
-    if held { li_hint(mut app, wi, pi, p.row, p.col) } else if p.ours {
-        app.wins[wi].model.panes[pi].state.hover = .None
-        app.wins[wi].model.panes[pi].state.dirty = true
-        app.agent.pointed = .Some(LiPointed { ours: false, ..p })
-    }
+    li_hint(mut app, wi, pi, p.row, p.col, p.x, p.y)
+}
+
+/// Takes the app's own hint away, wherever it is.
+priv fn li_unhint(mut app: BtApp) {
+    let .Some(p) = app.agent.pointed.clone() else { return }
+    if !p.ours { return }
+    app.agent.pointed = .Some(LiPointed { ours: false, ..p })
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), p.win) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p.pane) else { return }
+    app.wins[wi].model.panes[pi].state.hover = .None
+    app.wins[wi].model.panes[pi].state.dirty = true
 }
