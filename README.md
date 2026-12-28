@@ -126,7 +126,8 @@ Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
-the Dock's menu, gives the app folders, answers its folder dialog and reads the dialog of an install. Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
+the Dock's menu, gives the app folders, answers its folder dialog and reads the dialog of an install.
+Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
@@ -183,11 +184,12 @@ another row is about that row alone. **The keys, the menu bar and `keymap.conf` 
 selection**: ⌘W closes one. A script finds the selected ones in `sidebarSelection` of `agtermctl tree --json`.
 
 A drag of a selected session takes all of them along, in their order: beside a session, into a workspace, or onto a
-session, whose first companions they become. Dropped on another session's companion they go below all of that session's.
+session, whose first companions they become. Several dropped on another session's companion go below all of that session's.
 A companion among them moves with its parent or with other companions, not together with other sessions. The drop does
-nothing where not all of them can go. `session.move` with several targets moves those that can go and tells in `affected`
-how many did. In a remote window the host gets the steps of such a drop, or of a menu item, one after the other, and none
-after the first it refuses.
+nothing where not all of them can go. In the flagged view a drag of one or of several changes no session's parent.
+`session.move` with several targets moves those that can go and tells in `affected`
+how many did. In a remote window the host gets the steps of a drop or of a menu item one after the other. The first it
+refuses ends a drop; the menu goes on with the other rows.
 
 Folders dropped from Finder on the sidebar open as sessions, up to 20 at once, in the workspace under them. Below the last
 row that is the only one the focus filter shows, else the current one. Files among them are left out. The flagged view, a
@@ -292,8 +294,9 @@ Closing a session ends its shell. Scratch terminals, overlays and the quick term
 `AGTERM_BLOOD_HOLD=0` turns this off.
 
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). For 15 seconds its shells keep
-running, and `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones. For sessions
-that one command closed in a window, `session.undo` takes any of their ids and brings all back; `recent.open` opens one.
+running, and `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones. When
+one `session.close` or `session.terminate` named several of a window, `session.undo` takes any of their ids and brings all
+back; `recent.open` opens one.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
 ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
