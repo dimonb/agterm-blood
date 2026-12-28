@@ -159,6 +159,9 @@ A click on a row goes to the session or runs the command. The arrow keys, Return
 toolbar = "compact"   # one line; "normal" is higher and has the context on a line of its own; "hidden" has no bar
 ```
 
+A double click on the bar beside its buttons does what System Settings ▸ Desktop & Dock has for one: by default the window
+takes all the room there is, and the next one gives it its size back.
+
 A hidden bar takes the window's own three buttons with it, and they come back in full screen. The three points at the
 top edge still move the window.
 
