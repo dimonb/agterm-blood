@@ -36,6 +36,7 @@ priv struct LnRows {
     priv shown: u64 = 1u64,
     /// What they were made for.
     priv rev: Option<u64> = .None,
+    priv marked: str = "",
     priv width: f32 = 0.0,
     priv face: u8 = 0u8,
     /// The caret that was brought into sight. The wheel may take it out again.
@@ -48,17 +49,47 @@ priv struct LnRows {
     priv pressed: u64 = 0u64,
 }
 
+/// Where the caret stands at each place of a text that is drawn by itself, from its left end.
+priv service LnRuler {
+    fn stops(text: str) -> Vec<ui.authority.GlyphStop>
+}
+
+priv layer LnHostRuler(host: u64, face: u8): LnRuler needs { ui.WindowHost } {
+    fn stops(text: str) -> Vec<ui.authority.GlyphStop> {
+        let probe: ui.TextField = ui.TextField {}
+        probe.set(text)
+        // On an endless line, or the field would scroll to its caret.
+        probe.layout(host, ui.FieldFont { size: AK_FONT_PT, face }, 1.0e9)
+        let out: Vec<ui.authority.GlyphStop> = Vec.new<ui.authority.GlyphStop>()
+        let _ = probe.append_stops(mut out)
+        out
+    }
+}
+
+/// What the rows show: the text, or while an input method composes the text with what is unfinished in it.
+priv fn ln_held(f: ui.TextField) -> view str from { f } { if f.marked_line.is_empty() { f.value } else { f.marked_line } }
+
+/// Where the caret is in that.
+priv fn ln_caret(f: ui.TextField) -> u64 { if f.marked_line.is_empty() { f.selection.caret } else { f.clause.caret } }
+
+/// Whether the rows are those of the field's text as it is now.
+priv fn ln_current(g: LnRows, f: ui.TextField) -> bool { g.rev == .Some(f.rev) && g.marked == f.marked_line }
+
 /// Breaks the text into rows of `width`, after a space where there is one, and keeps the caret in sight.
 /// It shows five rows to fifteen, but not more than `most`.
 priv fn ln_fit(mut g: LnRows, f: ui.TextField, host: u64, face: u8, width: f32, most: u64) needs { ui.WindowHost } {
-    if g.rev != .Some(f.rev) || g.width != width || g.face != face {
+    if !ln_current(g, f) || g.width != width || g.face != face {
         g.rows = Vec.new<LnRow>()
         let from: u64 = 0u64
-        for line in f.value.split(LN_END) {
-            ln_break(mut g.rows, line, from, host, face, width)
-            from += line.len() + LN_END.len()
+        let held: str = ln_held(f).to_owned()
+        provide { LnHostRuler(host, face) } {
+            for line in held.split(LN_END) {
+                ln_break(mut g.rows, line, from, width)
+                from += line.len() + LN_END.len()
+            }
         }
         g.rev = .Some(f.rev)
+        g.marked = f.marked_line.clone()
         g.width = width
         g.face = face
         g.seen = .None
@@ -67,57 +98,79 @@ priv fn ln_fit(mut g: LnRows, f: ui.TextField, host: u64, face: u8, width: f32, 
     let shown: u64 = std.num.max(std.num.min(std.num.min(std.num.max(g.rows.len(), 5u64), 15u64), most), 1u64)
     let taller: bool = g.shown != shown
     g.shown = shown
-    if taller || g.seen != .Some(f.selection.caret) {
-        g.seen = .Some(f.selection.caret)
-        let at: u64 = ln_row(g, f.selection.caret)
+    let caret: u64 = ln_caret(f)
+    if taller || g.seen != .Some(caret) {
+        g.seen = .Some(caret)
+        let at: u64 = ln_row(g, caret)
         if at < g.top { g.top = at }
         if at >= g.top + g.shown { g.top = at + 1u64 - g.shown }
     }
     g.top = std.num.min(g.top, g.rows.len().saturating_sub(g.shown))
 }
 
-priv fn ln_break(mut rows: Vec<LnRow>, line: str, from: u64, host: u64, face: u8, width: f32) needs { ui.WindowHost } {
-    let probe: ui.TextField = ui.TextField {}
-    probe.set(line)
-    // On an endless line, or the field would scroll to its caret.
-    probe.layout(host, ui.FieldFont { size: AK_FONT_PT, face }, 1.0e9)
+/// The rows of one line, which begins at byte `from` of the field. Each is measured as it is drawn, by itself: where text
+/// changes its direction, the places of the whole line say nothing about a part of it.
+priv fn ln_break(mut rows: Vec<LnRow>, line: str, from: u64, width: f32) needs { LnRuler } {
+    let (first, near): (u64, u64) = (0u64, 64u64)
+    loop {
+        let (to, stops): (u64, Vec<ui.authority.GlyphStop>) = ln_cut(line, first, width, near)
+        for k in 0..stops.len() { stops[k].byte += from + first }
+        if stops.is_empty() { stops.push(ui.authority.GlyphStop { byte: from + first, x: 0.0 }) }
+        // The next row is likely to have as many characters.
+        near = stops.len() + 8u64
+        rows.push(LnRow { from: from + first, to: from + to, wraps: to < line.len(), stops: move stops })
+        if to >= line.len() { return }
+        first = to
+    }
+}
+
+/// How much of the line from byte `first` on goes into a row, and where the caret stands in it, counted from there. `near` is
+/// the number of characters to look at first.
+priv fn ln_cut(line: str, first: u64, width: f32, near: u64) -> (u64, Vec<ui.authority.GlyphStop>) needs { LnRuler } {
+    // Where the row may end, after one character, two, and so on.
+    let ends: Vec<u64> = Vec.new<u64>()
+    let (fits, size): (u64, u64) = (1u64, near)
     let all: Vec<ui.authority.GlyphStop> = Vec.new<ui.authority.GlyphStop>()
-    let _ = probe.append_stops(mut all)
-    let first: u64 = 0u64
-    for cut in ln_cuts(line, all, width) {
-        rows.push(ln_slice(all, first, cut, from, true))
-        first = cut
+    loop {
+        let at: u64 = if ends.is_empty() { first } else { ends[ends.len() - 1u64] }
+        while at < line.len() && ends.len() < size { at = line.next_grapheme(at); ends.push(at) }
+        all = LnRuler.stops(line[first..at].clone())
+        let whole: bool = ln_width(all) <= width
+        if at >= line.len() && (whole || ends.len() < 2u64) { return (at, move all) }
+        if !whole { break }
+        fits = ends.len()
+        size *= 2u64
     }
-    rows.push(ln_slice(all, first, all.len().saturating_sub(1u64), from, false))
-}
-
-/// The stops at which a line goes on in the next row.
-priv fn ln_cuts(line: str, all: Vec<ui.authority.GlyphStop>, width: f32) -> Vec<u64> {
-    let cuts: Vec<u64> = Vec.new<u64>()
-    let (first, space): (u64, u64) = (0u64, 0u64)
-    let k: u64 = 1u64
-    while k < all.len() {
-        // Text from right to left has its first letter at the right end.
-        if std.f32.abs(all[k].x - all[first].x) > width && k > first + 1u64 {
-            let cut: u64 = if space > first { space } else { k - 1u64 }
-            cuts.push(cut)
-            first = cut
-            k = cut + 1u64
-            continue
+    if ln_one_way(all) {
+        // All before a place is between it and the first one.
+        while fits + 1u64 < all.len() && std.f32.abs(all[fits + 1u64].x - all[0u64].x) <= width { fits += 1u64 }
+    } else {
+        let over: u64 = ends.len()
+        while over - fits > 1u64 {
+            let half: u64 = fits + (over - fits) / 2u64
+            if ln_width(LnRuler.stops(line[first..ends[half - 1u64]].clone())) <= width { fits = half } else { over = half }
         }
-        if line.byte(all[k].byte - 1u64) == 32u8 { space = k }
-        k += 1u64
     }
-    cuts
+    let cut: u64 = fits
+    while cut > 0u64 && line.byte(ends[cut - 1u64] - 1u64) != 32u8 { cut -= 1u64 }
+    let to: u64 = ends[(if cut > 0u64 { cut } else { fits }) - 1u64]
+    (to, LnRuler.stops(line[first..to].clone()))
 }
 
-priv fn ln_slice(all: Vec<ui.authority.GlyphStop>, first: u64, last: u64, from: u64, wraps: bool) -> LnRow {
-    let stops: Vec<ui.authority.GlyphStop> = Vec.new<ui.authority.GlyphStop>()
-    if all.is_empty() { return LnRow { from, to: from, wraps, stops: [ui.authority.GlyphStop { byte: from, x: 0.0 }] } }
-    let left: f32 = all[first].x
-    for k in first..last + 1u64 { left = std.f32.min(left, all[k].x) }
-    for k in first..last + 1u64 { stops.push(ui.authority.GlyphStop { byte: from + all[k].byte, x: all[k].x - left }) }
-    LnRow { from: from + all[first].byte, to: from + all[last].byte, wraps, stops: move stops }
+priv fn ln_width(stops: Vec<ui.authority.GlyphStop>) -> f32 {
+    let most: f32 = 0.0
+    for s in stops { most = std.f32.max(most, s.x) }
+    most
+}
+
+/// Whether all of a text runs in one direction.
+priv fn ln_one_way(stops: Vec<ui.authority.GlyphStop>) -> bool {
+    let (up, down): (bool, bool) = (true, true)
+    for k in 1..stops.len() {
+        if stops[k].x < stops[k - 1u64].x { up = false }
+        if stops[k].x > stops[k - 1u64].x { down = false }
+    }
+    up || down
 }
 
 /// The row that the caret at a byte is in. Between two rows of one line it is in the second.
@@ -229,12 +282,33 @@ priv fn ln_wheel(mut g: LnRows, dy: f32) -> bool {
     true
 }
 
-/// The rows in sight, with the selection behind them, or the caret. A click can ask for a drawing between an edit and the
-/// next frame. The rows are those of the old text then, and are left out.
+/// The part of a row between two bytes: its left end and its width.
+priv fn ln_span(row: LnRow, from: u64, to: u64) -> (f32, f32) {
+    let (a, b): (f32, f32) = (ln_x(row, std.num.max(from, row.from)), ln_x(row, std.num.min(to, row.to)))
+    (std.f32.min(a, b), std.f32.abs(b - a))
+}
+
+/// Where an input method shows its candidates, and the text it replaces: at the caret, in the rows drawn at `r`.
+priv fn ln_ime(f: ui.TextField, g: LnRows, r: ui.Rect) -> ui.ImeCursor {
+    if g.rows.is_empty() || !ln_current(g, f) { return ui.ImeCursor.inactive() }
+    let caret: u64 = ln_caret(f)
+    let at: u64 = ln_row(g, caret)
+    // The wheel may have taken it out of sight.
+    let row: u64 = std.num.min(at.saturating_sub(g.top), g.shown.saturating_sub(1u64))
+    let from: u32 = ui.edit_utf16(f.value, 0u64, f.value.len(), f.selection.start())
+    let to: u32 = ui.edit_utf16(f.value, 0u64, f.value.len(), f.selection.end())
+    ui.ImeCursor.at(ui.Rect { x: r.x + ln_x(g.rows[at], caret), y: r.y + row.to_f32() * LN_ROW_PT, w: 1.5, h: LN_ROW_PT }, from, to)
+}
+
+/// The rows in sight, with the selection behind them, or the caret, and a line under what an input method has not finished. A
+/// click can ask for a drawing between an edit and the next frame. The rows are those of the old text then, and are left out.
 priv fn ln_draw(mut v: ui.View<BtMsg>, f: ui.TextField, g: LnRows, ink: ui.StyleId, marked: ui.Color, caret: ui.Color) {
     v.col("lines", ui.Box { h: .Fixed { pt: g.shown.to_f32() * LN_ROW_PT }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        if g.rev != .Some(f.rev) { return }
-        let (from, to): (u64, u64) = (f.selection.start(), f.selection.end())
+        if !ln_current(g, f) { return }
+        let composing: bool = !f.marked_line.is_empty()
+        // While it composes, what is chosen is the part that the input method is at.
+        let chosen: ui.FieldSelection = if composing { f.clause } else { f.selection }
+        let (from, to): (u64, u64) = (chosen.start(), chosen.end())
         let end: u64 = std.num.min(g.top + g.shown, g.rows.len())
         for i in g.top..end {
             let row: view LnRow = g.rows[i]
@@ -244,12 +318,16 @@ priv fn ln_draw(mut v: ui.View<BtMsg>, f: ui.TextField, g: LnRows, ink: ui.Style
             } else if from <= row.to && to > row.from {
                 // A selected line end shows as a little more than the text.
                 let past: f32 = if to > row.to && !row.wraps { 5.0 } else { 0.0 }
-                let (a, b): (f32, f32) = (ln_x(row, std.num.max(from, row.from)), ln_x(row, std.num.min(to, row.to)))
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: std.f32.min(a, b), y, w: std.f32.abs(b - a) + past, h: LN_ROW_PT }, fill: marked })
+                let (x, w): (f32, f32) = ln_span(row, from, to)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w: w + past, h: LN_ROW_PT }, fill: marked })
+            }
+            if composing && f.marked.start() < row.to && f.marked.end() > row.from {
+                let (x, w): (f32, f32) = ln_span(row, f.marked.start(), f.marked.end())
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: y + LN_ROW_PT - 1.5, w, h: 1.5 }, fill: caret })
             }
         }
         for i in g.top..end {
-            v.row_ix(i - g.top, ui.Box { h: .Fixed { pt: LN_ROW_PT }, align: .Center }) { mut v => v.text("t", f.value[g.rows[i].from..g.rows[i].to], ink) }
+            v.row_ix(i - g.top, ui.Box { h: .Fixed { pt: LN_ROW_PT }, align: .Center }) { mut v => v.text("t", ln_held(f)[g.rows[i].from..g.rows[i].to], ink) }
         }
     }
 }
