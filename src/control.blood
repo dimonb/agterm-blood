@@ -800,13 +800,33 @@ priv fn ca_affected(ids: [str]) -> CaRes {
     .Result("{\"affected\":${ids.len()}}")
 }
 
-/// Closes the sessions with their companions, and returns the ids of all that closed.
+/// Where the session with exactly this id is: in the window `only`, or in the first that has it.
+priv fn ca_home(app: BtApp, id: str, only: Option<u64>) -> Option<CaAt> {
+    for wi in 0..app.wins.len() {
+        if (only is .Some(win_id)) && win_id != app.wins[wi].model.win_id { continue }
+        if tr_find_session(app.wins[wi].model.tree, id) is .Some(i) { return .Some(CaAt { wi, i }) }
+    }
+    .None
+}
+
+/// The window a request names, if it names one.
+priv fn ca_only(app: BtApp, args: std.json.DocNode) -> Option<u64> {
+    if ca_str(args, "window") is .None { return .None }
+    match ca_window(app, ca_str(args, "window")) { .Ok(id) => .Some(id), .Err(_) => .None }
+}
+
+/// Closes the sessions with their companions, and returns the ids of all that closed. `only` is the window the request
+/// is about. A remote window can list the same ids, so where each session is gets settled before the first one closes.
 priv fn ca_close_all(
-    mut app: BtApp, ids: [str], mux: view BtMux, now_ns: u64,
+    mut app: BtApp, ids: [str], only: Option<u64>, mux: view BtMux, now_ns: u64,
 ) -> Vec<str> needs { BtPaneHost, std.sys.Clock } {
+    let homes: Vec<(u64, str)> = Vec.new<(u64, str)>()
+    for id in ids { if ca_home(app, id, only) is .Some(at) { homes.push((app.wins[at.wi].model.win_id, id.clone())) } }
     let closed: Vec<str> = Vec.new<str>()
-    for id in ids {
-        if ca_resolve(app, false, id, .None) is .Ok(at) {
+    for h in homes {
+        let .Some(home) = bt_find_win_idx(app.wins.view_of(), h.0) else { continue }
+        if tr_find_session(app.wins[home].model.tree, h.1) is .Some(i) {
+            let at: CaAt = CaAt { wi: home, i }
             if tr_tab_index(app.wins[at.wi].model.ws, app.wins[at.wi].model.tree.sessions[at.i].tab) is .Some(ti) {
                 let end: u64 = if app.wins[at.wi].model.tree.sessions[at.i].parent.is_empty() { tr_family_end(app.wins[at.wi].model.tree, at.i) } else { at.i + 1u64 }
                 for k in at.i..end { closed.push(app.wins[at.wi].model.tree.sessions[k].id.clone()) }
@@ -820,9 +840,9 @@ priv fn ca_close_all(
 }
 
 priv fn ca_close(
-    mut app: BtApp, ids: [str], mux: view BtMux, now_ns: u64,
+    mut app: BtApp, ids: [str], only: Option<u64>, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtPaneHost, std.sys.Clock } {
-    let closed: Vec<str> = ca_close_all(mut app, ids, mux, now_ns)
+    let closed: Vec<str> = ca_close_all(mut app, ids, only, mux, now_ns)
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     if ids.len() == 1u64 { w.field_str("id", ids[0u64]) }
@@ -837,6 +857,8 @@ priv fn ca_close(
     .Result(std.json.Writer.finish(move w))
 }
 
+priv const CA_STAYS: str = "a companion moves only among its siblings; use --parent to move it under another session, or --top-level to make it a top-level session"
+
 priv fn ca_move(mut app: BtApp, ids: [str], args: std.json.DocNode) -> CaRes {
     for id in ids { if id != ids[0u64] && ca_str(args, "to") is .None { return ca_move_block(mut app, ids, args) } }
     for id in ids {
@@ -850,9 +872,7 @@ priv fn ca_move(mut app: BtApp, ids: [str], args: std.json.DocNode) -> CaRes {
         let done: Result<bool, str> = if nested && ca_str(args, "workspace") is .Some(_) { .Ok(false) } else { ca_place(mut app, at.wi, id, args) }
         match done {
             .Ok(true) => {}
-            .Ok(false) => return .Fail(if nested {
-                "a companion moves only among its siblings; use --parent to move it under another session, or --top-level to make it a top-level session"
-            } else { "a session cannot be placed beside itself" }),
+            .Ok(false) => return .Fail(if nested { CA_STAYS } else { "a session cannot be placed beside itself" }),
             .Err(e) => return .Fail(e.clone()),
         }
         if mine { ca_unhide_selected(mut app.wins[at.wi].model) }
@@ -874,7 +894,7 @@ priv fn ca_move_block(mut app: BtApp, ids: [str], args: std.json.DocNode) -> CaR
         match ca_resolve(app, false, target, window) { .Ok(to) => { near = .Some((to.i, after)) }, .Err(e) => return .Fail(e) }
     }
     let .Some(b) = tr_block(app.wins[at.wi].model.tree, ids, place, near) else {
-        return .Fail("a companion moves only among its siblings; use --parent to move it under another session, or --top-level to make it a top-level session")
+        return .Fail(CA_STAYS)
     }
     let mine: bool = match tr_active_session(app.wins[at.wi].model.tree, app.wins[at.wi].model.ws) { .Some(i) => b.block.contains(i), .None => false }
     let moved: u64 = tr_move_block(mut app.wins[at.wi].model.tree, b)
@@ -964,13 +984,13 @@ priv fn ca_regroup(
 }
 
 /// `window.input`, for tests of a hidden window, which no real mouse reaches: `kind` is down, move, up,
-/// key, mods or drop, with `x` and `y` in points, `button` right for a right click, `key` a host key code and
+/// key, mods, drop or hang, with `x` and `y` in points, `button` right for a right click, `key` a host key code and
 /// `mods` its modifier bits. Kind mods tells which modifiers are held from now on: 0 lets go of all. `drop` drags
 /// `things` there, on a pasteboard of its own: each starts with `f` for a file, `u` a link, `t` text or `i` the
-/// picture in this file, and `hang` drags them there without letting go. `clip` puts such things on the clipboard, which in such an instance is not
-/// the user's, or without any answers with its text. `menu` chooses `item` of `menu` in the menu bar or the Dock, in a
-/// submenu with the titles over it, one a line; with a `key` instead it says whether the bar would take that, and with
-/// neither what is in the menus. `folder` answers the folder dialog with `path`, or says where it starts; `open` gives
+/// picture in this file, and `hang` drags them there without letting go. `clip` puts such things on the clipboard,
+/// which in such an instance is not the user's, or without any answers with its text. `menu` chooses `item` of `menu` in
+/// the menu bar or the Dock, in a submenu with the titles over it, one a line; with a `key` instead it says whether the
+/// bar would take that, and with neither what is in the menus. `folder` answers the folder dialog with `path`, or says where it starts; `open` gives
 /// the app the paths in `things`. `dialog` presses `button` of the last install's dialog, or without one says what is
 /// in it.
 priv fn ca_input(
@@ -1258,7 +1278,7 @@ priv fn ca_workspace(
             let ids: Vec<str> = Vec.new<str>()
             for i in tr_workspace_sessions(app.wins[at.wi].model.tree, id) { ids.push(app.wins[at.wi].model.tree.sessions[i].id.clone()) }
             if ids.len() == app.wins[at.wi].model.tree.sessions.len() { return .Fail("cannot delete the workspace holding every session") }
-            let _ = ca_close(mut app, ids.view_of(), mux, now_ns)
+            let _ = ca_close(mut app, ids.view_of(), .Some(win_id), mux, now_ns)
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 tr_remove_workspace(mut app.wins[wi].model.tree, id)
                 ca_keep_visible(mut app, wi, mux, now_ns)
@@ -1292,11 +1312,12 @@ priv fn ca_session(
     if cmd == "session.terminate" && (args.get("targets") is .Some(_)) && ca_strings(args, "targets").is_empty() { return .Fail("session.terminate requires at least one --target") }
     if cmd == "session.close" || cmd == "session.terminate" || cmd == "session.move" {
         let ids: Vec<str> = match ca_batch(app, target, args) { .Ok(v) => v.clone(), .Err(e) => return .Fail(e) }
+        let only: Option<u64> = ca_only(app, args)
         return match cmd {
             "session.move" => ca_move(mut app, ids.view_of(), args),
-            "session.terminate" => rh_terminate(mut app, ids.view_of(), mux, now_ns),
+            "session.terminate" => rh_terminate(mut app, ids.view_of(), only, mux, now_ns),
             _ => {
-                let res: CaRes = ca_close(mut app, ids.view_of(), mux, now_ns)
+                let res: CaRes = ca_close(mut app, ids.view_of(), only, mux, now_ns)
                 rc_join(mut app.agent, ids.view_of())
                 res
             }
@@ -1319,6 +1340,7 @@ priv fn ca_session(
             bt_show_tab(mut app, win_id, tab, mux, now_ns)
             // Also when it was on screen before.
             bn_seen(mut app, wi, at.i)
+            sl_set(mut app.wins[wi].model, Vec.new<str>(), "")
             .Id(id)
         }
         "session.rename" if app.wins[wi].model.tree.sessions[at.i].far is .Some(_) => rh_rename(mut app, at, ca_str(args, "name") ?? ""),
