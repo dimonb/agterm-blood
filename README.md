@@ -286,8 +286,8 @@ so only the window here gets it.
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
 reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
-a web address gets no such bridge. Links leaving the page open in the browser after a question, if the user pressed them and not a script. A page gets the keyboard
-from a click or from the app, never by asking for it.
+a web address gets no such bridge. Links leaving the page open in the browser after a question, if the user pressed
+them and not a script. A page gets the keyboard from a click or from the app, never by asking for it.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
 names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.
