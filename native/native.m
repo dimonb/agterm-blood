@@ -112,6 +112,8 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 /// Called when the page gets the keyboard other than from the app.
 @property(nonatomic, copy) void (^onFocus)(void);
 @property(nonatomic) BOOL placing;
+/// The key that went down in this view and is still held, or -1.
+@property(nonatomic) NSInteger pressed;
 @end
 
 /// The window of the page the user pressed a key or the mouse in last, until `agb_page_used` is asked about it.
@@ -132,6 +134,7 @@ static __weak NSWindow *g_used;
     if (![self.window.firstResponder isKindOfClass:NSView.class] ||
         ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
     uint64_t held = 8 | (event.modifierFlags & NSEventModifierFlagShift ? 2 : 0) | (event.isARepeat ? 16 : 0);
+    if (!event.isARepeat) self.pressed = -1;
     blood_ui_post_event(self.host, 7, held, NSTabCharacter, event.keyCode);
     return YES;
 }
@@ -171,8 +174,15 @@ static __weak NSWindow *g_used;
 - (void)keyDown:(NSEvent *)event {
     g_used = self.window;
     if ([self switches:event]) return;
+    // A Tab or Esc that went down in the switcher may still be held when the page gets the keyboard.
+    if (!event.isARepeat) self.pressed = event.keyCode;
+    else if ((event.keyCode == kVK_Tab || event.keyCode == kVK_Escape) && self.pressed != event.keyCode) return;
     if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
     [super keyDown:event];
+}
+- (void)keyUp:(NSEvent *)event {
+    if (self.pressed == event.keyCode) self.pressed = -1;
+    [super keyUp:event];
 }
 // An Esc the page has no use for comes back from WebKit as this. It stops here: up the responder chain the window would
 // leave full screen on it.
