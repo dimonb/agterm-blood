@@ -128,6 +128,12 @@ A split session shows how it is split, also while the split is hidden; a workspa
 icon. A folded parent keeps its own status, and a stack beside it takes the color of the most urgent companion inside.
 In the flagged view, the dashboard and the palettes that list sessions a companion is called `parent › companion`.
 
+Flagged sessions have an order of their own: a new flag goes last, and a drag in the flat flagged view or `session flag
+move` puts a session elsewhere. A remote window has its order on this Mac.
+
+`session info --markdown` takes bold, code, links without their target, and `^[text](color: "green")` or `^[text](dim:
+true)` for the twelve colors of a tint.
+
 The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
 
@@ -398,10 +404,10 @@ default key.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD. Italic text in an info line looks like the rest: `ui` has no italic font.
 - Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
-  --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick open
-  --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or
-  `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`, `--pane` or
-  `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
+  --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set
+  NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with
+  `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
+  `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
   `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
   `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress` and `opener.run`.
