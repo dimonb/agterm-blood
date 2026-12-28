@@ -203,7 +203,8 @@ Settings ▸ Appearance, or `config.toml`:
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane opacity": how much is left of the panes of a split beside the one in focus |
 
 The page has two more, which their commands set too: the density of the sidebar (`sidebar density`) and how heavy the names
-of workspaces are (`sidebar workspace-weight`). The selected row has the selection color of the theme.
+of workspaces are (`sidebar workspace-weight`). The selected row has the selection color of the theme, tinted
+like the sidebar, and closer to the sidebar's while another window is in front.
 
 ## Sidebar
 
