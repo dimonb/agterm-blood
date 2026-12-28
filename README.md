@@ -297,7 +297,18 @@ so only the window here gets it.
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
 reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
-a web address gets no such bridge. Links leaving the page open in the browser after a question.
+a web address gets no such bridge. Links leaving the page open in the browser after a question, which only a press
+of the user brings up, not a script. A page gets the keyboard from a click or from the app, never by asking for it.
+
+`--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
+names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.
+
+The strip on top has the page's title and, dimmed, its file or site; a site of this Mac or its network goes by its title
+alone. `--navigation` on an HTML file or a web address adds Open in Browser and, for a file, Show in Finder, for an
+address, Copy Link. Open in Browser and Copy Link take the file the page was opened with, or the address it shows now.
+
+⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
+it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
@@ -311,7 +322,7 @@ Text and markdown pages have a viewer of their own (`src/viewer.blood`), with a 
 | `f` | the list of a diff's files or of a markdown page's headings; typing narrows it, arrows or ⌃J and ⌃K move, Return goes |
 | `[`, `]` | previous and next change of a diff, or heading of a markdown page |
 | `w` | wrap long lines |
-| `e` | lay out JSON Lines, CSV and TSV records, or show them as written |
+| `e` | lay out JSON Lines, CSV and TSV records, or show them as written; the first row of a laid-out table stays in view |
 | `F` | follow a log, or pause |
 | `G` or End, `g` or Home | in a log: go to the end and follow, go to the top and pause |
 | Esc, ⌘. | close the list, else Find, else the page |
@@ -381,12 +392,13 @@ default key.
 - Folders dropped on the sidebar.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD or an info line.
-- Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new, `workspace
-  new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close --undoable`,
-  `font` with a target, window or pane, `theme set NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when
-  it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`,
-  `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
-  lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
+- Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new,
+  `workspace new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close
+  --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick open
+  --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or
+  `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`, `--pane` or
+  `--pane-id`. It refuses `theme set` without a name, `session lead`, `session flag move`, `root` as a workspace,
+  `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
   `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress` and `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
