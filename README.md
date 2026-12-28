@@ -222,7 +222,7 @@ Settings ▸ Appearance, or `config.toml`:
 | `sidebar_tint` | `0` to `10` | `5` is the usual shade, a little off the terminal. Below it the sidebar is lighter than the terminal, above it darker |
 | `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
-| `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane opacity": how much is left of the panes of a split beside the one in focus |
+| `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane and backdrop opacity": how much is left of the panes of a split beside the one in focus, and of the whole session behind a floating overlay |
 
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
@@ -567,6 +567,8 @@ A session of another Mac takes no files and no pictures yet: they are on this on
 - A file of this Mac opens as a page over the session: text and source at the line of `path:line`, the end of a `.log` or
   `.out`, markdown, HTML, a picture or a PDF, by the ending of its name. Any other file, a folder, and all with ⌘⌥-click
   are selected in Finder. Nothing that is clicked is ever started.
+- In a HUD ⌘-click opens an address in the browser and selects a file in Finder, and with the key held the address shows
+  at the bottom of the pane. A link that is cut off, and one to a session, opens nothing.
 - `agterm://session/<id>` goes to that session, from the terminal and from any other app: the app registers the scheme
   `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
 
@@ -763,9 +765,9 @@ remote window takes no folders, as its sessions run on the other Mac.
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
   there. It refuses `session lead`, `--op-id` and `--attach-pending`.
-- A link in a HUD is underlined, but a click does not open it. The spinner of a HUD stands still.
 - A picker of a session that another Mac shows opens on this Mac only.
-- On Linux an é typed as one character does not find one written as e and an accent.
+- On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
+  length of the text of a HUD.
 - `open` lines in `keymap.conf`; zooming the quick terminal. The action `attach_remote_attention`. The hook
   kind `opener.run`.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
