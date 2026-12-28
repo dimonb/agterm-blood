@@ -184,26 +184,26 @@ workspace, a companion under another session, snooze it, or choose the color it 
 both take it. For a workspace: flag or unflag all its sessions, and tint it. The arrow keys go in and out of the submenus.
 **Reveal in Finder** opens the directory of the focused pane, and is dimmed when that is gone or on another Mac.
 
-## Behaviour
+## Behavior
 
 Settings ▸ Behavior, and for the scroll speed Settings ▸ Terminal, or `config.toml`:
 
 | Key | Values | |
 |---|---|---|
-| `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window `~` is the home there |
+| `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window the directory is one over there, and the one in focus is that of the host when this Mac does not know it. A shell that cannot start in its directory starts at home instead, with a message, and runs nothing there |
 | `new_session_placement` | `end`, `after-current` | At the end of its workspace, or after the selected session and its companions when that is in the workspace |
 | `confirm_close` | `true`, `false` | Whether closing a session, a window or a workspace asks while a shell in it runs, idle or not |
-| `confirm_quit` | `true`, `false` | The same for quitting. Without this line quitting goes by `confirm_close`. "Don't ask again" in the question turns it off |
-| `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions |
+| `confirm_quit` | `true`, `false` | The same for quitting. Without this line quitting goes by `confirm_close`; changing that in Settings first writes this line, so that quitting stays as it is. "Don't ask again" in the question turns it off |
+| `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions. In a remote window the host's own setting counts |
 | `scroll_speed` | `1` to `10` | How many times further a wheel or a trackpad scrolls, in the history and in programs that follow the mouse |
 | `workspace_click_folds` | `true`, `false` | Off, only the mark, the icon and the menu of a workspace fold it |
 | `session_info` | `always`, `flagged`, `off` | Where the line of `session info` shows: in every view, or in the flagged view only. The line stays set, and trouble with a connection always shows |
-| `sidebar_active_window_only` | `true`, `false` | The window that comes to the front shows its sidebar and the others hide theirs. The click that brings it there then does nothing else |
+| `sidebar_active_window_only` | `false`, `true` | The window that comes to the front shows its sidebar and the others hide theirs. A click that brings a sidebar back with its window does nothing else |
 | `quick_terminal_size` | `0`, `40`, `50`, `60`, `70`, `80`, `90` | Percent of the screen's width and height; `0` is a size of its own. It counts from the next time the quick terminal shows |
 
 The page has two more, which their commands set too: what a start restores (`restore mode`) and how the flagged view
 lists sessions (`sidebar flagged-layout`). A request to the control socket keeps to what it says: without a directory
-`session new` starts in that of the terminal in focus, and it goes to the end.
+`session new` starts in that of the terminal in focus, and it goes to the end. Its `--cwd` may begin with `~`.
 
 ## Notifications
 
