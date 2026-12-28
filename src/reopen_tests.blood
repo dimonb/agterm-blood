@@ -146,9 +146,11 @@ test "a close can be undone when it says so, when it is one of several sessions,
         // A workspace a script deletes is gone with its shells. One that the user deletes comes back as one.
         for id in ["d", "e"] { assert tr_move_to_workspace(mut app.wins[0u64].model.tree, id, "two") }
         assert agt_run(mut app, "{\"cmd\":\"workspace.delete\",\"target\":\"two\"}", mux).contains("\"ok\":true") && rc_undoable(app, 0u64, 0u64) is .None
-        for id in ["d", "e"] { assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"${id}\"}", mux).contains("\"ok\":true") }
+        assert app.agent.recent.len() == 1u64 && app.agent.recent[0u64].live_until_ns == 0u64
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\"}", mux).contains("\"ok\":true")
         assert agt_run(mut app, mn_close_request("workspace.delete", ["two"], "win"), mux).contains("\"ok\":true") && app.wins[0u64].model.tree.sessions.len() == 2u64
         bt_exec_action(mut app, 1u64, kf_by_name("undo_close"), mux, 0u64)
+        rot_shown(mut app, mux)
         assert app.agent.recent.is_empty() && tr_workspace_sessions(app.wins[0u64].model.tree, "two").len() == 2u64 && ctt_broken(app) == ""
         let .Some(w) = tr_find_workspace(app.wins[0u64].model.tree, "two") else { assert false; return }
         assert app.wins[0u64].model.tree.workspaces[w].name == "Two"
@@ -263,7 +265,321 @@ test "a holder that died without a word leaves only its socket behind" {
     }
 }
 
-test "the shell of a scratch terminal ends with a close that can be undone, that of its session after the time for it" {
+/// Shows each session of the first window, as what comes back gets its terminals then.
+priv fn rot_shown(mut app: BtApp, mux: view BtMux) needs { BtHost } {
+    for i in 0..app.wins[0u64].model.tree.sessions.len() {
+        let id: str = app.wins[0u64].model.tree.sessions[i].id.clone()
+        snt_go(mut app, id)
+        bt_realize_active(mut app, 1u64, mux, 0u64)
+    }
+}
+
+test "a deleted workspace is one closed entry, and comes back with its sessions as they were" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b", "c", "d", "e"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/state"
+        let ids: fn(BtApp) -> str = |app| std.text.join(tr_workspace_sessions(app.wins[0u64].model.tree, "two").map(|i| app.wins[0u64].model.tree.sessions[i].id.clone()), " ")
+        for id in ["b", "c", "e"] { assert tr_move_to_workspace(mut app.wins[0u64].model.tree, id, "two") }
+        assert agt_run(mut app, "{\"cmd\":\"session.companion.move\",\"target\":\"d\",\"args\":{\"parent\":\"c\"}}", mux).contains("\"ok\":true") && ids(app) == "b c d e"
+        let w: u64 = tr_find_workspace(app.wins[0u64].model.tree, "two") ?? 0u64
+        app.wins[0u64].model.tree.workspaces[w].tint = "red"
+        app.wins[0u64].model.tree.workspaces[w].focused = true
+        app.wins[0u64].model.tree.sessions[snt_i(app, "b")].snooze_ms = 9_000_000_000_000u64
+        // The row of another Mac has its own entry, also here.
+        app.wins[0u64].model.tree.sessions[snt_i(app, "c")].far = .None
+        app.wins[0u64].model.tree.sessions[snt_i(app, "b")].far = .Some(TrFar { host: "studio", session: "S1", name: "b", link: .Connected })
+        snt_go(mut app, "e")
+        let deleted: str = mn_close_request("workspace.delete", ["two"], "win")
+        assert agt_run(mut app, deleted, mux).contains("\"ok\":true") && app.agent.recent.len() == 2u64
+        let said: str = agt_run(mut app, "{\"cmd\":\"recent.list\"}", mux)
+        assert said.contains("\"kind\":\"workspace\",\"title\":\"Two\",\"subtitle\":\"3 sessions\"") && said.contains("\"workspaceID\":\"two\",\"sessionIDs\":[\"c\",\"d\",\"e\"]") && said.contains("\"kind\":\"session\"")
+        assert mb_recent(app, 0u64).any(|r| r.head && r.title == "Workspaces") && mb_recent(app, 0u64).any(|r| r.title == "Two - 3 sessions")
+
+        // The undo brings all of it back, each session where it was, and those that were asleep still are.
+        bt_exec_action(mut app, 1u64, kf_by_name("undo_close"), mux, 0u64)
+        bt_sync_tree(mut app, mux, 0u64)
+        assert app.agent.recent.is_empty() && ids(app) == "b c d e" && app.wins[0u64].model.tree.sessions[snt_i(app, "d")].parent == "c"
+        let back: TrWorkspace = app.wins[0u64].model.tree.workspaces[tr_find_workspace(app.wins[0u64].model.tree, "two") ?? 0u64].clone()
+        assert back.name == "Two" && back.tint == "red" && back.focused
+        assert fwt_at(app, 0u64) == "e" && app.wins[0u64].model.tree.sessions[snt_i(app, "b")].snooze_ms != 0u64
+        // So it is when the row of another Mac was the one on screen, which alone wakes.
+        app.wins[0u64].model.tree.sessions[snt_i(app, "c")].snooze_ms = 9_000_000_000_000u64
+        for id in ["b", "e"] {
+            snt_go(mut app, id)
+            app.wins[0u64].model.tree.sessions[snt_i(app, "e")].snooze_ms = if id == "e" { 0u64 } else { 9_000_000_000_000u64 }
+            assert agt_run(mut app, deleted, mux).contains("\"ok\":true")
+            assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"d\"}", mux).contains("\"ok\":true")
+            assert "${fwt_at(app, 0u64)} ${ids(app)}" == "${id} b c d e"
+            assert app.wins[0u64].model.tree.sessions[snt_i(app, id)].snooze_ms == 0u64
+            assert app.wins[0u64].model.tree.sessions[snt_i(app, "c")].snooze_ms != 0u64
+        }
+        app.wins[0u64].model.tree.sessions[snt_i(app, "b")].far = .None
+        app.wins[0u64].model.tree.sessions[snt_i(app, "c")].snooze_ms = 9_000_000_000_000u64
+
+        // A script's is final. What was on screen comes on screen, and nothing stays asleep.
+        snt_go(mut app, "e")
+        assert agt_run(mut app, "{\"cmd\":\"workspace.delete\",\"target\":\"two\"}", mux).contains("\"ok\":true") && app.agent.recent.len() == 1u64 && rc_undoable(app, 0u64, 0u64) is .None
+        let id: str = app.agent.recent[0u64].saved.id.clone()
+        assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"e\"}", mux).contains("no longer undoable")
+        let opened: str = agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"${id}\"}", mux)
+        assert opened.contains("\"complete\":true") && opened.contains("\"window\":\"win\"") && ids(app) == "b c d e" && fwt_at(app, 0u64) == "e"
+        rot_shown(mut app, mux)
+        assert app.wins[0u64].model.tree.sessions[snt_i(app, "c")].snooze_ms == 0u64 && app.agent.recent.is_empty() && ctt_broken(app) == ""
+
+        // A session that closed before it is apart. A companion alone brings the workspace with its parent back.
+        for one in ["d", "b"] { assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"${one}\"}", mux).contains("\"ok\":true") }
+        assert agt_run(mut app, deleted, mux).contains("\"ok\":true") && app.agent.recent.len() == 3u64
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"d\"}", mux).contains("\"ok\":true") && ids(app) == "c d e" && app.agent.recent.len() == 1u64
+        // One that is there again takes in what is missing.
+        assert agt_run(mut app, deleted, mux).contains("\"ok\":true") && app.agent.recent.len() == 2u64
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"b\"}", mux).contains("\"ok\":true") && ids(app) == "b"
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\"}", mux).contains("\"ok\":true") && ids(app) == "b c d e" && tr_find_workspace(app.wins[0u64].model.tree, "two") is .Some(_)
+
+        // An empty one is kept too, and once: it moves no selection.
+        snt_go(mut app, "a")
+        let _ = tr_add_workspace(mut app.wins[0u64].model.tree, "bare", "Bare", false)
+        for _ in 0u64..2u64 {
+            assert agt_run(mut app, "{\"cmd\":\"workspace.delete\",\"target\":\"bare\"}", mux).contains("\"ok\":true") && app.agent.recent.len() == 1u64
+            assert agt_run(mut app, "{\"cmd\":\"recent.list\"}", mux).contains("\"subtitle\":\"0 sessions\"")
+            assert agt_run(mut app, "{\"cmd\":\"recent.open\"}", mux).contains("\"ok\":true") && tr_find_workspace(app.wins[0u64].model.tree, "bare") is .Some(_) && fwt_at(app, 0u64) == "a"
+        }
+        // What finds no room stays in the list, for later.
+        assert agt_run(mut app, "{\"cmd\":\"workspace.delete\",\"target\":\"two\"}", mux).contains("\"ok\":true")
+        let tabs: u64 = app.wins[0u64].model.ws.tabs.len()
+        while app.wins[0u64].model.ws.tabs.len() < LY_MAX_TABS - 1u64 { let _ = ly_new_tab(mut app.wins[0u64].model.ws) }
+        let _ = ly_select_tab(mut app.wins[0u64].model.ws, 0u64)
+        bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\"}", mux).contains("\"complete\":false") && ids(app) == "b"
+        assert app.agent.recent.len() == 1u64 && app.agent.recent[0u64].saved.sessions.map(|s| s.id.clone()) == ["c", "d", "e"]
+        for _ in tabs..LY_MAX_TABS - 1u64 { let _ = ly_close_tab(mut app.wins[0u64].model.ws, tabs) }
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\"}", mux).contains("\"complete\":true") && app.agent.recent.is_empty()
+    }
+}
+
+test "a workspace deleted twice loses no session whose shell runs, nor its look to one that is reopened first" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let ids: fn(BtApp) -> str = |app| std.text.join(tr_workspace_sessions(app.wins[0u64].model.tree, "two").map(|i| app.wins[0u64].model.tree.sessions[i].id.clone()), " ")
+        let deleted: str = mn_close_request("workspace.delete", ["two"], "win")
+        // The last time b is a row of another Mac, which has an entry of its own.
+        for (late, final, far) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let .Some(app) = ctt_app(["a", "b", "c", "x"]) else { assert false; return }
+            defer bt_consume_app(move app)
+            app.agent.state_dir = "/state"
+            if far { app.wins[0u64].model.tree.sessions[1u64].far = .Some(TrFar { host: "box", session: "x9" }) }
+            for id in ["b", "c", "x"] { assert tr_move_to_workspace(mut app.wins[0u64].model.tree, id, "two") }
+            assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"x\"}", mux).contains("\"ok\":true")
+            // It got another name and a tint after that.
+            let w: u64 = tr_find_workspace(app.wins[0u64].model.tree, "two") ?? 0u64
+            app.wins[0u64].model.tree.workspaces[w].name = "New"
+            app.wins[0u64].model.tree.workspaces[w].tint = "red"
+            app.wins[0u64].model.tree.workspaces[w].collapsed = true
+            app.wins[0u64].model.tree.workspaces[w].focused = true
+            assert agt_run(mut app, deleted, mux).contains("\"ok\":true") && app.agent.recent.len() == (if far { 3u64 } else { 2u64 })
+            assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"x\"}", mux).contains("\"ok\":true") && ids(app) == "x"
+            let look: TrWorkspace = app.wins[0u64].model.tree.workspaces[tr_find_workspace(app.wins[0u64].model.tree, "two") ?? 0u64].clone()
+            assert look.name == "New" && look.tint == "red" && look.collapsed && !look.focused
+            if late { app.agent.recent[0u64].live_until_ns = 0u64 }
+            assert agt_run(mut app, if final { "{\"cmd\":\"workspace.delete\",\"target\":\"two\"}" } else { deleted }, mux).contains("\"ok\":true")
+            if final {
+                // The one that can be undone is not touched by the other, and comes back with its own look.
+                if app.agent.recent[1u64].saved.place.clone() is .Some(p) { p.name = "Later"; app.agent.recent[1u64].saved.place = .Some(move p) }
+                let first: str = app.agent.recent[0u64].saved.id.clone()
+                assert app.agent.recent.len() == 2u64 && agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"${first}\"}", mux).contains("\"ok\":true") && ids(app) == "b c" && app.wins[0u64].model.tree.workspaces[tr_find_workspace(app.wins[0u64].model.tree, "two") ?? 0u64].name == "New"
+                assert agt_run(mut app, "{\"cmd\":\"recent.open\"}", mux).contains("\"ok\":true") && ids(app) == "b c x"
+            } else {
+                let last: view RcEntry = app.agent.recent[app.agent.recent.len() - 1u64]
+                assert app.agent.recent.len() == (if far { 2u64 } else { 1u64 }) && last.saved.place is .Some(p) && p.focused != late
+                bt_exec_action(mut app, 1u64, kf_by_name("undo_close"), mux, 0u64)
+                assert ids(app) == (if late { "x" } else { "x b c" }) && app.agent.recent.is_empty()
+            }
+            rot_shown(mut app, mux)
+            assert ctt_broken(app) == ""
+        }
+    }
+}
+
+test "a workspace is one of the entries that are kept, however many sessions it has, and while it can be undone it goes back to its place" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let names: Vec<str> = ["a"]
+        for n in 0u64..25u64 { names.push("s${n + 10u64}") }
+        let deleted: str = mn_close_request("workspace.delete", ["two"], "win")
+        for (undo, live) in [(true, true), (false, true), (false, false)] {
+            let .Some(app) = ctt_app(names.view_of()) else { assert false; return }
+            defer bt_consume_app(move app)
+            app.agent.state_dir = "/state"
+            app.cfg.close_undo = live
+            for id in names { if id != "a" { assert tr_move_to_workspace(mut app.wins[0u64].model.tree, id, "two") } }
+            assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"s10\"}", mux).contains("\"ok\":true")
+            let one: RcEntry = RcEntry { saved: app.agent.recent[0u64].saved.clone(), window: "win", live_until_ns: 0u64 }
+            app.agent.recent.clear()
+            for n in 0..RC_KEPT { app.agent.recent.push(RcEntry { saved: SsRecent { id: "old${n + 10u64}", ..one.saved.clone() }, window: "win", live_until_ns: 0u64 }) }
+            assert agt_run(mut app, deleted, mux).contains("\"ok\":true")
+            assert app.agent.recent.len() == RC_KEPT && app.agent.recent[0u64].saved.id == "old11" && app.agent.recent[RC_KEPT - 1u64].saved.sessions.len() == 24u64
+            let _ = tr_add_workspace(mut app.wins[0u64].model.tree, "three", "Three", false)
+            // A remote window names a session that was in it, and goes to the one the answer names.
+            assert agt_run(mut app, if undo { "{\"cmd\":\"session.undo\",\"target\":\"s34\"}" } else { "{\"cmd\":\"recent.open\"}" }, mux).contains(if undo { "\"result\":{\"id\":\"s34\"}" } else { "\"ok\":true" })
+            assert tr_workspace_sessions(app.wins[0u64].model.tree, "two").len() == 24u64
+            assert tr_find_workspace(app.wins[0u64].model.tree, "two") == .Some(if live { 1u64 } else { 2u64 })
+            // More than the list keeps may close at once, and make room when their time is over.
+            for n in 0..RC_KEPT + 2u64 { app.agent.recent.push(RcEntry { saved: SsRecent { id: "new${n}", ..one.saved.clone() }, window: "win", live_until_ns: 5u64 }) }
+            app.agent.recent.sort_by_key(|r| r.live_until_ns)
+            bt_sync_tree(mut app, mux, 4u64)
+            assert app.agent.recent.len() == RC_KEPT + 2u64
+            bt_sync_tree(mut app, mux, 5u64)
+            assert app.agent.recent.len() == RC_KEPT
+        }
+    }
+}
+
+test "of sessions that closed together the one that was on screen is shown again, else the first, whichever is named" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b", "c", "d"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/state"
+        for (on, named, want) in [("c", "", "c"), ("a", "", "b"), ("c", "b", "c"), ("c", "d", "c"), ("a", "d", "b")] {
+            snt_go(mut app, on)
+            for id in ["b", "c", "d"] { app.wins[0u64].model.tree.sessions[snt_i(app, id)].snooze_ms = if id == on { 0u64 } else { 9_000_000_000_000u64 } }
+            assert agt_run(mut app, "{\"cmd\":\"session.close\",\"args\":{\"targets\":[\"b\",\"c\",\"d\"]}}", mux).contains("\"ok\":true")
+            if named.is_empty() { bt_exec_action(mut app, 1u64, kf_by_name("undo_close"), mux, 0u64) } else { assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"${named}\"}", mux).contains("\"id\":\"${named}\"") }
+            assert app.agent.recent.is_empty() && fwt_at(app, 0u64) == want
+            for id in ["b", "c", "d"] { assert (app.wins[0u64].model.tree.sessions[snt_i(app, id)].snooze_ms == 0u64) == (id == want || id == on) }
+        }
+    }
+}
+
+test "a session of a deleted workspace that is open in another window stays there, and an id is no prefix of another" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rft_two(["a", "b", "ab", "abc"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/state"
+        for id in ["ab", "abc"] { assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"${id}\"}", mux).contains("\"ok\":true") }
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"a\"}", mux).contains("ambiguous recent item: a")
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"ab\"}", mux).contains("\"ok\":true") && tr_find_session(app.wins[0u64].model.tree, "ab") is .Some(_) && app.agent.recent.len() == 1u64
+        for id in ["b", "ab"] { assert tr_move_to_workspace(mut app.wins[0u64].model.tree, id, "two") }
+        assert agt_run(mut app, "{\"cmd\":\"workspace.delete\",\"target\":\"two\"}", mux).contains("\"ok\":true")
+        app.wins[1u64].model.tree.sessions[0u64].id = "ab"
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\"}", mux).contains("\"ok\":true")
+        // It goes to the window that has one of its sessions, and that one is not made twice.
+        let there: u64 = 0u64
+        for w in app.wins { for s in w.model.tree.sessions { if s.id == "ab" { there += 1u64 } } }
+        assert there == 1u64 && tr_find_session(app.wins[1u64].model.tree, "b") is .Some(_)
+    }
+}
+
+/// Whether the holder was told to end, by whoever called it.
+priv fn rot_ended(old: std.os.Fd) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let .Some(w) = mtt_accept(old) else { return false }
+    let since: u64 = std.sys.Clock.now()
+    while !w.gone && dm_elapsed_ns(since, std.sys.Clock.now()) < 2_000_000_000u64 { if !hd_recv(mut w) && !w.gone { dm_sleep_backoff_ms(1u64) } }
+    let told: bool = hd_frame(w.rx.view_of(), 0u64) is .Some(f) && f.kind == HD_KILL
+    let HdWire { fd, .. } = move w
+    std.os.close_quiet(move fd)
+    told
+}
+
+test "a final close of the last session ends its shell though the app quits with it, and other ways to quit leave it" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live,
+        std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Live,
+    } {
+        for (how, scratch, ends) in [("final", false, true), ("final", true, true), ("undoable", false, false), ("window", false, false), ("quit", true, false)] {
+            let dir: str = mtt_dir("last")?
+            defer { let _ = ciot_remove_tree(dir) }
+            let old: std.os.Fd = mtt_holder(dir)?
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = ctt_app(["a"]) else { assert false; return }
+            defer bt_consume_app(move app)
+            app.agent.state_dir = dir.clone()
+            // The holder that is there has the shell of the session, or that of its scratch terminal.
+            let (own, over): (str, str) = if scratch { ("fedcba9876543210-a", "0123456789abcdef-s") } else { ("0123456789abcdef-a", "fedcba9876543210-s") }
+            app.wins[0u64].model.tree.sessions[0u64].panes[0u64].id = own
+            assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"a\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
+            app.wins[0u64].model.tree.sessions[0u64].covers[0u64].id = over
+            app.agent.holder = "/bin/false"
+            app.agent.kept = ["0123456789abcdef"]
+            bt_save_state(mut app, std.sys.Clock.now(), true)
+            match how {
+                "window" => bt_close_window_force(mut app, 1u64, mux),
+                "quit" => {}
+                _ => { assert ca_line(ca_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"a\",\"args\":{\"undoable\":${how == "undoable"}}}", mux, std.sys.Clock.now())).contains("\"ok\":true") }
+            }
+            assert app.wins.is_empty() == (how != "quit")
+            rc_leave(mut app, std.sys.Clock.now())
+            let told: bool = rot_ended(old)
+            std.os.close_quiet(move old)
+            assert told == ends
+            let left: SsFile = std.json.decode<SsFile>(std.sys.Fs.read_text("${dir}/${AG_STATE_NAME}")?)?
+            assert left.windows.len() == 1u64 && left.windows[0u64].sessions.is_empty() == ends && left.recent.len() == (if ends { 1u64 } else { 0u64 })
+            if ends { assert left.recent[0u64].id == "a" && left.recent[0u64].sessions[0u64].scratch is .None }
+        }
+    }
+}
+
+test "no undo outlives the app: quitting ends the shells of a session closed just before, unless the next start opens it" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live,
+        std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Live,
+    } {
+        // Whose shell the holder has, and whether the other session closes too, for good.
+        for (whose, both, ends) in [("pane", false, true), ("scratch", false, true), ("other", false, false), ("pane", true, false)] {
+            let dir: str = mtt_dir("undone")?
+            defer { let _ = ciot_remove_tree(dir) }
+            let old: std.os.Fd = mtt_holder(dir)?
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+            defer bt_consume_app(move app)
+            app.agent.state_dir = dir.clone()
+            assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"b\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
+            let name: fn(bool) -> str = |mine| if mine { "0123456789abcdef-x" } else { "fedcba9876543210-x" }
+            app.wins[0u64].model.tree.sessions[0u64].panes[0u64].id = name(whose == "other")
+            app.wins[0u64].model.tree.sessions[1u64].panes[0u64].id = name(whose == "pane")
+            app.wins[0u64].model.tree.sessions[1u64].covers[0u64].id = name(whose == "scratch")
+            app.agent.holder = "/bin/false"
+            app.agent.kept = ["0123456789abcdef"]
+            bt_save_state(mut app, std.sys.Clock.now(), true)
+            if both { assert ca_line(ca_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"a\"}", mux, std.sys.Clock.now())).contains("\"ok\":true") }
+            assert ca_line(ca_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":true}}", mux, std.sys.Clock.now())).contains("\"ok\":true")
+            assert app.wins.is_empty() == both
+            rc_leave(mut app, std.sys.Clock.now())
+            let told: bool = rot_ended(old)
+            std.os.close_quiet(move old)
+            assert told == ends
+            // What the next start opens is not among the closed as well.
+            let left: SsFile = std.json.decode<SsFile>(std.sys.Fs.read_text("${dir}/${AG_STATE_NAME}")?)?
+            assert left.windows[0u64].sessions.map(|s| s.id.clone()) == [if both { "b" } else { "a" }] && left.recent.map(|r| r.id.clone()) == [if both { "a" } else { "b" }]
+        }
+    }
+}
+
+test "a scratch terminal comes back with a close that is undone, and its shell ends after the time for that" {
     provide {
         NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
         std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
@@ -276,15 +592,37 @@ test "the shell of a scratch terminal ends with a close that can be undone, that
         assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"b\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
         let b: u64 = snt_i(app, "b")
         app.wins[0u64].model.tree.sessions[b].panes[0u64].id = "0123456789abcdef-b"
-        app.agent.kept = ["0123456789abcdef", kp_name(app.wins[0u64].model.tree.sessions[b].covers[0u64].id)]
+        let scratch: str = app.wins[0u64].model.tree.sessions[b].covers[0u64].id.clone()
+        let both: Vec<str> = ["0123456789abcdef", kp_name(scratch)]
+        app.agent.kept = both.clone()
         app.agent.holder = "/bin/false"
         bt_reap_kept(mut app, 0u64)
-        assert app.agent.kept.len() == 2u64
-        assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":true}}", mux).contains("\"undoable\":true")
-        bt_reap_kept(mut app, 0u64)
-        assert app.agent.kept == ["0123456789abcdef"]
+        assert app.agent.kept == both
+        let close: str = "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":true}}"
+        for mode in ["on", "off"] {
+            assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"b\",\"args\":{\"mode\":\"${mode}\"}}", mux).contains("\"ok\":true")
+            assert agt_run(mut app, close, mux).contains("\"undoable\":true")
+            bt_reap_kept(mut app, 0u64)
+            assert app.agent.kept == both && zx_claims(app, 0u64).filter(|r| r.state == "pendingClose").len() == 2u64
+            assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"b\"}", mux).contains("\"ok\":true")
+            bt_sync_tree(mut app, mux, 0u64)
+            let s: view TrSession = app.wins[0u64].model.tree.sessions[snt_i(app, "b")]
+            assert s.covers.len() == 1u64 && s.covers[0u64].id == scratch && s.covers[0u64].hidden == (mode == "off") && fwt_at(app, 0u64) == "b"
+            bt_reap_kept(mut app, RC_GRACE_NS)
+            assert app.agent.kept == both
+        }
+        // One without a holder ended with the close.
+        app.agent.kept = ["0123456789abcdef"]
+        assert agt_run(mut app, close, mux).contains("\"undoable\":true") && app.agent.recent[0u64].saved.sessions[0u64].scratch is .None
+        assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"b\"}", mux).contains("\"ok\":true") && app.wins[0u64].model.tree.sessions[snt_i(app, "b")].covers.is_empty()
+        assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"b\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
+        app.agent.kept = ["0123456789abcdef", kp_name(app.wins[0u64].model.tree.sessions[snt_i(app, "b")].covers[0u64].id)]
+        // Once the time is over both end, and the session reopened then has none.
+        assert agt_run(mut app, close, mux).contains("\"undoable\":true")
         bt_reap_kept(mut app, RC_GRACE_NS)
         assert app.agent.kept.is_empty()
+        app.agent.recent[0u64].live_until_ns = 0u64
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"b\"}", mux).contains("\"ok\":true") && app.wins[0u64].model.tree.sessions[snt_i(app, "b")].covers.is_empty()
     }
 }
 
@@ -386,6 +724,23 @@ test "in a remote window only a close that the host keeps for a while can be tak
         // The host brings a workspace back as one.
         let _ = agt_run(mut app, mn_close_request("workspace.delete", ["one"], "win"), mux)
         assert kept(app) == "b c"
+        // One without sessions goes by its own id, which the host knows too.
+        let _ = tr_add_workspace(mut app.wins[0u64].model.tree, "bare", "Bare", false)
+        let _ = agt_run(mut app, mn_close_request("workspace.delete", ["bare"], "win"), mux)
+        assert kept(app) == "b c bare" && rc_undoable(app, 0u64, 0u64) is .None
+        let at: u64 = tr_find_workspace(app.wins[0u64].model.tree, "bare") ?? 0u64
+        tr_remove_workspace(mut app.wins[0u64].model.tree, app.wins[0u64].model.tree.workspaces[at].id.clone())
+        assert rc_undoable(app, 0u64, 0u64) == .Some("bare")
+
+        let .Some(host) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move host)
+        host.agent.state_dir = "/state"
+        let _ = tr_add_workspace(mut host.wins[0u64].model.tree, "bare", "Bare", false)
+        assert agt_run(mut host, mn_close_request("workspace.delete", ["bare"], "win"), mux).contains("\"ok\":true") && tr_find_workspace(host.wins[0u64].model.tree, "bare") is .None
+        // Its listing says that it is a workspace.
+        let .Ok(own) = (try std.json.Doc.parse(rm_own_tree(host))) else { assert false; return }
+        assert own.root().get("remote") is .Some(r) && mi_recent(r) == rc_list(host.agent) && mi_recent(r)[0u64].workspace
+        assert agt_run(mut host, "{\"cmd\":\"session.undo\",\"target\":\"bare\"}", mux).contains("\"id\":\"bare\"") && tr_find_workspace(host.wins[0u64].model.tree, "bare") is .Some(_)
     }
 }
 
