@@ -1193,12 +1193,15 @@ static NSMenu *g_dock;
 /// What the row stands for, which the app gave with it. Its place in the menu may be another one by now.
 @property(copy) NSString *act;
 @property BOOL off;
+/// The row is off also while this directory is not there.
+@property(copy) NSString *dir;
+@property BOOL gone;
 @property(copy) NSString *key;
 - (void)chosen:(id)sender;
 @end
 
 @implementation AgbPick
-- (BOOL)validateMenuItem:(NSMenuItem *)item { return !self.off; }
+- (BOOL)validateMenuItem:(NSMenuItem *)item { return !self.off && !self.gone; }
 - (void)chosen:(id)sender {
     post(g_menu_host, g_menu_wake, @{ @"kind" : @"menu", @"menu" : self.menu, @"act" : self.act ?: @"" });
 }
@@ -1248,7 +1251,16 @@ static BOOL g_asked;
 /// Of two rows with one key AppKit empties one for good, and Window > Close changes its own with the window in front.
 /// So own rows have their keys only while the menu is open, and none that a stock row has then.
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    if (!g_asked) [self show_keys:YES];
+    if (g_asked) return;
+    [self show_keys:YES];
+    for (NSMenuItem *item in self.itemArray) {
+        if (!is_own(item)) continue;
+        AgbPick *pick = item.representedObject;
+        if (pick.off || !pick.dir.length) continue;
+        BOOL dir = NO;
+        pick.gone = ![NSFileManager.defaultManager fileExistsAtPath:pick.dir isDirectory:&dir] || !dir;
+        item.enabled = !pick.gone;
+    }
 }
 
 - (void)menuWillOpen:(NSMenu *)menu { _open = YES; }
@@ -1290,6 +1302,7 @@ static NSArray<NSMenuItem *> *menu_items(NSString *menu, NSArray<NSDictionary *>
         else {
             item = [[NSMenuItem alloc] initWithTitle:title action:@selector(chosen:) keyEquivalent:@""];
             target.key = row[@"key"];
+            target.dir = row[@"dir"];
             // `show_keys:` puts the key there.
             item.keyEquivalentModifierMask = menu_mods([row[@"mods"] unsignedLongLongValue]);
             // AppKit would put another key in its place on some keyboards, and this one is only for show.
@@ -1375,6 +1388,8 @@ uint64_t agb_menu_test(const uint8_t *menu, size_t menu_len, const uint8_t *item
     NSMenu *in = menu_named(str(menu, menu_len));
     NSArray<NSString *> *way = [str(item, item_len) componentsSeparatedByString:@"\n"];
     for (NSUInteger i = 0; i < way.count; i++) {
+        // As when it opens.
+        if ([in isKindOfClass:AgbMenu.class]) { [in.delegate menuNeedsUpdate:in]; [in.delegate menuDidClose:in]; }
         [in update];
         NSInteger at = [in indexOfItemWithTitle:way[i]];
         if (!in || at < 0 || ![in itemAtIndex:at].enabled) return 0;
