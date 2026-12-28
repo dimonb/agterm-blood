@@ -46,7 +46,7 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   `AGTERM_STATE_DIR` says; the log query and the `agterm` directories named in troubleshooting.md are agterm's.
 > - The default theme is `Blood Dark`, and `default ghostty` in `theme list` stands for the same colors.
 > - Italic text and bold code in `session info --markdown` look like the rest: there are no such fonts.
-> - Accepted but not acted on yet: `window new --minimized`; `session select --no-reveal`; `session close --undoable`; `font`
+> - Accepted but not acted on yet: `session select --no-reveal`; `font`
 >   with a target, window or pane; `pick result` and `pick cancel` with `--window`; `ask open`
 >   with `--pane`, `--pane-id`, and `--style gui` save for `askPending` in `tree`; `session hud` with `--font-size`,
 >   `--size-percent`, `--sticky`, `--no-frame`, `--markdown`, `--pane`, `--pane-id`. Refused:

@@ -852,6 +852,23 @@ priv fn bt_open_window(
     .Some(win_id)
 }
 
+/// Puts a window just opened in the Dock, and hands the front to `back`, where it was. The window is shown for it, as
+/// macOS minimizes only what is on screen.
+priv fn bt_park_window(mut app: BtApp, win_id: u64, back: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !app.agent.hidden && !app.is_headless {
+        bt_step_present_window(mut app.wins[wi], now_ns, false, true)
+        nv_claim(mut app.wins[wi])
+        // It stays on screen then, in front.
+        if NvSys.window_do(win_id, 2u64) != 1u64 { return }
+        app.wins[wi].dock = .Some((true, std.sys.Clock.now()))
+        // No loss of the focus comes for a window that went before it had it.
+        app.wins[wi].model.is_focused = false
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    }
+    bh_leave_front(mut app, win_id, back, mux, now_ns)
+}
+
 priv fn bt_close_window_force(
     mut app: BtApp,
     win_id: u64,
@@ -896,6 +913,20 @@ priv fn bt_close_window_force(
     }
 }
 
+/// Puts another session on screen when `on`, the one that was there, has just closed. The layout alone would take the tab
+/// used last, from any workspace. When a request closes several, all count from where the first one was.
+priv fn bt_after_close(mut m: BtWinModel, on: Option<u64>) {
+    let .Some(si) = on else { return }
+    if tr_tab_index(m.ws, m.tree.sessions[si].tab) is .Some(_) { return }
+    m.unasked = true
+    if m.closed_in.is_empty() { m.closed_in = m.tree.sessions[si].workspace.clone() }
+    let .Some(to) = tr_after_close(m.tree, m.ws, si, m.closed_in) else { return }
+    let front: Option<u64> = tr_tab_index(m.ws, tr_front_tab(m.tree.sessions[to]))
+    let .Some(ti) = (if front is .Some(_) { front } else { tr_tab_index(m.ws, m.tree.sessions[to].tab) }) else { return }
+    let _ = ly_select_tab(mut m.ws, ti)
+    ca_unhide_selected(mut m)
+}
+
 priv fn bt_close_pane_force(
     mut app: BtApp,
     win_id: u64,
@@ -925,7 +956,18 @@ priv fn bt_close_pane_force(
     if mux_id != 0u64 {
         bt_remove_pty(mut app, mux_id, mux)
     }
+    let on: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
+    let own: Option<TabId> = match ly_find_pane(app.wins[wi].model.ws, pane_id) { .Some(loc) => .Some(app.wins[wi].model.ws.tabs[loc.tab_idx].id), .None => .None }
     let _ = ly_close_pane(mut app.wins[wi].model.ws, pane_id)
+    bt_after_close(mut app.wins[wi].model, on)
+    if own is .Some(tab) && tr_tab_index(app.wins[wi].model.ws, tab) is .None {
+        for t in bt_cover_tabs(app.wins[wi].model.tree, tab) {
+            let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+            if tr_tab_index(app.wins[at].model.ws, t) is .Some(ti) { bt_close_tab_only(mut app, win_id, ti, mux, now_ns) }
+        }
+        let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+        wi = at
+    }
     if ly_is_empty(app.wins[wi].model.ws) {
         bt_close_window_force(mut app, win_id, mux)
     } else {
@@ -963,6 +1005,13 @@ priv fn bt_close_tab_force(
     bt_close_tab_only(mut app, win_id, tab_idx, mux, now_ns)
 }
 
+/// The tabs of the scratch terminal and the overlay of the session whose own tab is `own`: they go with it.
+priv fn bt_cover_tabs(t: TrTree, own: TabId) -> Vec<TabId> {
+    let out: Vec<TabId> = Vec.new<TabId>()
+    for s in t.sessions { if s.tab == own { for c in s.covers { if c.tab != own { out.push(c.tab) } } } }
+    out
+}
+
 priv fn bt_close_tab_only(
     mut app: BtApp,
     win_id: u64,
@@ -971,7 +1020,13 @@ priv fn bt_close_tab_only(
     now_ns: u64,
 ) needs { BtPaneHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let on: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
+    let over: Vec<TabId> = if tab_idx < app.wins[wi].model.ws.tabs.len() { bt_cover_tabs(app.wins[wi].model.tree, app.wins[wi].model.ws.tabs[tab_idx].id) } else { Vec.new<TabId>() }
     let pane_ids: Vec<PaneId> = ly_close_tab(mut app.wins[wi].model.ws, tab_idx)
+    bt_after_close(mut app.wins[wi].model, on)
+    for tab in over {
+        if tr_tab_index(app.wins[wi].model.ws, tab) is .Some(ti) { for p in ly_close_tab(mut app.wins[wi].model.ws, ti) { pane_ids.push(p) } }
+    }
     let mux_ids: Vec<u64> = Vec.new<u64>()
     for pid in pane_ids {
         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
@@ -1143,25 +1198,41 @@ priv fn bt_request_close_tab(
     }
 }
 
+/// Asks before window `wi` goes, for as long as `confirm_close` is on and it holds sessions, running or not: a closed
+/// window does not come back. Whether it asked.
+priv fn bt_ask_window_gone(mut app: BtApp, wi: u64, move kind: BtConfirmKind) -> bool needs { ui.WindowHost } {
+    // A window whose first tab is no session yet has what runs in it.
+    let own: u64 = app.wins[wi].model.tree.sessions.len()
+    let held: u64 = if own > 0u64 { own } else { bt_count_running_in_win(app.wins[wi].model) }
+    if !app.cfg.confirm_close || held == 0u64 { return false }
+    let title: str = dm_sanitize_title(tb_window_name(app.wins[wi].model))
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.overlay = BtOverlay.Confirm { kind, running_count: held, title }
+    app.wins[wi].model.dirty = true
+    true
+}
+
 priv fn bt_request_close_window(
     mut app: BtApp,
     win_id: u64,
     mux: view BtMux,
 ) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.Log } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let running: u64 = if mi_of(app, wi) is .Some(_) { 0u64 } else { bt_count_running_in_win(app.wins[wi].model) }
-    if app.cfg.confirm_close && running > 0u64 {
-        let title: str = dm_sanitize_title(tb_window_name(app.wins[wi].model))
-        bt_clear_win_pointer_state(mut app.wins[wi])
-        app.wins[wi].model.overlay = BtOverlay.Confirm {
-            kind: BtConfirmKind.CloseWindow,
-            running_count: running,
-            title,
-        }
-        app.wins[wi].model.dirty = true
-    } else {
-        bt_close_window_force(mut app, win_id, mux)
-    }
+    if !bt_ask_window_gone(mut app, wi, .CloseWindow) { bt_close_window_force(mut app, win_id, mux) }
+}
+
+/// File ▸ Delete Window. The last window stays, and the request says so without a question.
+priv fn bt_request_delete_window(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if pl_windows(app) < 2u64 || !bt_ask_window_gone(mut app, wi, .DeleteWindow) { bt_delete_window(mut app, win_id, mux, now_ns) }
+}
+
+priv fn bt_delete_window(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    // A name typed for another Mac's session is told first, as when a key closes the window.
+    rn_end_all(mut app, mux, now_ns)
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let uuid: str = app.wins[wi].model.uuid.clone()
+    bt_run_request(mut app, win_id, mn_request("window.delete", uuid, []), mux, now_ns)
 }
 
 priv fn bt_pick_quit_owner_idx(wins: [BtWin], focused_win_id: u64) -> Option<u64> {
@@ -1561,7 +1632,8 @@ priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.Windo
     kind
 }
 
-priv fn bt_show_window(mut win: BtWin) needs { ui.WindowHost } {
+priv fn bt_show_window(mut win: BtWin) needs { ui.WindowHost, std.sys.Clock } {
+    win.dock = .Some((false, std.sys.Clock.now()))
     if !win.hidden { win.sh.set_visible(true) }
 }
 
@@ -1604,7 +1676,7 @@ priv fn bt_step_present_window(
     now_ns: u64,
     offscreen: bool,
     force_draw: bool,
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, std.sys.Clock } {
     if !win.sh.is_open() {
         return
     }
