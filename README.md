@@ -149,7 +149,7 @@ forward through the sessions you visited, the overlays, and three more lists. A 
 | Recent sessions | The last ten other sessions of the window, as ⌃Tab has them |
 | Snoozed sessions | Those of every window and when each is back. The row under the pointer has a button that wakes it, a right click opens the menu of its snooze |
 | Attention | The sessions of every window that have a status, as ⌃⇧I has them. The bell is filled and colored while one is blocked |
-| Custom commands | Those of `keymap.conf`. Of more than five, the five run most stand first; `custom-command-usage.json` in the state directory counts the runs |
+| Custom commands | Those of `keymap.conf`. Of more than five, the five run most stand over the others; `custom-command-usage.json` in the state directory counts the runs |
 
 A click on a row goes to the session or runs the command. The arrow keys, Return and Escape work too.
 
@@ -179,7 +179,9 @@ attention_button = true
 | Title bar | `sidebarToggle` `recentSessions` `scratch` `split` `dashboard` `quickTerminal` | `backForward` `snoozed` `overlayToggle` `customCommands` |
 | Sidebar | `newWorkspace` `newSession` `flaggedView` `focusFilter` `workspaceAddSession` `workspaceIcons` `sessionIcons` `workspaceChevrons` `sessionProgress` | |
 
-What is hidden still has its key, its menu item and its command.
+What is hidden still has its key, its menu item and its command. The marks go with the icon that carries them: that a
+workspace is in the focus filter, that a session is split or on another Mac, and a tint of the icon alone. A lost connection
+is then told by the tip of the name. A switch flipped in the settings drops names from its list that this app does not know.
 
 ## Sidebar
 
@@ -242,6 +244,7 @@ macOS asks once whether AgtermBlood may notify, and notifications wait for the a
 |---|---|---|
 | `notification_banners` | `true`, `false` | Without banners the counts and events stay, and `notify` says that it posted none |
 | `notification_badges` | `true`, `false` | Whether counts show on rows and the Dock icon. They are kept meanwhile |
+| `attention_button` | `false`, `true` | "Show attention indicator": the bell in the [title bar](#title-bar) |
 | `badge_reset` | `first-key`, `enter`, `never` | Which key typed in a session clears its count |
 | `dock_bounce` | `off`, `once`, `until-focused` | How the Dock icon bounces for one that comes in the background, with banners off too |
 | `notification_sound` | a system sound, `""` | What the banner of a session plays; that of a failed command or hook is silent |
@@ -270,8 +273,8 @@ Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 | `auto_follow_seconds` | `0`, `5`, `10`, `30`, `60`, `300` | After so long without a key or a click the window goes to the session `blocked` longest, once per wait |
 | `auto_follow_from_active` | `true`, `false` | Whether it also leaves a session whose agent is at work |
 
-Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the switcher, the
-dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is
+Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the switcher,
+a list of the title bar, the dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is
 not followed. From the quick terminal the attention keys step in the window behind it.
 
 ## Snoozed sessions
