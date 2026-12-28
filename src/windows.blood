@@ -531,7 +531,7 @@ priv fn bt_pane_entry(id: PaneId, mux_id: u64, move state: ui.terminal.PaneState
 
 /// An empty terminal of window `wi`, in its fonts and colors.
 priv fn bt_pane_state(app: BtApp, wi: u64, size: vt.GridSize) -> ui.terminal.PaneState needs { ui.WindowHost } {
-    let (theme, theme_kind, _) = bt_resolve_active_theme(app.cfg, app.theme_override)
+    let (theme, theme_kind, _) = th_now(app)
     let state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
         size.rows,
         size.cols,
@@ -717,7 +717,7 @@ priv fn bt_open_window(
     allow_cwd_fallback: bool,
     now_ns: u64,
 ) -> Option<u64> needs { BtHost } {
-    let (theme, _, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override)
+    let (theme, _, is_dark) = th_now(app)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let init_bar_h: f32 = if !is_quick && top_inset > 0.0 { tb_height(app.cfg.toolbar) } else { 0.0 }
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
@@ -826,6 +826,7 @@ priv fn bt_open_window(
         )
     }
     win.model.reduced = app.reduced
+    win.model.system_dark = app.system_dark
     bt_apply_glass(mut win, app.cfg, is_dark, theme)
     let pane_h: f32 = std.f32.max(1.0, win.model.win_h - init_bar_h)
     let initial_size: vt.GridSize = metrics.grid_for(std.f32.max(1.0, win.model.win_w - side_w), pane_h)
@@ -884,6 +885,7 @@ priv fn bt_close_window_force(
     bt_sync_mux_hosts(app, mux, win_id)
     cp_refuse(mut app, wi, .None, mux)
     pk_end(mut app, wi)
+    bt_ask_end_all(mut app, wi)
     let removed_mux: Vec<u64> = Vec.new<u64>()
     match app.wins.try_remove(wi) {
         .Some(win) => {
@@ -1605,18 +1607,22 @@ priv fn bt_split_into(
 }
 
 priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.WindowHost } {
-    // The field that is typed in: the palette's or prompt's, else the one in a sidebar row.
+    // The field that is typed in: the palette's or prompt's, else the one in a sidebar row, else a question's.
     let asks: bool = bt_field_shown(win.model)
-    let field: ui.Id = if asks { ch_palette_field_id() } else { rn_field_id(win.model) }
+    let renames: bool = !asks && win.model.rename is .Some(_)
+    let field: ui.Id = if asks { ch_palette_field_id() } else if renames { rn_field_id(win.model) } else { av_focus_id(win.model) }
     // The scene scrolls a long line itself, so the field measures its glyphs on an endless one.
     if asks { win.model.field.layout(win.sh.host_handle(), ui.FieldFont { size: ap_text(PALETTE_FIELD_FONT_PT, ap_scale(win.model.cfg)), face: ui.FACE_REGULAR }, 1_000_000.0) }
-    else if !field.is_none() { win.model.rename_field.layout(win.sh.host_handle(), ui.FieldFont { size: win.model.tree.look.size.to_f32(), face: ui.FACE_REGULAR }, 1_000_000.0) }
+    else if renames && !field.is_none() { win.model.rename_field.layout(win.sh.host_handle(), ui.FieldFont { size: win.model.tree.look.size.to_f32(), face: ui.FACE_REGULAR }, 1_000_000.0) }
+    av_fit(mut win)
     let at: f32 = win.scene.scroll_of(sb_list_id())
     if at != win.model.side_at { win.model.side_at = at; win.model.look_rev += 1u64 }
+    let themes: f32 = win.scene.scroll_of(th_list_id())
+    win.model.theme_at = themes
     win.scene.invalidate()
     let kind: ui.engine.FrameKind = win.scene.step_host_with(win.model, mut win.sh, bt_draw_window)
     // A list that got shorter moves by itself, and rows drawn as far away may be in sight now.
-    if win.scene.scroll_of(sb_list_id()) != at { win.model.dirty = true }
+    if win.scene.scroll_of(sb_list_id()) != at || win.scene.scroll_of(th_list_id()) != themes { win.model.dirty = true }
     // Only a field already on screen takes the focus, so a new palette shows its caret from the next frame.
     if !field.is_none() && win.scene.focused() != field {
         win.scene.input_with(mut win.model, ui.Input.Focus { id: field }, bt_draw_window, bt_on_msg)
@@ -1624,7 +1630,7 @@ priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.Windo
     }
     win.field_scroll = 0.0
     if !field.is_none() && win.sh.core.ime_cursor.active != 0u32 && win.scene.rect_of(field) is .Some(r) {
-        win.field_scroll = (if asks { win.model.field.caret_x() } else { win.model.rename_field.caret_x() }) - (win.sh.core.ime_cursor.x - r.x)
+        win.field_scroll = (if asks { win.model.field.caret_x() } else if renames { win.model.rename_field.caret_x() } else { av_caret_x(win.model) }) - (win.sh.core.ime_cursor.x - r.x)
     }
     kind
 }
@@ -1632,6 +1638,15 @@ priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.Windo
 priv fn bt_show_window(mut win: BtWin) needs { ui.WindowHost, std.sys.Clock } {
     win.dock = .Some((false, std.sys.Clock.now()))
     if !win.hidden { win.sh.set_visible(true) }
+}
+
+/// Shows a window because a script asked for it. The quick terminal has to know that it is on screen, or its key would show
+/// it once more.
+priv fn bt_raise_for_script(mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    if app.wins[wi].model.is_quick && !app.wins[wi].visible {
+        let quick: u64 = app.wins[wi].model.win_id
+        bt_show_quick_terminal(mut app, quick, mux, now_ns)
+    } else { bt_show_window(mut app.wins[wi]) }
 }
 
 /// A hidden window's frame never reaches a screen, so its submit never reads as finished.
@@ -1653,12 +1668,13 @@ priv fn bt_reveal_row(mut win: BtWin) {
     if at is .Some(r) { bt_scroll_to(mut win, list, list.index(r)) }
 }
 
-/// Scrolls a list just far enough to show one of its rows.
-priv fn bt_scroll_to(mut win: BtWin, list: ui.Id, item: ui.Id) {
+/// Scrolls a list just far enough to show one of its rows, or with `middle` until one out of sight is in the middle.
+priv fn bt_scroll_to(mut win: BtWin, list: ui.Id, item: ui.Id, middle: bool = false) {
     let .Some(area) = win.scene.rect_of(list) else { return }
     let .Some(row) = win.scene.rect_of(item) else { return }
     let dy: f32 = if row.y < area.y { row.y - area.y } else if row.y + row.h > area.y + area.h { row.y + row.h - area.y - area.h } else { 0.0 }
     if dy == 0.0 { return }
+    if middle { dy = row.y + row.h * 0.5 - area.y - area.h * 0.5 }
     win.scene.input_with(mut win.model, ui.Input.Wheel { x: area.x + 20.0, y: area.y + area.h * 0.5, dy }, bt_draw_window, bt_on_msg)
     win.model.dirty = true
 }
@@ -1718,6 +1734,7 @@ priv fn bt_step_present_window(
         kind = bt_win_step_host(mut win)
         if other && kind is ui.engine.FrameKind.Idle { kind = .Paint }
         if win.model.side_reveal { bt_reveal_row(mut win) }
+        if win.model.theme_reveal { th_reveal(mut win) }
         if !offscreen && win.sh.has_cap(ui.CAP_A11Y) {
             if ly_active_pane(win.model.ws) is .Some(pid) {
                 if bt_find_pane_idx(win.model.panes.view_of(), pid) is .Some(pi) {
