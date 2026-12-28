@@ -2,7 +2,8 @@
 /// the window. It is this same binary, started as `agterm-blood __hold`.
 ///
 /// The window talks to it over a unix socket in frames: a kind byte, a little-endian `u32` length, a
-/// payload. The program starts on the first hello, so its first output always has a window to go to.
+/// payload. The program starts on the first hello of a window that opens the pane, so its first output always has a window
+/// to go to.
 /// While no window is attached, the holder's own terminal answers the program's queries.
 ///
 /// Several windows can show one pane, here and over ssh. All get the output; the size follows the one
@@ -16,7 +17,8 @@ priv const HD_INPUT: u8 = 2u8
 priv const HD_SIZE: u8 = 3u8
 priv const HD_KILL: u8 = 4u8
 /// Asks how many windows are attached and, by its first byte, for no text (0), the screen (1), the last
-/// lines (2, with a `u32` count) or everything (3). Whoever asks says no hello, so it is no window itself.
+/// lines (2, with a `u32` count) or everything (3). Whoever only asks says no hello and is no window; a window asks after
+/// its hello, for the answer comes behind the replay.
 priv const HD_ASK: u8 = 5u8
 /// Text for the clipboard of every window that can take it. Whoever sends it says no hello, and hears how many got
 /// it in a `HD_TOLD`. A holder from before this kind skips it and says nothing.
@@ -28,8 +30,24 @@ priv const HD_EXIT: u8 = 19u8
 priv const HD_TEXT: u8 = 20u8
 priv const HD_TOLD: u8 = 21u8
 priv const HD_COPIED: u8 = 22u8
+/// What the program announced while no window was attached, as the escape sequences it could have sent (see `HdMissed`).
+priv const HD_MISSED: u8 = 23u8
+/// The replay just sent is the screen alone, as `HD_BRIEF` asked; a hello without that brings the history. The byte is 1
+/// when the hello gave the program another size.
+priv const HD_MORE: u8 = 24u8
 
-/// What a window can do with `HD_COPIED`, the last byte of its hello. An older window sends none and is not given any.
+/// Bits of the byte after `takes` in a hello. For a window that only looks for what lives: no program is started, one
+/// without a program closes the connection, and the lead stays with the window that has it.
+priv const HD_LIVING: u8 = 1u8
+/// The replay is the screen alone, without its history.
+priv const HD_BRIEF: u8 = 2u8
+/// How much of what the program announced is kept: the newest notifications, up to that many and that many bytes.
+priv const HD_MISSED_NOTES: u64 = 16u64
+priv const HD_MISSED_BYTES: u64 = 32_768u64
+/// The library takes no longer title or text in one piece.
+priv const HD_NOTE_TEXT: u64 = 2_048u64
+
+/// What a window can do with `HD_COPIED`, the byte after the size in its hello. An older window sends none and is not given any.
 priv const HD_TAKES_ALL: u8 = 1u8
 /// It writes an OSC 52 for the terminal it runs in, and those take at most `HD_OSC_TEXT` bytes of text.
 priv const HD_TAKES_OSC: u8 = 2u8
@@ -48,6 +66,8 @@ priv const HD_SETTLE_NS: u64 = 100_000_000u64
 priv const HD_PTY_TOKEN: u64 = 3u64
 /// An escape that goes on for longer is no control sequence waiting for its end.
 priv const HD_MAX_CSI: u64 = 64u64
+/// The same for a string: OSC, DCS or APC. The library drops an OSC over 16384 bytes.
+priv const HD_MAX_STRING: u64 = 20_000u64
 
 priv struct HdWire {
     priv fd: std.os.Fd,
@@ -160,13 +180,17 @@ priv fn hd_size_payload(size: vt.GridSize, pixels: Option<vt.PixelSize>) -> std.
     b
 }
 
-/// The hello of a window: its size and what it does with copied text.
-priv fn hd_hello_payload(move size: std.bytes.Bytes, takes: u8) -> std.bytes.Bytes {
+/// The hello of a window: its size, what it does with copied text, and `HD_LIVING` and `HD_BRIEF`. A window can say hello
+/// again, which clears its screen and brings the replay once more.
+priv fn hd_hello_payload(move size: std.bytes.Bytes, takes: u8, how: u8) -> std.bytes.Bytes {
     size.push_byte(takes)
+    size.push_byte(how)
     size
 }
 
 priv fn hd_parse_takes(p: [u8]) -> u8 { if p.len() > 9u64 { p[9u64] } else { 0u8 } }
+
+priv fn hd_parse_how(p: [u8]) -> u8 { if p.len() > 10u64 { p[10u64] } else { 0u8 } }
 
 priv fn hd_parse_size(p: [u8]) -> Option<(vt.GridSize, Option<vt.PixelSize>)> {
     if p.len() < 9u64 { return .None }
@@ -214,12 +238,89 @@ priv struct HdScreen {
     /// The ordinary screen as it was when a full-screen program covered it: the formatter writes only
     /// the screen on show.
     priv under: str,
-    /// The beginning of a control sequence the program's last output was cut in.
+    /// The same without its history.
+    priv under_brief: str = "",
+    /// The beginning of a control sequence, a string or a character the program's last output was cut in. No window has
+    /// it yet either.
     priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv missed: HdMissed = HdMissed {},
 }
 
-/// What an escape in the program's output does to the alternate screen. `Cut` is a control sequence whose end
-/// is not here yet.
+/// What the program announced while no window was attached, ready to be sent: the first window that comes gets it.
+priv struct HdMissed {
+    priv notes: Vec<HdNote> = Vec.new<HdNote>(),
+    /// The last state of its progress bar.
+    priv progress: str = "",
+    priv bell: bool = false,
+    /// Notifications that come in pieces and are not complete yet.
+    priv pending: Vec<DmNotifPending> = Vec.new<DmNotifPending>(),
+}
+
+priv struct HdNote {
+    /// "" for one without a name.
+    priv name: str,
+    priv text: str,
+}
+
+/// The sequences that ask for the notification again. One with a name keeps it, so that the program can close it.
+priv fn hd_note(n: DmReadyNotif) -> str {
+    let (head, text): (str, str) = ("", "")
+    dm_push_str_capped(mut head, n.title, HD_NOTE_TEXT)
+    dm_push_str_capped(mut text, n.body, HD_NOTE_TEXT)
+    let .Some(id) = n.identifier else { return "\x1b]777;notify;${std.text.replace(dm_sanitize_line_bounded(head, HD_NOTE_TEXT, true), ";", ",")};${dm_sanitize_line_bounded(text, HD_NOTE_TEXT, true)}\x1b\\" }
+    let (title, body) = (std.enc.base64_str(std.bytes.of_str(head), .Standard), std.enc.base64_str(std.bytes.of_str(text), .Standard))
+    "\x1b]99;i=${id}:d=0:e=1;${title}\x1b\\\x1b]99;i=${id}:p=body:e=1;${body}\x1b\\"
+}
+
+/// Keeps what a window would have shown or counted.
+priv fn hd_miss(mut m: HdMissed, ev: vt.Event) {
+    match ev {
+        .Bell => { m.bell = true }
+        .OscExt(.Progress { state, progress }) => {
+            let kind: u64 = match state { .Hidden => 0u64, .Normal => 1u64, .Error => 2u64, .Indeterminate => 3u64, .Paused => 4u64 }
+            let share: str = match progress { .Some(p) => ";${p}", .None => "" }
+            m.progress = if kind == 0u64 { "" } else { "\x1b]9;4;${kind}${share}\x1b\\" }
+        }
+        .OscExt(ext) => match dm_osc_notif(ext, mut m.pending) {
+            .Post(ready) => {
+                m.notes.push(HdNote { name: (ready.identifier ?? "").clone(), text: hd_note(ready) })
+                hd_bound(mut m)
+            }
+            .Dismiss(id) => m.notes.retain(|n| n.name != id),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Drops the oldest notifications over the bounds.
+priv fn hd_bound(mut m: HdMissed) {
+    let size: u64 = 0u64
+    for n in m.notes { size += n.text.len() }
+    while m.notes.len() > HD_MISSED_NOTES || (size > HD_MISSED_BYTES && m.notes.len() > 1u64) {
+        size -= m.notes[0u64].text.len()
+        let _ = m.notes.try_remove(0u64)
+    }
+}
+
+/// Everything kept, as `HD_MISSED` carries it.
+priv fn hd_missed_text(m: HdMissed) -> str {
+    let out: str = ""
+    for n in m.notes { out.push(n.text) }
+    "${out}${m.progress}${if m.bell { "\x07" } else { "" }}"
+}
+
+/// Keeps again what a window was given and did not wait for.
+priv fn hd_give_back(mut m: HdMissed, move given: HdMissed) {
+    let HdMissed { notes, progress, bell, .. } = move given
+    for n in std.mem.replace(mut m.notes, move notes) { m.notes.push(HdNote { name: n.name.clone(), text: n.text.clone() }) }
+    hd_bound(mut m)
+    if m.progress.is_empty() { m.progress = progress }
+    if bell { m.bell = true }
+}
+
+/// What an escape in the program's output does to the alternate screen. `Cut` is a control sequence or a string whose
+/// end is not here yet.
 @derive(Copy, Eq, Show)
 priv enum HdEsc { Other, Enter, Leave, Cut }
 
@@ -228,7 +329,7 @@ priv fn hd_esc(data: [u8], at: u64) -> HdEsc {
     let n: u64 = std.num.min(data.len(), at + HD_MAX_CSI)
     let cut: HdEsc = if n == data.len() { .Cut } else { .Other }
     if at + 1u64 >= n { return cut }
-    if data[at + 1u64] != '[' { return .Other }
+    if data[at + 1u64] != '[' { return if hd_string_cut(data, at) || hd_escape_cut(data, at) { .Cut } else { .Other } }
     if at + 2u64 >= n { return cut }
     let private: bool = data[at + 2u64] == '?'
     let (num, alt): (u64, bool) = (0u64, false)
@@ -244,8 +345,37 @@ priv fn hd_esc(data: [u8], at: u64) -> HdEsc {
     cut
 }
 
-/// Feeds all of `data` but a control sequence cut at its end, which waits in `tail` for the rest. The ordinary
-/// screen is written down each time a full-screen program that stays covers it.
+/// Whether the short escape at `data[at]`, such as the choice of a character set, still waits for its last byte.
+priv fn hd_escape_cut(data: [u8], at: u64) -> bool {
+    if data.len() - at > HD_MAX_CSI { return false }
+    for i in at + 1u64..data.len() { if data[i] < 0x20u8 || data[i] > 0x2Fu8 { return false } }
+    true
+}
+
+/// Whether the escape at `data[at]` starts a string that goes on after `data`. Its rest would be text on a new window.
+priv fn hd_string_cut(data: [u8], at: u64) -> bool {
+    match data[at + 1u64] { ']' | 'P' | '_' | '^' | 'X' => {}, _ => return false }
+    if data.len() - at > HD_MAX_STRING { return false }
+    for i in at + 2u64..data.len() {
+        if data[i] == 0x07u8 || data[i] == 0x18u8 || data[i] == 0x1Au8 { return false }
+        if data[i] == 0x1Bu8 && i + 1u64 < data.len() { return false }
+    }
+    true
+}
+
+/// Where a character that is cut at the end of `data` starts, its length when none is.
+priv fn hd_whole_chars(data: [u8]) -> u64 {
+    for back in 1u64..=std.num.min(3u64, data.len()) {
+        let b: u8 = data[data.len() - back]
+        if b & 0xC0u8 == 0x80u8 { continue }
+        let size: u64 = if b >= 0xF0u8 && b < 0xF5u8 { 4u64 } else if b >= 0xE0u8 && b < 0xF0u8 { 3u64 } else if b >= 0xC2u8 && b < 0xE0u8 { 2u64 } else { 1u64 }
+        return if size > back { data.len() - back } else { data.len() }
+    }
+    data.len()
+}
+
+/// Feeds all of `data` but a control sequence, a string or a character cut at its end, which waits in `tail` for the
+/// rest. The ordinary screen is written down each time a full-screen program that stays covers it.
 priv fn hd_feed(mut s: HdScreen, data: [u8]) {
     let left: u64 = 0u64
     for i in 0u64..data.len() { if data[i] == 0x1Bu8 && hd_esc(data, i) == .Leave { left = i } }
@@ -261,40 +391,52 @@ priv fn hd_feed(mut s: HdScreen, data: [u8]) {
         if esc != .Enter || i < left { continue }
         s.term.feed(data[from..i])
         from = i
-        if !s.term.is_alt_screen() { s.under = vt.format_terminal_vt(s.term, s.rows) }
+        if !s.term.is_alt_screen() {
+            s.under = vt.format_terminal_vt(s.term, s.rows)
+            s.under_brief = vt.format_terminal_vt(s.term, 0u64)
+        }
     }
-    s.term.feed(data[from..data.len()])
+    let end: u64 = std.num.max(from, hd_whole_chars(data))
+    s.term.feed(data[from..end])
+    s.tail.push_bytes(data[end..data.len()])
 }
 
-/// Takes the program's output and returns what its queries should be answered with.
-priv fn hd_screen_feed(mut s: HdScreen, data: [u8]) -> std.bytes.Bytes {
-    if s.tail.is_empty() { hd_feed(mut s, data) } else {
-        let whole: std.bytes.Bytes = std.mem.replace(mut s.tail, std.bytes.Bytes.new())
-        whole.push_bytes(data)
-        hd_feed(mut s, whole.view_of())
-    }
-    if !s.term.is_alt_screen() { s.under = "" }
+/// Takes the program's output and returns the part the windows get now, which is what the screen here has too, and what
+/// its queries should be answered with. What it announces is kept when it is `alone`, without a window.
+priv fn hd_screen_feed(mut s: HdScreen, data: [u8], alone: bool) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let whole: std.bytes.Bytes = std.mem.replace(mut s.tail, std.bytes.Bytes.new())
+    whole.push_bytes(data)
+    hd_feed(mut s, whole.view_of())
+    whole.truncate(whole.len() - s.tail.len())
+    if !s.term.is_alt_screen() { s.under = ""; s.under_brief = "" }
     let events: Vec<vt.Event> = Vec.new<vt.Event>()
     s.term.drain_events(mut events)
     let replies: std.bytes.Bytes = std.bytes.Bytes.new()
-    for e in move events { if move e is .Reply(b) { replies.push_bytes(b.view_of()) } }
-    replies
+    for e in move events { if e is .Reply(b) { replies.push_bytes(b.view_of()) } else if alone { hd_miss(mut s.missed, e) } }
+    (whole, replies)
 }
 
-/// What a fresh terminal of the same size must be fed to look like this one.
-priv fn hd_replay(s: HdScreen) -> str {
+/// What the formatter takes for granted: no margins, wrapping, no origin mode, plain characters.
+priv const HD_PLAIN: str = "\x1b[!p\x1b[?2027h"
+/// What makes a terminal that shows something else empty again. It draws nothing until the replay is in, too.
+priv const HD_CLEAR: str = "\x1b[?2026h\x1b[0m\x1b[?1049l${HD_PLAIN}\x1b[H\x1b[2J\x1b[3J"
+
+/// What a terminal of the same size must be fed to look like this one: a fresh one, or with `again` one that already
+/// showed the pane. `brief` leaves the history out.
+priv fn hd_replay(s: HdScreen, brief: bool, again: bool) -> str {
     let out: str = ""
+    if again { out.push(HD_CLEAR) }
     if s.term.is_alt_screen() {
-        out.push(s.under)
-        out.push("\x1b[0m\x1b[?1049h\x1b[H")
+        out.push(if brief { s.under_brief } else { s.under })
+        // The margins come along to the other screen, and its own old color fills it.
+        out.push("\x1b[0m\x1b[?1049h${HD_PLAIN}\x1b[H\x1b[2J")
     }
-    out.push(vt.format_terminal_vt(s.term, s.rows))
+    out.push(vt.format_terminal_vt(s.term, if brief { 0u64 } else { s.rows }))
     out.push(hd_modes_vt(s.term))
     let (title, cwd) = (s.term.title(), s.term.cwd())
     if !title.is_empty() { out.push("\x1b]2;${title}\x1b\\") }
     if !cwd.is_empty() { out.push("\x1b]7;${cwd}\x1b\\") }
-    // The rest of a sequence cut in two is sent next.
-    out.push(std.text.from_utf8_lossy(s.tail.view_of()))
+    if again { out.push("\x1b[?2026l") }
     out
 }
 
@@ -305,6 +447,12 @@ priv struct HdPeer {
     /// Set by its hello.
     priv size: Option<(vt.GridSize, Option<vt.PixelSize>)>,
     priv takes: u8 = 0u8,
+    /// It has the screen alone, and was told so.
+    priv brief: bool = false,
+    /// So much of what it has not read yet is a replay, which does not make it a slow reader.
+    priv replay: u64 = 0u64,
+    /// What it was given of `HdMissed`, until that is sent.
+    priv given: HdMissed = HdMissed {},
     /// Where a dropped answer was cut (see `hd_drops`).
     priv cut: u8 = 0u8,
 }
@@ -415,11 +563,43 @@ priv fn hd_lead(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: 
     owner = peers[i].id
     let .Some((size, px)) = peers[i].size else { return }
     let same: bool = screen.term.rows() == size.rows && screen.term.cols() == size.cols
+    // A hello knows no pixels, and a change in them alone would make the program draw everything again.
+    if px is .None && same { px = screen.term.pixel_size() }
     screen.term.resize_with_pixels(size, px)
     if held.len() > 0u64 { try { held[0u64].resize(size, px)? } catch { err => dm_report_io("holder: cannot resize the terminal", err) } }
     if repaint && !same {
-        hd_send_output(mut peers[i].wire, std.bytes.of_str("\x1b[?1049l\x1b[0m\x1b[H\x1b[2J\x1b[3J${hd_replay(screen)}"))
+        let brief: bool = peers[i].brief
+        hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen, brief, true)))
+        peers[i].replay = hd_backlog(peers[i].wire)
     }
+}
+
+/// Gives window `i` what was missed, if it can tell that from live output.
+priv fn hd_pass_missed(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen) {
+    let missed: str = hd_missed_text(screen.missed)
+    if missed.is_empty() || peers[i].size is .None || peers[i].wire.gone || peers[i].takes != HD_TAKES_ALL { return }
+    hd_put(mut peers[i].wire.tx, HD_MISSED, std.bytes.of_str(missed))
+    let now: HdMissed = std.mem.replace(mut screen.missed, HdMissed {})
+    // It may still wait for the last ones.
+    hd_give_back(mut now, std.mem.replace(mut peers[i].given, HdMissed {}))
+    peers[i].given = move now
+}
+
+/// Brings window `i`, which just said hello, up to date. `resized`: its size is new to the program. What was missed goes
+/// first, for it is older than the screen, and only to a window that knows it from live output.
+priv fn hd_greet(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, secret: bool, again: bool, resized: bool) {
+    hd_pass_missed(mut peers, i, mut screen)
+    let brief: bool = peers[i].brief
+    hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen, brief, again)))
+    if brief { hd_put(mut peers[i].wire.tx, HD_MORE, [if resized { 1u8 } else { 0u8 }]) }
+    if secret { hd_put(mut peers[i].wire.tx, HD_SECRET, [1u8]) }
+    peers[i].replay = hd_backlog(peers[i].wire)
+}
+
+/// Whether a window is there to hear the program.
+priv fn hd_watched(peers: Vec<HdPeer>) -> bool {
+    for p in peers { if p.size is .Some(_) && !p.wire.gone { return true } }
+    false
 }
 
 /// Queues output for every window that said hello. A follower that stopped reading is let go rather
@@ -427,7 +607,7 @@ priv fn hd_lead(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: 
 priv fn hd_cast(mut peers: Vec<HdPeer>, owner: u64, data: [u8]) {
     for k in 0..peers.len() {
         if peers[k].size is .None { continue }
-        if peers[k].id != owner && hd_backlog(peers[k].wire) > HD_BACKLOG * 8u64 {
+        if peers[k].id != owner && hd_backlog(peers[k].wire) > HD_BACKLOG * 8u64 + peers[k].replay {
             peers[k].wire.gone = true
             continue
         }
@@ -651,15 +831,30 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                 settle_ns = now_ns
                               }
                             },
-                            HD_HELLO | HD_SIZE => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
+                            HD_SIZE => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
                                 peers[i].size = .Some((size, px))
-                                if f.kind == HD_HELLO { peers[i].takes = hd_parse_takes(peers[i].wire.rx.view_of()[f.start..f.end]) }
-                                if f.kind == HD_SIZE {
-                                    if mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, false) }
+                                if mine { hd_lead(mut peers, i, mut screen, mut held, mut owner, false) }
+                            },
+                            HD_HELLO => if hd_parse_size(peers[i].wire.rx.view_of()[f.start..f.end]) is .Some((size, px)) {
+                                let (takes, how): (u8, u8) = {
+                                    let p: [u8] = peers[i].wire.rx.view_of()[f.start..f.end]
+                                    (hd_parse_takes(p), hd_parse_how(p))
+                                }
+                                let (running, living, again): (bool, bool, bool) = (held.len() > 0u64, how & HD_LIVING != 0u8, peers[i].size is .Some(_))
+                                if living && !running {
+                                    peers[i].wire.gone = true
+                                    more = false
                                 } else {
-                                    let running: bool = held.len() > 0u64
-                                    hd_lead(mut peers, i, mut screen, mut held, mut owner, false)
-                                    if !running {
+                                    // A hello knows no pixels; an `HD_SIZE` before it did.
+                                    let pixels: Option<vt.PixelSize> = if px is .None && peers[i].size is .Some((was, known)) && was == size { known } else { px }
+                                    let (rows, cols): (u64, u64) = (screen.term.rows(), screen.term.cols())
+                                    peers[i].size = .Some((size, pixels))
+                                    peers[i].takes = takes
+                                    peers[i].brief = how & HD_BRIEF != 0u8
+                                    if !living || mine || (hd_owner(peers, owner) is .None) { hd_lead(mut peers, i, mut screen, mut held, mut owner, false) }
+                                    if running {
+                                        hd_greet(mut peers, i, mut screen, secret, again, rows != screen.term.rows() || cols != screen.term.cols())
+                                    } else {
                                         let started: Option<ui.terminal.LocalSession> = try {
                                             .Some(ui.terminal.LocalSession.spawn_with_env(words[3u64], words[4u64..words.len()], words[2u64], size, [])?)
                                         } catch { err => { dm_report_io("holder: cannot start the program", err); .None } }
@@ -672,9 +867,6 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                                 kill = true
                                             }
                                         }
-                                    } else {
-                                        hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen)))
-                                        if secret { hd_put(mut peers[i].wire.tx, HD_SECRET, [1u8]) }
                                     }
                                 }
                             },
@@ -699,9 +891,9 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                     .Ready(_) => {
                         again = true
                         settle_ns = now_ns
-                        let replies: std.bytes.Bytes = hd_screen_feed(mut screen, chunk.view_of())
+                        let (out, replies): (std.bytes.Bytes, std.bytes.Bytes) = hd_screen_feed(mut screen, chunk.view_of(), !hd_watched(peers))
                         match to {
-                            .Some(_) => hd_cast(mut peers, owner, chunk.view_of()),
+                            .Some(_) => hd_cast(mut peers, owner, out.view_of()),
                             .None => if replies.len() > 0u64 {
                                 try { let _ = held[0u64].send(replies.view_of())? } catch {
                                     err => if !deaf { deaf = true; dm_report_io("holder: input is lost", err) }
@@ -710,7 +902,11 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                         }
                     }
                     .Pending => {}
-                    .Eof => { eof = true }
+                    .Eof => {
+                        eof = true
+                        // Its end will not come.
+                        hd_cast(mut peers, owner, screen.tail.view_of())
+                    }
                 }
             }
             if settle_ns != 0u64 && !again && dm_elapsed_ns(settle_ns, now_ns) >= HD_SETTLE_NS {
@@ -733,9 +929,17 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
         let k: u64 = 0u64
         while k < peers.len() {
             hd_flush(mut peers[k].wire)
+            let left: u64 = hd_backlog(peers[k].wire)
+            peers[k].replay = std.num.min(peers[k].replay, left)
+            if peers[k].wire.gone || left == 0u64 {
+                let given: HdMissed = std.mem.replace(mut peers[k].given, HdMissed {})
+                if peers[k].wire.gone { hd_give_back(mut screen.missed, move given) }
+            }
             if peers[k].wire.gone {
                 let led: bool = peers[k].id == owner
                 hd_drop_peer(mut peers, mut poller, k)
+                // What it did not wait for, another that is here gets.
+                for j in 0..peers.len() { hd_pass_missed(mut peers, j, mut screen) }
                 if led {
                     owner = 0u64
                     // Whoever still watches takes over.
