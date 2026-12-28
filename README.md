@@ -257,6 +257,19 @@ place. Return, Tab, a click elsewhere or any other command keeps what was typed;
 the automatic one of a session back. When the sidebar is hidden or has no such row, a dialog asks instead. A click on a
 workspace's icon or arrow folds it at once, one on its name half a second later, when no second click came.
 
+A session that comes on screen, or is made, in a folded workspace or under a folded parent opens it on screen, and it folds
+again once the selection leaves. What is saved, and `collapsed` in `tree`, stays folded; `session select --no-reveal` leaves
+the sidebar as it is. **Collapse Workspaces** and `sidebar collapse` fold all but the current workspace.
+
+While the filter of focused workspaces is on, a new workspace joins them, unless it is made with `--collapsed`. Going to a
+session outside of them, by a key, a command, or because the one on screen closed, turns the filter off and keeps the set.
+`workspace go`, ⌘1-9 and the steps between sessions stay inside. `workspace go` and `workspace select` go to the first
+session of a workspace.
+
+Any workspace can be deleted. A window never stays without a session, so with the workspace that holds all of them a new
+session starts first, in the workspace used last of those that stay, else in a new `workspace 1`. In agterm the window
+stays empty. Undo brings the deleted workspace back beside that session.
+
 A ⌘-click adds a session to the selected ones or takes it out, a ⇧-click selects all rows up to it, and a plain click,
 a key or a command that goes to another session selects that one alone. The last one clicked is on screen. A right click
 on one of several selected sessions opens a menu about all of them: clear or set their status, move, flag, snooze, tint
@@ -486,7 +499,8 @@ A remote window shows a whole window of another Mac: `agtermctl window remote op
 workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, copying, renaming, moving, flagging and
 closing sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show
 up here. ⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it
-back, and Terminate ends it. While the Mac can't be reached the last sidebar stays, with the reason on top.
+back, and Terminate ends it. Detached ones also show while the window over there has no others. While the Mac can't be
+reached the last sidebar stays, with the reason on top.
 
 A page that is a session there shows in the remote window too, and as a companion under an attached row, in a view of
 its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. In a remote window ⌘W hides
@@ -687,8 +701,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
-- Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `font` with a target,
-  window or pane when no page is there. It refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+- Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
+  there. It refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - A link in a HUD is underlined, but a click does not open it. The spinner of a HUD stands still.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
