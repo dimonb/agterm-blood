@@ -70,7 +70,9 @@ priv fn ca_toggle(mode: Option<str>, on: str, off: str, current: bool) -> Option
 }
 
 priv fn ca_front_window(app: BtApp) -> Option<u64> {
-    for w in app.wins { if w.model.win_id == app.focused_win_id && !w.model.is_quick { return .Some(w.model.win_id) } }
+    for id in [app.focused_win_id, app.agent.behind] {
+        for w in app.wins { if w.model.win_id == id && !w.model.is_quick { return .Some(id) } }
+    }
     for w in app.wins { if !w.model.is_quick { return .Some(w.model.win_id) } }
     .None
 }
@@ -486,7 +488,7 @@ priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.
     std.json.Writer.finish(move w)
 }
 
-priv fn ca_windows(mut app: BtApp) -> str needs { NvSys, ui.WindowHost } {
+priv fn ca_windows(mut app: BtApp, now_ns: u64) -> str needs { NvSys, ui.WindowHost } {
     for wi in 0..app.wins.len() { nv_claim(mut app.wins[wi]) }
     let w: std.json.Writer = std.json.Writer.new()
     let front: u64 = ca_front_window(app) ?? 0u64
@@ -515,7 +517,7 @@ priv fn ca_windows(mut app: BtApp) -> str needs { NvSys, ui.WindowHost } {
             w.end_object()
             w.field_bool("zoomed", at[5u64] != 0i64)
             w.field_bool("fullscreen", at[6u64] != 0i64)
-            w.field_bool("minimized", at[7u64] != 0i64)
+            w.field_bool("minimized", bh_docked(win, now_ns))
         }
         w.end_object()
     }
@@ -694,10 +696,7 @@ priv fn ca_session_new(
     if parent is .Some(p) {
         wi = p.wi
         place.parent = app.wins[wi].model.tree.sessions[p.i].id.clone()
-        if cwd.is_empty() {
-            let s: view TrSession = app.wins[wi].model.tree.sessions[p.i]
-            if s.panes.len() > 0u64 { cwd = s.panes[0u64].cwd.clone() }
-        }
+        if cwd.is_empty() { cwd = ca_companion_cwd(app, p) }
     } else if rf_any(args, ["after", "before"]) {
         let at: CaAt = match ca_resolve(app, false, ca_str(args, "after") ?? ca_str(args, "before") ?? "", .Some(ca_str(args, "window") ?? "active")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
         wi = at.wi
@@ -757,13 +756,17 @@ priv fn ca_split(
         return .Id(id)
     }
     let shown: bool = panes.len() > 1u64 && !hidden
+    let dir: SplitDir = if ca_str(args, "axis") == .Some("horizontal") { .Vertical } else { .Horizontal }
+    // Asked for the other way, a split that is there turns. Hiding it leaves it as it is.
+    let turns: bool = panes.len() > 1u64 && ca_str(args, "axis") is .Some(_) && ly_first_split(app.wins[at.wi].model.ws.tabs[ti]) != .Some(dir)
     // From a Mac that shows this session too: the focus here is not its user's.
     let keep: bool = ca_str(args, "focus") == .Some("keep")
-    let .Some(want) = ca_toggle(ca_str(args, "mode"), "on", "off", shown) else { return .Fail("invalid split mode: ${ca_str(args, "mode") ?? ""}") }
-    if want == shown { return .Id(id) }
-    if !want || hidden {
+    let .Some(want) = ca_toggle(ca_str(args, "mode"), "on", "off", shown && !turns) else { return .Fail("invalid split mode: ${ca_str(args, "mode") ?? ""}") }
+    if want == shown && !(want && turns) { return .Id(id) }
+    if !want || panes.len() > 1u64 {
         if app.wins[at.wi].model.tree.sessions[at.i].far is .Some(f) && f.link != .Connected { return .Fail("the origin of this session is not connected") }
-        ec_put_away(mut app.wins[at.wi].model, at.i, ti, !want, !keep)
+        if want && turns && ly_turn(mut app.wins[at.wi].model.ws.tabs[ti], dir) { tr_touch(mut app.wins[at.wi].model.tree) }
+        if want != shown { ec_put_away(mut app.wins[at.wi].model, at.i, ti, !want, !keep) }
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
         ec_tell_split(mut app, at.wi, at.i)
         return .Id(id)
@@ -774,7 +777,6 @@ priv fn ca_split(
     let before: u64 = app.wins[at.wi].model.ws.active
     let _ = ly_select_tab(mut app.wins[at.wi].model.ws, ti)
     bt_realize_active(mut app, win_id, mux, now_ns)
-    let dir: SplitDir = if ca_str(args, "axis") == .Some("horizontal") { .Vertical } else { .Horizontal }
     bt_exec_split(mut app, win_id, dir, mux, now_ns)
     if keep { app.wins[at.wi].model.ws.tabs[ti].focused = panes[0u64] }
     if before != ti || keep {
@@ -853,19 +855,31 @@ priv fn ca_close_all(
     closed
 }
 
+/// Whether the request names more than one session.
+priv fn ca_several(named: [(u64, str)]) -> bool {
+    for n in named { if n != named[0u64] { return true } }
+    false
+}
+
+/// Closes the sessions. The shells of one that closes alone end at once, unless the request says `undoable`. Those of
+/// several wait to be undone as one either way, as in agterm, and only who asked is told.
 priv fn ca_close(
-    mut app: BtApp, named: [(u64, str)], mux: view BtMux, now_ns: u64,
+    mut app: BtApp, named: [(u64, str)], undoable: bool, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtPaneHost, std.sys.Clock } {
     let closed: Vec<str> = ca_close_all(mut app, named, mux, now_ns)
+    let several: bool = ca_several(named)
+    if !undoable && !several { rc_end(mut app.agent, closed.view_of(), now_ns) }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     if named.len() == 1u64 { w.field_str("id", named[0u64].1) }
     if closed.len() > 1u64 || named.len() > 1u64 { w.field_u64("affected", closed.len()) }
     ms_write_strings(mut w, "closed", closed.view_of())
-    if closed.len() > 0u64 && app.agent.recent.len() > 0u64 {
-        let last: view RcEntry = app.agent.recent[app.agent.recent.len() - 1u64]
-        if last.live_until_ns > now_ns { w.field_str("undoID", last.saved.id) }
-        w.field_str("recentID", last.saved.id)
+    let kept: Option<(str, bool)> = .None
+    for r in app.agent.recent { if !closed.is_empty() && r.saved.id == closed[0u64] { kept = .Some((r.saved.id.clone(), r.live_until_ns > now_ns)) } }
+    if undoable { w.field_bool("undoable", if kept is .Some((_, live)) { live } else { false }) }
+    if kept is .Some((id, live)) {
+        if undoable && live { w.field_str("undoID", id) }
+        if !several { w.field_str("recentID", id) }
     }
     w.end_object()
     .Result(std.json.Writer.finish(move w))
@@ -987,7 +1001,7 @@ priv fn ca_regroup(
     if convert && !app.wins[wi].model.tree.sessions[at.i].parent.is_empty() { return .Fail("already a companion") }
     let place: TrPlace = tr_place_default()
     place.workspace = app.wins[wi].model.tree.sessions[at.i].workspace.clone()
-    let cwd: str = ca_session_cwd(app, at)
+    let cwd: str = ca_focused_cwd(app, at)
     let made: str = match bt_create_session(mut app, win_id, place, cwd, "", !convert && !ca_bool(args, "noSelect"), mux, now_ns) { .Ok(m) => m.clone(), .Err(e) => return .Fail(e.clone()) }
     let _ = tr_move_beside(mut app.wins[wi].model.tree, made, id, !convert)
     if !convert { return .Id(made) }
@@ -1014,6 +1028,8 @@ priv fn ca_input(
     mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     if !app.agent.hidden { return .Fail("window.input works only under AGTERM_BLOOD_HIDDEN=1") }
+    // It stands in for the user.
+    app.agent.scripted = false
     let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
     let list: std.bytes.Bytes = std.bytes.Bytes.new()
     for thing in ca_strings(args, "things") { list.push_str(thing); list.push_byte(0u8) }
@@ -1091,6 +1107,7 @@ priv fn ca_keep_visible(
     let .Some(from) = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) else { return }
     if tr_visible_instead(app.wins[wi].model.tree, from) is .Some(i) {
         let (win_id, tab): (u64, TabId) = (app.wins[wi].model.win_id, app.wins[wi].model.tree.sessions[i].tab)
+        app.wins[wi].model.unasked = true
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
         ca_unhide_selected(mut app.wins[wi].model)
     }
@@ -1175,8 +1192,8 @@ priv fn ca_go(
     let back: bool = to == "back"
     if back || to == "forward" {
         let .Some((at, i)) = xt_step_back(app.wins[wi].model, back) else { return .Fail("no session to go ${to} to") }
-        app.wins[wi].model.visit_at = at
-        app.wins[wi].model.stepped = true
+        app.wins[wi].model.visit_at = at.to_i64()
+        app.wins[wi].model.unasked = true
         let (tab, id): (TabId, str) = (app.wins[wi].model.tree.sessions[i].tab, app.wins[wi].model.tree.sessions[i].id.clone())
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
         return .Id(id)
@@ -1243,8 +1260,7 @@ priv fn ca_workspace(
     tr_touch(mut app.wins[at.wi].model.tree)
     match cmd {
         "workspace.rename" => {
-            let .Some(name) = ca_str(args, "name") else { return .Fail("workspace.rename requires a name") }
-            app.wins[at.wi].model.tree.workspaces[at.i].name = name
+            app.wins[at.wi].model.tree.workspaces[at.i].name = rn_clean(ca_str(args, "name") ?? "")
         }
         "workspace.move" => if !tr_reorder_workspace(mut app.wins[at.wi].model.tree, at.i, ca_str(args, "to") ?? "") { return .Fail("workspace.move --to must be up, down, top or bottom") },
         "workspace.focus" => {
@@ -1297,7 +1313,9 @@ priv fn ca_workspace(
             let named: Vec<(u64, str)> = Vec.new<(u64, str)>()
             for i in tr_workspace_sessions(app.wins[at.wi].model.tree, id) { named.push((win_id, app.wins[at.wi].model.tree.sessions[i].id.clone())) }
             if named.len() == app.wins[at.wi].model.tree.sessions.len() { return .Fail("cannot delete the workspace holding every session") }
-            let _ = ca_close(mut app, named.view_of(), mux, now_ns)
+            // `undoable` is this app's own: its menus and keys say it, also to the host of a remote window.
+            let closed: Vec<str> = ca_close_all(mut app, named.view_of(), mux, now_ns)
+            if ca_bool(args, "undoable") { rc_join(mut app.agent, closed.view_of()) } else { rc_end(mut app.agent, closed.view_of(), now_ns) }
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 tr_remove_workspace(mut app.wins[wi].model.tree, id)
                 ca_keep_visible(mut app, wi, mux, now_ns)
@@ -1333,7 +1351,7 @@ priv fn ca_session(
     if cmd == "session.close" || cmd == "session.terminate" || cmd == "session.move" {
         let named: Vec<(u64, str)> = match ca_batch(app, target, args) { .Ok(v) => v.clone(), .Err(e) => return .Fail(e) }
         if cmd == "session.move" { return ca_move(mut app, named.view_of(), args) }
-        let res: CaRes = if cmd == "session.close" { ca_close(mut app, named.view_of(), mux, now_ns) } else { rh_terminate(mut app, named.view_of(), mux, now_ns) }
+        let res: CaRes = if cmd == "session.close" { ca_close(mut app, named.view_of(), ca_bool(args, "undoable"), mux, now_ns) } else { rh_terminate(mut app, named.view_of(), ca_bool(args, "undoable"), mux, now_ns) }
         let ids: Vec<str> = Vec.new<str>()
         for n in named { ids.push(n.1.clone()) }
         rc_join(mut app.agent, ids.view_of())
@@ -1502,6 +1520,17 @@ priv fn ca_follow(
     let win_id: u64 = app.wins[at.wi].model.win_id
     let tab: TabId = app.wins[at.wi].model.tree.sessions[at.i].tab
     bt_show_tab(mut app, win_id, tab, mux, now_ns)
+}
+
+priv fn ca_focused_cwd(app: BtApp, at: CaAt) -> str { sb_focused_cwd(app.wins[at.wi].model, app.wins[at.wi].model.tree.sessions[at.i]) }
+
+/// Where a new companion asked for on a session starts. That of a companion is its sibling, and starts where their parent
+/// is, if that is known: a page is nowhere.
+priv fn ca_companion_cwd(app: BtApp, at: CaAt) -> str {
+    let t: view TrTree = app.wins[at.wi].model.tree
+    let up: u64 = tr_find_session(t, t.sessions[at.i].parent) ?? at.i
+    let cwd: str = if pr_is_page(t.sessions[up]) { "" } else { ca_focused_cwd(app, CaAt { wi: at.wi, i: up }) }
+    if cwd.is_empty() { ca_focused_cwd(app, at) } else { cwd }
 }
 
 priv fn ca_session_cwd(app: BtApp, at: CaAt) -> str {
@@ -1806,21 +1835,24 @@ priv fn ca_window_go(mut app: BtApp, to: str, mux: view BtMux, now_ns: u64) -> C
     if open.len() < 2u64 { return .Fail("no other open window to navigate to") }
     let wi: u64 = open[if to == "next" { (at + 1u64) % open.len() } else { (at + open.len() - 1u64) % open.len() }]
     bt_show_window(mut app.wins[wi])
-    app.focused_win_id = app.wins[wi].model.win_id
-    let _ = bh_front(mut app, app.focused_win_id, mux, now_ns)
+    let next: u64 = app.wins[wi].model.win_id
+    bh_take_front(mut app, next, mux, now_ns)
     .Id(app.wins[wi].model.uuid.clone())
 }
 
 priv fn ca_window_cmd(
     mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
-    if cmd == "window.list" { return .Result(ca_windows(mut app)) }
+    if cmd == "window.list" { return .Result(ca_windows(mut app, now_ns)) }
     if cmd == "window.new" {
+        let back: u64 = app.focused_win_id
         let made: Option<u64> = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now_ns)
         let .Some(win_id) = made else { return .Fail("cannot open a window") }
         let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
-        app.wins[wi].model.tree.title = (ca_str(args, "name") ?? "").trim().clone()
-        return .Id(app.wins[wi].model.uuid.clone())
+        app.wins[wi].model.tree.title = rn_clean(ca_str(args, "name") ?? "")
+        let id: str = app.wins[wi].model.uuid.clone()
+        if ca_bool(args, "minimized") { bt_park_window(mut app, win_id, back, mux, now_ns) }
+        return .Id(id)
     }
     if cmd == "window.go" { return ca_window_go(mut app, ca_str(args, "to") ?? "", mux, now_ns) }
     let win_id: u64 = match ca_window(app, target) { .Ok(id) => id, .Err(e) => return .Fail(e) }
@@ -1849,28 +1881,27 @@ priv fn ca_window_cmd(
             // These would put a test window on screen.
             if app.agent.hidden { return .Fail("${cmd} does not work under AGTERM_BLOOD_HIDDEN=1") }
             if cmd == "window.minimize" {
-                if state[6u64] != 0i64 { return .Fail("window is in full screen") }
-                let small: bool = state[7u64] != 0i64
+                let small: bool = bh_docked(app.wins[wi], now_ns)
                 let on: bool = match ca_str(args, "mode") ?? "toggle" {
                     "on" => true, "off" => false, "toggle" => !small,
                     other => return .Fail("invalid mode: ${other}"),
                 }
-                if on != small { let _ = NvSys.window_do(win_id, if on { 2u64 } else { 3u64 }) }
+                if on != small || on != (state[7u64] != 0i64) {
+                    if state[6u64] != 0i64 { return .Fail("cannot minimize a full-screen window — window.fullscreen it first") }
+                    if NvSys.window_do(win_id, if on { 2u64 } else { 3u64 }) == 1u64 { app.wins[wi].dock = .Some((on, std.sys.Clock.now())) }
+                }
+                if on { bh_leave_front(mut app, win_id, 0u64, mux, now_ns) }
             } else {
                 let _ = NvSys.window_do(win_id, if cmd == "window.zoom" { 0u64 } else { 1u64 })
             }
         }
         "window.select" => {
             bt_show_window(mut app.wins[wi])
-            app.focused_win_id = win_id
-            let _ = bh_front(mut app, win_id, mux, now_ns)
+            bh_take_front(mut app, win_id, mux, now_ns)
         }
         "window.close" => bt_close_window_force(mut app, win_id, mux),
         "window.rename" => {
-            let .Some(name) = ca_str(args, "name") else { return .Fail("window.rename requires a name") }
-            app.wins[wi].model.tree.title = name.trim().clone()
-            tr_touch(mut app.wins[wi].model.tree)
-            app.wins[wi].model.dirty = true
+            bt_rename_window(mut app.wins[wi].model, rn_clean(ca_str(args, "name") ?? ""))
         }
         "window.screenshot" => {
             let path: str = ca_str(args, "path") ?? ""
@@ -2020,10 +2051,12 @@ priv fn bt_serve_control(
     }
     for req in bt_ctl_take(ctl) {
         app.agent.asking = req.conn
+        app.agent.scripted = true
         let res: CaRes = match mt_before(mut app, req.line, mux) { .Some(why) => .Fail(why), .None => ca_run(mut app, req.line, mux, now_ns) }
         app.agent.asking = 0u64
         if !(res is .Later) { bt_ctl_reply(ctl, req.conn, ca_line(res)) }
         while app.agent.remote.replies.try_remove(0u64) is .Some(late) { bt_ctl_reply(ctl, late.0, late.1.clone()) }
         bt_sync_tree(mut app, mux, now_ns)
+        app.agent.scripted = false
     }
 }
