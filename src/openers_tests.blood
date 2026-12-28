@@ -1,0 +1,83 @@
+/// `open` lines: how they are read, which file each takes, and which clicks run them.
+namespace bterm
+
+priv fn opt_for(km: BtKeymap, name: str) -> u64 { match op_for(km, name) { .Some(i) => km.openers[i].line, .None => 0u64 } }
+
+test "an open line names files by extension or by whole name, and a name goes first" {
+    let km = cft_map("open *.md,*.MARKDOWN,Makefile  view \"$$AGT_PATH\" # mine\nopen notes.md --error-hud --error-position top --error-pane left  other $${AGT_LINE:-1}\nopen *.png -- --x\n")
+    assert km.notes.is_empty() && km.openers.len() == 3u64
+    for (name, line) in [("a.md", 1u64), ("A.MD", 1u64), ("x.y.Markdown", 1u64), ("Makefile", 1u64), ("makefile", 0u64), ("Makefile.in", 0u64), ("notes.md", 2u64), ("Notes.md", 1u64),
+        (".md", 0u64), ("a.", 0u64), ("md", 0u64), ("a.png", 3u64), ("*.png", 3u64)] { assert opt_for(km, name) == line }
+    assert km.openers[0u64].run.shell == "view \"$$AGT_PATH\"" && km.openers[0u64].run.name == "*.md,*.MARKDOWN,Makefile" && !km.openers[0u64].run.error_hud
+    assert km.openers[1u64].run.position == "top-center" && km.openers[1u64].run.error_pane == "left" && km.openers[2u64].run.shell == "--x"
+    let json: str = jb_keymap_json(km, "/k")
+    assert json.contains("\"openers\":[{\"selectors\":[\"*.md\",\"*.markdown\",\"Makefile\"],\"command\":\"view \\\"$$AGT_PATH\\\"\",\"line\":1},{")
+    assert json.contains("\"line\":2,\"errorHud\":true,\"errorPosition\":\"top-center\",\"errorPane\":\"left\"}") && !jb_keymap_json(cft_map(""), "/k").contains("openers")
+}
+
+test "an open line that means something else is skipped, with the reason" {
+    for (text, why) in [
+        ("open", "needs selectors"), ("open *.md", "nothing to run"), ("open *.md, *.txt x", "empty selector"), ("open ,*.md x", "empty selector"), ("open *.* x", "'*.*' is neither"),
+        ("open *.tar.gz x", "neither"), ("open a/b x", "neither"), ("open a?.md x", "neither"), ("open .. x", "neither"), ("open *.md cmd+e x", "takes no shortcut"),
+        ("open *.md f5|ctrl+a>b x", "takes no shortcut"), ("open *.md --repeat x", "takes no --repeat"), ("open *.md x {AGT_PATH}", "as written"), ("open *.md {AGT_PATH}", "as written"),
+        ("open *.md --error-hud --error-pane middle x", "cannot be 'middle'"), ("open *.md --error-pane left x", "needs --error-hud"),
+    ] {
+        let km = cft_map("${text}\n")
+        assert km.openers.is_empty() && km.notes.len() == 1u64 && km.notes[0u64].line == 1u64 && km.notes[0u64].message.contains(why)
+    }
+    // One letter is as likely a program, as in a command.
+    assert cft_map("open *.md e x\n").openers.len() == 1u64
+}
+
+test "a selector belongs to the last line that has it" {
+    let km = cft_map("open *.md,*.txt a\nopen *.md b\nopen *.TXT,*.txt c\nopen Makefile d\nopen Makefile e\n")
+    assert km.openers.len() == 3u64 && opt_for(km, "a.md") == 2u64 && opt_for(km, "a.txt") == 3u64 && opt_for(km, "Makefile") == 5u64
+    assert km.notes.len() == 3u64 && km.notes[0u64].line == 1u64 && km.notes[0u64].message == "open selector '*.md' is taken by line 2"
+}
+
+test "a plain click on a file named in the text runs its line, and every other click does what it did" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: str = ciot_temp_dir("openers")?
+        defer { let _ = ciot_remove_tree(dir) }
+        for name in ["a.md", "b.txt", "c.zip"] { std.sys.write_text("${dir}/${name}", "x")? }
+        std.sys.Fs.make_dir_all("${dir}/d.md")?
+        provide {
+            NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live,
+            std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+        } {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = ctt_app(["a"]) else { assert false; return }
+            defer bt_consume_app(move app)
+            app.agent.hidden = true
+            // The app's helper is not there, so no line really runs.
+            app.agent.jobs.exe = "/nowhere"
+            app.keymap = cft_map("open *.md,*.zip --error-hud view\n")
+            let pane: PaneId = app.wins[0u64].model.panes[0u64].id
+            // The pane of this app starts with a program that follows the mouse, where ⇧ asks for nothing.
+            let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.wins[0u64].model.panes[0u64].state.feed("\x1b[?1002l\x1b[?1000l", 1u64, mut actions)
+            let ran: fn(BtApp) -> u64 = { a => a.agent.jobs.commands.len() }
+            assert li_click(mut app, 0u64, .Pane(pane), "${dir}/a.md", 7u64, lit_mods(false, false), true)
+            lk_clicks(mut app, mux, 0u64)
+            assert ran(app) == 1u64 && app.agent.jobs.commands[0u64].name == "*.md,*.zip" && app.agent.jobs.commands[0u64].session == "a" && app.agent.jobs.commands[0u64].error_hud
+            let e: AgEvent = app.agent.events[app.agent.events.len() - 1u64].clone()
+            assert e.kind == "opener.run" && e.session == "a" && e.window == "win" && e.payload.contains("\"pane\":\"left\"") && e.payload.contains("a.md\"") && e.payload.contains("\"selector\":\"*.md,*.zip\"")
+            app.agent.look.links = "overlay"
+            // A link that a program made, a file without a page, a folder, ⌘⇧, ⌘⌥, a file without a line of its own, and a HUD.
+            let others: [(LiFrom, str, vt.KeyMods, bool); 7] = [
+                (.Pane(pane), "a.md", lit_mods(false, false), false), (.Pane(pane), "c.zip", lit_mods(false, false), true), (.Pane(pane), "d.md", lit_mods(false, false), true),
+                (.Pane(pane), "a.md", lit_mods(true, false), true), (.Pane(pane), "a.md", lit_mods(false, true), true), (.Pane(pane), "b.txt", lit_mods(false, false), true),
+                (.Hud(pane), "a.md", lit_mods(false, false), true),
+            ]
+            let wrong: str = ""
+            for i in 0..others.len() {
+                let was: u64 = ran(app)
+                assert li_click(mut app, 0u64, others[i].0, "${dir}/${others[i].1}", 0u64, others[i].2, others[i].3)
+                lk_clicks(mut app, mux, 0u64)
+                if ran(app) != was { wrong.push("${i} ") }
+            }
+            assert wrong == ""
+        }
+    }
+}
