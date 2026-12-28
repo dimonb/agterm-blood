@@ -40,6 +40,8 @@ priv struct HuRun {
     priv cols: u64,
     /// The link it is of, as `hl_add` calls it; 0 for none. Only one written as a link is underlined.
     priv link: u64 = 0u64,
+    /// Which piece of the source it is from. An address or a path in plain text ends where its piece does.
+    priv piece: u64 = 0u64,
 }
 
 priv struct HuRow {
@@ -97,9 +99,8 @@ priv struct HuPen {
     priv em: u64 = 0u64,
     priv del: u64 = 0u64,
     priv link: u64 = 0u64,
-    /// What is read, and how far links without a text of their own were found in it.
-    priv source: str = "",
-    priv from: u64 = 0u64,
+    /// Code, tags, links, line ends and changes of style are pieces of their own, and so is the text between them.
+    priv piece: u64 = 0u64,
 }
 
 /// A panel in points, with the rows it shows. `percent` and `tall` are its shares of the pane.
@@ -151,21 +152,15 @@ priv fn hu_unfit(text: str, markdown: bool) -> bool {
     false
 }
 
-priv fn hu_count(text: str) -> u64 {
-    let n: u64 = 0u64
-    for _ in text.chars() { n += 1u64 }
-    n
-}
-
 /// Why `cmd` cannot show such a text, "" when it can: agterm's checks, in its order.
 priv fn hu_refused(cmd: str, message: str, detail: str, markdown: bool) -> str {
     if message.trim().is_empty() { return "${cmd} requires a message" }
     if hu_unfit(message, markdown) || hu_unfit(detail, false) { return "hud text must not contain control characters" }
     let most: u64 = if markdown { HU_TEXT_MAX } else { HU_PLAIN_MAX }
-    if hu_count(message) > most { return "hud message too long (max ${most} characters)" }
+    if message.char_count() > most { return "hud message too long (max ${most} characters)" }
     let links: HlSet = HlSet {}
     if !hu_seen(if markdown { hu_markdown(message, mut links) } else { hu_plain(message, 0u8, mut links) }) { return "${cmd} requires a message" }
-    if hu_count(detail) > HU_PLAIN_MAX { return "hud detail too long (max ${HU_PLAIN_MAX} characters)" }
+    if detail.char_count() > HU_PLAIN_MAX { return "hud detail too long (max ${HU_PLAIN_MAX} characters)" }
     ""
 }
 
@@ -187,38 +182,40 @@ priv fn hu_put(mut pen: HuPen, mut links: HlSet, text: str, link: u64) {
     if pen.em > 0u64 { style = style | HU_ITALIC }
     if pen.del > 0u64 { style = style | HU_STRIKE }
     if link > 0u64 { style = style | HU_LINK }
-    let run: HuRun = HuRun { link, ..hu_run(hu_clean(text), style) }
+    let run: HuRun = HuRun { link, piece: pen.piece, ..hu_run(hu_clean(text), style) }
     if link > 0u64 { links.all[link - 1u64].size += hl_size(run.text) }
     pen.rows[pen.rows.len() - 1u64].push(move run)
 }
 
-/// Whether an address is written in `<` and `>`. The parser also finds bare ones, whose text `hl_find` judges; agterm underlines
-/// only the first kind.
-priv fn hu_angled(mut pen: HuPen, text: str) -> bool {
-    let at: u64 = pen.source[pen.from..].find(text) ?? std.u64.MAX
-    if at == std.u64.MAX { return true }
-    let angled: bool = pen.from + at > 0u64 && pen.source.byte(pen.from + at - 1u64) == '<'
-    pen.from += at + text.len()
-    angled
+/// Adds a text that is a piece of its own.
+priv fn hu_put_own(mut pen: HuPen, mut links: HlSet, text: str, link: u64) {
+    pen.piece += 1u64
+    hu_put(mut pen, mut links, text, link)
+    pen.piece += 1u64
 }
 
 priv fn hu_take(mut pen: HuPen, mut links: HlSet, ev: md.Inline) {
     match ev {
-        .Text { text } | .Html { text } | .Code { text } => hu_put(mut pen, mut links, std.text.from_utf8_lossy(text), pen.link),
+        .Text { text } => hu_put(mut pen, mut links, std.text.from_utf8_lossy(text), pen.link),
+        .Html { text } | .Code { text } => hu_put_own(mut pen, mut links, std.text.from_utf8_lossy(text), pen.link),
         .Autolink { text, kind, .. } => {
-            let (shown, link): (str, u64) = (std.text.from_utf8_lossy(text), pen.link)
-            if link == 0u64 && (kind is .Uri || kind is .Email) && hu_angled(mut pen, shown) {
-                let to: Vec<u8> = std.bytes.of_str(if kind is .Email { "mailto:${shown}" } else { shown.clone() })
-                if hl_target(links, to.view_of()) is .Some(dest) { link = hl_add(mut links, dest) }
-            }
-            hu_put(mut pen, mut links, shown, link)
+            let shown: str = std.text.from_utf8_lossy(text)
+            let front: str = match kind { .Email => "mailto:", .Www => "http://", _ => "" }
+            let link: u64 = if pen.link > 0u64 { pen.link } else { hl_add(mut links, "${front}${shown}") }
+            hu_put_own(mut pen, mut links, shown, link)
         }
-        .Open { tag } => match tag { .Strong => { pen.strong += 1u64 }, .Em => { pen.em += 1u64 }, .Del => { pen.del += 1u64 } },
-        .Close { tag } => match tag { .Strong => { pen.strong -= 1u64 }, .Em => { pen.em -= 1u64 }, .Del => { pen.del -= 1u64 } },
-        .Link { dest, .. } => { pen.link = if hl_target(links, dest) is .Some(to) { hl_add(mut links, to) } else { 0u64 } },
-        .EndLink => { pen.link = 0u64 },
-        .Break { kind } => if kind is .Hard { pen.rows.push(Vec.new<HuRun>()) } else { hu_put(mut pen, mut links, " ", pen.link) },
-        .Image { .. } | .EndImage => {},
+        .Open { tag } => {
+            let n: u64 = match tag { .Strong => { pen.strong += 1u64; pen.strong }, .Em => { pen.em += 1u64; pen.em }, .Del => { pen.del += 1u64; pen.del } }
+            if n == 1u64 { pen.piece += 1u64 }
+        }
+        .Close { tag } => {
+            let n: u64 = match tag { .Strong => { pen.strong -= 1u64; pen.strong }, .Em => { pen.em -= 1u64; pen.em }, .Del => { pen.del -= 1u64; pen.del } }
+            if n == 0u64 { pen.piece += 1u64 }
+        }
+        .Link { dest, .. } => { pen.link = hl_add(mut links, std.text.from_utf8_lossy(dest)); pen.piece += 1u64 },
+        .EndLink => { pen.link = 0u64; pen.piece += 1u64 },
+        .Break { kind } => if kind is .Hard { pen.rows.push(Vec.new<HuRun>()) } else { hu_put_own(mut pen, mut links, " ", pen.link) },
+        .Image { .. } | .EndImage => { pen.piece += 1u64 },
     }
 }
 
@@ -272,7 +269,7 @@ priv fn hu_source(text: str) -> Vec<str> {
 }
 
 priv fn hu_cell(mut inlines: md.Inlines, mut links: HlSet, cell: [u8], base: u8) -> Vec<HuRun> {
-    let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base, source: std.text.from_utf8_lossy(cell) }
+    let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base }
     inlines.parse_cell(cell) { ev => hu_take(mut pen, mut links, ev) }
     let out: Vec<HuRun> = Vec.new<HuRun>()
     for row in pen.rows { for r in row { out.push(r.clone()) } }
@@ -394,7 +391,7 @@ priv fn hu_markdown(source: str, mut links: HlSet) -> Vec<HuLine> {
                     }
                 }
                 .Heading { text, .. } | .Para { text, .. } => {
-                    let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base: if block is .Heading { .. } { HU_BOLD } else { 0u8 }, source: std.text.from_utf8_lossy(text.slice(batch.text)) }
+                    let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base: if block is .Heading { .. } { HU_BOLD } else { 0u8 } }
                     if !task.is_empty() { hu_put(mut pen, mut links, task, 0u64); task = "" }
                     inlines.parse(text.slice(batch.text)) { ev => hu_take(mut pen, mut links, ev) }
                     let HuPen { rows, .. } = move pen
