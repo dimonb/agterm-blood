@@ -454,12 +454,13 @@ up here. ⌘W and Detach only hide a session here and leave it running; Detached
 back, and Terminate ends it. While the Mac can't be reached the last sidebar stays, with the reason on top.
 
 A page that is a session there shows in the remote window too, and as a companion under an attached row, in a view of
-its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. ⌘W hides it; the × on its
-strip and `session overlay close` end it there in a remote window, and close only the row here for an attached one. A
-web address is opened from this Mac. `localhost` would be this Mac's own, so it is refused, also where such a page leads
-later. An HTML, text or markdown file comes over with ssh, and again at a reload: of `--cwd` the whole folder, up to
-1000 files and 32 MB, without links and names that start with a dot. The copies are deleted when the page closes and
-when the app quits. Such a page has no `agterm` object, and cannot be opened in the browser or shown in Finder.
+its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. In a remote window ⌘W hides
+it, and the × on its strip and `session overlay close` end it there; under an attached row all three close only the row
+here. A web address is opened from this Mac. `localhost` would be this Mac's own, so it is refused, also where such a
+page leads later. An HTML, text or markdown file comes over with ssh, and again at a reload: of `--cwd` the whole
+folder, up to 1000 files and 32 MB, without links and names that start with a dot. The copies are deleted when the page
+closes and when the app quits. Such a page has no `agterm` object, and cannot be opened in the browser or shown in
+Finder.
 
 ## Paste and drop
 

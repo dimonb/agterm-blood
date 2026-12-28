@@ -403,7 +403,7 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     [self report];
     emit(self, @"failed", @{ @"error" : @"the page's process ended" });
 }
-- (void)webViewDidClose:(WKWebView *)w { emit(self, @"close", nil); }
+- (void)webViewDidClose:(WKWebView *)w { emit(self, @"closed", nil); }
 - (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c
     forNavigationAction:(WKNavigationAction *)a windowFeatures:(WKWindowFeatures *)f {
     [self offer:a astray:[self astray:a.request.URL]];
