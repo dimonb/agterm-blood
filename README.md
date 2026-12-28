@@ -194,7 +194,7 @@ quick terminal the attention keys step in the window behind it.
 count. Next, previous, back, ⌘1-9, the attention keys, auto-follow, a workspace that is selected and a session that
 closes pass by the snoozed ones. Snoozing the session on screen goes to the most recent one that is left; when there is
 none, it stays there. To open a snoozed session from a palette, a notification, the dashboard, a recent list or with
-`session select` ends its snooze, and its parent's.
+`session select` ends its snooze, and its parent's; one that shows while it is blocked keeps it.
 
 `--wake`, or `snooze_wake` in the settings, says what happens when the session becomes `blocked`:
 
@@ -202,7 +202,8 @@ none, it stays there. To open a snoozed session from a palette, a notification, 
 - `while-blocked`: it shows and alerts for so long. The session on screen keeps its row until you leave it.
 - `on-blocked`: the snooze ends.
 
-A session that is blocked when it is snoozed waits for the next time. A companion without a snooze of its own goes by
+A session that is blocked when it is snoozed waits for the next time, also when it is on another Mac and the link to it
+is lost meanwhile. A companion without a snooze of its own goes by
 its parent's: it shows with the parent beside it, or brings the parent back. `tree` reports `snoozeWake`,
 `snoozeShowing` and `snoozeEffectiveUntil` for both, `snoozedUntil` for a snooze of its own, and the setting as
 `snoozeWakeMode`. What is created or moved under a snoozed parent is away with it.
