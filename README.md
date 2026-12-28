@@ -118,6 +118,24 @@ Refused with the reason: `update.check`, since a build from source has no update
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
 `session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`.
 
+## Title bar
+
+It names the workspace, the session and, when you gave it a name, the window; a session of another Mac has a cloud and
+the name of its host behind it. The context of the session follows; without one the high bar shows what its terminal
+says of itself, else its directory. On the left are the buttons for the sidebar and for going back and forward through
+the sessions you visited, on the right those for the scratch terminal, the split, the overlays, the dashboard and the
+quick terminal. The pictures show what is on screen and what is only hidden. A bar with no room for all of it drops the
+title first, then buttons from the left.
+
+`toolbar` in `config.toml`, or Settings ▸ Appearance, sets its size on a Mac:
+
+```toml
+toolbar = "compact"   # one line; "normal" is higher and has the context on a line of its own; "hidden" has no bar
+```
+
+A hidden bar takes the window's own three buttons with it, and they come back in full screen. The three points at the
+top edge still move the window.
+
 ## Sidebar
 
 The pointer over a workspace brings up a "+" that opens a session there. Rested on a row or a button for a second it
