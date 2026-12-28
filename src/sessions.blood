@@ -38,6 +38,7 @@ priv struct BtAgent {
     priv holder: str,
     /// The holders this app is responsible for.
     priv kept: Vec<str>,
+    priv meet: MtQueue = MtQueue {},
     /// `AGTERM_BLOOD_HIDDEN=1`, for tests: no window appears and nothing takes the focus.
     priv hidden: bool,
     priv jobs: JbState,
@@ -353,7 +354,7 @@ priv fn bt_locale(all: str, ctype: str, lang: str, mac: bool) -> Vec<(str, str)>
     out
 }
 
-/// Rebuilds the saved tabs of a new window. Their shells start when `bt_sync_tree` first shows them.
+/// Rebuilds the saved tabs of a new window. Their shells start when `bt_sync_tree` first shows them; those that still live are connected to before (`mt_step`).
 priv fn bt_restore_layout(mut app: BtApp, win_id: u64, snap: Option<SsWindow>) -> bool {
     let .Some(s) = snap else { return false }
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
@@ -373,26 +374,40 @@ priv fn bt_realize_tab(
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if at >= app.wins[wi].model.ws.tabs.len() { return }
     let missing: Vec<PaneId> = Vec.new<PaneId>()
-    for p in ly_tab_panes(app.wins[wi].model.ws.tabs[at]) {
+    let panes: Vec<PaneId> = ly_tab_panes(app.wins[wi].model.ws.tabs[at])
+    let joined: bool = mt_settle(mut app, wi, panes.view_of(), mux, now_ns)
+    // The dashboard asks for the histories of its panes itself, once they have their font.
+    let dash: Vec<PaneId> = match app.wins[wi].model.dash { .Some(d) => d.panes.clone(), .None => Vec.new<PaneId>() }
+    for p in panes {
+        if !dash.contains(p) { mt_fetch(mut app, wi, p, true, mux, now_ns) }
         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p) is .None { missing.push(p) }
     }
-    if missing.is_empty() { return }
-    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-    let rects: LyLayoutResult = ly_tab_rects(app.wins[wi].model.ws, at, bounds, BT_DIVIDER_PT)
-    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    if missing.is_empty() && !joined { return }
     for p in missing {
-        let rect: LyRect = bounds
-        for r in rects.panes { if r.pane == p { rect = r.rect } }
         let cwd: str = ""
         if bt_find_pane_session(app.wins[wi].model, p) is .Some((si, _)) {
             for tp in app.wins[wi].model.tree.sessions[si].panes { if tp.pane == p { cwd = tp.cwd.clone() } }
         }
         let page: bool = tr_find_cover(app.wins[wi].model.tree, p) is .Some(_)
-        if !bt_spawn_pane(mut app, win_id, p, metrics.grid_for(rect.w, rect.h), if page { "/" } else { cwd }, if page { PG_FILLER.clone() } else { rp_made(app, wi, p) }, !page, mux, now_ns) {
+        if !bt_spawn_pane(mut app, win_id, p, bt_pane_grid(app, wi, at, p), if page { "/" } else { cwd }, if page { PG_FILLER.clone() } else { rp_made(app, wi, p) }, !page, mux, now_ns) {
             let _ = ly_close_pane(mut app.wins[wi].model.ws, p)
         }
     }
     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+/// The size of pane `p` when tab `at` is on the screen.
+priv fn bt_pane_grid(app: BtApp, wi: u64, at: u64, p: PaneId) -> vt.GridSize needs { ui.WindowHost } {
+    let rect: LyRect = bt_pane_rect(app.wins[wi].model, at, p)
+    bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless).grid_for(rect.w, rect.h)
+}
+
+priv fn bt_pane_rect(m: BtWinModel, at: u64, p: PaneId) -> LyRect {
+    if m.dash is .Some(_) { for r in ds_rects(m) { if r.pane == p { return r.rect } } }
+    let bounds: LyRect = if at == m.ws.active { bt_ws_bounds(m) } else { bt_full_bounds(m) }
+    let rect: LyRect = bounds
+    for r in ly_tab_rects(m.ws, at, bounds, BT_DIVIDER_PT).panes { if r.pane == p { rect = r.rect } }
+    rect
 }
 
 /// Creates a session at `place` and returns its id, or why it could not start.
@@ -694,8 +709,8 @@ priv fn bt_types_in(m: BtWinModel, pane: PaneId) -> bool {
 }
 
 /// A notification of session `si`, from a program in `pane` or `notify`: the event, the count, and unless the session is
-/// snoozed the Dock icon and a banner. Without a title it has the session's name.
-priv fn bt_notice(mut app: BtApp, wi: u64, si: u64, own: str, pane: Option<PaneId>, title: str, body: str) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Clock } {
+/// snoozed the Dock icon and a banner, without a sound when it comes `late`. Without a title it has the session's name.
+priv fn bt_notice(mut app: BtApp, wi: u64, si: u64, own: str, pane: Option<PaneId>, title: str, body: str, late: bool) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Clock } {
     let name: str = sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[si])
     let head: str = if title.is_empty() { name.clone() } else { title.clone() }
     let (id, place, window) = (app.wins[wi].model.tree.sessions[si].id.clone(), app.wins[wi].model.tree.sessions[si].workspace.clone(), app.wins[wi].model.uuid.clone())
@@ -712,14 +727,14 @@ priv fn bt_notice(mut app: BtApp, wi: u64, si: u64, own: str, pane: Option<PaneI
     if tr_snoozed(app.wins[wi].model.tree, si) { return }
     bn_bounce(app)
     if !app.cfg.notification_banners { return }
-    if simple_notification(head, body) is .Post(ready) { bt_post_notif(mut app, wi, si, own, ready.title, ready.body) }
+    if simple_notification(head, body) is .Post(ready) { bt_post_notif(mut app, wi, si, own, ready.title, ready.body, late) }
 }
 
 /// Posts a notification of session `si` under its name, so that a click finds the session.
-priv fn bt_post_notif(mut app: BtApp, wi: u64, si: u64, own: str, move title: str, move body: str) needs { NvSys, ui.desktop.Host, std.Log } {
+priv fn bt_post_notif(mut app: BtApp, wi: u64, si: u64, own: str, move title: str, move body: str, silent: bool) needs { NvSys, ui.desktop.Host, std.Log } {
     let name: str = dm_notif_name(app.wins[wi].model.tree.sessions[si].id, own)
     bt_note_posted(mut app.agent, name)
-    dm_run_notif(.Post(DmReadyNotif { title, body, identifier: .Some(name) }), app.cfg.notification_sound)
+    dm_run_notif(.Post(DmReadyNotif { title, body, identifier: .Some(name) }), if silent { "" } else { app.cfg.notification_sound })
 }
 
 priv fn bt_note_posted(mut agent: BtAgent, name: str) {
@@ -735,15 +750,16 @@ priv fn bt_take_back(mut agent: BtAgent, name: str) needs { NvSys, ui.desktop.Ho
     dm_run_notif(.Dismiss(name.clone()), "")
 }
 
-/// What a program in pane `pi` asks to do with a notification. The pane the user types in needs none.
-priv fn bt_pane_notif(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent, now_ns: u64) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Clock } {
+/// What a program in pane `pi` asks to do with a notification. The pane the user types in needs none, unless it is
+/// `late`: the holder kept it while no app was there, and nobody typed.
+priv fn bt_pane_notif(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent, now_ns: u64, late: bool) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Clock } {
     let action: DmNotifAction = dm_osc_notif(ext, mut app.wins[wi].model.panes[pi].notif_buf)
     let pane: PaneId = app.wins[wi].model.panes[pi].id
     if action is .Post(ready) {
         rm_heard(mut app.wins[wi].model, pane)
-        if !bn_paced(mut app.agent, ready.title, ready.body, now_ns) { return }
+        if !late && !bn_paced(mut app.agent, ready.title, ready.body, now_ns) { return }
     }
-    if action is .Post(_) && bt_types_in(app.wins[wi].model, pane) { return }
+    if !late && (action is .Post(_)) && bt_types_in(app.wins[wi].model, pane) { return }
     let at: Option<(u64, u64)> = if app.wins[wi].model.is_quick { .None } else { bt_find_pane_session(app.wins[wi].model, pane) }
     let .Some((si, _)) = at else {
         // The quick terminal has no row to count on.
@@ -767,7 +783,7 @@ priv fn bt_pane_notif(mut app: BtApp, wi: u64, pi: u64, ext: vt.OscExtEvent, now
         .Dismiss(id) => bt_take_back(mut app.agent, dm_notif_name(app.wins[wi].model.tree.sessions[si].id, "${from}/${id}")),
         .Post(ready) => {
             let DmReadyNotif { title, body, identifier } = move ready
-            bt_notice(mut app, wi, si, if identifier is .Some(id) { "${from}/${id}" } else { from }, .Some(pane), title, body)
+            bt_notice(mut app, wi, si, if identifier is .Some(id) { "${from}/${id}" } else { from }, .Some(pane), title, body, late)
         }
     }
 }
