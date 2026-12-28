@@ -1,0 +1,140 @@
+/// Connects a pane to its holder again when the connection ended without a word about the program: the holder let a slow
+/// window go, or the connection broke. The shell lives on, and so does the pane, with its id and what was typed meanwhile.
+///
+/// As in agterm, a pane that comes back this way does not take the lead from a window that has it now.
+namespace bterm
+
+/// The first try is made at once, the next after this, and each later one after twice as long, up to `RL_MOST_NS`.
+priv const RL_FIRST_NS: u64 = 25_000_000u64
+priv const RL_MOST_NS: u64 = 2_000_000_000u64
+/// A pane without a connection for so long says so.
+priv const RL_NOTE_NS: u64 = 1_000_000_000u64
+priv const RL_NOTE: str = "\r\n[the connection to this shell was lost; the shell lives on, trying again]\r\n"
+
+/// A pane whose holder has not answered since its connection was lost.
+@derive(Copy)
+priv struct RlPane {
+    priv mux_id: u64,
+    priv holder: KpHolder,
+    priv since_ns: u64,
+    priv due_ns: u64,
+    priv tries: u64 = 0u64,
+    /// Connected, and waiting for the replay.
+    priv dialed: bool = false,
+    /// The replay has begun: a note would fall into it.
+    priv heard: bool = false,
+    priv noted: bool = false,
+}
+
+priv fn rl_find(app: BtApp, mux_id: u64) -> Option<u64> {
+    for i in 0..app.adrift.len() { if app.adrift[i].mux_id == mux_id { return .Some(i) } }
+    .None
+}
+
+/// In how many milliseconds a pane is to be connected again or to say that it is not.
+priv fn rl_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for a in app.adrift {
+        if !a.dialed { due = .Some(std.num.min(due ?? std.u64.MAX, a.due_ns)) }
+        if !a.noted && !a.heard { due = .Some(std.num.min(due ?? std.u64.MAX, a.since_ns + RL_NOTE_NS)) }
+    }
+    match due { .Some(at) => .Some((at.saturating_sub(now_ns) + 999_999u64) / 1_000_000u64), .None => .None }
+}
+
+priv fn rl_wait_ns(tries: u64) -> u64 { std.num.min(RL_FIRST_NS << std.num.min(tries, 10u64), RL_MOST_NS) }
+
+/// The worker lost the pane's connection. The next turn of the loop makes a new one.
+priv fn rl_lost(mut app: BtApp, mux_id: u64, now_ns: u64) needs { NvSys } {
+    let .Some((wi, pi)) = rl_pane(app, mux_id) else { return }
+    // What comes next is a replay, and no command is to ask a connection that is not there for one.
+    app.wins[wi].model.panes[pi].have = .Coming
+    // The holder tells of a prompt that is still there, but not of one that is gone.
+    app.wins[wi].model.panes[pi].state.set_password_input(false)
+    match rl_find(app, mux_id) {
+        .Some(i) => {
+            app.adrift[i].dialed = false
+            // A replay that broke off has wiped the note.
+            if app.adrift[i].heard { app.adrift[i].noted = false }
+            app.adrift[i].heard = false
+            app.adrift[i].due_ns = now_ns + rl_wait_ns(app.adrift[i].tries)
+            app.adrift[i].tries += 1u64
+        }
+        .None => {
+            let pid: u64 = app.wins[wi].model.panes[pi].holder
+            app.adrift.push(RlPane { mux_id, holder: KpHolder { pid, born: NvSys.started(pid) }, since_ns: now_ns, due_ns: now_ns })
+        }
+    }
+}
+
+/// Output of a pane that is being connected.
+priv fn rl_heard(mut app: BtApp, mux_id: u64) {
+    if rl_find(app, mux_id) is .Some(i) && app.adrift[i].dialed { app.adrift[i].heard = true }
+}
+
+/// The holder answered.
+priv fn rl_done(mut app: BtApp, mux_id: u64) {
+    if rl_find(app, mux_id) is .Some(i) { let _ = app.adrift.try_remove(i) }
+}
+
+priv fn rl_pane(app: BtApp, mux_id: u64) -> Option<(u64, u64)> {
+    let .Some((win_id, pane)) = bt_find_pane_by_mux(app.wins.view_of(), mux_id) else { return .None }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .None }
+    match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) => .Some((wi, pi)), .None => .None }
+}
+
+/// Connects the panes whose time has come. Returns whether it did anything. A holder that is gone ended its program.
+priv fn rl_step(mut app: BtApp, mux: view BtMux, now_ns: u64) -> bool needs { BtHost, ui.terminal.KittyTransferSys } {
+    let did: bool = false
+    let i: u64 = 0u64
+    while i < app.adrift.len() {
+        let a: RlPane = app.adrift[i]
+        let .Some((wi, pi)) = rl_pane(app, a.mux_id) else {
+            let _ = app.adrift.try_remove(i)
+            continue
+        }
+        // Before a new connection, whose replay takes the note away again.
+        if !a.noted && !a.heard && dm_elapsed_ns(a.since_ns, now_ns) >= RL_NOTE_NS {
+            did = true
+            app.adrift[i].noted = true
+            let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            dm_feed_text(mut app.wins[wi].model.panes[pi].state, RL_NOTE, now_ns, mut actions)
+            app.wins[wi].model.dirty = true
+        }
+        if a.dialed || a.due_ns > now_ns { i += 1u64; continue }
+        did = true
+        let nobody: bool = false
+        match kp_try(bt_keep_socket(app, wi, app.wins[wi].model.panes[pi].id), mut nobody) {
+            .Some(fd) => {
+                app.adrift[i].dialed = true
+                rl_dial(mut app, wi, pi, move fd, mux)
+            }
+            .None => {
+                if !kp_lives(a.holder, nobody) {
+                    let _ = app.adrift.try_remove(i)
+                    bt_mux_send_cmd(mux, BtMuxCmd.Remove { mux_id: a.mux_id })
+                    let ended: Vec<BtMuxEvent> = [BtMuxEvent.Exited { mux_id: a.mux_id, exit_status: .Unknown, status: dm_format_exit_status(.Unknown) }]
+                    bt_apply_mux_events(mut app, move ended, mux, now_ns)
+                    // That may have closed other panes, and changed the list.
+                    return true
+                }
+                app.adrift[i].due_ns = now_ns + rl_wait_ns(a.tries)
+                app.adrift[i].tries += 1u64
+            }
+        }
+        i += 1u64
+    }
+    did
+}
+
+/// Says hello on the pane's new connection. The size before it tells the holder that the terminal here is not empty, so
+/// that the replay clears it. A pane nobody sees gets the screen alone.
+priv fn rl_dial(mut app: BtApp, wi: u64, pi: u64, move fd: std.os.Fd, mux: view BtMux) needs { BtPaneHost } {
+    let shown: bool = bt_seen_panes(app.wins[wi].model).contains(pi)
+    let size: vt.GridSize = app.wins[wi].model.panes[pi].state.term.size()
+    let link: HdLink = HdLink { wire: hd_wire(move fd), secret: false, exit: .None }
+    hd_put(mut link.wire.tx, HD_SIZE, hd_size_payload(size, app.wins[wi].model.panes[pi].state.term.pixel_size()).view_of())
+    lk_hello(mut link, size, if shown { HD_LIVING } else { HD_LIVING | HD_BRIEF })
+    app.wins[wi].model.panes[pi].holder = NvSys.peer_pid(link.wire.raw)
+    let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+    bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_link(move link) })
+}

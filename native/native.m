@@ -464,6 +464,29 @@ uint64_t agb_rest(uint64_t ms) {
     @autoreleasepool { return CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)ms / 1000.0, true) == kCFRunLoopRunTimedOut; }
 }
 
+/// Lets SIGTERM and SIGHUP end the wait for events, `agb_rest` as well as AppKit's own. Their handler, `agb_watch_term`,
+/// may not call AppKit; a dispatch source hears of the signal beside it.
+void agb_term_wakes(void) {
+    static dispatch_source_t sources[2];
+    const int signals[2] = {SIGTERM, SIGHUP};
+    for (int i = 0; i < 2; i++) {
+        if (sources[i]) continue;
+        sources[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)signals[i], 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sources[i], ^{
+            NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                           windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+            [NSApp postEvent:wake atStart:NO];
+        });
+        dispatch_resume(sources[i]);
+    }
+}
+
+/// The last event taken from AppKit's queue. Kept, so that no later one gets its address.
+static NSEvent *g_taken;
+void agb_taken_mark(void) { g_taken = NSApp.currentEvent; }
+/// Whether an event was taken since `agb_taken_mark`. Polling one window takes the events of all.
+uint64_t agb_taken_more(void) { return NSApp.currentEvent != g_taken; }
+
 uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
     if (!g_windows) {
         g_windows = [NSMapTable strongToWeakObjectsMapTable];
