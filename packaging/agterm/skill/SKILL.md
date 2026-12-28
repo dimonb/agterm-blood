@@ -50,8 +50,7 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   starts a new session in the workspace used last of those that stay, else in a new `workspace 1`.
 > - Accepted but not acted on yet: `font` with a target, window or pane. Refused: `session lead`, `root` as a workspace,
 >   `--op-id` and `--attach-pending`.
-> - A link in a `session hud --markdown` is underlined, but a click does not open it, and the spinner stands still. A color,
->   spinner or plain text that agterm refuses is taken, and `session overlay open` needs `session hud close` first.
+> - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 
