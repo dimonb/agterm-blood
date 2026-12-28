@@ -1,0 +1,128 @@
+/// The events `pane.focused` and `progress`: what changed since the last look at the panes.
+namespace bterm
+
+/// A move of the focus that does not last this long is none.
+priv const WT_FOCUS_NS: u64 = 100_000_000u64
+
+/// A pane that got the focus, by its id, and since when.
+@derive(Eq, Show)
+priv struct WtFocus {
+    priv id: str,
+    priv since_ns: u64,
+}
+
+/// A progress bar that was told of, and where it was.
+priv struct WtBar {
+    priv id: str,
+    priv window: str,
+    priv workspace: str,
+    priv session: str,
+    priv name: str,
+    priv slot: str,
+    priv bar: PaneProgress,
+}
+
+/// The pane with the focus in a session: the first or the second of its split. An overlay leaves it to the pane below.
+priv fn wt_focused(m: BtWinModel, s: TrSession) -> Option<u64> {
+    let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return .None }
+    let tab: view LyTab = m.ws.tabs[ti]
+    let at: PaneId = tab.focused
+    for o in tab.over { if o.front == at { at = o.base } }
+    for k in 0..s.panes.len() { if s.panes[k].pane == at { return .Some(k) } }
+    .None
+}
+
+/// Reports the pane that has the focus of session `si`, once it stayed there. What a session starts with is no change.
+priv fn wt_focus(mut app: BtApp, wi: u64, si: u64, win: str, now_ns: u64) needs { std.sys.Clock } {
+    let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+    let .Some(k) = wt_focused(app.wins[wi].model, s) else { return }
+    let id: str = s.panes[k].id.clone()
+    if s.seen_pane.is_empty() || s.seen_pane == id {
+        app.wins[wi].model.tree.sessions[si].seen_pane = id
+        app.wins[wi].model.tree.sessions[si].turn = .None
+        return
+    }
+    let since: u64 = match s.turn { .Some(t) if t.id == id => t.since_ns, _ => now_ns }
+    if now_ns < since + WT_FOCUS_NS {
+        app.wins[wi].model.tree.sessions[si].turn = .Some(WtFocus { id, since_ns: since })
+        return
+    }
+    let (session, place, name): (str, str, str) = (s.id.clone(), s.workspace.clone(), s.label.clone())
+    app.wins[wi].model.tree.sessions[si].seen_pane = id.clone()
+    app.wins[wi].model.tree.sessions[si].turn = .None
+    bt_emit(mut app, "pane.focused", win, place, session, bt_payload([("name", name), ("pane", if k == 0u64 { "left" } else { "right" }), ("paneID", id)]))
+}
+
+/// When a new focus has lasted long enough in one of the window's sessions.
+priv fn wt_due(m: BtWinModel) -> Option<u64> {
+    let due: Option<u64> = .None
+    for s in m.tree.sessions { if s.turn is .Some(t) { due = .Some(std.num.min(due ?? std.u64.MAX, t.since_ns + WT_FOCUS_NS)) } }
+    due
+}
+
+/// What becomes of a bar, "" when nobody needs to know: another percentage is no news.
+priv fn wt_step(was: Option<vt.ProgressState>, now: vt.ProgressState) -> str {
+    let running: bool = !(now is .Error | .Paused)
+    let .Some(old) = was else { return if now is .Error { "error" } else if now is .Paused { "paused" } else { "started" } }
+    if running { return if old is .Error | .Paused { "resumed" } else { "" } }
+    if old == now { "" } else if now is .Error { "error" } else { "paused" }
+}
+
+/// Remembers why the bar of a pane goes, for the event that tells of it.
+priv fn wt_end(mut app: BtApp, wi: u64, pane: PaneId, why: str) {
+    let id: str = tr_pane_id(app.wins[wi].model.tree, pane)
+    if !id.is_empty() { app.agent.bar_ends.push((id, why.clone())) }
+}
+
+/// The bars on screen or behind it, by the id of their pane.
+priv fn wt_bars(app: BtApp) -> Vec<WtBar> {
+    let out: Vec<WtBar> = Vec.new<WtBar>()
+    for w in app.wins {
+        if w.model.is_quick { continue }
+        for s in w.model.tree.sessions {
+            for (slot, id, pane) in nt_slots(s) {
+                let own: Option<PaneProgress> = match bt_find_pane_idx(w.model.panes.view_of(), pane) { .Some(pi) => w.model.panes[pi].progress, .None => .None }
+                let .Some(bar) = (if own is .Some(_) { own } else { ec_pane_bar(s, pane) }) else { continue }
+                out.push(WtBar { id: id.clone(), window: w.model.uuid.clone(), workspace: s.workspace.clone(), session: s.id.clone(), name: s.label.clone(), slot: slot.clone(), bar })
+            }
+        }
+    }
+    move out
+}
+
+priv fn wt_lives(app: BtApp, id: str) -> bool {
+    for w in app.wins { for s in w.model.tree.sessions { for x in nt_slots(s) { if x.1 == id { return true } } } }
+    false
+}
+
+/// Reports the bars that began, stopped, went on or went away.
+priv fn wt_progress(mut app: BtApp) needs { std.sys.Clock } {
+    let ends: Vec<(str, str)> = std.mem.replace(mut app.agent.bar_ends, Vec.new<(str, str)>())
+    let now: Vec<WtBar> = wt_bars(app)
+    if now.is_empty() && app.agent.bars.is_empty() { return }
+    let was: Vec<WtBar> = std.mem.replace(mut app.agent.bars, Vec.new<WtBar>())
+    for b in now {
+        let old: Option<vt.ProgressState> = .None
+        for x in was { if x.id == b.id { old = .Some(x.bar.state) } }
+        let step: str = wt_step(old, b.bar.state)
+        if !step.is_empty() { wt_tell(mut app, b, step, "") }
+    }
+    for x in was {
+        let here: bool = false
+        for b in now { if b.id == x.id { here = true } }
+        if here { continue }
+        let why: str = if wt_lives(app, x.id) { "remove" } else { "closed" }
+        for e in ends { if e.0 == x.id { why = e.1.clone() } }
+        wt_tell(mut app, x, "cleared", why)
+    }
+    app.agent.bars = move now
+}
+
+priv fn wt_tell(mut app: BtApp, b: WtBar, step: str, why: str) needs { std.sys.Clock } {
+    let gone: bool = step == "cleared"
+    let state: str = if gone { "" } else { ec_bar_word(b.bar.state) }
+    let percent: str = match b.bar.progress { .Some(n) if !gone => "${n}", _ => "" }
+    bt_emit(mut app, "progress", b.window, b.workspace, b.session, bt_payload([
+        ("name", b.name.clone()), ("pane", b.slot.clone()), ("state", state), ("transition", step.clone()), ("percent", percent), ("reason", why.clone()),
+    ]))
+}
