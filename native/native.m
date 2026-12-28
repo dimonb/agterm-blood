@@ -323,6 +323,12 @@ static NSView *shell_view(NSWindow *w) {
     return w.contentView;
 }
 
+/// Sleeps in the main run loop, where events, wakes and timers arrive as ever, and returns 1 if `ms` passed without any.
+/// AppKit's own wait does the same with much more around it. Whatever ended this one is still to be taken from AppKit.
+uint64_t agb_rest(uint64_t ms) {
+    @autoreleasepool { return CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)ms / 1000.0, true) == kCFRunLoopRunTimedOut; }
+}
+
 uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
     if (!g_windows) {
         g_windows = [NSMapTable strongToWeakObjectsMapTable];
@@ -334,6 +340,8 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
     for (NSWindow *w in NSApp.windows) {
         if (![w.title isEqualToString:want]) continue;
         [g_windows setObject:w forKey:@(win)];
+        // The app keeps its own state; AppKit would encode the window over and over for nothing.
+        w.restorable = NO;
         return 1;
     }
     return 0;
