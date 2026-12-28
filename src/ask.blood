@@ -33,7 +33,7 @@ priv struct AkAsk {
     priv cancel: str,
     /// 0 left, 1 center, 2 right.
     priv align: u64,
-    /// Percent of the session's width; 0 sizes it by content.
+    /// Percent of the width of what it lies over; 0 sizes it by content.
     priv width: u64,
     priv input: AkInput,
     priv placeholder: str,
@@ -51,6 +51,8 @@ priv struct AkAsk {
     priv cursor: u64,
     /// When it cancels itself; 0 never.
     priv until_ns: u64,
+    /// When it came up; 0 unknown.
+    priv since_ns: u64 = 0u64,
     /// The pane it lies over, `.None` for the whole session or window.
     priv pane: Option<PaneId> = .None,
     /// The session a question of the window goes with, "" for none.
@@ -112,13 +114,19 @@ priv fn ak_forbidden(text: str, many: bool) -> bool {
     ak_controls(if many { std.text.replace(text, "\t", " ") } else { text }, true)
 }
 
+/// How long the text is once `text` is in the place of the selection.
+priv fn ak_grown(a: AkAsk, text: str) -> u64 {
+    let selected: str = if a.input is .Multiline { ln_text(a.field.selected()) } else { a.field.selected() }
+    ak_text(a).len() - selected.len() + text.len()
+}
+
 /// Puts a text in the place of the selection. One with control characters or too much of it is refused whole.
 priv fn ak_insert(mut a: AkAsk, text: str, now_ns: u64, pasted: bool = false) -> AkDid {
     let many: bool = a.input is .Multiline
     let line: str = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
     if ak_forbidden(line, many) { return .Nothing }
-    let selected: str = if many { ln_text(a.field.selected()) } else { a.field.selected() }
-    if ak_text(a).len() - selected.len() + line.len() > AK_MAX_TEXT { return .Nothing }
+    if ak_grown(a, line) > AK_MAX_TEXT { return .Nothing }
+    a.lines.goal = .None
     let put: str = if many { ln_pack(line) } else { line }
     let did: ui.FieldAction = if pasted { a.field.paste(put) } else { a.field.commit(put, now_ns) }
     if did is .Changed { ak_edited(mut a) }
@@ -142,8 +150,9 @@ priv fn ak_edit(mut a: AkAsk, ev: ui.engine.HostEvent) -> Option<AkDid> {
         return .Some(ak_insert(mut a, "\n", ev.t_ns))
     }
     if ev.a == ui.engine.HOST_KEY_SPACE {
-        if mods.cmd || mods.ctrl || mods.opt { return .None }
-        return .Some(ak_insert(mut a, " ", ev.t_ns))
+        if mods.cmd || mods.ctrl { return .None }
+        // As the system has it, Option and the space bar are a space that breaks no line.
+        return .Some(ak_insert(mut a, if mods.opt { "\u{a0}" } else { " " }, ev.t_ns))
     }
     if a.input is .Line && (ev.a == ui.engine.HOST_KEY_UP || ev.a == ui.engine.HOST_KEY_DOWN) {
         let end: u64 = if ev.a == ui.engine.HOST_KEY_UP { 0u64 } else { a.field.value.len() }
@@ -183,7 +192,8 @@ priv fn ak_key(mut a: AkAsk, key: i32, shift: bool) -> AkDid {
         ui.engine.HOST_KEY_RIGHT => ak_step_button(mut a, false),
         ui.engine.HOST_KEY_UP => if rows == 0u64 { ak_step_button(mut a, true) } else if a.cursor > 0u64 { a.cursor -= 1u64 },
         ui.engine.HOST_KEY_DOWN => if rows == 0u64 { ak_step_button(mut a, false) } else if a.cursor + 1u64 < rows { a.cursor += 1u64 },
-        ui.engine.HOST_KEY_SPACE => ak_toggle(mut a, a.cursor),
+        // With Command or Control in a text it is a key of the app or nothing.
+        ui.engine.HOST_KEY_SPACE => if ak_takes_text(a) { return .Nothing } else { ak_toggle(mut a, a.cursor) },
         _ => return .Nothing,
     }
     .Changed
@@ -232,6 +242,16 @@ priv fn ak_put(mut m: BtWinModel, at: AkAt, move a: AkAsk) {
     match at {
         .Window => { m.ask = .Some(move a) }
         .Session(si) => { m.tree.sessions[si].ask = .Some(move a) }
+    }
+}
+
+/// Ends a press in a question whose release goes elsewhere.
+priv fn ak_let_go(mut win: BtWin) {
+    win.ask_press = false
+    if av_top(win.model) is .Some(at) && ak_take(mut win.model, at) is .Some(ask) {
+        let a: AkAsk = move ask
+        a.field.release()
+        ak_put(mut win.model, at, move a)
     }
 }
 
@@ -314,7 +334,7 @@ priv fn ak_parse(cmd: str, args: std.json.DocNode, id: str, now_ns: u64) -> Resu
     let multiple: bool = ca_bool(args, "multiple")
     let checked: Vec<str> = ca_strings(args, "checked")
     let choices: Vec<AkChoice> = Vec.new<AkChoice>()
-    let cursor: u64 = 0u64
+    let cursor: Option<u64> = .None
     if list is .Some(items) {
         if items.len() == 0u64 || items.len() > 50u64 { return .Err("ask choices must be 1 to 50") }
         for i in 0..items.len() {
@@ -324,7 +344,7 @@ priv fn ak_parse(cmd: str, args: std.json.DocNode, id: str, now_ns: u64) -> Resu
             for o in choices { if o.id == cid { return .Err("ask choice ids must be unique") } }
             if ak_controls(label, false) || ak_controls(sub, true) { return .Err("ask text must not contain control characters") }
             let on: bool = checked.contains(cid)
-            if on && cursor == 0u64 { cursor = i }
+            if on && cursor is .None { cursor = .Some(i) }
             choices.push(AkChoice { id: cid, label, subtitle: sub, checked: on })
         }
         for i in 0..checked.len() { for k in 0..i { if checked[k] == checked[i] { return .Err("ask checked ids must be unique") } } }
@@ -398,24 +418,12 @@ priv fn ak_parse(cmd: str, args: std.json.DocNode, id: str, now_ns: u64) -> Resu
     .Ok(AkAsk {
         id: id.clone(), title, message, buttons: move buttons, focus, destructive, cancel, align, width, input,
         placeholder: ca_str(args, "placeholder") ?? "", field: move field, choices: move choices, multiple, other, other_on: false,
-        before: .None, cursor, until_ns,
+        before: .None, cursor: cursor ?? 0u64, until_ns, since_ns: now_ns,
     })
 }
 
-/// The pane a question goes over, `.None` for all of its session. It has to be in sight.
-priv fn ak_place(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<Option<PaneId>, str> {
-    match ca_hud_pane(m, si, args, true) {
-        .Ok(pane) => .Ok(pane),
-        .Err(e) => .Err(std.text.replace(e, "hud pane", "ask pane")),
-    }
-}
-
 /// Which pane of session `si` a question lies over, as `tree` names it, "" for none.
-priv fn ak_side(m: BtWinModel, si: u64, pane: Option<PaneId>) -> str {
-    let s: view TrSession = m.tree.sessions[si]
-    for k in 0..s.panes.len() { if pane == .Some(s.panes[k].pane) { return if k == 0u64 { "left" } else { "right" } } }
-    ""
-}
+priv fn ak_side(m: BtWinModel, si: u64, pane: Option<PaneId>) -> str { tr_side(m.tree.sessions[si], pane) }
 
 /// Opens a question. One of the `gui` style is the window's: with a target it goes with that session, which has to be on
 /// screen, and without one it is over the whole window.
@@ -425,6 +433,7 @@ priv fn ak_open(
     let ask: AkAsk = match ak_parse("ask.open", args, bt_fresh_id(), now_ns) { .Ok(a) => move a, .Err(e) => return .Fail(e) }
     let (gui, window): (bool, Option<str>) = (ca_str(args, "style") == .Some("gui"), ca_str(args, "window"))
     if gui && target is .None && (rf_has(args, "pane") || rf_has(args, "paneID")) { return .Fail("--pane requires a session") }
+    if ca_str(args, "pane") is .Some(name) && ca_pane_index(name) is .None { return .Fail("--pane must be left or right") }
     let (wi, side): (u64, str) = (0u64, "")
     if gui && target is .None {
         let win_id: u64 = match ca_window(app, window) { .Ok(id) => id, .Err(e) => return .Fail(e) }
@@ -434,7 +443,7 @@ priv fn ak_open(
         wi = at.wi
         let m: view BtWinModel = app.wins[wi].model
         if gui && (tr_active_session(m.tree, m.ws) != .Some(at.i) || m.zoom is .Some(_) || m.dash is .Some(_)) { return .Fail("session not visible") }
-        ask.pane = match ak_place(m, at.i, args) { .Ok(p) => p, .Err(e) => return .Fail(e) }
+        ask.pane = match ca_hud_pane(m, at.i, args, "ask", true) { .Ok(p) => p, .Err(e) => return .Fail(e) }
         side = ak_side(m, at.i, ask.pane)
         if gui { ask.session = m.tree.sessions[at.i].id.clone() }
         else if m.tree.sessions[at.i].ask is .Some(_) { return .Fail("ask already pending") }
@@ -517,6 +526,8 @@ priv enum AkEvent {
     Paste(str),
     Press(u64),
     Row(u64),
+    /// A click on the text of the free-form row.
+    Other,
     /// The scene moved the caret or the selection of the field: anchor and caret bytes.
     Select(u64, u64),
 }
@@ -534,19 +545,25 @@ priv fn ak_apply(mut app: BtApp, wi: u64, at: AkAt, event: AkEvent, now_ns: u64)
             ak_toggle(mut a, i)
             AkDid.Changed
         }
+        .Other => {
+            a.cursor = a.choices.len()
+            AkDid.Changed
+        }
         .Select(from, to) => {
             a.field.select(from, to)
             AkDid.Changed
         }
     }
-    let result: str = match did { .Press(i) => ak_answer(a, .Some(i)), .Escape => ak_answer(a, .None), _ => "" }
+    // A click or a key this soon may have been meant for what the question covers.
+    let early: bool = a.since_ns > 0u64 && dm_elapsed_ns(a.since_ns, now_ns) < CP_SETTLE_NS
+    let result: str = if early { "" } else { match did { .Press(i) => ak_answer(a, .Some(i)), .Escape => ak_answer(a, .None), _ => "" } }
     ak_put(mut app.wins[wi].model, at, move a)
     app.wins[wi].model.dirty = true
     if !result.is_empty() { bt_ask_end(mut app, wi, at, result) }
 }
 
 /// The same to the question that has the keys.
-priv fn bt_ask_apply(mut app: BtApp, wi: u64, event: AkEvent, now_ns: u64 = 0u64) {
+priv fn bt_ask_apply(mut app: BtApp, wi: u64, event: AkEvent, now_ns: u64) {
     if ak_shown(app.wins[wi].model) is .Some(at) { ak_apply(mut app, wi, at, event, now_ns) }
 }
 
@@ -571,7 +588,7 @@ priv fn bt_ask_field_key(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, now_n
     if ev.kind != ui.engine.EV_KEY { return false }
     let .Some(at) = ak_shown(app.wins[wi].model) else { return false }
     // Several keys can come before the next frame, and each goes by the rows the one before it left.
-    ak_fit(mut app.wins[wi], at)
+    av_fit_at(mut app.wins[wi], at)
     let .Some(ask) = ak_take(mut app.wins[wi].model, at) else { return false }
     let a: AkAsk = move ask
     let did: Option<AkDid> = ak_edit(mut a, ui.engine.HostEvent { t_ns: now_ns, ..ev })
@@ -635,47 +652,6 @@ priv fn ak_action(mut app: BtApp, win_id: u64, action: BtAction, now_ns: u64) ->
         .CloseWindow | .QuitApp => false,
         _ => whole && mb_covered(m, action),
     }
-}
-
-/// A mouse event for a question. One over a pane has only those over its pane, and a press there gives that pane the
-/// focus, and so the question the keys. `false` for what goes to the rest of the window.
-priv fn av_event(
-    mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, text: str, mux: view BtMux, now_ns: u64,
-) -> bool needs { BtHost } {
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
-    let (down, up): (bool, bool) = (ev.kind == ui.engine.EV_DOWN, ev.kind == ui.engine.EV_UP)
-    if !down && !up && ev.kind != ui.engine.EV_MOVE && ev.kind != ui.engine.EV_SCROLL { return false }
-    // The scene gets the end of what began in the dialog, wherever the pointer is by then, and also when the dialog is gone.
-    let held: bool = app.wins[wi].ask_press && !down
-    if up { app.wins[wi].ask_press = false }
-    if !held && !ak_covers(app.wins[wi].model) {
-        if ak_drawn(app.wins[wi].model) is .None { return false }
-        // What was pressed in a terminal or on an edge stays with it.
-        let busy: bool = app.wins[wi].dragging || app.wins[wi].pane_buttons_down != 0u8 || app.wins[wi].bar_press_active
-        let (x, y): (f32, f32) = if ev.kind == ui.engine.EV_SCROLL { (app.wins[wi].pointer_x, app.wins[wi].pointer_y) } else { (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) }
-        if busy || !av_hit(app.wins[wi].model, x, y) {
-            // It has to learn that the pointer left its buttons.
-            if ev.kind == ui.engine.EV_MOVE && !busy { let _ = bt_scene_input(mut app.wins[wi], ev, x, y); app.wins[wi].model.dirty = true }
-            return false
-        }
-        if down { av_focus(mut app, wi, mux, now_ns) }
-    }
-    if down && bt_is_left_button(ev.mods) { app.wins[wi].ask_press = true }
-    bt_handle_overlay_event(mut app, win_id, ev, text, mux, now_ns)
-    true
-}
-
-/// Gives the pane under the question the focus. A program over the whole session stays on screen.
-priv fn av_focus(mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
-    let .Some(si) = ak_drawn(app.wins[wi].model) else { return }
-    let over: Option<PaneId> = match app.wins[wi].model.tree.sessions[si].ask { .Some(a) => a.pane, .None => .None }
-    let .Some(pane) = over else { return }
-    let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, app.wins[wi].model.tree.sessions[si].tab) else { return }
-    if ly_base(app.wins[wi].model.ws.tabs[ti], app.wins[wi].model.ws.tabs[ti].focused) == pane { return }
-    app.wins[wi].model.ws.tabs[ti].focused = pane
-    app.wins[wi].model.dirty = true
-    let win_id: u64 = app.wins[wi].model.win_id
-    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
 }
 
 priv fn bt_ask_event(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, text: str, now_ns: u64) needs { NvSys } {

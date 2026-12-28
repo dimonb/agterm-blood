@@ -42,6 +42,10 @@ priv struct LnRows {
     priv seen: Option<u64> = .None,
     /// Where Up and Down began, so that a short row between long ones does not move the caret aside.
     priv goal: Option<f32> = .None,
+    /// What the wheel has turned that is no whole row yet.
+    priv rest: f32 = 0.0,
+    /// The row of the last press: a quick second one in another row is a first.
+    priv pressed: u64 = 0u64,
 }
 
 /// Breaks the text into rows of `width`, after a space where there is one, and keeps the caret in sight.
@@ -58,6 +62,7 @@ priv fn ln_fit(mut g: LnRows, f: ui.TextField, host: u64, face: u8, width: f32, 
         g.width = width
         g.face = face
         g.seen = .None
+        g.rest = 0.0
     }
     let shown: u64 = std.num.max(std.num.min(std.num.min(std.num.max(g.rows.len(), 5u64), 15u64), most), 1u64)
     let taller: bool = g.shown != shown
@@ -81,7 +86,8 @@ priv fn ln_break(mut rows: Vec<LnRow>, line: str, from: u64, host: u64, face: u8
     let (first, space): (u64, u64) = (0u64, 0u64)
     let k: u64 = 1u64
     while k < all.len() {
-        if all[k].x - all[first].x > width && k > first + 1u64 {
+        // Text from right to left has its first letter at the right end.
+        if std.f32.abs(all[k].x - all[first].x) > width && k > first + 1u64 {
             let cut: u64 = if space > first { space } else { k - 1u64 }
             rows.push(ln_slice(all, first, cut, from, true))
             first = cut
@@ -97,7 +103,9 @@ priv fn ln_break(mut rows: Vec<LnRow>, line: str, from: u64, host: u64, face: u8
 priv fn ln_slice(all: Vec<ui.authority.GlyphStop>, first: u64, last: u64, from: u64, wraps: bool) -> LnRow {
     let stops: Vec<ui.authority.GlyphStop> = Vec.new<ui.authority.GlyphStop>()
     if all.is_empty() { return LnRow { from, to: from, wraps, stops: [ui.authority.GlyphStop { byte: from, x: 0.0 }] } }
-    for k in first..last + 1u64 { stops.push(ui.authority.GlyphStop { byte: from + all[k].byte, x: all[k].x - all[first].x }) }
+    let left: f32 = all[first].x
+    for k in first..last + 1u64 { left = std.f32.min(left, all[k].x) }
+    for k in first..last + 1u64 { stops.push(ui.authority.GlyphStop { byte: from + all[k].byte, x: all[k].x - left }) }
     LnRow { from: from + all[first].byte, to: from + all[last].byte, wraps, stops: move stops }
 }
 
@@ -117,19 +125,24 @@ priv fn ln_x(row: LnRow, byte: u64) -> f32 {
 /// The byte of the row nearest to `x`, or with `under` that of the character there.
 priv fn ln_near(row: LnRow, x: f32, under: bool = false) -> u64 {
     let best: u64 = 0u64
-    // The place after the last character of a row whose line goes on is the start of the next.
-    let count: u64 = if row.wraps && row.stops.len() > 1u64 { row.stops.len() - 1u64 } else { row.stops.len() }
-    for k in 1..count {
-        let edge: f32 = if under { row.stops[k].x } else { (row.stops[k - 1u64].x + row.stops[k].x) * 0.5 }
-        if x >= edge { best = k }
+    for k in 1..ln_places(row) { if std.f32.abs(row.stops[k].x - x) <= std.f32.abs(row.stops[best].x - x) { best = k } }
+    if under {
+        for k in 1..row.stops.len() {
+            let (a, b): (f32, f32) = (row.stops[k - 1u64].x, row.stops[k].x)
+            if x >= std.f32.min(a, b) && x < std.f32.max(a, b) { best = k - 1u64 }
+        }
     }
     row.stops[best].byte
 }
 
+/// How many places the caret has in a row. The one after the last character of a row whose line goes on is the start of the
+/// next.
+priv fn ln_places(row: LnRow) -> u64 { if row.wraps && row.stops.len() > 1u64 { row.stops.len() - 1u64 } else { row.stops.len() } }
+
 /// Where Left and Right with Command go: the start or the end of the row.
 priv fn ln_edge(g: LnRows, byte: u64, right: bool) -> u64 {
     let row: view LnRow = g.rows[ln_row(g, byte)]
-    if right { ln_near(row, 1.0e9) } else { row.from }
+    if right { row.stops[ln_places(row) - 1u64].byte } else { row.from }
 }
 
 priv fn ln_place(mut f: ui.TextField, to: u64, extend: bool) { f.select(if extend { f.selection.anchor } else { to }, to) }
@@ -172,7 +185,10 @@ priv fn ln_mouse(mut f: ui.TextField, mut g: LnRows, ev: ui.engine.HostEvent, x:
     g.goal = .None
     if ev.kind == ui.engine.EV_DOWN {
         let extend: bool = ui.engine.mac_mods(ev.mods).shift
-        let again: bool = !extend && f.pointer.clicks > 0u32 && ev.t_ns > f.pointer.time && ev.t_ns - f.pointer.time <= RN_DOUBLE_NS
+        if g.pressed != at { f.pointer.clicks = 0u32 }
+        g.pressed = at
+        // As the field itself tells a second click, which looks for the character under it and not for the nearest place.
+        let again: bool = !extend && f.pointer.clicks > 0u32 && ev.t_ns > f.pointer.time && ev.t_ns - f.pointer.time <= 450_000_000u64 && std.f32.abs(x - f.pointer.x) <= 4.0
         f.press(ln_near(g.rows[at], x, again), x, extend, ev.t_ns)
         if f.pointer.clicks == 3u32 {
             let (first, last): (u64, u64) = (at, at)
@@ -187,18 +203,26 @@ priv fn ln_mouse(mut f: ui.TextField, mut g: LnRows, ev: ui.engine.HostEvent, x:
     true
 }
 
-/// Scrolls by whole rows. `false` when all of them are in sight.
+/// Scrolls by whole rows, a trackpad's small steps together. `false` when all of them are in sight.
 priv fn ln_wheel(mut g: LnRows, dy: f32) -> bool {
     let most: u64 = g.rows.len().saturating_sub(g.shown)
     if most == 0u64 { return false }
-    let by: u64 = std.f32.max(1.0, std.f32.abs(dy) / LN_ROW_PT).to_u64()
-    g.top = if dy < 0.0 { g.top.saturating_sub(by) } else { std.num.min(g.top + by, most) }
+    if dy * g.rest < 0.0 { g.rest = 0.0 }
+    g.rest += dy
+    let by: u64 = (std.f32.abs(g.rest) / LN_ROW_PT).to_u64()
+    if by == 0u64 { return true }
+    let up: bool = g.rest < 0.0
+    g.rest += by.to_f32() * (if up { LN_ROW_PT } else { 0.0 - LN_ROW_PT })
+    g.top = if up { g.top.saturating_sub(by) } else { std.num.min(g.top + by, most) }
+    if g.top == 0u64 || g.top == most { g.rest = 0.0 }
     true
 }
 
-/// The rows in sight, with the selection behind them, or the caret.
+/// The rows in sight, with the selection behind them, or the caret. A click can ask for a drawing between an edit and the
+/// next frame. The rows are those of the old text then, and are left out.
 priv fn ln_draw(mut v: ui.View<BtMsg>, f: ui.TextField, g: LnRows, ink: ui.StyleId, marked: ui.Color, caret: ui.Color) {
     v.col("lines", ui.Box { h: .Fixed { pt: g.shown.to_f32() * LN_ROW_PT }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if g.rev != .Some(f.rev) { return }
         let (from, to): (u64, u64) = (f.selection.start(), f.selection.end())
         let end: u64 = std.num.min(g.top + g.shown, g.rows.len())
         for i in g.top..end {
@@ -209,8 +233,8 @@ priv fn ln_draw(mut v: ui.View<BtMsg>, f: ui.TextField, g: LnRows, ink: ui.Style
             } else if from <= row.to && to > row.from {
                 // A selected line end shows as a little more than the text.
                 let past: f32 = if to > row.to && !row.wraps { 5.0 } else { 0.0 }
-                let (a, b): (f32, f32) = (ln_x(row, std.num.max(from, row.from)), ln_x(row, std.num.min(to, row.to)) + past)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: a, y, w: b - a, h: LN_ROW_PT }, fill: marked })
+                let (a, b): (f32, f32) = (ln_x(row, std.num.max(from, row.from)), ln_x(row, std.num.min(to, row.to)))
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: std.f32.min(a, b), y, w: std.f32.abs(b - a) + past, h: LN_ROW_PT }, fill: marked })
             }
         }
         for i in g.top..end {

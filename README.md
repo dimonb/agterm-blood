@@ -126,13 +126,14 @@ session is selected there, and ends with it. `follow` raises the window and sele
 
 `ask.open` places its question as agterm does. It lies over its session, or with `pane` or `paneID` over that pane
 alone: the other pane stays usable, and the question takes the keys while its pane has the focus, which a click on it
-gives. Under the scratch terminal, a zoom or the dashboard it is out of sight, and it ends with its pane. With `style:
-gui` it is the window's: it takes every key, and shares its place with `pick.open`, so while one is open the other is
-refused. With a `target` that has to be the session on screen, and the question ends when another one comes there.
-`follow` raises the window and selects nothing. The text of a question is a field with a caret, a selection, undo and
-the clipboard; one of several lines grows from 5 rows to 15, and ⌘Return answers there. Without a default button Return
-presses the first one that is not the destructive one. `ask.result`, `ask.cancel`, `pick.result` and `pick.cancel` with
-a `window` know only what was open in that one.
+gives. One over a pane is out of sight under the scratch terminal, a zoom or the dashboard, and ends with its pane. One
+over the session shows in a zoom too, unlike in agterm. With `style: gui` it is the window's: it takes every key, and
+shares its place with `pick.open`, so while one is open the other is refused. With a `target` that has to be the session
+on screen, and the question ends when another one comes there. `follow` raises the window and selects nothing. The text
+of a question is a field with a caret, a selection, undo and the clipboard; one of several lines grows from 5 rows to
+15, and ⌘Return answers there. Without a default button Return presses the first one that is not the destructive one. In
+its first half second a question takes no answer: the key may have been meant for the shell. `ask.result`, `ask.cancel`,
+`pick.result` and `pick.cancel` with a `window` know only what was open in that one.
 
 `version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
 A binary from `make build` has no bundle and tells only its version.
@@ -655,8 +656,8 @@ remote window takes no folders, as its sessions run on the other Mac.
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
   --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME
-  --dark`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and
-  `--attach-pending`.
+  --dark`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme set` without
+  a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
