@@ -3239,7 +3239,7 @@ holds its session id there. A list with no remote entries carries no `host` fiel
 `agtermctl recent open [ID] [--window W] [--attach-pending]` — reopen the entry with that id or unique prefix, or the newest
 with no id. The session returns under its original id, and in `rerun` and `live` modes a new shell runs its
 pane's `session restore` pin; a pane without one never replays its captured command. Inside the undo grace the
-running shell comes back instead. It goes to `--window` or the frontmost window,
+running shell comes back instead. It goes to `--window`, else to the window it was closed in or the frontmost one,
 unless another window already holds its session or workspace; the window is not raised. Returns
 `result.recentOpen`: `item` (the entry, as `list` shows it), `window` (where it went) and `complete`,
 false when the entry is still in the list afterwards; a Mac answering a remote window adds `restored`, every row
