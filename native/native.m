@@ -111,6 +111,114 @@ uint64_t agb_key_base(uint64_t vk) {
     return err == noErr && n == 1 ? out[0] : 0;
 }
 
+static void end_wait(void);
+static BOOL hidden_run(void);
+
+/// Made-up layouts of a test run, in place of the user's. macOS has one layout for all apps, so a test may not touch it.
+static NSDictionary<NSString *, NSString *> *g_own_layouts;
+static NSString *g_own_layout;
+static BOOL g_own_focus;
+static BOOL g_layout_moved;
+
+static void layout_moved(void) {
+    g_layout_moved = YES;
+    end_wait();
+}
+
+void agb_own_layouts(void) {
+    if (g_own_layouts) return;
+    g_own_layout = @"com.apple.keylayout.Russian";
+    g_own_layouts = @{@"com.apple.keylayout.US" : @"U.S.", @"com.apple.keylayout.Russian" : @"Russian", @"com.apple.keylayout.German" : @"German"};
+}
+
+uint64_t agb_layout_test(uint64_t focus, const uint8_t *ident, size_t len) {
+    if (!g_own_layouts) return 0;
+    g_own_focus = focus != 0;
+    if (len) g_own_layout = str(ident, len);
+    layout_moved();
+    return 1;
+}
+
+static NSString *source_text(TISInputSourceRef source, CFStringRef key) {
+    CFStringRef text = TISGetInputSourceProperty(source, key);
+    return text ? [(__bridge NSString *)text copy] : nil;
+}
+
+/// The keyboard layouts and input methods that are turned on and that a program may select.
+static NSArray *layout_sources(void) {
+    NSDictionary *filter = @{(__bridge id)kTISPropertyInputSourceCategory : (__bridge id)kTISCategoryKeyboardInputSource,
+                             (__bridge id)kTISPropertyInputSourceIsSelectCapable : @YES};
+    return CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false)) ?: @[];
+}
+
+uint64_t agb_layout(uint8_t *out, size_t cap) {
+    NSString *ident = g_own_layout;
+    if (!g_own_layouts) {
+        if (hidden_run()) return 0;
+        TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+        if (!source) return 0;
+        ident = source_text(source, kTISPropertyInputSourceID);
+        CFRelease(source);
+    }
+    return copy_out([ident ?: @"" dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+}
+
+uint64_t agb_layouts(uint8_t *out, size_t cap) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    if (g_own_layouts) {
+        for (NSString *ident in [g_own_layouts.allKeys sortedArrayUsingSelector:@selector(compare:)])
+            [lines addObject:[NSString stringWithFormat:@"%@\t%@", ident, g_own_layouts[ident]]];
+    } else if (!hidden_run()) {
+        for (id one in layout_sources()) {
+            TISInputSourceRef source = (__bridge TISInputSourceRef)one;
+            NSString *ident = source_text(source, kTISPropertyInputSourceID);
+            if (ident) [lines addObject:[NSString stringWithFormat:@"%@\t%@", ident, source_text(source, kTISPropertyLocalizedName) ?: ident]];
+        }
+    }
+    return copy_out([[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+}
+
+uint64_t agb_layout_pick(const uint8_t *ident, size_t len) {
+    NSString *want = str(ident, len);
+    if (g_own_layouts) {
+        if (!g_own_layouts[want]) return 0;
+        g_own_layout = want;
+        return 1;
+    }
+    if (hidden_run()) return 0;
+    for (id one in layout_sources()) {
+        TISInputSourceRef source = (__bridge TISInputSourceRef)one;
+        if ([source_text(source, kTISPropertyInputSourceID) isEqualToString:want]) return TISSelectInputSource(source) == noErr;
+    }
+    return 0;
+}
+
+uint64_t agb_layout_moved(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_layout_moved = YES;
+        if (g_own_layouts || hidden_run()) return;
+        void (^heard)(NSNotification *) = ^(NSNotification *n) { (void)n; layout_moved(); };
+        // Those of the app too: a window can stay the key window after the app is no longer in front.
+        for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+                                          NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:heard];
+        for (NSString *name in @[(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged,
+                                 (__bridge NSString *)kTISNotifyEnabledKeyboardInputSourcesChanged])
+            [NSDistributedNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:heard];
+    });
+    BOOL moved = g_layout_moved;
+    g_layout_moved = NO;
+    return moved;
+}
+
+uint64_t agb_layout_focus(void) {
+    if (g_own_layouts) return g_own_focus;
+    if (!NSApp.isActive) return 0;
+    for (NSWindow *w in NSApp.windows) if (w.isKeyWindow) return 1;
+    return 0;
+}
+
 // MARK: - pages
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
