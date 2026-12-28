@@ -262,11 +262,17 @@ priv fn bt_set_toast(mut app: BtApp, win_id: u64, msg: str, now_ns: u64) {
 }
 
 priv fn bt_ws_bounds(m: BtWinModel) -> LyRect {
+    let all: LyRect = bt_full_bounds(m)
+    if bt_float_rect(m, all.w, all.h) is .Some(at) { return LyRect { x: all.x + at.x, y: all.y + at.y, w: at.w, h: at.h } }
+    all
+}
+
+/// The place of a session with no floating overlay over it.
+priv fn bt_full_bounds(m: BtWinModel) -> LyRect {
     let bar_h: f32 = bt_chrome_bar_height(m)
     let side_w: f32 = bt_sidebar_w(m)
     let w: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_w) { m.win_w - side_w } else { 1.0 })
     let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - bar_h)
-    if bt_float_rect(m, w, h) is .Some(at) { return LyRect { x: side_w + at.x, y: bar_h + at.y, w: at.w, h: at.h } }
     LyRect { x: side_w, y: bar_h, w, h }
 }
 
@@ -406,6 +412,13 @@ priv fn apply_workspace_osc_ext(
     }
 }
 
+priv fn bt_flash_bell(mut app: BtApp, wi: u64, now_ns: u64) {
+    if !app.cfg.bell_visual { return }
+    app.wins[wi].model.bell_flash = true
+    app.wins[wi].bell_until_ns = now_ns.saturating_add(bt_BELL_FLASH_NS)
+    app.wins[wi].model.dirty = true
+}
+
 priv fn bt_dispatch_pane_actions(
     mut app: BtApp,
     win_id: u64,
@@ -449,11 +462,7 @@ priv fn bt_dispatch_pane_actions(
                 }
             }
             .Bell => {
-                if app.cfg.bell_visual {
-                    app.wins[wi].model.bell_flash = true
-                    app.wins[wi].bell_until_ns = now_ns.saturating_add(bt_BELL_FLASH_NS)
-                    app.wins[wi].model.dirty = true
-                }
+                bt_flash_bell(mut app, wi, now_ns)
                 if app.cfg.bell_haptic {
                     let _ = app.wins[wi].sh.haptic(ui.HAPTIC_GENERIC)
                 }
@@ -467,7 +476,7 @@ priv fn bt_dispatch_pane_actions(
             .OscExt(.Clipboard { selection, data: .None, term }) => cp_read(mut app, win_id, pane_id, selection, term, mux, now_ns),
             .OscExt(ext) => {
                 if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
-                    bt_pane_notif(mut app, wi, pi, ext, now_ns)
+                    bt_pane_notif(mut app, wi, pi, ext, now_ns, false)
                 }
             }
             .TitleChanged(raw_title) => {
@@ -512,20 +521,8 @@ priv fn bt_pane_entry(id: PaneId, mux_id: u64, move state: ui.terminal.PaneState
     }
 }
 
-priv fn bt_spawn_pane(
-    mut app: BtApp,
-    win_id: u64,
-    pane_id: PaneId,
-    size: vt.GridSize,
-    cwd: str,
-    cmd: str,
-    allow_cwd_fallback: bool,
-    mux: view BtMux,
-    now_ns: u64,
-) -> bool needs { BtHost } {
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
-    bt_adopt_tabs(mut app.wins[wi].model, tr_place_default())
-    let agent_env: Vec<(str, str)> = bt_agent_env(app, wi, pane_id)
+/// An empty terminal of window `wi`, in its fonts and colors.
+priv fn bt_pane_state(app: BtApp, wi: u64, size: vt.GridSize) -> ui.terminal.PaneState needs { ui.WindowHost } {
     let (theme, theme_kind, _) = bt_resolve_active_theme(app.cfg, app.theme_override)
     let state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
         size.rows,
@@ -552,6 +549,38 @@ priv fn bt_spawn_pane(
     state.italic_face = italic_face
     state.bold_italic_face = bold_italic_face
     state.color_emoji_icons = app.wins[wi].sh.has_cap(ui.CAP_ICONS)
+    move state
+}
+
+/// Makes `link` the program of a new pane, and returns its number with the worker.
+priv fn bt_add_kept(
+    mut app: BtApp, wi: u64, pane_id: PaneId, move state: ui.terminal.PaneState, move link: HdLink, cwd: str, mux: view BtMux,
+) -> u64 needs { BtPaneHost } {
+    app.agent.kept.push(kp_name(tr_pane_id(app.wins[wi].model.tree, pane_id)))
+    let mux_id: u64 = app.next_mux_id
+    app.next_mux_id += 1u64
+    let holder: u64 = NvSys.peer_pid(link.wire.raw)
+    bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_link(move link) })
+    app.wins[wi].model.panes.push(bt_pane_entry(pane_id, mux_id, move state, cwd, true))
+    app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].holder = holder
+    mux_id
+}
+
+priv fn bt_spawn_pane(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: PaneId,
+    size: vt.GridSize,
+    cwd: str,
+    cmd: str,
+    allow_cwd_fallback: bool,
+    mux: view BtMux,
+    now_ns: u64,
+) -> bool needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    bt_adopt_tabs(mut app.wins[wi].model, tr_place_default())
+    let agent_env: Vec<(str, str)> = bt_agent_env(app, wi, pane_id)
+    let state: ui.terminal.PaneState = bt_pane_state(app, wi, size)
     let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, pane_id)
     // A host that waits for the user gets no login from a pane shown for the first time either.
     // Nor does auto-follow, with nobody there to answer the ssh agent that has just refused.
@@ -580,13 +609,8 @@ priv fn bt_spawn_pane(
         bt_keep_open(app.agent.holder, socket, launch, rp_cwd(app, wi, pane_id, eff_cwd), app.cfg.scrollback_lines, size)
     }
     if move kept is .Some(link) {
-        app.agent.kept.push(kp_name(tr_pane_id(app.wins[wi].model.tree, pane_id)))
-        let mux_id: u64 = app.next_mux_id
-        app.next_mux_id += 1u64
-        let (holder, fresh): (u64, bool) = (NvSys.peer_pid(link.wire.raw), link.fresh)
-        bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_link(move link) })
-        app.wins[wi].model.panes.push(bt_pane_entry(pane_id, mux_id, move state, eff_cwd, true))
-        app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].holder = holder
+        let fresh: bool = link.fresh
+        let mux_id: u64 = bt_add_kept(mut app, wi, pane_id, move state, move link, eff_cwd, mux)
         if fresh { dn_new_shell(mut app, wi, pane_id) }
         rp_replay(mut app, wi, pane_id, mux_id, fresh && cmd.is_empty(), mux)
         return true
@@ -950,6 +974,7 @@ priv fn bt_close_tab_only(
 }
 
 priv fn bt_close_all(mut app: BtApp, mux: view BtMux) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.Log } {
+    mt_close(std.mem.replace(mut app.meeting, Vec.new<MtLink>()))
     match mux {
         .Active { shared, .. } => {
             let empty: Vec<u64> = Vec.new<u64>()

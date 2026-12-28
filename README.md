@@ -126,6 +126,9 @@ and, for all windows together, on the Dock icon (99 at most), and sends a `notif
 Of the programs' notifications those less than a second after the last one are dropped, whatever session they come from,
 and for five seconds one that only repeats it. `notify` has no such limit.
 
+What programs send while the app is closed waits with their shells, the last 16 of each pane, and counts at the next
+start, without a sound.
+
 The pane you type in posts none, except through `notify`. A snoozed session shows no banner and its count is in no
 total until it wakes; `tree` reports it as `unseen` all the same. Coming to a session, its other pane or its window
 clears the count and takes its notifications out of Notification Center. A key clears the count alone, and
@@ -177,6 +180,8 @@ quick terminal the attention keys step in the window behind it.
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
 when the app quits, crashes or is replaced, and the next start finds it again with its history.
+The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
+before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
 A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
 Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app.
 `AGTERM_BLOOD_HOLD=0` turns this off.

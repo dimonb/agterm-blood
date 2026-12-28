@@ -1,0 +1,310 @@
+/// Connects to the shells that outlived the app before anyone looks at their sessions, so that a restored session can be
+/// typed into and read, and tells of itself. Only what lives is connected to: a pane without a holder waits, as ever, for
+/// the moment it is shown.
+///
+/// The background brings the screen alone. A history costs up to 70 MB in a window, so it comes when the pane is shown,
+/// or when a command needs it.
+namespace bterm
+
+/// So many at a time, and for so long in one turn of the loop.
+priv const MT_AT_ONCE: u64 = 4u64
+priv const MT_TURN_NS: u64 = 4_000_000u64
+/// How long the windows have to keep their size first: a program is not to be resized twice.
+priv const MT_STILL_NS: u64 = 250_000_000u64
+/// A holder that has not answered by then is asked less often, and one that has not by `MT_GONE_NS` is left alone.
+priv const MT_SLOW_NS: u64 = 200_000_000u64
+priv const MT_GONE_NS: u64 = 30_000_000_000u64
+/// How long a command waits for a holder that accepted.
+priv const MT_WAIT_NS: u64 = 2_000_000_000u64
+
+/// What the app has of a kept pane's text.
+@derive(Copy, Eq, Show)
+priv enum MtHave {
+    All,
+    /// The screen; the holder has a history to it.
+    Screen,
+    /// The history is on its way.
+    Coming,
+}
+
+/// A connection whose holder has not answered yet. Its pane is not realized before that.
+priv struct MtLink {
+    priv pane_id: str,
+    priv link: HdLink,
+    priv size: vt.GridSize,
+    priv replay: std.bytes.Bytes,
+    priv since_ns: u64,
+}
+
+/// The restored panes still to be looked at.
+priv struct MtQueue {
+    priv started: bool = false,
+    priv names: Vec<str> = Vec.new<str>(),
+    /// The sizes of the windows, and since when they are these.
+    priv sizes: str = "",
+    priv still_ns: u64 = 0u64,
+}
+
+/// In how many milliseconds the loop has to come by again, `.None` when there is nothing left to do.
+priv fn mt_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
+    if !app.meeting.is_empty() {
+        for l in app.meeting { if dm_elapsed_ns(l.since_ns, now_ns) < MT_SLOW_NS { return .Some(1u64) } }
+        return .Some(50u64)
+    }
+    if app.agent.holder.is_empty() || (app.agent.meet.started && app.agent.meet.names.is_empty()) { .None } else { .Some(50u64) }
+}
+
+/// Where the pane with this id is: its window and tab. `.None` for one that is gone, realized, or not this Mac's.
+priv fn mt_find(app: BtApp, pane_id: str) -> Option<(u64, u64, PaneId)> {
+    for wi in 0..app.wins.len() {
+        let m: view BtWinModel = app.wins[wi].model
+        if m.is_quick { continue }
+        for s in m.tree.sessions {
+            if s.far is .Some(_) || pr_is_page(s) { continue }
+            for p in s.panes {
+                if p.id != pane_id || !p.far.is_empty() || (bt_find_pane_idx(m.panes.view_of(), p.pane) is .Some(_)) { continue }
+                return match tr_tab_index(m.ws, s.tab) { .Some(ti) => .Some((wi, ti, p.pane)), .None => .None }
+            }
+        }
+    }
+    .None
+}
+
+/// Says hello to the pane's holder, unless that happened already. `false` when none listens.
+priv fn mt_dial(mut app: BtApp, pane_id: str, now_ns: u64) -> bool needs { BtHost } {
+    for l in app.meeting { if l.pane_id == pane_id { return true } }
+    let .Some((wi, ti, pane)) = mt_find(app, pane_id) else { return false }
+    let socket: str = bt_keep_socket(app, wi, pane)
+    if socket.is_empty() { return false }
+    let .Some(fd) = kp_connect(socket) else { return false }
+    let size: vt.GridSize = bt_pane_grid(app, wi, ti, pane)
+    let link: HdLink = HdLink { wire: hd_wire(move fd), secret: false, exit: .None }
+    lk_hello(mut link, size, HD_LIVING | HD_BRIEF)
+    app.meeting.push(MtLink { pane_id: pane_id.clone(), link: move link, size, replay: std.bytes.Bytes.new(), since_ns: now_ns })
+    true
+}
+
+priv fn mt_hang_up(move l: MtLink) needs { std.os.Libc } {
+    let MtLink { link, .. } = move l
+    let HdLink { wire, .. } = move link
+    let HdWire { fd, .. } = move wire
+    std.os.close_quiet(move fd)
+}
+
+/// Lets go of every connection that is not a pane's yet.
+priv fn mt_close(move links: Vec<MtLink>) needs { std.os.Libc } { for l in move links { mt_hang_up(move l) } }
+
+/// Takes what the holders sent, and makes a pane of each that answered. Returns whether something came.
+priv fn mt_listen(mut app: BtApp, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let moved: bool = false
+    let i: u64 = 0u64
+    while i < app.meeting.len() {
+        let status: ui.terminal.PollRead = lk_poll_read(mut app.meeting[i].link, mut app.meeting[i].replay)
+        if status is .Ready(_) { moved = true }
+        let ended: bool = status is .Eof
+        // An end that comes with the answer is the worker's to find.
+        if !app.meeting[i].link.told && !ended && dm_elapsed_ns(app.meeting[i].since_ns, now_ns) < MT_GONE_NS { i += 1u64; continue }
+        moved = true
+        if app.meeting.try_remove(i) is .Some(l) { if l.link.told && !ended { mt_join(mut app, move l, mux, now_ns) } else { mt_hang_up(move l) } }
+    }
+    moved
+}
+
+/// The holder lives: its pane is realized, as if it had been shown.
+priv fn mt_join(mut app: BtApp, move l: MtLink, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some((wi, _, pane)) = mt_find(app, l.pane_id) else { mt_hang_up(move l); return }
+    let MtLink { link, size, replay, .. } = move l
+    link.told = false
+    let have: MtHave = if link.more { .Screen } else { .All }
+    let cwd: str = ""
+    if rp_find(app.wins[wi].model.tree, pane) is .Some((si, k)) {
+        cwd = app.wins[wi].model.tree.sessions[si].panes[k].cwd.clone()
+        // Its program never ended, so there is none to start again.
+        app.wins[wi].model.tree.sessions[si].panes[k].again.ran = ""
+        app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = ""
+    }
+    let state: ui.terminal.PaneState = bt_pane_state(app, wi, size)
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    state.feed(replay.view_of(), now_ns, mut actions)
+    let _ = bt_add_kept(mut app, wi, pane, move state, move link, cwd, mux)
+    let win_id: u64 = app.wins[wi].model.win_id
+    app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].have = have
+    app.wins[wi].model.dirty = true
+    if actions.len() > 0u64 { bt_dispatch_pane_actions(mut app, win_id, pane, mut actions, mux, now_ns, false, false) }
+}
+
+/// The panes to connect to: the restored ones that left a holder behind, in the order of the windows and their sessions.
+priv fn mt_restored(app: BtApp) -> Vec<str> {
+    let left: Set<str> = Set.new<str>()
+    for k in app.agent.kept { let _ = left.insert(k.clone()) }
+    let out: Vec<str> = Vec.new<str>()
+    for w in app.wins {
+        if w.model.is_quick { continue }
+        for s in w.model.tree.sessions { for p in s.panes { if left.contains(kp_name(p.id)) && (mt_find(app, p.id) is .Some(_)) { out.push(p.id.clone()) } } }
+    }
+    out
+}
+
+/// Whether every window has kept its size for a while. One that has not drawn anything yet gets more time.
+priv fn mt_still(mut app: BtApp, now_ns: u64) -> bool {
+    let (sizes, up): (str, bool) = ("", true)
+    for w in app.wins {
+        if w.model.is_quick { continue }
+        if !app.serving && !w.has_presented { up = false }
+        sizes.push("${w.model.win_w}x${w.model.win_h}-${bt_sidebar_w(w.model)} ")
+    }
+    if sizes != app.agent.meet.sizes || app.agent.meet.still_ns == 0u64 {
+        app.agent.meet.sizes = sizes
+        app.agent.meet.still_ns = now_ns
+    }
+    dm_elapsed_ns(app.agent.meet.still_ns, now_ns) >= if up { MT_STILL_NS } else { MT_STILL_NS * 10u64 }
+}
+
+/// The background's share of a turn of the loop. Returns whether it did anything.
+priv fn mt_step(mut app: BtApp, mux: view BtMux) -> bool needs { BtHost } {
+    let start_ns: u64 = std.sys.Clock.now()
+    if mt_due_ms(app, start_ns) is .None { return false }
+    if !app.agent.meet.started && mt_still(mut app, start_ns) {
+        app.agent.meet.started = true
+        app.agent.meet.names = mt_restored(app)
+    }
+    let did: bool = false
+    loop {
+        let now_ns: u64 = std.sys.Clock.now()
+        while app.meeting.len() < MT_AT_ONCE && !app.agent.meet.names.is_empty() {
+            if app.agent.meet.names.try_remove(0u64) is .Some(id) { let _ = mt_dial(mut app, id, now_ns) }
+        }
+        if app.meeting.is_empty() { return did }
+        if mt_listen(mut app, mux, now_ns) { did = true } else { dm_sleep_backoff_ms(1u64) }
+        if dm_elapsed_ns(start_ns, now_ns) >= MT_TURN_NS { return did }
+    }
+}
+
+/// Connects to these panes now. It waits for holders that accepted, `MT_WAIT_NS` at most; the rest is as it was.
+priv fn mt_now(mut app: BtApp, ids: [str], mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let waits: Vec<str> = Vec.new<str>()
+    for id in ids { if mt_dial(mut app, id, now_ns) { waits.push(id.clone()) } }
+    if waits.is_empty() { return }
+    let since_ns: u64 = std.sys.Clock.now()
+    loop {
+        let at_ns: u64 = std.sys.Clock.now()
+        let moved: bool = mt_listen(mut app, mux, at_ns)
+        if !app.meeting.any(|l| waits.contains(l.pane_id)) || dm_elapsed_ns(since_ns, at_ns) > MT_WAIT_NS { return }
+        if !moved { dm_sleep_backoff_ms(1u64) }
+    }
+}
+
+/// These panes of a window are about to be shown. One the background has already spoken to becomes that connection's,
+/// for the holder gave it what was missed.
+priv fn mt_settle(mut app: BtApp, wi: u64, panes: [PaneId], mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if app.meeting.is_empty() { return }
+    let ids: Vec<str> = Vec.new<str>()
+    for p in panes {
+        let id: str = tr_pane_id(app.wins[wi].model.tree, p)
+        if app.meeting.any(|l| l.pane_id == id) { ids.push(id) }
+    }
+    if ids.is_empty() { return }
+    mt_now(mut app, ids.view_of(), mux, now_ns)
+    // One that does not answer is opened like any other.
+    let i: u64 = 0u64
+    while i < app.meeting.len() {
+        if !ids.contains(app.meeting[i].pane_id) { i += 1u64; continue }
+        if app.meeting.try_remove(i) is .Some(l) { mt_hang_up(move l) }
+    }
+}
+
+/// Asks for the history of a pane that has only its screen. `shown`: someone looks at it, so it takes the lead.
+priv fn mt_fetch(mut app: BtApp, wi: u64, pane: PaneId, shown: bool, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    if app.wins[wi].model.panes[pi].have != .Screen || !app.wins[wi].model.panes[pi].running { return }
+    app.wins[wi].model.panes[pi].have = .Coming
+    bt_mux_send_cmd(mux, BtMuxCmd.History { mux_id: app.wins[wi].model.panes[pi].mux_id, size: app.wins[wi].model.panes[pi].state.term.size(), shown })
+}
+
+priv fn mt_whole(mut app: BtApp, mux_id: u64) {
+    if bt_find_pane_by_mux(app.wins.view_of(), mux_id) is .Some((win_id, pane)) && bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) { app.wins[wi].model.panes[pi].have = .All }
+    }
+}
+
+/// What the pane's program announced while no app was there. It counts and shows like that of any session, but silently,
+/// and a pile of it is not too much at once.
+priv fn mt_missed(mut app: BtApp, mux_id: u64, text: str, now_ns: u64) needs { BtPaneHost } {
+    let .Some((win_id, pane)) = bt_find_pane_by_mux(app.wins.view_of(), mux_id) else { return }
+    let events: Vec<vt.Event> = Vec.new<vt.Event>()
+    let term: vt.Terminal = vt.Terminal.new(2u64, 2u64)
+    term.feed_str(text)
+    term.drain_events(mut events)
+    for ev in move events {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+        let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+        match ev {
+            .Bell => bt_flash_bell(mut app, wi, now_ns),
+            .OscExt(ext) => {
+                let cursor: bool = false
+                if !apply_workspace_osc_ext(mut app.wins[wi].model, pane, pi, ext, mut cursor) { bt_pane_notif(mut app, wi, pi, ext, now_ns, true) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The commands that work with the terminal of a session that need not be on the screen.
+priv fn mt_needs_pane(cmd: str) -> bool {
+    match cmd {
+        "session.type" | "session.text" | "session.copy" | "session.paste" | "session.paste.text" | "session.selectall" | "session.search"
+            | "session.progress" | "session.restart" | "session.companion.duplicate" | "surface.cursor" => true,
+        _ => false,
+    }
+}
+
+/// Before a command runs: connects to the panes of the session it is about, and gets their history if it needs that.
+/// Returns why the command cannot be answered, for a history that did not come.
+priv fn mt_before(mut app: BtApp, line: str, mux: view BtMux, now_ns: u64) -> Option<str> needs { BtHost, ui.terminal.KittyTransferSys } {
+    if app.agent.holder.is_empty() { return .None }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let doc: std.json.Doc = match move parsed { .Ok(d) => move d, .Err(_) => return .None }
+    let root: std.json.DocNode = doc.root()
+    let cmd: str = ca_str(root, "cmd") ?? ""
+    if !mt_needs_pane(cmd) { return .None }
+    let args: std.json.DocNode = match root.get("args") { .Some(a) => a, .None => root }
+    let target: str = ca_str(root, "target") ?? "active"
+    // `surface:<session>:<kind>`
+    if target.starts_with("surface:") { target = (target.split(":")[1u64]).clone() }
+    let .Ok(at) = ca_resolve(app, false, target, ca_str(args, "window")) else { return .None }
+    let ids: Vec<str> = Vec.new<str>()
+    for p in app.wins[at.wi].model.tree.sessions[at.i].panes { if mt_find(app, p.id) is .Some(_) { ids.push(p.id.clone()) } }
+    if !ids.is_empty() { mt_now(mut app, ids.view_of(), mux, now_ns) }
+    let bare: CaBare = if cmd == "session.selectall" { .Main } else { .OnScreen }
+    let .Ok(pane) = ca_pane(app.wins[at.wi].model, at.i, args, bare) else { return .None }
+    let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .None }
+    if app.wins[at.wi].model.panes[pi].have == .All { return .None }
+    let needs: bool = match cmd {
+        "session.selectall" | "session.search" => true,
+        "session.text" => ca_bool(args, "all") || (ca_u64(args, "lines") ?? 0u64) > mt_rows(app.wins[at.wi].model.panes[pi].state.term),
+        _ => false,
+    }
+    if !needs { return .None }
+    mt_fetch(mut app, at.wi, pane, false, mux)
+    let mux_id: u64 = app.wins[at.wi].model.panes[pi].mux_id
+    let since_ns: u64 = std.sys.Clock.now()
+    loop {
+        let at_ns: u64 = std.sys.Clock.now()
+        let events: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
+        bt_apply_mux_events(mut app, move events, mux, at_ns)
+        // A pane that ended meanwhile is the command's own matter.
+        let .Some((win_id, _)) = bt_find_pane_by_mux(app.wins.view_of(), mux_id) else { return .None }
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .None }
+        for p in app.wins[wi].model.panes { if p.mux_id == mux_id && (p.have == .All || !p.running) { return .None } }
+        if dm_elapsed_ns(since_ns, at_ns) > MT_WAIT_NS { return .Some("the session's history did not arrive in time; try again") }
+        dm_sleep_backoff_ms(1u64)
+    }
+}
+
+/// How many lines a text of the screen alone has.
+priv fn mt_rows(t: vt.Terminal) -> u64 {
+    let n: u64 = 1u64
+    let text: str = hd_plain(t, 0u64, .None)
+    for i in 0..text.len() { if text.byte(i) == 10u8 { n += 1u64 } }
+    n
+}
