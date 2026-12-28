@@ -1,0 +1,110 @@
+/// The moving mark in front of a HUD's text. A step replaces its few bytes in the text of the frame that is on screen: nothing
+/// is laid out, no scene is built, and the main loop wakes for it only while the mark can be seen.
+namespace bterm
+
+/// One way to move. Every step has the same number of bytes, so that one can take the place of another in a frame.
+priv struct HsStyle {
+    priv name: str,
+    priv every_ns: u64,
+    priv steps: str,
+    /// Bytes of one step.
+    priv wide: u64,
+}
+
+/// The styles of agterm's `HudSpinner`. The dot is gone for its second step, a thin space, which has as many bytes.
+priv const HS_STYLES: [HsStyle; 5] = [
+    HsStyle { name: "bar", every_ns: 100_000_000u64, steps: "|/-\\", wide: 1u64 },
+    HsStyle { name: "braille", every_ns: 80_000_000u64, steps: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", wide: 3u64 },
+    HsStyle { name: "circle", every_ns: 120_000_000u64, steps: "◐◓◑◒", wide: 3u64 },
+    HsStyle { name: "blocks", every_ns: 80_000_000u64, steps: "▁▃▄▅▆▇▆▅▄▃", wide: 3u64 },
+    HsStyle { name: "dot", every_ns: 450_000_000u64, steps: "●\u{2009}", wide: 3u64 },
+]
+
+/// The style of that name, `.None` for no style.
+priv fn hs_style(name: str) -> Option<HsStyle> {
+    for s in HS_STYLES { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// What a command may name, as an error says it.
+priv fn hs_names() -> str {
+    let out: str = ""
+    for s in HS_STYLES { out.push("${s.name}|") }
+    "${out}none"
+}
+
+/// Where the step of a moment begins in the steps of its style.
+priv fn hs_step(s: HsStyle, now_ns: u64) -> u64 { now_ns / s.every_ns % (s.steps.len() / s.wide) * s.wide }
+
+priv fn hs_id() -> ui.Id {
+    ui.key("bt_root").child("bt_columns").child("bt_main").child("bt_ws_stack").child("bt_hud").child("panel").index(0u64).child("spin")
+}
+
+/// The mark in the frame of a window: its text run and its style. `.None` when the last frame has none.
+priv fn hs_run(win: BtWin) -> Option<(u64, HsStyle)> {
+    let .Some(si) = tr_active_session(win.model.tree, win.model.ws) else { return .None }
+    let .Some(h) = win.model.tree.sessions[si].hud else { return .None }
+    // The dashboard lies over all of it.
+    if win.model.dash is .Some(_) { return .None }
+    let .Some(s) = hs_style(h.spinner) else { return .None }
+    let .Some(r) = win.scene.rect_of(hs_id()) else { return .None }
+    let text: [u8] = if win.sh.core.fb.text.is_empty() { win.scene.slab.v.decl.bytes.view_of() } else { win.sh.core.fb.text.view_of() }
+    let steps: Vec<u8> = std.bytes.of_str(s.steps)
+    // The closest one: a terminal under the panel or a list over it can have the same character next to it.
+    let (best, near): (Option<(u64, HsStyle)>, f32) = (.None, 0.0)
+    for i in 0..win.sh.core.fb.runs.len() {
+        let run: ui.engine.TextRun = win.sh.core.fb.runs[i]
+        let from: u64 = run.byte_off.to_u64()
+        if run.byte_len.to_u64() != s.wide || from + s.wide > text.len { continue }
+        let at: [f32; 4] = std.simd.f32x4.to_array(run.rect)
+        if at[0u64] < r.x - 1.0 || at[0u64] > r.x + r.w || at[1u64] < r.y - 1.0 || at[1u64] > r.y + r.h { continue }
+        for k in 0..steps.len() / s.wide {
+            if text[from..from + s.wide] != steps.view_of()[k * s.wide..(k + 1u64) * s.wide] { continue }
+            let off: f32 = std.f32.abs(at[0u64] - r.x) + std.f32.abs(at[1u64] - r.y)
+            if best is .None || off < near { best = .Some((i, s.clone())); near = off }
+        }
+    }
+    best
+}
+
+/// Puts the step of this moment into the frame that is about to be shown. Returns whether it was another one.
+priv fn hs_turn(mut win: BtWin, now_ns: u64) -> bool {
+    let .Some((i, s)) = hs_run(win) else { return false }
+    // The steps stand once behind the text of the frame, and the run points at one of them: nothing else has those bytes.
+    bl_own_text(mut win)
+    let steps: Vec<u8> = std.bytes.of_str(s.steps)
+    let all: u64 = win.sh.core.fb.text.len()
+    if all < steps.len() || win.sh.core.fb.text.view_of()[all - steps.len()..all] != steps.view_of() {
+        win.sh.core.fb.text.push_bytes(steps.view_of())
+        all += steps.len()
+    }
+    let to: u32 = (all - steps.len() + hs_step(s, now_ns)).to_u32()
+    if win.sh.core.fb.runs[i].byte_off == to { return false }
+    win.sh.core.fb.runs[i].byte_off = to
+    true
+}
+
+/// Whether the mark of a window moves: it is in the frame on screen, and the window is not all behind others, in the Dock or
+/// in another space. macOS ends the wait when that changes.
+priv fn hs_moves(win: BtWin) -> Option<HsStyle> needs { NvSys } {
+    if !win.has_presented || bt_submit_pending(win) { return .None }
+    let .Some((_, s)) = hs_run(win) else { return .None }
+    if win.hidden || NvSys.window_seen(win.model.win_id) == 1u64 { .Some(s) } else { .None }
+}
+
+/// Until the mark of a window takes its next step.
+priv fn hs_wait_ms(win: BtWin, now_ns: u64, cur_wait: u64) -> u64 needs { NvSys } {
+    let .Some(s) = hs_moves(win) else { return cur_wait }
+    dm_clamp_deadline_ms(cur_wait, now_ns, .Some((now_ns / s.every_ns + 1u64) * s.every_ns))
+}
+
+/// Shows the next step when it is time and nothing else drew the window.
+priv fn hs_show(mut win: BtWin, now_ns: u64) needs { NvSys, ui.WindowHost } {
+    if hs_moves(win) is .None || !hs_turn(mut win, now_ns) { return }
+    if win.hidden {
+        let _ = win.sh.present_offscreen(mut win.scene, .Paint, false)
+    } else {
+        let _ = win.sh.present(mut win.scene, .Paint, false)
+    }
+    win.last_present_ns = now_ns
+}

@@ -145,8 +145,9 @@ Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
-the Dock's menu, gives the app folders and an appearance, answers its folder dialog and reads the dialog of an install
-or what went to the browser or Finder, which such an instance leaves out.
+the Dock's menu, gives the app folders and an appearance, answers its folder dialog, stands in for an input method with
+`compose` and `commit`, and reads the dialog of an install or what went to the browser or Finder, which such an instance
+leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -221,7 +222,7 @@ Settings ▸ Appearance, or `config.toml`:
 | `sidebar_tint` | `0` to `10` | `5` is the usual shade, a little off the terminal. Below it the sidebar is lighter than the terminal, above it darker |
 | `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
-| `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane opacity": how much is left of the panes of a split beside the one in focus |
+| `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane and backdrop opacity": how much is left of the panes of a split beside the one in focus, and of the whole session behind a floating overlay |
 
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
@@ -381,7 +382,8 @@ Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 | `auto_follow_from_active` | `true`, `false` | Whether it also leaves a session whose agent is at work |
 
 Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the switcher,
-a list of the title bar, the dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is
+a list of the title bar, the dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal or in
+the field of a question. A block you snoozed is
 not followed. From the quick terminal the attention keys step in the window behind it.
 
 ## Snoozed sessions
@@ -557,6 +559,8 @@ A session of another Mac takes no files and no pictures yet: they are on this on
 - A file of this Mac opens as a page over the session: text and source at the line of `path:line`, the end of a `.log` or
   `.out`, markdown, HTML, a picture or a PDF, by the ending of its name. Any other file, a folder, and all with ⌘⌥-click
   are selected in Finder. Nothing that is clicked is ever started.
+- In a HUD ⌘-click opens an address in the browser and selects a file in Finder, and with the key held the address shows
+  at the bottom of the pane. A link that is cut off, and one to a session, opens nothing.
 - `agterm://session/<id>` goes to that session, from the terminal and from any other app: the app registers the scheme
   `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
 
@@ -764,13 +768,13 @@ remote window takes no folders, as its sessions run on the other Mac.
   code in an info line look like the rest: `ui` has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
   there. It refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
-- A link in a HUD is underlined, but a click does not open it. The spinner of a HUD stands still.
-- A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
-  written as e and an accent in the `search` text of a row.
-- Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
+- A picker of a session that another Mac shows opens on this Mac only.
+- On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
+  length of the text of a HUD.
 - `open` lines in `keymap.conf`; zooming the quick terminal. The action `attach_remote_attention`. The hook
   kind `opener.run`.
-- No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
+- No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
+  presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.

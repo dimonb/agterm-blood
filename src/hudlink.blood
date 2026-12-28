@@ -1,0 +1,374 @@
+/// Links in the text of a HUD: which text is one, the click on it, and what the pointer shows over it. A script picks the text,
+/// so where a link leads is judged by `li_route`, and `li_click` opens it, as for the links in a terminal.
+namespace bterm
+
+/// One link of a panel: its destination, an index into `HlSet.dests`, and how many characters it shows when nothing is cut.
+@derive(Copy)
+priv struct HlLink { priv dest: u64, priv size: u64 }
+
+/// The links of a panel. A run names one by its place in `all`, counted from 1. One long destination can be used many times, so
+/// each is judged and kept once.
+priv struct HlSet {
+    priv home: str = "",
+    /// The name of this Mac.
+    priv host: str = "",
+    priv dests: Vec<str> = Vec.new<str>(),
+    priv all: Vec<HlLink> = Vec.new<HlLink>(),
+    /// Every destination asked for so far, as it was written: its place in `dests` counted from 1, or 0 for one that does not open.
+    priv known: Map<str, u64> = Map.new<str, u64>(),
+}
+
+/// Whether a click on `dest` may open something; whether a file is there is not asked. A session link does nothing in a HUD, and a
+/// path that could reach another machine is no link.
+priv fn hl_opens(set: HlSet, dest: str) -> bool {
+    match li_route(LiClick { win: 0u64, pane: PaneId { raw: 0u64 }, hud: true, text: dest.clone() }, set.home, set.host) {
+        .Web(url) => hl_plain(url),
+        .Files(places) => places.len() > 0u64,
+        _ => false,
+    }
+}
+
+/// Where the host of a web address may begin: after the `//` that follows its scheme. 0 for any other destination.
+priv fn hl_host(dest: str) -> u64 {
+    let colon: u64 = dest.find(":") ?? 0u64
+    if colon > 0u64 && !dest.starts_with("/") && !dest.starts_with("~") && dest[colon..].starts_with("://") { colon + 3u64 } else { 0u64 }
+}
+
+/// Whether the browser or the mail program would get this address. A port with more digits than any port has is refused too: it
+/// would push the host out of the label.
+priv fn hl_plain(url: str) -> bool {
+    let fits: bool = try { ui.desktop.validate_open_url(url)?; true } catch {
+        ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Unsupported | ui.desktop.Error.Failed { .. } => false
+    }
+    let at: u64 = hl_host(url)
+    if !fits || at == 0u64 { return fits }
+    let digits: u64 = 0u64
+    while at < url.len() && url.byte(at) != '/' && url.byte(at) != '?' && url.byte(at) != '#' {
+        digits = if url.byte(at) >= '0' && url.byte(at) <= '9' { digits + 1u64 } else { 0u64 }
+        at += 1u64
+    }
+    digits <= 5u64 || url.byte(at - digits - 1u64) != ':'
+}
+
+/// A destination as it is opened, "" for one that cannot be. An address is written in ASCII.
+priv fn hl_target(dest: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(dest)
+    let path: bool = dest.starts_with("/") || dest.starts_with("~")
+    for b in raw { if b < 0x20u8 || b == 0x7Fu8 || (b == 0x20u8 && !path) { return "" } }
+    if path { return dest.clone() }
+    let (out, from): (str, u64) = ("", 0u64)
+    for i in 0..raw.len() {
+        if raw[i] < 0x80u8 { continue }
+        if from < i { out.push(dest[from..i]) }
+        std.url.encode_component_bytes(mut out, raw.view_of()[i..i + 1u64])
+        from = i + 1u64
+    }
+    if from < dest.len() { out.push(dest[from..]) }
+    out
+}
+
+/// Adds a link to `dest`, and returns what its runs call it by, 0 when it opens nothing.
+priv fn hl_add(mut set: HlSet, dest: str) -> u64 {
+    if dest.len() > LI_MAX_LINK { return 0u64 }
+    let at: u64 = set.known.get(dest) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        let to: str = hl_target(dest)
+        at = 0u64
+        if !to.is_empty() && hl_opens(set, to) { set.dests.push(to); at = set.dests.len() }
+        set.known.insert(dest.clone(), at)
+    }
+    if at == 0u64 { return 0u64 }
+    set.all.push(HlLink { dest: at - 1u64, size: 0u64 })
+    set.all.len()
+}
+
+/// The characters of a text that a row cannot leave out: a break at a space drops it.
+priv fn hl_size(text: str) -> u64 {
+    let n: u64 = 0u64
+    for c in text.chars() { if c != 0x20u32 { n += 1u64 } }
+    n
+}
+
+/// Finds the addresses and paths in each piece of a line, before it is wrapped, so that each part knows the whole. They are not
+/// underlined; an explicit link keeps its own destination whatever its text says.
+priv fn hl_find(runs: Vec<HuRun>, mut set: HlSet) -> Vec<HuRun> {
+    let whole: Vec<HuRun> = Vec.new<HuRun>()
+    for r in runs {
+        let last: u64 = whole.len()
+        if last > 0u64 && whole[last - 1u64].style == r.style && whole[last - 1u64].link == r.link && whole[last - 1u64].piece == r.piece {
+            whole[last - 1u64].text.push(r.text)
+            whole[last - 1u64].cols += r.cols
+        } else { whole.push(r.clone()) }
+    }
+    let out: Vec<HuRun> = Vec.new<HuRun>()
+    for r in whole {
+        let from: u64 = 0u64
+        if r.link == 0u64 {
+            for (a, b) in hl_scan(r.text) {
+                let dest: str = r.text[a..b].clone()
+                let id: u64 = hl_add(mut set, dest)
+                if id == 0u64 { continue }
+                if from < a { out.push(hu_run(r.text[from..a].clone(), r.style)) }
+                set.all[id - 1u64].size = hl_size(dest)
+                out.push(HuRun { link: id, ..hu_run(dest, r.style) })
+                from = b
+            }
+        }
+        if from == 0u64 { out.push(r.clone()) } else if from < r.text.len() { out.push(hu_run(r.text[from..].clone(), r.style)) }
+    }
+    move out
+}
+
+/// Takes the link from all rows of one that is not to be read in full: a click opens all of it.
+priv fn hl_whole(mut rows: Vec<HuRow>, set: HlSet) {
+    let seen: Vec<u64> = Vec.filled<u64>(set.all.len() + 1u64, 0u64)
+    for row in rows { for r in row.runs { if r.link > 0u64 { seen[r.link] += hl_size(r.text) } } }
+    for i in 0..rows.len() {
+        for k in 0..rows[i].runs.len() {
+            let id: u64 = rows[i].runs[k].link
+            if id == 0u64 || seen[id] >= set.all[id - 1u64].size { continue }
+            rows[i].runs[k].link = 0u64
+            rows[i].runs[k].style = rows[i].runs[k].style & (255u8 ^ HU_LINK)
+        }
+    }
+}
+
+// What is a link in plain text is agterm's pattern (`HudMarkdown.linkPattern`), which is that of Ghostty:
+//
+//   part      = [\w\-.~:/?#@!$&*+;=%]
+//   url       = (?:(?:https?|ftp)://|mailto:|file:)(?:part|[,()\[\]])+
+//   space     = (?<!:) (?!\w+://|\.{0,2}/|~/)
+//   dotted    = (?=part*\.)part+(?:space part*[/.])*
+//   directory = (?!part*\.)part+(?:space part+)*
+//   path      = ~?/(?!/)(?:dotted|directory)(?<!:)
+//   link      = (?<![\w:/.])(?:url|path)
+//
+// Each piece ends in one way only, so a walk without steps back finds the same.
+
+priv const HL_SCHEMES: [str; 5] = ["https://", "http://", "ftp://", "mailto:", "file:"]
+
+/// Where the links in a text are.
+priv fn hl_scan(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    if !text.contains("/") && !text.contains(":") { return move out }
+    let (c, at): (Vec<u32>, Vec<u64>) = (Vec.new<u32>(), Vec.new<u64>())
+    let n: u64 = 0u64
+    while n < text.len() {
+        let d = std.text.decode_char(text, n)
+        if d.len == 0u64 { break }
+        let one: u32 = d.c
+        c.push(one)
+        at.push(n)
+        n += d.len
+    }
+    at.push(n)
+    let i: u64 = 0u64
+    while i < c.len() {
+        let was: u32 = if i > 0u64 { c[i - 1u64] } else { 0x20u32 }
+        if li_letter(was) || was == ':' || was == '/' || was == '.' { i += 1u64; continue }
+        let web: u64 = hl_scheme(c, i)
+        let end: u64 = i + web
+        if web > 0u64 { while end < c.len() && (li_path_char(c[end]) || hl_mark(c[end])) { end += 1u64 } }
+        if web == 0u64 || end == i + web { web = 0u64; end = hl_path(c, i) }
+        if end == i { i += 1u64; continue }
+        let to: u64 = if web > 0u64 { hl_address(c, i, end) } else { end }
+        if to > i + web && !hl_command(c, i, to) { out.push((at[i], at[to])) }
+        i = end
+    }
+    move out
+}
+
+priv fn hl_mark(c: u32) -> bool { c == ',' || c == '(' || c == ')' || c == '[' || c == ']' }
+
+/// How long the scheme of an address at `i` is, 0 for none.
+priv fn hl_scheme(c: Vec<u32>, i: u64) -> u64 {
+    for s in HL_SCHEMES {
+        let k: u64 = 0u64
+        while k < s.len() && i + k < c.len() && c[i + k] < 128u32 && std.text.ascii_lower(c[i + k].to_u8()) == s.byte(k) { k += 1u64 }
+        if k == s.len() { return k }
+    }
+    0u64
+}
+
+/// Where the characters of a path that start at `i` end.
+priv fn hl_part(c: Vec<u32>, i: u64) -> u64 {
+    let e: u64 = i
+    while e < c.len() && li_path_char(c[e]) { e += 1u64 }
+    e
+}
+
+/// Whether a path goes on after `i`: there is a space, and what follows is not the start of another link.
+priv fn hl_space(c: Vec<u32>, i: u64) -> bool {
+    if i >= c.len() || c[i] != 0x20u32 || c[i - 1u64] == ':' { return false }
+    let k: u64 = i + 1u64
+    if k + 1u64 < c.len() && c[k] == '~' && c[k + 1u64] == '/' { return false }
+    let dots: u64 = k
+    while dots < c.len() && dots < k + 2u64 && c[dots] == '.' { dots += 1u64 }
+    if dots < c.len() && c[dots] == '/' { return false }
+    let word: u64 = k
+    while word < c.len() && li_letter(c[word]) { word += 1u64 }
+    !(word > k && word + 2u64 < c.len() && c[word] == ':' && c[word + 1u64] == '/' && c[word + 2u64] == '/')
+}
+
+/// Where the path at `i` ends, `i` when there is none.
+priv fn hl_path(c: Vec<u32>, i: u64) -> u64 {
+    let from: u64 = if c[i] == '~' { i + 1u64 } else { i }
+    if from >= c.len() || c[from] != '/' { return i }
+    from += 1u64
+    if from < c.len() && c[from] == '/' { return i }
+    let end: u64 = hl_part(c, from)
+    if end == from { return i }
+    let dotted: bool = false
+    for k in from..end { if c[k] == '.' { dotted = true } }
+    // The end before the last part, for one of nothing but colons.
+    let before: u64 = i
+    while hl_space(c, end) {
+        let to: u64 = hl_part(c, end + 1u64)
+        // One with a dot in it goes on only to another folder or to an ending.
+        if dotted { while to > end + 1u64 && c[to - 1u64] != '/' && c[to - 1u64] != '.' { to -= 1u64 } }
+        if to == end + 1u64 { break }
+        before = end
+        from = end + 1u64
+        end = to
+    }
+    while end > from && c[end - 1u64] == ':' { end -= 1u64 }
+    if end == from { before } else { end }
+}
+
+/// The end of an address without a bracket that has no partner, and without the mark that ends a sentence.
+priv fn hl_address(c: Vec<u32>, i: u64, end: u64) -> u64 {
+    let open: Vec<(u32, u64)> = Vec.new<(u32, u64)>()
+    let to: u64 = end
+    for k in i..end {
+        if c[k] == '(' { open.push((')', k)) }
+        if c[k] == '[' { open.push((']', k)) }
+        if c[k] != ')' && c[k] != ']' { continue }
+        if open.is_empty() || open[open.len() - 1u64].0 != c[k] { to = k; break }
+        let _ = open.try_pop()
+    }
+    if !open.is_empty() { to = open[0u64].1 }
+    while to > i && (c[to - 1u64] == '.' || c[to - 1u64] == ',') { to -= 1u64 }
+    to
+}
+
+/// Whether a path is a command such as `/help`, maybe with more words: one name in the root folder without a dot.
+priv fn hl_command(c: Vec<u32>, i: u64, end: u64) -> bool {
+    if c[i] != '/' { return false }
+    let to: u64 = i + 1u64
+    while to < end && c[to] != 0x20u32 { to += 1u64 }
+    while to > i && c[to - 1u64] < 128u32 && ".,;:!?".contains(std.text.from_scalar(c[to - 1u64])) { to -= 1u64 }
+    for k in i + 1u64..to { if c[k] == '/' || c[k] == '.' { return false } }
+    true
+}
+
+// The pointer.
+
+/// What a HUD has under the pointer: a link, or 0 and "" for the rest of the panel.
+@derive(Eq, Show)
+priv struct HlSpot {
+    priv link: u64,
+    priv dest: str,
+}
+
+/// The HUD at a point of the window, `.None` where there is none or something of the app lies over it.
+priv fn hl_at(m: BtWinModel, x: f32, y: f32) -> Option<HlSpot> {
+    if bt_modal(m) || bt_over_chrome(m, x, y) || av_hit(m, x, y) { return .None }
+    let .Some(v) = hu_view(m, main_width(m), m.win_h - bt_chrome_bar_height(m)) else { return .None }
+    let r: LyRect = v.panel.rect
+    let (px, py): (f32, f32) = (x - bt_sidebar_w(m) - r.x, y - bt_chrome_bar_height(m) - r.y)
+    if px < 0.0 || py < 0.0 || px >= r.w || py >= r.h { return .None }
+    for i in 0..v.panel.rows.len() {
+        let top: f32 = hu_top(v, i)
+        if py < top || py >= top + v.cell_h { continue }
+        let at: f32 = hu_left(v, i)
+        for run in v.panel.rows[i].runs {
+            let long: f32 = run.cols.to_f32() * v.cell_w
+            if run.link > 0u64 && px >= at && px < at + long {
+                return .Some(HlSpot { link: run.link, dest: v.panel.links.dests[v.panel.links.all[run.link - 1u64].dest].clone() })
+            }
+            at += long
+        }
+    }
+    .Some(HlSpot { link: 0u64, dest: "" })
+}
+
+/// The keys that a link in a HUD opens with: ⌘ to open it, ⌘⌥ to show it in Finder, and no others.
+priv fn hl_chord(mods: vt.KeyMods) -> bool { mods.super_key && !mods.shift && !mods.ctrl }
+
+/// Takes a press on a HUD with these keys, on a link or beside one. Any other press goes to the terminal under it.
+priv fn hl_press(mut win: BtWin, ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> bool {
+    if !bt_is_left_button(ev.mods) || !hl_chord(ui.terminal.mods_from_host_for(ev.mods, platform)) { return false }
+    if win.pane_buttons_down != 0u8 || win.bar_press_active { return false }
+    let (x, y): (f32, f32) = bt_track_pointer(mut win, ev)
+    win.hud_press = hl_at(win.model, x, y)
+    win.hud_press is .Some(_)
+}
+
+/// Opens the link of a press that is let go over the same one, with the keys still held.
+priv fn hl_release(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent) -> bool {
+    if !bt_is_left_button(ev.mods) { return false }
+    let .Some(was) = std.mem.replace(mut app.wins[wi].hud_press, .None) else { return false }
+    let (x, y): (f32, f32) = bt_track_pointer(mut app.wins[wi], ev)
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+    if was.link > 0u64 && hl_chord(mods) && hl_at(app.wins[wi].model, x, y) == .Some(was.clone()) {
+        let _ = li_click(mut app, wi, .Hud(hl_pane(app.wins[wi].model)), was.dest, 0u64, mods)
+    }
+    true
+}
+
+/// The pane whose Mac the files of the HUD are on. A HUD of this Mac may lie over a session of another; its files are here, and
+/// no pane says that.
+priv fn hl_pane(m: BtWinModel) -> PaneId {
+    let here: PaneId = PaneId { raw: 0u64 }
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return here }
+    let .Some(h) = m.tree.sessions[si].hud else { return here }
+    if !h.far { return here }
+    if h.pane is .Some(p) { return p }
+    for p in m.tree.sessions[si].panes { if !p.far.is_empty() { return p.pane } }
+    here
+}
+
+/// Looks again at what is under the pointer, which may also stand still while a HUD comes, goes or changes. The terminal under
+/// the panel shows no link of its own then.
+priv fn hl_hover(mut win: BtWin) {
+    let next: Option<HlSpot> = if win.link_keys && win.has_ptr { hl_at(win.model, win.pointer_x, win.pointer_y) } else { .None }
+    if next is .Some(_) {
+        for i in 0..win.model.panes.len() {
+            if win.model.panes[i].state.hover is .Some(_) { win.model.panes[i].state.hover = .None; win.model.panes[i].state.dirty = true }
+        }
+    }
+    if next != win.model.hud_hover { win.model.hud_hover = next; win.model.dirty = true }
+}
+
+/// A destination as it is shown: one line, with a mark for each character that would show as nothing. The host of an address is
+/// what one looks for, so it is cut last, and a name in front of it, which can look like one, is left out.
+priv fn hl_label(dest: str, columns: u64) -> str {
+    let out: str = ""
+    for c in dest.chars() { if ui.tokens.is_hidden_or_control(c) { out.push("\u{FFFD}") } else { std.text.push_char(mut out, c) } }
+    let from: u64 = hl_host(out)
+    if from == 0u64 { return ui.tokens.fit(out, columns, .Middle) }
+    let (host, end): (u64, u64) = (from, from)
+    while end < out.len() && out.byte(end) != '/' && out.byte(end) != '?' && out.byte(end) != '#' && out.byte(end) != '\\' {
+        if out.byte(end) == '@' { host = end }
+        end += 1u64
+    }
+    let front: str = "${out[0u64..from]}${if host > from { "***" } else { "" }}${out[host..end]}"
+    let wide: u64 = hu_cols(front)
+    if wide >= columns { return ui.tokens.fit(front, columns, .Middle) }
+    "${front}${ui.tokens.fit(out[end..].clone(), columns - wide, .Middle)}"
+}
+
+/// Where the link under the pointer leads, at the bottom left of what the HUD lies over: the panel has no room for it.
+priv fn hl_draw(m: BtWinModel, pal: ChPalette, area: LyRect, mut v: ui.View<BtMsg>) {
+    let .Some(spot) = m.hud_hover else { return }
+    if spot.link == 0u64 { return }
+    let shown: str = hl_label(spot.dest, std.num.min(std.f32.max((area.w - 24.0) / 7.0, 1.0).to_u64(), 120u64))
+    v.col("bt_hud_link", ui.Box {
+        w: .Fill, h: ui.Sizing.fixed(std.f32.max(area.y + area.h - 6.0, 0.0)), justify: .End, pad: ui.Insets { left: area.x + 6.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    }) { mut v =>
+        v.decorative()
+        v.row("chip", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(6.0, 3.0), style: v.style(ui.Style { overlay: false, radius: 5.0, ..chip_style(pal) }) }) { mut v =>
+            v.text("t", shown, v.style(ui.Style { color: .Some(ch_ink(pal)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+        }
+    }
+}

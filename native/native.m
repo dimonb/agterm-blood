@@ -100,6 +100,17 @@ uint64_t agb_typed_key(uint64_t scalar) {
     return key;
 }
 
+/// The text in Unicode's form NFC.
+uint64_t agb_composed(const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        NSData *form = [s.precomposedStringWithCanonicalMapping dataUsingEncoding:NSUTF8StringEncoding];
+        if (!form || form.length > cap) return 0;
+        memcpy(out, form.bytes, form.length);
+        return form.length;
+    }
+}
+
 /// What the key types in the layout in use now with nothing held, 0 for a key that types nothing alone.
 uint64_t agb_key_base(uint64_t vk) {
     TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
@@ -710,6 +721,20 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
         return 1;
     }
     return 0;
+}
+
+/// Whether any of the window can be seen. The first call begins to end the wait for events when that changes.
+uint64_t agb_window_seen(uint64_t win) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil
+                                                         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            end_wait();
+        }];
+    });
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    return !w || (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
 
 uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t ident, uint64_t flags,

@@ -14,8 +14,9 @@ priv const HU_SPINNER: u64 = 2u64
 /// Points around the cells on each side.
 priv const HU_PAD_X: f64 = 8.0f64
 priv const HU_PAD_Y: f64 = 6.0f64
-/// Characters of a markdown message.
+/// Characters of a markdown message, and of a plain one or a detail.
 priv const HU_TEXT_MAX: u64 = 4_096u64
+priv const HU_PLAIN_MAX: u64 = 256u64
 priv const HU_TAB: u64 = 4u64
 /// Lists and quotes deeper than this are drawn at this depth, and a table is no wider than this many cells: both are far
 /// past what a panel can show, and a short source can ask for thousands in each of its rows.
@@ -37,6 +38,10 @@ priv struct HuRun {
     priv text: str,
     priv style: u8,
     priv cols: u64,
+    /// The link it is of, as `hl_add` calls it; 0 for none. Only one that markdown itself takes for a link is underlined.
+    priv link: u64 = 0u64,
+    /// Which piece of the source it is from. An address or a path in plain text ends where its piece does.
+    priv piece: u64 = 0u64,
 }
 
 priv struct HuRow {
@@ -71,6 +76,7 @@ priv struct HuCell {
     priv end: u64,
     priv cols: u64,
     priv style: u8,
+    priv link: u64,
     priv space: bool,
 }
 
@@ -92,7 +98,9 @@ priv struct HuPen {
     priv strong: u64 = 0u64,
     priv em: u64 = 0u64,
     priv del: u64 = 0u64,
-    priv link: bool = false,
+    priv link: u64 = 0u64,
+    /// Code, tags, links, line ends and changes of style are pieces of their own, and so is the text between them.
+    priv piece: u64 = 0u64,
 }
 
 /// A panel in points, with the rows it shows. `percent` and `tall` are its shares of the pane.
@@ -101,6 +109,7 @@ priv struct HuPanel {
     priv percent: u64,
     priv tall: u64,
     priv rows: Vec<HuRow>,
+    priv links: HlSet,
 }
 
 priv fn hu_cols(text: str) -> u64 {
@@ -137,43 +146,77 @@ priv fn hu_tabs(line: str) -> str {
     out
 }
 
-/// A control character a markdown message may not have. The others give way when the text is drawn.
-priv fn hu_unfit(text: str) -> bool {
-    for c in text.chars() { if c != 0x0Au32 && c != 0x09u32 && (c < 0x20u32 || c == 0x7Fu32) { return true } }
+/// A control character a HUD may not be asked to show; markdown has its lines and tabs.
+priv fn hu_unfit(text: str, markdown: bool) -> bool {
+    for c in text.chars() { if (c < 0x20u32 || c == 0x7Fu32) && !(markdown && (c == 0x0Au32 || c == 0x09u32)) { return true } }
     false
 }
 
-/// Whether a link to `dest` is one that opens: the web, mail, or a file of this Mac. The others are plain text.
-priv fn hu_opens(dest: [u8]) -> bool {
-    for b in dest { if b < 0x21u8 || b == 0x7Fu8 { return false } }
-    // One long destination can be used many times, and only its start tells its kind.
-    let low: str = tr_lower(std.text.from_utf8_lossy(dest[0u64..std.num.min(dest.len, 20u64)]))
-    for start in ["http://", "https://", "mailto:", "ftp://", "~/"] { if low.starts_with(start) { return dest.len > start.len() } }
-    let at: u64 = 0u64
-    for start in ["file://localhost/", "file:///", "file:/"] { if low.starts_with(start) { at = start.len() - 1u64; break } }
-    // Two slashes name another computer.
-    dest.len > at + 1u64 && dest[at] == '/' && dest[at + 1u64] != '/'
+/// Why `cmd` cannot show such a text, "" when it can: agterm's checks, in its order.
+priv fn hu_refused(cmd: str, message: str, detail: str, markdown: bool) -> str {
+    if message.trim().is_empty() { return "${cmd} requires a message" }
+    if hu_unfit(message, markdown) || hu_unfit(detail, false) { return "hud text must not contain control characters" }
+    let most: u64 = if markdown { HU_TEXT_MAX } else { HU_PLAIN_MAX }
+    if message.char_count() > most { return "hud message too long (max ${most} characters)" }
+    let links: HlSet = HlSet {}
+    if !hu_seen(if markdown { hu_markdown(message, mut links) } else { hu_plain(message, 0u8, mut links) }) { return "${cmd} requires a message" }
+    if detail.char_count() > HU_PLAIN_MAX { return "hud detail too long (max ${HU_PLAIN_MAX} characters)" }
+    ""
 }
 
-priv fn hu_put(mut pen: HuPen, text: str, linked: bool) {
+/// One line of the app's own that fits a HUD, whatever a program put in it. It is cut in the form that `ca_hud` counts, as some
+/// letters get longer by it.
+priv fn hu_short(text: str) -> str needs { NvSys } {
+    let (out, n): (str, u64) = ("", 0u64)
+    for c in km_form(dm_sanitize_line_bounded(text, HU_PLAIN_MAX * 4u64, true)).chars() {
+        if n == HU_PLAIN_MAX { break }
+        std.text.push_char(mut out, c)
+        n += 1u64
+    }
+    out
+}
+
+/// Adds a piece of text, of the link `link` or of none.
+priv fn hu_put(mut pen: HuPen, mut links: HlSet, text: str, link: u64) {
     let style: u8 = pen.base
     if pen.strong > 0u64 { style = style | HU_BOLD }
     if pen.em > 0u64 { style = style | HU_ITALIC }
     if pen.del > 0u64 { style = style | HU_STRIKE }
-    if pen.link || linked { style = style | HU_LINK }
-    pen.rows[pen.rows.len() - 1u64].push(hu_run(hu_clean(text), style))
+    if link > 0u64 { style = style | HU_LINK }
+    let run: HuRun = HuRun { link, piece: pen.piece, ..hu_run(hu_clean(text), style) }
+    if link > 0u64 { links.all[link - 1u64].size += hl_size(run.text) }
+    pen.rows[pen.rows.len() - 1u64].push(move run)
 }
 
-priv fn hu_take(mut pen: HuPen, ev: md.Inline) {
+/// Adds a text that is a piece of its own.
+priv fn hu_put_own(mut pen: HuPen, mut links: HlSet, text: str, link: u64) {
+    pen.piece += 1u64
+    hu_put(mut pen, mut links, text, link)
+    pen.piece += 1u64
+}
+
+priv fn hu_take(mut pen: HuPen, mut links: HlSet, ev: md.Inline) {
     match ev {
-        .Text { text } | .Html { text } | .Code { text } => hu_put(mut pen, std.text.from_utf8_lossy(text), false),
-        .Autolink { text, safe, kind, .. } => hu_put(mut pen, std.text.from_utf8_lossy(text), if kind is .Uri { hu_opens(text) } else { safe }),
-        .Open { tag } => match tag { .Strong => { pen.strong += 1u64 }, .Em => { pen.em += 1u64 }, .Del => { pen.del += 1u64 } },
-        .Close { tag } => match tag { .Strong => { pen.strong -= 1u64 }, .Em => { pen.em -= 1u64 }, .Del => { pen.del -= 1u64 } },
-        .Link { dest, .. } => { pen.link = hu_opens(dest) },
-        .EndLink => { pen.link = false },
-        .Break { kind } => if kind is .Hard { pen.rows.push(Vec.new<HuRun>()) } else { hu_put(mut pen, " ", false) },
-        .Image { .. } | .EndImage => {},
+        .Text { text } => hu_put(mut pen, mut links, std.text.from_utf8_lossy(text), pen.link),
+        .Html { text } | .Code { text } => hu_put_own(mut pen, mut links, std.text.from_utf8_lossy(text), pen.link),
+        .Autolink { text, kind, .. } => {
+            let shown: str = std.text.from_utf8_lossy(text)
+            let front: str = match kind { .Email => "mailto:", .Www => "http://", _ => "" }
+            let link: u64 = if pen.link > 0u64 { pen.link } else { hl_add(mut links, "${front}${shown}") }
+            hu_put_own(mut pen, mut links, shown, link)
+        }
+        .Open { tag } => {
+            let n: u64 = match tag { .Strong => { pen.strong += 1u64; pen.strong }, .Em => { pen.em += 1u64; pen.em }, .Del => { pen.del += 1u64; pen.del } }
+            if n == 1u64 { pen.piece += 1u64 }
+        }
+        .Close { tag } => {
+            let n: u64 = match tag { .Strong => { pen.strong -= 1u64; pen.strong }, .Em => { pen.em -= 1u64; pen.em }, .Del => { pen.del -= 1u64; pen.del } }
+            if n == 0u64 { pen.piece += 1u64 }
+        }
+        .Link { dest, .. } => { pen.link = hl_add(mut links, std.text.from_utf8_lossy(dest)); pen.piece += 1u64 },
+        .EndLink => { pen.link = 0u64; pen.piece += 1u64 },
+        .Break { kind } => if kind is .Hard { pen.rows.push(Vec.new<HuRun>()) } else { hu_put_own(mut pen, mut links, " ", pen.link) },
+        .Image { .. } | .EndImage => { pen.piece += 1u64 },
     }
 }
 
@@ -226,12 +269,12 @@ priv fn hu_source(text: str) -> Vec<str> {
     move out
 }
 
-priv fn hu_cell(mut inlines: md.Inlines, cell: [u8], base: u8) -> Vec<HuRun> {
+priv fn hu_cell(mut inlines: md.Inlines, mut links: HlSet, cell: [u8], base: u8) -> Vec<HuRun> {
     let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base }
-    inlines.parse_cell(cell) { ev => hu_take(mut pen, ev) }
+    inlines.parse_cell(cell) { ev => hu_take(mut pen, mut links, ev) }
     let out: Vec<HuRun> = Vec.new<HuRun>()
     for row in pen.rows { for r in row { out.push(r.clone()) } }
-    move out
+    hl_find(out, mut links)
 }
 
 priv fn hu_wide(runs: Vec<HuRun>) -> u64 {
@@ -241,11 +284,11 @@ priv fn hu_wide(runs: Vec<HuRun>) -> u64 {
 }
 
 /// A table in a frame, with a rule under its header. A header without text and empty rows at the end are left out.
-priv fn hu_table(mut inlines: md.Inlines, table: [u8], heads: [md.TableColumn], body: u64, mut boxes: Vec<HuBox>) -> Vec<HuLine> {
+priv fn hu_table(mut inlines: md.Inlines, mut links: HlSet, table: [u8], heads: [md.TableColumn], body: u64, mut boxes: Vec<HuBox>) -> Vec<HuLine> {
     let head: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
     let named: bool = false
     for h in heads {
-        let runs: Vec<HuRun> = hu_cell(mut inlines, h.cell.slice(table), HU_BOLD)
+        let runs: Vec<HuRun> = hu_cell(mut inlines, mut links, h.cell.slice(table), HU_BOLD)
         if hu_wide(runs) > 0u64 { named = true }
         head.push(move runs)
     }
@@ -259,7 +302,7 @@ priv fn hu_table(mut inlines: md.Inlines, table: [u8], heads: [md.TableColumn], 
         let line: [u8] = table[at..end]
         md.split_table_row(line, mut spans)
         let row: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
-        for s in spans { if row.len() < heads.len { row.push(hu_cell(mut inlines, s.slice(line), 0u8)) } }
+        for s in spans { if row.len() < heads.len { row.push(hu_cell(mut inlines, mut links, s.slice(line), 0u8)) } }
         let filled: bool = false
         for c in row { if hu_wide(c) > 0u64 { filled = true } }
         grid.push(move row)
@@ -326,7 +369,7 @@ priv fn hu_border(left: str, join: str, right: str, widths: Vec<u64>, shown: u64
 }
 
 /// Markdown as lines. An empty one stands between two blocks, but not inside one list.
-priv fn hu_markdown(source: str) -> Vec<HuLine> {
+priv fn hu_markdown(source: str, mut links: HlSet) -> Vec<HuLine> {
     let out: Vec<HuLine> = Vec.new<HuLine>()
     let boxes: Vec<HuBox> = Vec.new<HuBox>()
     let (last, lists, task): (Option<u64>, u64, str) = (.None, 0u64, "")
@@ -350,22 +393,23 @@ priv fn hu_markdown(source: str) -> Vec<HuLine> {
                 }
                 .Heading { text, .. } | .Para { text, .. } => {
                     let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base: if block is .Heading { .. } { HU_BOLD } else { 0u8 } }
-                    if !task.is_empty() { hu_put(mut pen, task, false); task = "" }
-                    inlines.parse(text.slice(batch.text)) { ev => hu_take(mut pen, ev) }
+                    if !task.is_empty() { hu_put(mut pen, mut links, task, 0u64); task = "" }
+                    inlines.parse(text.slice(batch.text)) { ev => hu_take(mut pen, mut links, ev) }
                     let HuPen { rows, .. } = move pen
                     let some: bool = false
                     for row in rows { if !row.is_empty() { some = true } }
                     if !some { rows.clear() }
+                    for i in 0..rows.len() { rows[i] = hl_find(rows[i], mut links) }
                     hu_block(mut out, mut last, boxes, hu_text(mut boxes, move rows))
                 }
                 .Raw { text } => {
                     let rows: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
-                    for l in std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().split("\n") { rows.push([hu_run(hu_clean(l), 0u8)]) }
+                    for l in std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().split("\n") { rows.push(hl_find([hu_run(hu_clean(l), 0u8)], mut links)) }
                     hu_block(mut out, mut last, boxes, hu_text(mut boxes, move rows))
                 }
                 .Code { text, .. } => {
                     let rows: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
-                    for l in hu_source(std.text.from_utf8_lossy(text.slice(batch.text))) { rows.push([hu_run(hu_clean(hu_tabs(l)), 0u8)]) }
+                    for l in hu_source(std.text.from_utf8_lossy(text.slice(batch.text))) { rows.push(hl_find([hu_run(hu_clean(hu_tabs(l)), 0u8)], mut links)) }
                     let lines: Vec<HuLine> = hu_text(mut boxes, move rows)
                     for i in 0..lines.len() {
                         lines[i].kind = .Code
@@ -380,7 +424,7 @@ priv fn hu_markdown(source: str) -> Vec<HuLine> {
                     hu_block(mut out, mut last, boxes, move lines)
                 }
                 .Table { text, layout } => {
-                    hu_block(mut out, mut last, boxes, hu_table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut boxes))
+                    hu_block(mut out, mut last, boxes, hu_table(mut inlines, mut links, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut boxes))
                 }
             }
         }
@@ -389,12 +433,12 @@ priv fn hu_markdown(source: str) -> Vec<HuLine> {
 }
 
 /// Plain text as lines: one space between words, and no empty lines.
-priv fn hu_plain(text: str, style: u8) -> Vec<HuLine> {
+priv fn hu_plain(text: str, style: u8, mut links: HlSet) -> Vec<HuLine> {
     let out: Vec<HuLine> = Vec.new<HuLine>()
     for line in text.split("\n") {
         let words: Vec<str> = Vec.new<str>()
         for w in hu_clean(line).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
-        if !words.is_empty() { out.push(HuLine { lead: hu_run("", 0u8), hang: hu_run("", 0u8), runs: [hu_run(std.text.join(words, " "), style)], kind: .Text }) }
+        if !words.is_empty() { out.push(HuLine { lead: hu_run("", 0u8), hang: hu_run("", 0u8), runs: hl_find([hu_run(std.text.join(words, " "), style)], mut links), kind: .Text }) }
     }
     move out
 }
@@ -411,7 +455,7 @@ priv fn hu_cells(runs: Vec<HuRun>, most: u64) -> (str, Vec<HuCell>) {
             let c = std.text.cluster_bounded(r.text, i, r.text.len())
             if c.end <= i { break }
             cols += c.width
-            cells.push(HuCell { at: from + i, end: from + c.end, cols: c.width, style: r.style, space: c.end == i + 1u64 && r.text.byte(i) == ' ' })
+            cells.push(HuCell { at: from + i, end: from + c.end, cols: c.width, style: r.style, link: r.link, space: c.end == i + 1u64 && r.text.byte(i) == ' ' })
             i = c.end
         }
     }
@@ -425,8 +469,8 @@ priv fn hu_row(lead: HuRun, text: str, cells: Vec<HuCell>, a: u64, b: u64) -> Hu
     let i: u64 = a
     while i < b {
         let (j, cols): (u64, u64) = (i, 0u64)
-        while j < b && cells[j].style == cells[i].style { cols += cells[j].cols; j += 1u64 }
-        hu_add(mut row, HuRun { text: text[cells[i].at..cells[j - 1u64].end].clone(), style: cells[i].style, cols })
+        while j < b && cells[j].style == cells[i].style && cells[j].link == cells[i].link { cols += cells[j].cols; j += 1u64 }
+        hu_add(mut row, HuRun { text: text[cells[i].at..cells[j - 1u64].end].clone(), style: cells[i].style, cols, link: cells[i].link })
         i = j
     }
     move row
@@ -436,7 +480,7 @@ priv fn hu_add(mut row: HuRow, r: HuRun) {
     row.cols += r.cols
     if row.runs.len() > 0u64 {
         let last: u64 = row.runs.len() - 1u64
-        if row.runs[last].style == r.style {
+        if row.runs[last].style == r.style && row.runs[last].link == r.link {
             row.runs[last].text.push(r.text)
             row.runs[last].cols += r.cols
             return
@@ -579,10 +623,9 @@ priv fn hu_cut(runs: Vec<HuRun>, columns: u64) -> HuRow {
 }
 
 /// Everything the panel says: the message, and the detail after an empty row.
-priv fn hu_content(h: TrHud, lines: Vec<HuLine>, columns: u64) -> Vec<HuRow> {
+priv fn hu_content(h: TrHud, lines: Vec<HuLine>, detail: Vec<HuLine>, columns: u64) -> Vec<HuRow> {
     let width: u64 = if h.markdown { columns } else { std.num.min(columns, HU_COLUMNS) }
     let rows: Vec<HuRow> = hu_rows(lines, width)
-    let detail: Vec<HuLine> = hu_plain(h.detail, HU_DIM)
     if detail.is_empty() { return move rows }
     rows.push(HuRow { runs: Vec.new<HuRun>(), cols: 0u64 })
     let more: Vec<HuRow> = hu_rows(detail, width)
@@ -590,7 +633,7 @@ priv fn hu_content(h: TrHud, lines: Vec<HuLine>, columns: u64) -> Vec<HuRow> {
     move rows
 }
 
-priv fn hu_spins(h: TrHud) -> bool { !h.spinner.is_empty() && h.spinner != "none" }
+priv fn hu_spins(h: TrHud) -> bool { !h.spinner.is_empty() }
 
 /// The width asked for, by a resize after it was shown or by the command that did.
 priv fn hu_asked(h: TrHud) -> u64 { if h.resized > 0u64 { h.resized } else { h.size_percent } }
@@ -605,8 +648,9 @@ priv fn hu_room(width: f64, cell_w: f64, gutter: u64) -> u64 {
 }
 
 /// The panel over `area`, whose text has cells of `cell_w` by `cell_h` points. Plain text and markdown both take no more
-/// than they need, unless a width was asked for; the height always follows the text, up to a limit.
-priv fn hu_panel(h: TrHud, area: LyRect, cell_w: f64, cell_h: f64) -> HuPanel {
+/// than they need, unless a width was asked for; the height always follows the text, up to a limit. `home` and `host` are those
+/// of this Mac, for the links.
+priv fn hu_panel(h: TrHud, area: LyRect, cell_w: f64, cell_h: f64, home: str = "", host: str = "") -> HuPanel {
     let (w, tall): (f64, f64) = (std.f64.max(area.w.to_f64(), 1.0f64), std.f64.max(area.h.to_f64(), 1.0f64))
     let gutter: u64 = if hu_spins(h) { HU_SPINNER } else { 0u64 }
     let most: u64 = if h.sticky && h.position != 4u64 { 100u64 } else { HU_MOST }
@@ -614,9 +658,11 @@ priv fn hu_panel(h: TrHud, area: LyRect, cell_w: f64, cell_h: f64) -> HuPanel {
     if asked > 0u64 { asked = std.num.min(std.num.max(asked, HU_LEAST), most) }
     let pad: u64 = if h.frame { 1u64 } else { 0u64 }
     let break_at: u64 = if asked > 0u64 { std.u64.MAX } else { HU_COLUMNS }
-    let lines: Vec<HuLine> = if h.markdown { hu_markdown(h.message) } else { hu_plain(h.message, 0u8) }
+    let links: HlSet = HlSet { home: home.clone(), host: host.clone() }
+    let lines: Vec<HuLine> = if h.markdown { hu_markdown(h.message, mut links) } else { hu_plain(h.message, 0u8, mut links) }
+    let detail: Vec<HuLine> = hu_plain(h.detail, HU_DIM, mut links)
     let first: u64 = std.num.min(hu_room(w * (if asked > 0u64 { asked } else { most }).to_f64() / 100.0f64, cell_w, gutter), break_at)
-    let tried: Vec<HuRow> = hu_content(h, lines, first)
+    let tried: Vec<HuRow> = hu_content(h, lines, detail, first)
     let widest: u64 = 1u64
     for r in tried { widest = std.num.max(widest, r.cols) }
     let need: f64 = (widest + gutter + HU_SIDE * 2u64).to_f64() * cell_w + HU_PAD_X * 2.0f64
@@ -627,15 +673,16 @@ priv fn hu_panel(h: TrHud, area: LyRect, cell_w: f64, cell_h: f64) -> HuPanel {
     let room: u64 = std.f64.max((ph - HU_PAD_Y * 2.0f64) / cell_h + 0.001f64, 0.0f64).to_u64()
     // Rows that all fit in fewer columns break at the same places there.
     let again: u64 = std.num.min(columns, break_at)
-    if again != first && widest > again { tried = hu_content(h, lines, again) }
+    if again != first && widest > again { tried = hu_content(h, lines, detail, again) }
     let rows: Vec<HuRow> = hu_fit(move tried, columns, std.num.max(room.saturating_sub(pad * 2u64), 1u64))
+    hl_whole(mut rows, links)
     let margin: f64 = if h.sticky { 0.0f64 } else { HU_MARGIN }
     HuPanel {
         rect: LyRect {
             x: area.x + hu_place(h.position % 3u64, w, pw, margin).to_f32(), y: area.y + hu_place(h.position / 3u64, tall, ph, margin).to_f32(),
             w: pw.to_f32(), h: ph.to_f32(),
         },
-        percent, tall: std.num.min(std.num.max(hu_share(high, tall), 1u64), HU_MOST), rows: move rows,
+        percent, tall: std.num.min(std.num.max(hu_share(high, tall), 1u64), HU_MOST), rows: move rows, links: move links,
     }
 }
 
@@ -699,19 +746,58 @@ priv fn hu_drawn(s: TrSession, h: TrHud, solo: Option<PaneId>) -> TrHud {
 priv fn hu_of(m: BtWinModel, si: u64, h: TrHud) -> HuPanel {
     let (w, tall): (f32, f32) = (if width_known(m) { main_width(m) } else { 0.0 }, std.f32.max(m.win_h - bt_chrome_bar_height(m), 0.0))
     let (cell_w, cell_h): (f64, f64) = hu_cell_size(m, si, h)
-    hu_panel(hu_drawn(m.tree.sessions[si], h, m.ws.solo), hu_area(m, si, h, w, tall), cell_w, cell_h)
+    hu_panel(hu_drawn(m.tree.sessions[si], h, m.ws.solo), hu_area(m, si, h, w, tall), cell_w, cell_h, m.home, m.local_host)
+}
+
+/// The HUD on screen: what is drawn and what the pointer meets. `area` is what it lies over.
+priv struct HuView {
+    priv si: u64,
+    priv hud: TrHud,
+    priv area: LyRect,
+    priv cell_w: f32,
+    priv cell_h: f32,
+    /// Where the text starts after the spinner.
+    priv gutter: f32,
+    /// The columns of the longest row.
+    priv widest: u64,
+    priv panel: HuPanel,
+}
+
+priv fn hu_view(m: BtWinModel, avail_w: f32, avail_h: f32) -> Option<HuView> {
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return .None }
+    let .Some(asked) = m.tree.sessions[si].hud else { return .None }
+    let hud: TrHud = hu_drawn(m.tree.sessions[si], asked, m.ws.solo)
+    // Over its pane, also when something covers that, and out of sight while the pane is put away.
+    if hud.pane is .Some(pane) && !tr_pane_shown(m.ws, m.tree.sessions[si], pane) { return .None }
+    let area: LyRect = hu_area(m, si, hud, avail_w, avail_h)
+    let (wide, high): (f64, f64) = hu_cell_size(m, si, hud)
+    let panel: HuPanel = hu_panel(hud, area, wide, high, m.home, m.local_host)
+    let widest: u64 = 0u64
+    for r in panel.rows { widest = std.num.max(widest, r.cols) }
+    let gutter: f32 = if hu_spins(hud) { HU_SPINNER.to_f32() * wide.to_f32() } else { 0.0 }
+    .Some(HuView { si, hud, area, cell_w: wide.to_f32(), cell_h: high.to_f32(), gutter, widest, panel: move panel })
+}
+
+/// Where row `i` begins in the panel, its spinner included. Markdown stays together as one block from the left; plain rows are
+/// centered one by one.
+priv fn hu_start(v: HuView, i: u64) -> f32 {
+    let own: f32 = (if v.hud.markdown { v.widest } else { v.panel.rows[i].cols }).to_f32() * v.cell_w + hu_indent(v, i)
+    std.f32.max((v.panel.rect.w - own) / 2.0, 0.0)
+}
+
+priv fn hu_indent(v: HuView, i: u64) -> f32 { if v.hud.markdown || i == 0u64 { v.gutter } else { 0.0 } }
+
+/// Where the text of row `i` begins.
+priv fn hu_left(v: HuView, i: u64) -> f32 { hu_start(v, i) + hu_indent(v, i) }
+
+priv fn hu_top(v: HuView, i: u64) -> f32 {
+    std.f32.max((v.panel.rect.h - v.panel.rows.len().to_f32() * v.cell_h) / 2.0, 0.0) + i.to_f32() * v.cell_h
 }
 
 priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, avail_w: f32, avail_h: f32, mut v: ui.View<BtMsg>) {
-    let .Some(si) = tr_active_session(m.tree, m.ws) else { return }
-    let .Some(asked) = m.tree.sessions[si].hud else { return }
-    let h: TrHud = hu_drawn(m.tree.sessions[si], asked, m.ws.solo)
-    // Over its pane, also when something covers that, and out of sight while the pane is put away.
-    if h.pane is .Some(pane) && !tr_pane_shown(m.ws, m.tree.sessions[si], pane) { return }
-    let area: LyRect = hu_area(m, si, h, avail_w, avail_h)
-    let (wide, high): (f64, f64) = hu_cell_size(m, si, h)
-    let p: HuPanel = hu_panel(h, area, wide, high)
-    let (cell_w, cell_h): (f32, f32) = (wide.to_f32(), high.to_f32())
+    let .Some(on) = hu_view(m, avail_w, avail_h) else { return }
+    let (si, h, p): (u64, view TrHud, view HuPanel) = (on.si, on.hud, on.panel)
+    let (cell_w, cell_h): (f32, f32) = (on.cell_w, on.cell_h)
     let paper: ui.terminal.Srgb = m.theme.bg
     let faces: [u8; 4] = [ui.FACE_REGULAR; 4]
     let size: f32 = h.font_pt.to_f32()
@@ -721,13 +807,8 @@ priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, avail_w: f32, avail_h: f32, m
         if size <= 0.0 { size = s.font_size_pt }
         if bk_of(m.tree, m.panes[pi].id) is .Some(b) && b.kind == "color" && bk_color(b.colorHex) is .Some(c) { paper = c }
     }
-    let ink: ui.Color = ch_hex(h.ink, ui.terminal.srgb_to_ui(m.theme.fg, 1.0))
-    let ground: ui.Color = ch_hex(h.background, ui.terminal.srgb_to_ui(paper, 1.0))
-    let gutter: f32 = if hu_spins(h) { HU_SPINNER.to_f32() * cell_w } else { 0.0 }
-    // Markdown stays together as one block from the left; plain rows are centered one by one.
-    let widest: u64 = 0u64
-    for r in p.rows { widest = std.num.max(widest, r.cols) }
-    let text_h: f32 = p.rows.len().to_f32() * cell_h
+    let ink: ui.Color = ui.terminal.srgb_to_ui(bk_color(h.ink) ?? m.theme.fg, 1.0)
+    let ground: ui.Color = ui.terminal.srgb_to_ui(bk_color(h.background) ?? paper, 1.0)
     v.stack("bt_hud", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.rect.x, top: p.rect.y, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.decorative()
         v.stack("panel", ui.Box {
@@ -740,13 +821,12 @@ priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, avail_w: f32, avail_h: f32, m
             v.decorative()
             for i in 0..p.rows.len() {
                 let r: view HuRow = p.rows[i]
-                let own: f32 = (if h.markdown { widest } else { r.cols }).to_f32() * cell_w + (if h.markdown || i == 0u64 { gutter } else { 0.0 })
-                let left: f32 = std.f32.max((p.rect.w - own) / 2.0, 0.0)
-                let top: f32 = std.f32.max((p.rect.h - text_h) / 2.0, 0.0) + i.to_f32() * cell_h
+                let (left, top): (f32, f32) = (hu_start(on, i), hu_top(on, i))
                 v.stack_ix(i, ui.Box { w: .Fill, h: ui.Sizing.fixed(top + cell_h), pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.decorative()
-                    if i == 0u64 && gutter > 0.0 { v.text("spin", "●", v.style(ui.Style { font: ui.Font.sized(size, faces[0u64]), color: .Some(ink) })) }
-                    let at: f32 = if h.markdown || i == 0u64 { gutter } else { 0.0 }
+                    // `hs_turn` puts the step of the moment in its place.
+                    if i == 0u64 && hs_style(h.spinner) is .Some(style) { v.text("spin", style.steps[0u64..style.wide], v.style(ui.Style { font: ui.Font.sized(size, faces[0u64]), color: .Some(ink) })) }
+                    let at: f32 = hu_indent(on, i)
                     for k in 0..r.runs.len() {
                         let s: view HuRun = r.runs[k]
                         let long: f32 = s.cols.to_f32() * cell_w
@@ -768,4 +848,5 @@ priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, avail_w: f32, avail_h: f32, m
             }
         }
     }
+    hl_draw(m, pal, on.area, mut v)
 }
