@@ -132,6 +132,19 @@ In the flagged view, the dashboard and the palettes that list sessions a compani
 The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
 
+A double click on a row, or **Rename** in its menu, opens the name for typing in its place. Return, Tab, a click elsewhere
+or any other command keeps what was typed; Escape drops it. An empty name brings the automatic one of a session back. When
+the sidebar is hidden or has no such row, a dialog asks instead. A click on a workspace's icon or arrow folds it at once,
+one on its name half a second later, when no second click came.
+
+A row dragged over a folded workspace unfolds it after 0.65 s. Moved off or cancelled, it folds again; a session dropped
+into it leaves it open.
+
+A right click on a row opens its menu, whose items stay as they were when it opened. For a session: move it to a
+workspace, a companion under another session, snooze it, or choose the color it is tinted and whether its icon, its name or
+both take it. For a workspace: flag or unflag all its sessions, and tint it. The arrow keys go in and out of the submenus.
+**Reveal in Finder** opens the directory of the focused pane, and is dimmed when that is gone or on another Mac.
+
 ## Notifications
 
 A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. Without a title it has the session's
@@ -409,8 +422,9 @@ default key.
 ## Menus and folders
 
 The menus **File**, **View** and **Navigate** hold the commands of the palette with the keys they have now. A key that
-follows another one, or the leader, is not shown. A row is off where its command would do nothing, and under a dialog, the
-dashboard or a zoomed terminal. **File ▸ Open Recent** reopens closed sessions, in a remote window those of its host.
+follows another one, or the leader, is not shown. A row is off where its command would do nothing. Under a dialog, the
+dashboard or a zoomed terminal most are off; font sizes, the reloads, the zoom and Help stay on. **File ▸ Open Recent**
+reopens closed sessions in the window that has their workspace, in a remote window those of its host.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
 The Dock icon's menu acts on the window that had the focus last: a new session or window, the quick terminal, the

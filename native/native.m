@@ -1190,7 +1190,8 @@ static NSMenu *g_dock;
 /// The target of one item: the Dock names no sender, so each has its own.
 @interface AgbPick : NSObject
 @property(copy) NSString *menu;
-@property NSUInteger at;
+/// What the row stands for, which the app gave with it. Its place in the menu may be another one by now.
+@property(copy) NSString *act;
 @property BOOL off;
 @property(copy) NSString *key;
 - (void)chosen:(id)sender;
@@ -1199,34 +1200,59 @@ static NSMenu *g_dock;
 @implementation AgbPick
 - (BOOL)validateMenuItem:(NSMenuItem *)item { return !self.off; }
 - (void)chosen:(id)sender {
-    post(g_menu_host, g_menu_wake, @{ @"kind" : @"menu", @"menu" : self.menu, @"row" : @(self.at) });
+    post(g_menu_host, g_menu_wake, @{ @"kind" : @"menu", @"menu" : self.menu, @"act" : self.act ?: @"" });
 }
 @end
 
 static BOOL is_own(NSMenuItem *item) { return [item.representedObject isKindOfClass:AgbPick.class]; }
 
+/// Whether a stock row has this key now.
+static BOOL stock_has(NSString *key, NSEventModifierFlags mods) {
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray)
+        for (NSMenuItem *item in top.submenu.itemArray) {
+            NSString *has = item.keyEquivalent;
+            if (is_own(item) || !has.length || ![has.lowercaseString isEqualToString:key.lowercaseString]) continue;
+            // An upper case letter means Shift too.
+            NSEventModifierFlags held = item.keyEquivalentModifierMask | ([has isEqualToString:has.lowercaseString] ? 0 : NSEventModifierFlagShift);
+            if (held == mods) return YES;
+        }
+    return NO;
+}
+
 /// Shows the keys of the app's own rows and leaves them to the app, which gives them to its palettes, prompts and
 /// shells first. A menu that took them would act over all of that. The stock rows keep theirs.
-@interface AgbMenu : NSMenu
+@interface AgbMenu : NSMenu <NSMenuDelegate>
 @end
 
 @implementation AgbMenu {
-    BOOL _asked;
+    BOOL _asked, _open;
+}
+
+- (instancetype)initWithTitle:(NSString *)title {
+    if ((self = [super initWithTitle:title])) self.delegate = self;
+    return self;
 }
 
 - (void)show_keys:(BOOL)show {
     for (NSMenuItem *item in self.itemArray) {
         if (!is_own(item)) continue;
         NSString *key = show ? ((AgbPick *)item.representedObject).key ?: @"" : @"";
+        if (key.length && stock_has(key, item.keyEquivalentModifierMask)) key = @"";
         if (![item.keyEquivalent isEqualToString:key]) item.keyEquivalent = key;
     }
 }
 
-/// Of two rows with one key AppKit empties one for good, though the other may have a new key by now: Window > Close
-/// has another one while a window of this app is in front.
-- (void)update {
+/// Of two rows with one key AppKit empties one for good, and Window > Close changes its own with the window in front.
+/// So own rows have their keys only while the menu is open, and none that a stock row has then.
+- (void)menuNeedsUpdate:(NSMenu *)menu {
     if (!_asked) [self show_keys:YES];
-    [super update];
+}
+
+- (void)menuWillOpen:(NSMenu *)menu { _open = YES; }
+
+- (void)menuDidClose:(NSMenu *)menu {
+    _open = NO;
+    [self show_keys:NO];
 }
 
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
@@ -1234,7 +1260,7 @@ static BOOL is_own(NSMenuItem *item) { return [item.representedObject isKindOfCl
     _asked = YES;
     [self show_keys:NO];
     BOOL took = [super performKeyEquivalent:event];
-    [self show_keys:YES];
+    [self show_keys:_open];
     _asked = NO;
     return took;
 }
@@ -1252,14 +1278,16 @@ static NSArray<NSMenuItem *> *menu_items(NSString *menu, NSArray<NSDictionary *>
         NSDictionary *row = rows[*at];
         AgbPick *target = [AgbPick new];
         target.menu = menu;
-        target.at = (*at)++;
+        target.act = row[@"act"];
+        (*at)++;
         NSString *title = row[@"title"], *sub = row[@"sub"];
         NSMenuItem *item;
         if (!title.length) item = NSMenuItem.separatorItem;
         else if ([row[@"head"] boolValue]) item = [NSMenuItem sectionHeaderWithTitle:title];
         else {
-            item = [[NSMenuItem alloc] initWithTitle:title action:@selector(chosen:) keyEquivalent:row[@"key"] ?: @""];
+            item = [[NSMenuItem alloc] initWithTitle:title action:@selector(chosen:) keyEquivalent:@""];
             target.key = row[@"key"];
+            // `show_keys:` puts the key there.
             item.keyEquivalentModifierMask = menu_mods([row[@"mods"] unsignedLongLongValue]);
             // AppKit would put another key in its place on some keyboards, and this one is only for show.
             item.allowsAutomaticKeyEquivalentLocalization = NO;
@@ -1357,6 +1385,8 @@ uint64_t agb_menu_test(const uint8_t *menu, size_t menu_len, const uint8_t *item
 
 static NSArray *menu_said(NSMenu *menu) {
     NSMutableArray *out = [NSMutableArray new];
+    // As when it opens.
+    if ([menu isKindOfClass:AgbMenu.class]) [menu.delegate menuNeedsUpdate:menu];
     [menu update];
     for (NSMenuItem *item in menu.itemArray) {
         if (item.hidden || item.alternate) continue;
@@ -1373,6 +1403,7 @@ static NSArray *menu_said(NSMenu *menu) {
         if (item.submenu) row[@"rows"] = menu_said(item.submenu);
         [out addObject:row];
     }
+    if ([menu isKindOfClass:AgbMenu.class]) [menu.delegate menuDidClose:menu];
     return out;
 }
 
@@ -1404,7 +1435,11 @@ void agb_activate(void) {
 @end
 
 @implementation UiAppDelegate (Agb)
-- (NSMenu *)applicationDockMenu:(NSApplication *)app { return g_dock; }
+- (NSMenu *)applicationDockMenu:(NSApplication *)app {
+    // The Dock shows it while the app may make the next one, and the items do not hold their targets.
+    static NSMenu *shown;
+    return shown = g_dock;
+}
 
 - (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
     NSMutableArray<NSString *> *paths = [NSMutableArray new];
