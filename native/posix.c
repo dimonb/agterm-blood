@@ -1,5 +1,6 @@
 // What the program needs from any Unix: signals, the wait of a windowless run, the terminal of `__attach`.
 
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -10,18 +11,6 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
-
-static volatile sig_atomic_t g_term;
-static void on_term(int sig) { (void)sig; g_term = 1; }
-
-/// Turns SIGTERM and SIGHUP into a normal exit, which saves the tree. A handler, unlike an ignored
-/// signal, is not passed on to the shells.
-void agb_watch_term(void) {
-    struct sigaction a = { .sa_handler = on_term };
-    sigaction(SIGTERM, &a, NULL);
-    sigaction(SIGHUP, &a, NULL);
-}
-uint64_t agb_term_asked(void) { return g_term != 0; }
 
 // A run without a window has no event queue to post to, so its threads wake the main one through a pipe.
 static int g_wake[2] = {-1, -1};
@@ -34,6 +23,26 @@ static void open_wake(void) {
         fcntl(g_wake[i], F_SETFD, FD_CLOEXEC);
     }
 }
+
+static volatile sig_atomic_t g_term;
+/// Ends `agb_nap` too, also one that is about to begin or is on another thread.
+static void on_term(int sig) {
+    int err = errno;
+    (void)sig;
+    g_term = 1;
+    if (write(g_wake[1], "", 1) < 0) {}
+    errno = err;
+}
+
+/// Turns SIGTERM and SIGHUP into a normal exit, which saves the tree. A handler, unlike an ignored
+/// signal, is not passed on to the shells.
+void agb_watch_term(void) {
+    pthread_once(&g_wake_once, open_wake);
+    struct sigaction a = { .sa_handler = on_term };
+    sigaction(SIGTERM, &a, NULL);
+    sigaction(SIGHUP, &a, NULL);
+}
+uint64_t agb_term_asked(void) { return g_term != 0; }
 
 uint64_t agb_wake(void) {
     pthread_once(&g_wake_once, open_wake);
