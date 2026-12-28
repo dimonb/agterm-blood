@@ -1,0 +1,167 @@
+namespace bterm
+
+priv fn fpt_entry(content: str) -> Option<SsPage> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(content)
+    let .Ok(doc) = move parsed else { return .None }
+    fp_of(doc.root())
+}
+
+test "a host decides little of its page's row here" {
+    let id: str = "11111111-2222-4333-8444-555555555555"
+    let all: str = "\"id\":\"${id}\",\"source\":\"/a/b.html\",\"grant\":\"/a\",\"flags\":65535"
+    let .Some(html) = fpt_entry("{\"content\":\"page\",\"page\":{${all},\"kind\":\"html\",\"color\":\"red;}\"}}") else { assert false; return }
+    assert html.flags == NV_SCRIPT | NV_NAVIGATION | NV_CHROMELESS && html.grant == "/a" && html.color == ""
+    // No page of another Mac gets to give this one commands.
+    assert pr_load(html).flags & NV_BRIDGE == 0u64
+    let .Some(url) = fpt_entry("{\"content\":\"page\",\"page\":{${all},\"kind\":\"url\",\"color\":\"#102030\"}}") else { assert false; return }
+    assert url.flags == NV_SCRIPT | NV_NAVIGATION | NV_BROWSE | NV_PERSISTENT && url.grant == "" && url.color == "#102030"
+    assert fpt_entry("{\"content\":\"page\",\"page\":{${all},\"kind\":\"image\"}}") is .None
+    assert fpt_entry("{\"page\":{${all},\"kind\":\"html\"}}") is .None
+    assert fpt_entry("{\"content\":\"page\",\"page\":{\"id\":\"x\",\"source\":\"/a\",\"kind\":\"html\"}}") is .None
+}
+
+test "an address that would mean this Mac is not opened for another one" {
+    for u in ["http://localhost:3000/", "http://127.0.0.1/", "http://127.1/", "http://127.9.9.9:80/", "http://[::1]:8080/x", "http://a.localhost/", "http://0.0.0.0:1/", "http://[::ffff:127.0.0.1]/", "http://user@localhost/", "http://LOCALHOST./"] {
+        let .Some(url) = pg_parse(u) else { continue }
+        assert fp_barred("studio", url) == "a page on studio's loopback cannot be shown on this Mac"
+    }
+    for u in ["https://example.com/", "http://10.0.0.7/", "https://localhost.example.com/", "http://studio.local:3000/"] {
+        let .Some(url) = pg_parse(u) else { assert false; return }
+        assert fp_barred("studio", url) == ""
+    }
+}
+
+test "the paths of a page's files stay in its folder" {
+    for ok in ["a.html", "a/b/c.png", "a b.css", "..a", "ä.html"] { assert fp_safe(ok) }
+    for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "a/", ".", "a/./b", "a\nb"] { assert !fp_safe(bad) }
+}
+
+test "a page's files get to another Mac whole, and none that is not the page's" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Random.Live, std.Log.Null } {
+        let dir: str = std.sys.Fs.resolve("/tmp")?
+        dir.push("/agb-fp-${bt_fresh_id()}")
+        defer fp_remove(dir)
+        for d in ["site/img", "site/.git", "out"] { std.sys.Fs.make_dir_all("${dir}/${d}")? }
+        std.sys.Fs.write("${dir}/site/index.html", std.bytes.of_str("<h1>hi</h1>"))?
+        std.sys.Fs.write("${dir}/site/img/a.png", [0u8, 255u8, 10u8, 13u8])?
+        std.sys.Fs.write("${dir}/site/.git/config", std.bytes.of_str("secret"))?
+        std.sys.Fs.write("${dir}/out/key", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("${dir}/out/key", "${dir}/site/key")?
+        std.sys.Fs.write("${dir}/site/read.md", std.bytes.of_str("![a](img/a.png) ![b](../out/key) ![c](key) ![d](https://example.com/x.png)"))?
+        let .Ok(all) = fp_gather("html", "${dir}/site/index.html", "${dir}/site") else { assert false; return }
+        let names: Vec<str> = Vec.new<str>()
+        for f in all { names.push(f.0.clone()) }
+        assert names.len() == 3u64 && names[0u64] == "index.html" && names.contains("img/a.png") && names.contains("read.md")
+        // Alone, a page brings nothing but itself, and markdown the pictures it shows.
+        let .Ok(one) = fp_gather("html", "${dir}/site/index.html", "") else { assert false; return }
+        assert one.len() == 1u64
+        let .Ok(text) = fp_gather("markdownFile", "${dir}/site/read.md", "") else { assert false; return }
+        assert text.len() == 2u64 && text[1u64].0 == "img/a.png"
+        assert fp_gather("html", "${dir}/none.html", "") is .Err(_) && fp_gather("html", "${dir}/out/key", "${dir}/site") is .Err(_)
+        let said: str = fp_stored("${dir}/far-pages/one", fp_answer(all.view_of()))
+        assert said == "{\"ok\":true,\"result\":{\"file\":\"index.html\"}}"
+        assert std.sys.Fs.read("${dir}/far-pages/one/img/a.png")? == [0u8, 255u8, 10u8, 13u8]
+        // One that would lead out leaves nothing behind.
+        let bad: str = fp_stored("${dir}/far-pages/two", "{\"ok\":true,\"files\":[{\"path\":\"../x\",\"data\":\"\"}]}")
+        assert bad.contains("the answer cannot be read") && !std.sys.Fs.exists("${dir}/far-pages/two")? && !std.sys.Fs.exists("${dir}/far-pages/x")?
+        assert fp_stored("${dir}/far-pages/three", "{\"ok\":false,\"error\":\"not a page session\"}").contains("not a page session")
+    }
+}
+
+priv const FPT_LIST: str = "{\"now\":1,\"ok\":true,\"result\":{\"remote\":{\"sessions\":[{\"id\":\"S1\",\"name\":\"build\",\"panes\":[{\"pane\":\"left\",\"daemon\":\"0011223344556677\"}]}"
+
+/// The host's page session of `kind`, showing `source`.
+priv fn fpt_page(kind: str, source: str) -> str {
+    ",{\"id\":\"P1\",\"name\":\"docs\",\"parent\":\"S1\",\"content\":\"page\",\"page\":{\"id\":\"11111111-2222-4333-8444-555555555555\",\"kind\":\"${kind}\",\"source\":\"${source}\",\"flags\":1},\"panes\":[]}"
+}
+
+test "a page session of another Mac is a row here, fetched from there, and gone when it is" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        // A page companion is made there, like any other; an address of this Mac would mean the other one.
+        let ask: str = "{\"cmd\":\"session.companion.page\",\"target\":\"${id}\",\"args\":{"
+        assert agt_run(mut app, "${ask}\"html\":\"/a/b.html\"}}", mux).contains("remote sessions are not available")
+        assert agt_run(mut app, "${ask}\"url\":\"http://localhost:3000/\"}}", mux).contains("a loopback page cannot be a companion of a remote session")
+        app.agent.remote.jobs.push(RmJob {
+            id: 90u64, conn: 5u64, win_id: 1u64, kind: .Attach, host: "studio", session: "P1", workspace: "", select: true, group: false, cmd: "session.companion.page", row: id.clone(),
+        })
+        let _ = rht_answer(mut app, 90u64, "ok", "${FPT_LIST}${fpt_page("html", "/a/b.html")}]}}}", mux)
+        assert app.wins[0u64].model.tree.sessions.len() == 2u64
+        let row: TrSession = app.wins[0u64].model.tree.sessions[1u64].clone()
+        assert pr_is_page(row) && row.parent == id && row.panes.len() == 1u64 && row.panes[0u64].far == "" && rm_far_panes(row).is_empty()
+        let .Some(p) = row.covers[0u64].page.clone() else { assert false; return }
+        assert p.source == "/a/b.html" && p.flags == NV_SCRIPT && fp_filed(p) && pg_source(p).1 == "studio:/a/b.html"
+        // It survives a restart as what it is, and nothing here is taken for its file.
+        let saved: SsWindow = ss_capture("w", "", app.wins[0u64].model.tree, app.wins[0u64].model.ws)
+        assert saved.sessions[1u64].page is .Some(_) && saved.sessions[1u64].host == "studio"
+        let t: TrTree = ss_restore_tree(saved)
+        let (ws, _) = ly_workspace_new()
+        assert ss_restore_sessions(saved, mut t, mut ws) && t.sessions[1u64].covers[0u64].page is .Some(back) && back.far is .Some(f) && f.host == "studio" && f.wanted && f.file == ""
+        assert fp_here(p).source == ""
+        // What a terminal does it refuses here as there.
+        assert agt_run(mut app, "{\"cmd\":\"session.type\",\"target\":\"${row.id}\",\"args\":{\"text\":\"x\"}}", mux).contains("not available on a page session")
+        // The answer to a request it does not wait for changes nothing, and that of its own shows the files or the reason.
+        let at: PgAt = .Cover { wi: 0u64, i: 1u64, k: 0u64 }
+        pg_set(mut app, at, PgPage { far: .Some(PgFar { host: "studio", wanted: false, job: 91u64 }), ..p.clone() })
+        app.agent.remote.jobs.push(RmJob { id: 91u64, conn: 0u64, win_id: 0u64, kind: .Page, host: "studio", session: "", workspace: "", select: false, group: false, reply: "/s/far-pages/x" })
+        let _ = rht_answer(mut app, 91u64, "ok", "{\"ok\":false,\"error\":\"cannot read /a/b.html\"}", mux)
+        let .Some(no) = pg_get(app, at) else { assert false; return }
+        assert no.state == "failed" && no.error == "studio: cannot read /a/b.html" && no.far is .Some(n) && !n.wanted && n.job == 0u64
+        pg_set(mut app, at, PgPage { far: .Some(PgFar { host: "studio", wanted: false, job: 92u64 }), ..p.clone() })
+        app.agent.remote.jobs.push(RmJob { id: 92u64, conn: 0u64, win_id: 0u64, kind: .Page, host: "studio", session: "", workspace: "", select: false, group: false, reply: "/s/far-pages/x" })
+        let _ = rht_answer(mut app, 92u64, "failed", "no route", mux)
+        let .Some(late) = pg_get(app, at) else { assert false; return }
+        assert late.error == "studio cannot be reached (no route), retrying" && late.far is .Some(l) && l.wanted
+        // The view knows that its files are elsewhere, and that this Mac's loopback is not its own; a page of here has neither.
+        assert pg_place_flags(late, .Page) == NV_ROW | NV_FAR | NV_AWAY && pg_place_flags(PgPage { kind: .Url, ..late.clone() }, .Page) == NV_ROW | NV_AWAY
+        assert pg_place_flags(PgPage { far: .None, ..late.clone() }, .Page) == NV_ROW
+        // Copies go once no page shows them and no request is still to fill them.
+        for (n, used) in [(1u64, "/s/far-pages/shown"), (93u64, "/s/far-pages/coming"), (3u64, "/s/far-pages/old")] { app.agent.copies.push((n, used.clone())) }
+        app.agent.remote.jobs.push(RmJob { id: 93u64, conn: 0u64, win_id: 0u64, kind: .Page, host: "studio", session: "", workspace: "", select: false, group: false, reply: "/s/far-pages/coming" })
+        pg_set(mut app, at, PgPage { far: .Some(PgFar { host: "studio", wanted: false, folder: "/s/far-pages/shown" }), ..late.clone() })
+        fp_tick(mut app, 0u64)
+        assert app.agent.copies.len() == 2u64 && app.agent.copies[0u64].0 == 1u64 && app.agent.copies[1u64].0 == 93u64
+        let _ = app.agent.remote.jobs.try_pop()
+        // The button on its strip ends the session there from a remote window, ⌘W hides it.
+        let sent: u64 = app.agent.todo.len()
+        app.wins[0u64].model.tree.mirror = .Some(TrMirror { host: "studio", window: "w", state: "connected" })
+        pg_shut(mut app, at, mux, 0u64)
+        pg_close(mut app, at, mux, 0u64)
+        assert app.agent.todo.len() == sent + 2u64 && app.agent.todo[sent].1.contains("\"session.close\"") && app.agent.todo[sent + 1u64].1.contains("\"session.detach\"")
+        // Asked by a script, the answer is that Mac's, or why it was not asked.
+        app.wins[0u64].model.uuid = "22222222-2222-4333-8444-555555555555"
+        let close: str = "{\"cmd\":\"session.overlay.close\",\"target\":\"${row.id}\"}"
+        assert agt_run(mut app, close, mux).contains("remote sessions are not available")
+        app.wins[0u64].model.tree.mirror = .Some(TrMirror { host: "studio", window: "w", state: "failed" })
+        assert agt_run(mut app, close, mux).contains("\"ok\":false") && app.agent.todo.len() == sent + 2u64 && app.wins[0u64].model.tree.sessions.len() == 2u64
+        // One pane's overlay is asked for, and a page session has none.
+        assert agt_run(mut app, "{\"cmd\":\"session.overlay.close\",\"target\":\"${row.id}\",\"args\":{\"pane\":\"left\"}}", mux).contains("no overlay")
+        app.wins[0u64].model.tree.mirror = .None
+        // The host closed it: its place is not kept by the pane under it.
+        ect_say(mut app, 2u64, "", ect_pane(ECT_A), "", mux)
+        app.wins[0u64].model.tree.sessions[1u64].far = match app.wins[0u64].model.tree.sessions[1u64].far.clone() { .Some(o) => .Some(TrFar { gone_ns: .Some(0u64), ..o }), .None => .None }
+        let .Ok(doc) = (try std.json.Doc.parse("[{\"id\":\"S1\",\"companions\":[]}]")) else { assert false; return }
+        ec_close_ended(mut app, "studio", doc.root(), mux, EC_GONE_NS * 2u64)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64
+        // From an attached row it closes here, and nothing goes to the host.
+        app.agent.remote.jobs.push(RmJob {
+            id: 94u64, conn: 5u64, win_id: 1u64, kind: .Attach, host: "studio", session: "P1", workspace: "", select: false, group: false, cmd: "session.companion.page", row: id.clone(),
+        })
+        let _ = rht_answer(mut app, 94u64, "ok", "${FPT_LIST}${fpt_page("html", "/a/b.html")}]}}}", mux)
+        assert app.wins[0u64].model.tree.sessions.len() == 2u64
+        app.agent.todo.clear()
+        pg_shut(mut app, .Cover { wi: 0u64, i: 1u64, k: 0u64 }, mux, 0u64)
+        assert app.agent.todo.is_empty()
+        bt_sync_tree(mut app, mux, 0u64)
+        assert app.wins[0u64].model.tree.sessions.len() == 1u64 && app.agent.todo.is_empty()
+    }
+}
