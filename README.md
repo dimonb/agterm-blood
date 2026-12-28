@@ -426,14 +426,15 @@ A closed session stays in `recent.list` (the last 20, and any whose shells still
 shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
 after that a reopened session starts new ones. As in agterm, a script has to ask for this: `session close` and `session
 terminate` end the shells at once, with `--undoable` they wait and the answer has an `undoID`. Several sessions that one
-command closes always wait and come back together: `session.undo` takes the id of any of a window, `recent.open` opens
-one. A companion that closed with its parent comes back by the parent's id. A final close of the last session ends its
+command closes always wait and come back together: `session.undo` takes the id of any of a window and shows the one that
+was on screen, `recent.open` opens one. A companion that closed with its parent comes back by the parent's id. A final close of the last session ends its
 shell although the app quits with it, and the next start does not open that session.
 
 A deleted workspace, an empty one too, is one entry of kind `workspace` with all its sessions; rows of other Macs keep
 entries of their own. Reopened it brings back its name, tint and place in the focus filter, stands last, and shows the
 session that was selected in it. If it is there again, it takes in the sessions it misses. `workspace.delete` from a script
-is final too; a workspace deleted in the app comes back with one undo, where it was.
+is final too; a workspace deleted in the app comes back with one undo, and until the time for that is over it goes where it
+was, also from the list.
 
 A session comes back in the window that has its parent or its workspace, else in the one named by `--window`, else in
 the one it was closed in, else in the one in front; never in a remote window. Its scratch terminal comes back only while
