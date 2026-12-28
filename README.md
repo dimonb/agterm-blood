@@ -382,9 +382,10 @@ command closes always wait and come back together: `session.undo` takes the id o
 one. `workspace.delete` from a script is final too; a workspace deleted in the app comes back with one undo. A companion
 that closed with its parent comes back by the parent's id.
 
-A session comes back in the window that has its parent or its workspace, else in the one it was closed in, else in the one
-in front or named by `--window`; never in a remote window. After a close the last used session of the same workspace comes
-on screen, if the sidebar shows one there, else the last used one that it shows anywhere.
+A session comes back in the window that has its parent or its workspace, else in the one that `recent.open` names, else in
+the one it was closed in, else in the one in front; never in a remote window. Its scratch terminal and its overlay end with
+the close and do not come back, unlike in agterm. After a close the last used session of the same workspace comes on
+screen, if the sidebar shows one there, else the last used one that it shows anywhere.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
 ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
@@ -557,11 +558,11 @@ workspaces to put in focus and take out. Return toggles a row and leaves the lis
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
-screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close, a snooze, a
-dropped folder or another view brought on screen is not noted, and one that the sidebar does not show now is passed by.
-With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a close made
-in a window that is gone since. The command palette lists every action with its key. As in agterm, it leaves out some
-that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed row does nothing.
+screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close, a snooze
+or another view brought on screen is not noted, and one that the sidebar does not show now is passed by. With no close
+to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a close made in a window
+that is gone since. The command palette lists every action with its key. As in agterm, it leaves out some that have
+nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
