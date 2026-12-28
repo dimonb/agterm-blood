@@ -26,6 +26,8 @@ priv struct MsPane {
     priv name: str,
     /// `left`, `right` or `scratch`.
     priv role: str,
+    /// The session runs on another Mac, whose agents this app's mail does not reach.
+    priv far: bool,
 }
 
 priv fn ms_address(p: MsPane) -> str { "${p.session}:${p.pane}" }
@@ -41,7 +43,7 @@ priv fn ms_panes(app: BtApp) -> Vec<MsPane> {
             for p in slots {
                 out.push(MsPane {
                     pane: p.0.clone(), session: s.id.clone(), workspace: s.workspace.clone(), window: w.model.uuid.clone(),
-                    name: sb_session_label(w.model, s), role: p.1.clone(),
+                    name: sb_session_label(w.model, s), role: p.1.clone(), far: s.far is .Some(_),
                 })
             }
         }
@@ -94,13 +96,20 @@ priv fn ms_parse(text: str, identity: bool) -> Result<(str, str), str> {
     if identity { .Err("identity \"${text}\" must name a pane id, not a role") } else { .Ok((parts[0u64].clone(), role)) }
 }
 
+/// Why an address reaches no pane: the whole sentence, and the word for it that a rejected recipient carries, if any.
+priv struct MsMiss {
+    priv why: str,
+    priv detail: str = "",
+}
+
 /// The outer error refuses the command, the inner one only this recipient.
-priv fn ms_resolve(app: BtApp, panes: [MsPane], text: str, identity: bool) -> Result<Result<u64, str>, str> {
+priv fn ms_resolve(app: BtApp, panes: [MsPane], text: str, identity: bool) -> Result<Result<u64, MsMiss>, str> {
     let (session, pane) = match ms_parse(text, identity) { .Ok(p) => p, .Err(e) => return .Err(e) }
-    let at: CaAt = match ca_resolve(app, false, session, .None) { .Ok(a) => a, .Err(e) => return .Ok(.Err(e)) }
+    let at: CaAt = match ca_resolve(app, false, session, .None) { .Ok(a) => a, .Err(e) => return .Ok(.Err(MsMiss { why: e })) }
     let sid: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    if app.wins[at.wi].model.tree.sessions[at.i].far is .Some(_) { return .Ok(.Err(MsMiss { why: "session ${sid} is a remote session: a local pane cannot message it", detail: "remote session" })) }
     for i in 0..panes.len() { if panes[i].session == sid && (panes[i].role == pane || tr_lower(panes[i].pane) == pane) { return .Ok(.Ok(i)) } }
-    .Ok(.Err("pane ${pane} is not a live pane of session ${sid}"))
+    .Ok(.Err(MsMiss { why: "pane ${pane} is not a live pane of session ${sid}" }))
 }
 
 priv fn ms_write(mut w: std.json.Writer, m: MsMail) {
@@ -133,7 +142,8 @@ priv fn ca_msg(mut app: BtApp, cmd: str, args: std.json.DocNode) -> CaRes needs 
         .None => if cmd == "msg.send" { .None } else { return .Fail("${cmd} requires an identity: --as SESSION:PANE-ID") },
         .Some(text) => match ms_resolve(app, panes.view_of(), text, true) {
             .Ok(.Ok(i)) => .Some(i),
-            .Ok(.Err(e)) | .Err(e) => return .Fail(e),
+            .Ok(.Err(miss)) => return .Fail(miss.why.clone()),
+            .Err(e) => return .Fail(e.clone()),
         },
     }
     if cmd == "msg.send" { return ms_send(mut app, panes.view_of(), me, args) }
@@ -188,7 +198,7 @@ priv fn ms_send(mut app: BtApp, panes: [MsPane], me: Option<u64>, args: std.json
     if !all && ca_str(args, "workspace") is .Some(_) { return .Fail("msg.send: --workspace narrows --all only") }
     if body.len() > MS_MAX_BODY { return .Fail("message body too large (${body.len()} bytes, max ${MS_MAX_BODY})") }
     let to: Vec<u64> = Vec.new<u64>()
-    let refused: Vec<(str, str)> = Vec.new<(str, str)>()
+    let refused: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
     if all {
         let only: str = ""
         if ca_str(args, "workspace") is .Some(name) {
@@ -197,13 +207,13 @@ priv fn ms_send(mut app: BtApp, panes: [MsPane], me: Option<u64>, args: std.json
                 .Err(e) => return .Fail(e),
             }
         }
-        for i in 0..panes.len() { if me != .Some(i) && (only.is_empty() || panes[i].workspace == only) { to.push(i) } }
+        for i in 0..panes.len() { if me != .Some(i) && !panes[i].far && (only.is_empty() || panes[i].workspace == only) { to.push(i) } }
     } else {
         for text in addresses {
             match ms_resolve(app, panes, text, false) {
                 .Err(e) => return .Fail(e.clone()),
                 .Ok(.Ok(i)) => if !to.contains(i) { to.push(i) },
-                .Ok(.Err(_)) => refused.push((text.clone(), "unknown pane")),
+                .Ok(.Err(miss)) => refused.push((text.clone(), "unknown pane", miss.detail.clone())),
             }
         }
     }
@@ -216,7 +226,7 @@ priv fn ms_send(mut app: BtApp, panes: [MsPane], me: Option<u64>, args: std.json
         let address: str = ms_address(panes[i])
         let mail: MsMail = MsMail { id: id.clone(), from: from.clone(), to: address.clone(), pane: panes[i].pane.clone(), ts, body: body.clone() }
         if !ms_queue(mut app.agent.mail, move mail) {
-            refused.push((address, "mailbox full"))
+            refused.push((address, "mailbox full", ""))
             continue
         }
         delivered.push(address)
@@ -233,6 +243,7 @@ priv fn ms_send(mut app: BtApp, panes: [MsPane], me: Option<u64>, args: std.json
         w.begin_object()
         w.field_str("address", r.0)
         w.field_str("reason", r.1)
+        if !r.2.is_empty() { w.field_str("detail", r.2) }
         w.end_object()
     }
     w.end_array()

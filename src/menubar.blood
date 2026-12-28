@@ -1,51 +1,550 @@
-/// The app's own menus in the macOS menu bar, beside the stock ones of the window library.
+/// The app's menus in the macOS menu bar, beside and inside the stock ones of the window library, and the one of its
+/// Dock icon. Everything here is a list of rows made anew from the state of the app; macOS gets a list when it differs
+/// from the last one.
 namespace bterm
 
-/// One row: its title and what it does. A row without a title is a divider.
-priv struct MbRow { priv title: str, priv act: BtAction }
-
-priv fn mb_row(title: str, act: BtAction) -> MbRow { MbRow { title: title.clone(), act } }
-
-priv fn mb_rule() -> MbRow { MbRow { title: "", act: .Unbound } }
-
-/// Every menu, in the order they stand in the bar.
-priv fn mb_menus() -> Vec<(str, Vec<MbRow>)> {
-    [
-        ("Help", [
-            mb_row("Documentation…", .OpenDocs),
-            mb_rule(),
-            mb_row("Install Command Line Tool…", .Install(.Cli)),
-            mb_row("Install Agent Status Hooks…", .Install(.Hooks)),
-            mb_row("Install Agent Skill…", .Install(.Skill)),
-        ]),
-    ]
+/// What a row does.
+@derive(Eq, Show)
+priv enum MbAct {
+    /// A title over other rows, the parent of a submenu, or a line that only says something.
+    Nothing,
+    Do(BtAction),
+    /// A whole control request.
+    Ask(str),
+    /// Reopens a closed session in a window.
+    Reopen { window: str, id: str },
+    /// Goes to a session in its window, with `away` also to the pane that waits there, see `pl_reveal`.
+    Go { window: str, id: str, away: bool },
 }
 
-/// The rows of the menu `title`.
-priv fn mb_rows(title: str) -> Vec<MbRow> { for menu in mb_menus() { if menu.0 == title { return menu.1.clone() } }; Vec.new<MbRow>() }
-
-/// What the row `at` of the menu `title` does.
-priv fn mb_action(title: str, at: u64) -> Option<BtAction> {
-    let rows: Vec<MbRow> = mb_rows(title)
-    if at < rows.len() && !rows[at].title.is_empty() { .Some(rows[at].act) } else { .None }
+/// One row. A row without a title is a divider.
+@derive(Eq, Show)
+priv struct MbRow {
+    priv title: str,
+    priv act: MbAct = .Nothing,
+    /// 0 in the menu itself, 1 in a submenu of it. The rows of a submenu follow the row that opens it.
+    priv depth: u64 = 0u64,
+    /// A second line.
+    priv sub: str = "",
+    priv on: bool = false,
+    priv off: bool = false,
+    /// A title over a group.
+    priv head: bool = false,
+    /// Opens the rows below it that are deeper.
+    priv opens: bool = false,
+    priv chord: Option<BtChord> = .None,
+    /// What a command would change now, see `mb_about`.
+    priv about: str = "",
 }
 
-/// Puts the menus into the bar. A choice wakes the app through a window, so they are given again when that one closes.
-priv fn mb_sync(mut app: BtApp) needs { NvSys, ui.WindowHost } {
-    for w in app.wins { if w.model.win_id == app.menu_win_id { return } }
-    for wi in 0..app.wins.len() {
-        if !app.wins[wi].sh.is_open() { continue }
-        for menu in mb_menus() {
-            let rows: str = std.text.join(menu.1.map(|r| r.title.clone()), "\n")
-            NvSys.menu(nv(menu.0).view_of(), app.wins[wi].sh.host_handle(), dm_EV_PTY_WAKE.to_u64(), nv(rows).view_of())
-        }
-        app.menu_win_id = app.wins[wi].model.win_id
-        return
+/// A menu as it was last given to macOS.
+priv struct MbMenu {
+    priv title: str,
+    priv sent: str,
+}
+
+priv struct MbState {
+    priv menus: Vec<MbMenu> = Vec.new<MbMenu>(),
+    /// The window through which the menus wake the app, 0 before there are any.
+    priv win_id: u64 = 0u64,
+    priv made_ns: u64 = 0u64,
+    /// Something happened since they were made.
+    priv stale: bool = true,
+    priv remotes_ns: u64 = 0u64,
+    priv remotes: bool = false,
+    /// The folder dialog of a hidden instance, which shows none: its window, the workspace and where it starts.
+    priv folder: Option<(u64, str, str)> = .None,
+}
+
+/// They need not follow every frame of a busy terminal.
+priv const MB_NS: u64 = 200_000_000u64
+/// How old the answer may be whether `remotes.conf` names a host.
+priv const MB_REMOTES_NS: u64 = 5_000_000_000u64
+/// As many as the switcher of recent sessions has in agterm.
+priv const MB_RECENT: u64 = 10u64
+/// The menu of the Dock icon.
+priv const MB_DOCK: str = "Dock"
+
+/// A choice in the menu bar or the Dock is about the window that had the focus last. In the menu bar that can be the
+/// quick terminal, as for a key.
+priv fn mb_window(app: BtApp, dock: bool) -> Option<u64> {
+    for w in app.wins {
+        if !dock && w.model.win_id == app.focused_win_id && w.model.is_quick && w.visible { return .Some(w.model.win_id) }
+    }
+    for id in [app.focused_win_id, app.agent.behind] {
+        for w in app.wins { if w.model.win_id == id && !w.model.is_quick { return .Some(id) } }
+    }
+    ca_front_window(app)
+}
+
+/// Whether what is open over the window keeps an action from it, as in agterm: nothing is to change under a cover.
+priv fn mb_covered(m: BtWinModel, action: BtAction) -> bool {
+    match action {
+        .FontIncrease | .FontDecrease | .FontReset | .ReloadConfig | .ToggleZoom | .OpenDocs | .Install(_) => false,
+        // It ends the zoom first. What asks before closing would take the place of an open dialog.
+        .CloseTab | .ClosePane => !(m.overlay is BtOverlay.None) || m.dash is .Some(_),
+        // Its own row closes it.
+        .ToggleDashboard => !(m.overlay is BtOverlay.None) || m.zoom is .Some(_),
+        .Request(_) => match kf_request_name(action) {
+            "reloadKeymap" | "reloadHooks" | "toggle_fullscreen" => false,
+            "swapPanes" => !(m.overlay is BtOverlay.None),
+            _ => fw_covered(m),
+        },
+        _ => fw_covered(m),
     }
 }
 
-/// A row was chosen. It acts on the window in front, as a key would.
-priv fn mb_chosen(mut app: BtApp, title: str, at: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
-    let (act, win): (Option<BtAction>, Option<u64>) = (mb_action(title, at), ca_front_window(app))
-    if act is .Some(a) && win is .Some(win_id) { bt_exec_action(mut app, win_id, a, mux, now_ns) }
+priv fn mb_off(app: BtApp, wi: u64, action: BtAction) -> bool { mb_covered(app.wins[wi].model, action) || !pl_ready(app, wi, action) }
+
+/// The key a row shows. A key pressed after another, or the leader, has no place in a menu.
+priv fn mb_chord(app: BtApp, wi: u64, action: BtAction) -> Option<BtChord> {
+    // ⌘Z is the text field's own as long as there is nothing to reopen, and ⌘R the terminal's without a page.
+    let name: str = kf_request_name(action)
+    if name == "undo_close" || (name == "reload_page" && bt_shown_page(app.wins[wi].model) is .None) { return .None }
+    for b in app.keymap.bindings { if b.action == action { return .Some(b.chord) } }
+    .None
+}
+
+priv fn mb_do(app: BtApp, wi: u64, title: str, action: BtAction) -> MbRow {
+    MbRow { title: title.clone(), act: .Do(action), off: mb_off(app, wi, action), chord: mb_chord(app, wi, action), about: mb_about(app.wins[mb_under(app, wi, action)].model, action) }
+}
+
+/// The window an action changes: a request from the quick terminal is for the one behind it.
+priv fn mb_under(app: BtApp, wi: u64, action: BtAction) -> u64 {
+    if app.wins[wi].model.is_quick && action is .Request(_) && ca_front_window(app) is .Some(id) { bt_find_win_idx(app.wins.view_of(), id) ?? wi } else { wi }
+}
+
+/// The pane, session or workspace a command would change, "" for one that changes none. Auto-follow, or the end of a program,
+/// can put another one there between the opening of a menu and the choice.
+priv fn mb_about(m: BtWinModel, action: BtAction) -> str {
+    let session: bool = match action {
+        .CloseTab | .ClosePane | .RenameSession | .NewCompanion | .ToggleFlag | .ToggleScratch | .ClearScrollback | .SplitRight | .SplitDown | .EqualizeSplits | .ToggleZoom
+            | .ResizeLeft | .ResizeRight | .ResizeUp | .ResizeDown | .OpenFind | .JumpPrevPrompt | .JumpNextPrompt => true,
+        .RenameWorkspace => return "${m.uuid} ${m.tree.active_workspace}",
+        .Request(_) => match kf_request_name(action) {
+            "delete_workspace" | "focus_workspace" | "addWorkspaceToFocus" | "toggle_workspace_collapse" => return "${m.uuid} ${m.tree.active_workspace}",
+            "duplicate_session" | "duplicate_companion" | "convert_companion" | "clear_status" | "closeSplit" | "swapPanes" | "toggle_overlay" | "reload_page" => true,
+            name => name.starts_with("snooze_"),
+        },
+        _ => false,
+    }
+    if !session { return "" }
+    let pane: str = match action {
+        .ClosePane | .ClearScrollback => match ly_active_pane(m.ws) { .Some(p) => " ${ly_pane_raw(p)}", .None => "" },
+        _ => "",
+    }
+    match tr_active_session(m.tree, m.ws) { .Some(i) => "${m.uuid} ${m.tree.sessions[i].id}${pane}", .None => m.uuid.clone() }
+}
+
+priv fn mb_rule() -> MbRow { MbRow { title: "" } }
+
+/// One line of text for a row, from a name that a program or another Mac chose.
+priv fn mb_text(raw: str) -> str { ch_truncate_utf8(ch_sanitize_title(raw), 80u64) }
+
+/// A row whose title an empty name would turn into a divider.
+priv fn mb_name(raw: str) -> str {
+    let text: str = mb_text(raw)
+    if text.is_empty() { "Untitled" } else { text }
+}
+
+/// What the palette calls an action with two sides now.
+priv fn mb_titled(m: BtWinModel, name: str, own: str) -> str {
+    km_row_title(m, BtPaletteEntry { title: own.clone(), category: "", shortcut: "", action: kf_by_name(name), theme_idx: .None })
+}
+
+/// The actions of a menu, one after another. An empty title is a divider.
+priv fn mb_all(app: BtApp, wi: u64, mut out: Vec<MbRow>, list: [(str, BtAction)]) {
+    for a in list { out.push(if a.0.is_empty() { mb_rule() } else { mb_do(app, wi, a.0, a.1) }) }
+}
+
+priv fn mb_file(app: BtApp, wi: u64) -> Vec<MbRow> {
+    let m: view BtWinModel = app.wins[wi].model
+    let out: Vec<MbRow> = Vec.new<MbRow>()
+    mb_all(app, wi, mut out, [
+        ("New Window", .NewWindow), ("", .Unbound),
+        ("New Workspace", .NewWorkspace), ("Rename Workspace…", .RenameWorkspace), ("Delete Workspace", kf_by_name("delete_workspace")), ("", .Unbound),
+        ("New Session", .NewTab), ("Open Directory…", .OpenDirectory), ("", .Unbound),
+        ("Attach Remote…", kf_by_name("attach_remote")), ("New Remote Session…", kf_by_name("new_remote_session")),
+        ("Open Remote Window…", kf_by_name("open_remote_window")), ("Detached Sessions…", kf_by_name("detached_sessions")), ("", .Unbound),
+    ])
+    for row in mb_recent(app, wi) { out.push(row.clone()) }
+    mb_all(app, wi, mut out, [
+        ("Reopen Last Closed Item", kf_by_name("reopen_recent")), ("Reopen Closed Item", kf_by_name("undo_close")), ("", .Unbound),
+        ("Rename Session…", .RenameSession), ("Duplicate Session", kf_by_name("duplicate_session")),
+        ("New Companion", .NewCompanion), ("Duplicate as Companion", kf_by_name("duplicate_companion")), ("Convert to Companion", kf_by_name("convert_companion")), ("", .Unbound),
+    ])
+    let (shown, real): (str, bool) = match tr_active_session(m.tree, m.ws) {
+        .Some(i) => (m.tree.sessions[i].id.clone(), !m.is_quick && m.tree.mirror is .None && m.tree.sessions[i].far is .None
+            && !m.tree.sessions[i].panes.is_empty() && !m.tree.sessions[i].panes[0u64].cwd.is_empty()),
+        .None => ("", false),
+    }
+    out.push(MbRow { title: "Reveal in Finder", act: .Ask(mn_request("session.reveal", shown, [("window", m.uuid.clone())])), off: !real || fw_covered(m) })
+    mb_all(app, wi, mut out, [("Clear Status", kf_by_name("clear_status"))])
+    out.push(MbRow { title: "Snooze", opens: true, off: mb_off(app, wi, kf_by_name("snooze_1h")) })
+    for t in PL_TIMES { out.push(MbRow { depth: 1u64, ..mb_do(app, wi, "for ${t.1}", kf_by_name("snooze_${t.0}")) }) }
+    mb_all(app, wi, mut out, [
+        ("", .Unbound), ("Close Pane", .ClosePane), ("Close Session", .CloseTab), ("", .Unbound),
+        ("Reload Config", .ReloadConfig), ("Reload Keymap", kf_by_name("reloadKeymap")), ("Reload Hooks", kf_by_name("reloadHooks")),
+    ])
+    out
+}
+
+/// File ▸ Open Recent: what was closed, the last one first. A remote window has the list of its host.
+priv fn mb_recent(app: BtApp, wi: u64) -> Vec<MbRow> {
+    let out: Vec<MbRow> = Vec.new<MbRow>()
+    let at: u64 = if app.wins[wi].model.is_quick && ca_front_window(app) is .Some(id) { bt_find_win_idx(app.wins.view_of(), id) ?? wi } else { wi }
+    let m: view BtWinModel = app.wins[at].model
+    let items: Vec<TrClosed> = match m.tree.mirror {
+        .Some(far) => if far.state == "connected" { far.recent.clone() } else { Vec.new<TrClosed>() },
+        .None => rc_list(app.agent),
+    }
+    let shut: bool = fw_covered(app.wins[wi].model)
+    // With the quick terminal alone there is no window for them.
+    let homeless: bool = ca_front_window(app) is .None
+    out.push(MbRow { title: "Open Recent", opens: true, off: items.is_empty() || shut })
+    if items.is_empty() {
+        out.push(MbRow { title: "No Recent Items", depth: 1u64, off: true })
+        return out
+    }
+    out.push(MbRow { title: "Sessions", depth: 1u64, head: true, off: true })
+    for r in items {
+        let place: str = mb_text(r.place)
+        let title: str = if place.is_empty() { mb_name(r.title) } else { "${mb_name(r.title)} - ${place}" }
+        let window: str = if m.tree.mirror is .None { mb_home(app, r.id, m.uuid) } else { m.uuid.clone() }
+        // It would come back under what covers its window.
+        let covered: bool = false
+        for w in app.wins { if w.model.uuid == window { covered = fw_covered(w.model) } }
+        out.push(MbRow { title, act: .Reopen { window: move window, id: r.id.clone() }, depth: 1u64, off: shut || homeless || covered })
+    }
+    out.push(MbRow { title: "", depth: 1u64 })
+    out.push(MbRow { title: "Clear Menu", act: .Ask(mn_request("recent.clear", "", [("window", m.uuid.clone())])), depth: 1u64, off: shut })
+    out
+}
+
+/// The window a closed session goes back to: the one with its parent or its workspace, else `front`.
+priv fn mb_home(app: BtApp, id: str, front: str) -> str {
+    for r in app.agent.recent {
+        if r.saved.id != id || r.saved.sessions.is_empty() { continue }
+        let (parent, place): (str, str) = (r.saved.sessions[0u64].parent.clone(), r.saved.sessions[0u64].workspace.clone())
+        for by_parent in [true, false] {
+            for w in app.wins {
+                if w.model.is_quick || !(w.model.tree.mirror is .None) { continue }
+                if if by_parent { tr_find_session(w.model.tree, parent) is .Some(_) } else { tr_find_workspace(w.model.tree, place) is .Some(_) } { return w.model.uuid.clone() }
+            }
+        }
+    }
+    front.clone()
+}
+
+priv fn mb_view(app: BtApp, wi: u64) -> Vec<MbRow> {
+    let m: view BtWinModel = app.wins[wi].model
+    let t: view TrTree = m.tree
+    let at: Option<u64> = tr_active_session(t, m.ws)
+    let (scratch, over): (bool, bool) = match at {
+        .Some(i) => (
+            if tr_cover_of(t.sessions[i], .Scratch) is .Some(k) { !t.sessions[i].covers[k].hidden } else { false },
+            if tr_cover_of(t.sessions[i], .Overlay) is .Some(k) { t.sessions[i].covers[k].hidden } else { false },
+        ),
+        .None => (false, false),
+    }
+    let marks: u64 = 0u64
+    let here: bool = false
+    for w in t.workspaces { if w.focused { marks += 1u64; if w.id == t.active_workspace { here = true } } }
+    let out: Vec<MbRow> = Vec.new<MbRow>()
+    mb_all(app, wi, mut out, [
+        ("Increase Font Size", .FontIncrease), ("Decrease Font Size", .FontDecrease), ("Actual Size", .FontReset),
+        ("Select Theme…", kf_by_name("select_theme")), ("", .Unbound),
+        (if t.sidebar_visible { "Hide Sidebar" } else { "Show Sidebar" }, .ToggleSidebar),
+        ("Expand Workspaces", kf_by_name("expandWorkspaces")), ("Collapse Workspaces", kf_by_name("collapseWorkspaces")),
+        (mb_titled(m, "toggle_workspace_collapse", "Collapse Workspace"), kf_by_name("toggle_workspace_collapse")), ("", .Unbound),
+        (mb_titled(m, "toggle_flagged_view", "Show Flagged Sessions"), kf_by_name("toggle_flagged_view")),
+        (if at is .Some(i) && t.sessions[i].flagged { "Unflag Session" } else { "Flag Session" }, .ToggleFlag), ("Clear Flagged", kf_by_name("clearFlagged")), ("Edit Flagged Sessions…", .EditFlagged), ("", .Unbound),
+        (if here && marks == 1u64 && t.focus_filter { "Unfocus Workspace" } else { "Focus Workspace" }, kf_by_name("focus_workspace")),
+        ("Add Workspace to Focus", kf_by_name("addWorkspaceToFocus")), ("Toggle Workspace Filter", kf_by_name("toggle_workspace_filter")),
+        ("Clear Focus", kf_by_name("clearFocus")), ("Edit Focused Workspaces…", .EditFocused), ("", .Unbound),
+        ("Toggle Vertical Split", .SplitRight), ("Toggle Horizontal Split", .SplitDown), ("Close Split", kf_by_name("closeSplit")),
+        ("Swap Panes", kf_by_name("swapPanes")), ("Equalize Splits", .EqualizeSplits),
+    ])
+    out.push(MbRow { title: "Resize Pane", opens: true })
+    for a in [("Left", BtAction.ResizeLeft), ("Right", BtAction.ResizeRight), ("Up", BtAction.ResizeUp), ("Down", BtAction.ResizeDown)] { out.push(MbRow { depth: 1u64, ..mb_do(app, wi, a.0, a.1) }) }
+    mb_all(app, wi, mut out, [
+        (if scratch { "Hide Scratch Terminal" } else { "Show Scratch Terminal" }, .ToggleScratch), (if over { "Show Overlays" } else { "Hide Overlays" }, kf_by_name("toggle_overlay")),
+        ("Reload Page", kf_by_name("reload_page")), ("Toggle Terminal Zoom", .ToggleZoom), ("Quick Terminal", .ToggleQuickTerminal), ("", .Unbound),
+        ("Find…", .OpenFind), ("Clear Scrollback", .ClearScrollback),
+    ])
+    out
+}
+
+priv fn mb_navigate(app: BtApp, wi: u64, wall: u64) -> Vec<MbRow> needs { NvSys } {
+    let m: view BtWinModel = app.wins[wi].model
+    let stacked: bool = if m.ws.active < m.ws.tabs.len() { rm_stacked(m.ws.tabs[m.ws.active]) } else { false }
+    let out: Vec<MbRow> = Vec.new<MbRow>()
+    mb_all(app, wi, mut out, [
+        ("Go to Session…", .OpenSessions), ("Command Palette…", .OpenPalette), ("Custom Commands…", .OpenCustom),
+        ("Go to Attention…", .OpenAttention), ("Go to Snoozed…", .OpenSnoozed),
+    ])
+    for row in mb_snoozed(app, wi, wall) { out.push(row.clone()) }
+    mb_all(app, wi, mut out, [
+        ("Dashboard", .ToggleDashboard), ("", .Unbound),
+        ("Previous Session", .PrevTab), ("Next Session", .NextTab),
+        ("Previous Visible Session", kf_by_name("previous_visible_session")), ("Next Visible Session", kf_by_name("next_visible_session")),
+        ("Previous Attention Session", .PrevAttention), ("Next Attention Session", .NextAttention),
+        ("First Session", kf_by_name("first_session")), ("Last Session", kf_by_name("last_session")),
+        ("Back", kf_by_name("session_back")), ("Forward", kf_by_name("session_forward")), ("", .Unbound),
+        ("Previous Workspace", kf_by_name("previous_workspace")), ("Next Workspace", kf_by_name("next_workspace")),
+        ("Previous Window", kf_by_name("previous_window")), ("Next Window", kf_by_name("next_window")), ("", .Unbound),
+    ])
+    // A split has two panes. Side by side there is nothing above, and one above the other nothing beside.
+    if stacked { mb_all(app, wi, mut out, [("Focus Top Pane", .FocusUp), ("Focus Bottom Pane", .FocusDown)]) }
+    else { mb_all(app, wi, mut out, [("Focus Left Pane", .FocusLeft), ("Focus Right Pane", .FocusRight)]) }
+    mb_all(app, wi, mut out, [("", .Unbound), ("Jump to Previous Prompt", .JumpPrevPrompt), ("Jump to Next Prompt", .JumpNextPrompt)])
+    out
+}
+
+/// Navigate ▸ Snoozed: the sessions of `pl_snoozed`, each with what its row in the palette can do.
+priv fn mb_snoozed(app: BtApp, wi: u64, wall: u64) -> Vec<MbRow> needs { NvSys } {
+    let found: Vec<BtPaletteEntry> = pl_snoozed(app, wall)
+    let out: Vec<MbRow> = Vec.new<MbRow>()
+    out.push(MbRow {
+        title: if found.is_empty() { "Snoozed" } else { "Snoozed (${found.len()})" }, opens: !found.is_empty(), off: found.is_empty() || fw_covered(app.wins[wi].model),
+    })
+    for e in found {
+        let covered: bool = match pl_find(app, e.window, e.session) { .Some((w, _)) => fw_covered(app.wins[w].model), .None => true }
+        out.push(MbRow { title: mb_name(e.title), sub: mb_text(e.sub), depth: 1u64, opens: true, off: covered })
+        for it in pl_menu_items(app, e.window, e.session) {
+            out.push(MbRow { title: it.label.clone(), act: match it.act { .Run(line) => .Ask(line.clone()), _ => .Nothing }, depth: 2u64, on: it.on, off: covered || fw_covered(app.wins[wi].model) })
+        }
+    }
+    out
+}
+
+/// The Help menu, which the command palette lists too.
+priv fn mb_help() -> Vec<(str, BtAction)> {
+    [
+        ("Documentation…", .OpenDocs), ("", .Unbound),
+        ("Install Command Line Tool…", .Install(.Cli)), ("Install Agent Status Hooks…", .Install(.Hooks)), ("Install Agent Skill…", .Install(.Skill)),
+    ]
+}
+
+/// The Dock icon's menu, about the window that had the focus last.
+priv fn mb_dock(app: BtApp, wi: u64) -> Vec<MbRow> {
+    let m: view BtWinModel = app.wins[wi].model
+    let t: view TrTree = m.tree
+    let covered: bool = fw_covered(m)
+    let out: Vec<MbRow> = Vec.new<MbRow>()
+    for a in [("New Session", BtAction.NewTab), ("New Window", BtAction.NewWindow), ("Quick Terminal", BtAction.ToggleQuickTerminal), ("Dashboard", BtAction.ToggleDashboard)] {
+        // A new window covers nothing.
+        out.push(MbRow { title: a.0.clone(), act: .Do(a.1), off: if a.1 == .NewWindow { false } else { mb_off(app, wi, a.1) } })
+    }
+    out.push(mb_rule())
+    let active: Option<u64> = tr_active_session(t, m.ws)
+    let recent: Vec<u64> = Vec.new<u64>()
+    let listed: Vec<u64> = tr_order(t)
+    for i in tr_recent(t) { if active != .Some(i) && listed.contains(i) { recent.push(i) } }
+    let waits: Vec<u64> = Vec.new<u64>()
+    for i in 0..t.sessions.len() { if !tr_snoozed(t, i) && !(t.sessions[i].mark.status is .Idle) { waits.push(i) } }
+    waits.sort_by(|a, b| {
+        let (x, y): (u64, u64) = (tr_status_rank(t.sessions[a].mark.status), tr_status_rank(t.sessions[b].mark.status))
+        if x != y { x.cmp(y) } else { t.sessions[b].status_changed_ms.cmp(t.sessions[a].status_changed_ms) }
+    })
+    for (title, none, list, away) in [("Recent Sessions", "No Recent Sessions", recent, false), ("Sessions Needing Attention", "No Sessions Need Attention", waits, true)] {
+        out.push(MbRow { title: title.clone(), opens: true })
+        if list.is_empty() { out.push(MbRow { title: none.clone(), depth: 1u64, off: true }) }
+        for k in 0..(if away { list.len() } else { std.num.min(list.len(), MB_RECENT) }) {
+            let i: u64 = list[k]
+            let place: str = mb_text(sb_workspace_name(m, i))
+            let name: str = mb_name(sb_palette_label(m, i))
+            out.push(MbRow { title: if place.is_empty() { name } else { "${name} — ${place}" }, act: .Go { window: m.uuid.clone(), id: t.sessions[i].id.clone(), away }, depth: 1u64, off: covered })
+        }
+    }
+    out
+}
+
+/// What is left when the app runs without a window, for the key of its quick terminal.
+priv fn mb_alone(title: str) -> Vec<MbRow> {
+    let (new, docs): (MbRow, MbRow) = (MbRow { title: "New Window", act: .Do(.NewWindow) }, MbRow { title: "Documentation…", act: .Do(.OpenDocs) })
+    match title {
+        "File" => [new],
+        "Dock" => [new, MbRow { title: "Quick Terminal", act: .Do(.ToggleQuickTerminal) }],
+        "Help" => [docs],
+        _ => Vec.new<MbRow>(),
+    }
+}
+
+/// The rows of `title` as things are now.
+priv fn mb_rows(app: BtApp, title: str, wall: u64) -> Vec<MbRow> needs { NvSys } {
+    let .Some(id) = mb_window(app, title == MB_DOCK) else { return mb_alone(title) }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), id) else { return Vec.new<MbRow>() }
+    match title {
+        "App" => [mb_do(app, wi, "Settings…", .OpenSettings)],
+        "File" => mb_file(app, wi),
+        "View" => mb_view(app, wi),
+        "Navigate" => mb_navigate(app, wi, wall),
+        "Help" => {
+            let out: Vec<MbRow> = Vec.new<MbRow>()
+            mb_all(app, wi, mut out, mb_help().view_of())
+            out
+        }
+        "Dock" => mb_dock(app, wi),
+        _ => Vec.new<MbRow>(),
+    }
+}
+
+priv const MB_TITLES: [str; 6] = ["App", "File", "View", "Navigate", "Help", "Dock"]
+
+priv fn mb_char(c: u32) -> str {
+    let out: str = ""
+    if std.text.Char.check(c) is .Some(known) { std.text.push_char(mut out, known) }
+    out
+}
+
+/// The key as AppKit writes it, and its modifiers: 1 Control, 2 Option, 4 Shift, 8 Command. "" for one that a menu
+/// cannot show.
+priv fn mb_key(chord: BtChord) -> (str, u64) {
+    let key: str = match chord.key {
+        ui.engine.HOST_KEY_SPACE => " ",
+        ui.engine.HOST_KEY_ENTER => "\r",
+        ui.engine.HOST_KEY_TAB => "\t",
+        ui.engine.HOST_KEY_ESCAPE => "\u{1B}",
+        ui.engine.HOST_KEY_BACKSPACE => "\u{8}",
+        ui.engine.HOST_KEY_DELETE => "\u{F728}",
+        ui.engine.HOST_KEY_UP => "\u{F700}",
+        ui.engine.HOST_KEY_DOWN => "\u{F701}",
+        ui.engine.HOST_KEY_LEFT => "\u{F702}",
+        ui.engine.HOST_KEY_RIGHT => "\u{F703}",
+        ui.engine.HOST_KEY_HOME => "\u{F729}",
+        ui.engine.HOST_KEY_END => "\u{F72B}",
+        ui.engine.HOST_KEY_PAGE_UP => "\u{F72C}",
+        ui.engine.HOST_KEY_PAGE_DOWN => "\u{F72D}",
+        k if km_is_function_key(k) => mb_char(0xF704u32 + (k - ui.engine.HOST_KEY_F1).to_u32()),
+        k if k >= 0x20i32 && k < 0x7Fi32 => mb_char(k.to_u32()),
+        _ => return ("", 0u64),
+    }
+    (key, (if chord.ctrl { 1u64 } else { 0u64 }) + (if chord.alt { 2u64 } else { 0u64 }) + (if chord.shift { 4u64 } else { 0u64 }) + (if chord.super_key { 8u64 } else { 0u64 }))
+}
+
+/// What a row stands for, "" for nothing. A choice comes back as this: the rows may have moved since the menu opened.
+/// A command is known by its title too, as it can go both ways, and one about a session by that session. A session to go to
+/// is known by its id alone, as its title is its program's.
+priv fn mb_token(r: MbRow) -> str {
+    match r.act {
+        .Nothing => "",
+        .Do(action) => "${r.title}\n${action}\n${r.about}",
+        .Ask(line) => "${r.title}\n${line}",
+        .Reopen { window, id } => "reopen ${window} ${id}",
+        .Go { window, id, away } => "go ${window} ${id} ${away}",
+    }
+}
+
+/// The rows as `agb_menu` reads them.
+priv fn mb_write(rows: [MbRow]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field_str("title", r.title)
+        if !(r.act is .Nothing) { w.field_str("act", mb_token(r)) }
+        if r.depth > 0u64 { w.field_u64("depth", r.depth) }
+        if !r.sub.is_empty() { w.field_str("sub", r.sub) }
+        if r.on { w.field_bool("on", true) }
+        if r.off { w.field_bool("off", true) }
+        if r.head { w.field_bool("head", true) }
+        if r.opens { w.field_bool("opens", true) }
+        if r.chord is .Some(c) {
+            let (key, mods): (str, u64) = mb_key(c)
+            if !key.is_empty() { w.field_str("key", key); w.field_u64("mods", mods) }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    std.json.Writer.finish(move w)
+}
+
+/// Gives macOS the menus that changed. `moved`: something happened since the last call. A choice wakes the app through a
+/// window, so all are given again when that one closes.
+priv fn mb_sync(mut app: BtApp, moved: bool, now_ns: u64) needs { BtHost } {
+    if app.serving { return }
+    if moved { app.menus.stale = true }
+    let there: bool = false
+    for w in app.wins { if w.model.win_id == app.menus.win_id && w.sh.is_open() { there = true } }
+    if there && (!app.menus.stale || dm_elapsed_ns(app.menus.made_ns, now_ns) < MB_NS) { return }
+    let host: u64 = 0u64
+    for w in app.wins {
+        if !w.sh.is_open() || (there && w.model.win_id != app.menus.win_id) { continue }
+        host = w.sh.host_handle()
+        app.menus.win_id = w.model.win_id
+        break
+    }
+    if host == 0u64 { return }
+    if !there { app.menus.menus.clear() }
+    app.menus.stale = false
+    app.menus.made_ns = now_ns
+    mb_look(mut app, now_ns)
+    let wall: u64 = bt_wall_ms()
+    for title in MB_TITLES {
+        let rows: Vec<MbRow> = mb_rows(app, title, wall)
+        let text: str = mb_write(rows.view_of())
+        let at: Option<u64> = .None
+        for k in 0..app.menus.menus.len() { if app.menus.menus[k].title == title { at = .Some(k) } }
+        if at is .Some(k) {
+            if app.menus.menus[k].sent == text { continue }
+            let _ = app.menus.menus.try_remove(k)
+        }
+        NvSys.menu(nv(title).view_of(), host, dm_EV_PTY_WAKE.to_u64(), nv(text).view_of())
+        app.menus.menus.push(MbMenu { title: title.clone(), sent: move text })
+    }
+}
+
+/// Looks up what the rows depend on outside of their window, as an opening palette does.
+priv fn mb_look(mut app: BtApp, now_ns: u64) needs { std.sys.Env, std.sys.Fs } {
+    if app.menus.remotes_ns == 0u64 || dm_elapsed_ns(app.menus.remotes_ns, now_ns) >= MB_REMOTES_NS {
+        app.menus.remotes_ns = std.num.max(now_ns, 1u64)
+        app.menus.remotes = pl_remotes(app)
+    }
+    let around: PlAround = PlAround { windows: pl_windows(app), snoozed: pl_any_snoozed(app), remotes: app.menus.remotes }
+    for dock in [false, true] {
+        let .Some(id) = mb_window(app, dock) else { continue }
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), id) else { continue }
+        app.wins[wi].model.around = around
+        app.wins[wi].model.closed = rc_closed(app, wi, now_ns)
+    }
+}
+
+/// The row of the menu `title` that stands for `token` was chosen. When there is none any more, or it is off by now,
+/// nothing is done.
+priv fn mb_chosen(mut app: BtApp, title: str, token: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if token.is_empty() { return }
+    mb_look(mut app, now_ns)
+    let picked: MbAct = .Nothing
+    for r in mb_rows(app, title, bt_wall_ms()) { if !r.off && mb_token(r) == token { picked = r.act.clone() } }
+    if picked is .Nothing || app.wins.len() == 0u64 { return }
+    app.menus.stale = true
+    let (target, alone): (u64, bool) = match mb_window(app, title == MB_DOCK) { .Some(id) => (id, false), .None => (app.wins[0u64].model.win_id, true) }
+    if title == MB_DOCK && !alone && !(picked == .Do(.NewWindow)) && bt_find_win_idx(app.wins.view_of(), target) is .Some(wi) { mb_raise(mut app, wi) }
+    else if title == MB_DOCK && !app.agent.hidden { NvSys.activate() }
+    match picked {
+        .Nothing => {}
+        .Do(action) => bt_exec_action(mut app, target, action, mux, now_ns),
+        .Ask(line) => bt_run_request(mut app, target, line, mux, now_ns),
+        .Reopen { window, id } => mb_reopen(mut app, target, window, id, mux, now_ns),
+        .Go { window, id, away } => pl_go(mut app, target, window, id, away, mux, now_ns),
+    }
+}
+
+/// Reopens the closed session `id` in the window `window` and brings that to the front when it is not `win_id`. The quick
+/// terminal keeps its place: it would hide as it loses the focus, and could take the app with it.
+priv fn mb_reopen(mut app: BtApp, win_id: u64, window: str, id: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    for w in app.wins { if w.model.uuid == window && w.model.win_id != win_id && fw_covered(w.model) { bt_set_toast(mut app, win_id, "the window of the closed session has something open", now_ns); return } }
+    bt_run_request(mut app, win_id, mn_request("recent.open", id, [("window", window.clone())]), mux, now_ns)
+    let quick: bool = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(q) { app.wins[q].model.is_quick } else { false }
+    for w in 0..app.wins.len() {
+        if app.wins[w].model.uuid == window && app.wins[w].model.win_id != win_id && tr_find_session(app.wins[w].model.tree, id) is .Some(_) && !quick { mb_raise(mut app, w) }
+    }
+}
+
+/// Brings the app and its window `wi` to the front.
+priv fn mb_raise(mut app: BtApp, wi: u64) needs { NvSys, ui.WindowHost } {
+    if !app.agent.hidden { NvSys.activate() }
+    bt_show_window(mut app.wins[wi])
+    app.focused_win_id = app.wins[wi].model.win_id
 }
