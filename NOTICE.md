@@ -7,3 +7,8 @@ Its behavior, control protocol and command names follow [agterm](https://github.
 `packaging/agterm/LICENSE`. From agterm at `4b799194cabc7459658e5f584ca3aa2bdcb76530` come the agent skill and the agent
 status scripts in `packaging/agterm`, with changes that fit them to this app (in the scripts, one comment), and the help
 and error texts of `agbloodctl`. The code of `agbloodctl` (`ctl/`) is this project's own.
+
+The terminal themes in `src/theme_data.blood` are those of
+[iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes), release `release-20261019-151001-86a776d`, the one
+that agterm ships too. The collection is MIT licensed, see `LICENSE-themes`; the rights to a single theme are its author's.
+The theme `agterm` is agterm's own.

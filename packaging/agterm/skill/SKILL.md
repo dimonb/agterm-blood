@@ -44,12 +44,12 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   ghostty config.
 > - `config reload` re-reads that `config.toml`. State is in `~/Library/Application Support/agterm-blood`, or where
 >   `AGTERM_STATE_DIR` says; the log query and the `agterm` directories named in troubleshooting.md are agterm's.
+> - The default theme is `Blood Dark`, and `default ghostty` in `theme list` stands for the same colors.
 > - Italic text and bold code in `session info --markdown` look like the rest: there are no such fonts.
 > - Accepted but not acted on yet: `session select --no-reveal`; `font`
->   with a target, window or pane; `theme set NAME --dark`; `pick result` and `pick cancel` with `--window`; `ask open`
->   with `--pane`, `--pane-id`, and `--style gui` save for `askPending` in `tree`; `session hud` with `--font-size`,
->   `--size-percent`, `--sticky`, `--no-frame`, `--markdown`, `--pane`, `--pane-id`. Refused: `theme set` without a
->   name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+>   with a target, window or pane; `session hud` with `--font-size`,
+>   `--size-percent`, `--sticky`, `--no-frame`, `--markdown`, `--pane`, `--pane-id`. Refused:
+>   `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 

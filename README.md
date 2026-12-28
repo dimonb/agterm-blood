@@ -35,7 +35,8 @@ pull request. The macOS parts, `native/*.m` and `make app`, are not built there.
 
 State and the socket live in `~/Library/Application Support/agterm-blood`; settings in
 `~/.config/agterm-blood/config.toml`. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
-socket paths stop at 104 bytes). A second instance on the same directory refuses to start.
+socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
+another file. A second instance on the same directory refuses to start.
 
 ## Linux x86-64 (experimental)
 
@@ -124,14 +125,27 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 `statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever
 session is selected there, and ends with it. `follow` raises the window and selects nothing.
 
+`ask.open` places its question as agterm does. It lies over its session, or with `pane` or `paneID` over that pane
+alone: the other pane stays usable, and the question takes the keys while its pane has the focus, which a click on it
+gives. One over a pane is out of sight under the scratch terminal, a zoom or the dashboard, and ends with its pane. One
+over the session shows in a zoom too, unlike in agterm. With `style: gui` it is the window's: it takes every key, and
+shares its place with `pick.open`, so while one is open the other is refused. With a `target` that has to be the session
+on screen, and the question ends when another one comes there. `follow` raises the window and selects nothing. The text
+of a question is a field with a caret, a selection, undo and the clipboard; one of several lines grows from 5 rows to
+15, and ⌘Return answers there. Without a default button Return presses the first one that is not the destructive one. A
+question takes no answer for half a second after it comes into sight, and none from the keyboard for half a second after
+it gets the keys other than by a click on it: the key may have been meant for the shell. What is typed goes into its
+field at once. `ask.result`, `ask.cancel`, `pick.result` and `pick.cancel` with a `window` know only what was open in
+that one.
+
 `version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
 A binary from `make build` has no bundle and tells only its version.
 
 Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the command line, which in agterm goes
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
-command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
+command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
-the Dock's menu, gives the app folders, answers its folder dialog and reads the dialog of an install.
+the Dock's menu, gives the app folders and an appearance, answers its folder dialog and reads the dialog of an install.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -197,6 +211,7 @@ Settings ▸ Appearance, or `config.toml`:
 
 | Key | Values | |
 |---|---|---|
+| `theme` | a name, `light:NAME,dark:NAME`, or `""` | One theme, or one for each appearance of the system: the terminals change with it. `""` is for the default colors, those of Blood Dark |
 | `cursor_shape` | `default`, `block`, `bar`, `underline` | The cursor until a program picks a shape of its own, and again after it takes that back. `default` is a block. `cursor_blink` says whether it blinks |
 | `background_opacity` | `0.1` to `1.0` | How much of the desktop the terminal covers. The desktop itself shows only with `glass` or `background_blur` |
 | `glass` | `false`, `true` | "Translucent window": the glass of macOS behind the terminal |
@@ -206,6 +221,12 @@ Settings ▸ Appearance, or `config.toml`:
 | `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane opacity": how much is left of the panes of a split beside the one in focus |
+
+**Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
+terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
+the terminals follow the system, the list changes the theme of the appearance on screen, and `theme set NAME` the light one,
+as in agterm. There are over 800 themes: the collection that agterm has and this app's own, which win where both have a
+name. Settings ▸ Text lists for `font_family` the installed fonts whose letters are all of one width.
 
 The page has two more, which their commands set too: the density of the sidebar (`sidebar density`) and how heavy the names
 of workspaces are (`sidebar workspace-weight`). The selected row has the selection color of the theme, tinted
@@ -577,7 +598,7 @@ size of their cells.
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
 too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
-after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands and themes, and ⌃⇧O
+after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands, and ⌃⇧O
 (`custom_command_palette`) the commands of `keymap.conf` alone. Every palette finds letters in order, not only side by
 side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too.
 
@@ -681,10 +702,8 @@ remote window takes no folders, as its sessions run on the other Mac.
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `font` with a target,
-  window or pane when no page is there, `theme set NAME --dark`, `pick result` and `pick cancel` with `--window`, `ask
-  open` with `--pane`, `--pane-id` or `--style gui` (only `askPending` in `tree` tells of that one), `session hud` with
-  `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme set` without a name, `session lead`, `root`
-  as a workspace, `--op-id` and `--attach-pending`.
+  window or pane when no page is there, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It
+  refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
