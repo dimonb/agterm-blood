@@ -71,6 +71,7 @@ uint64_t agb_running(uint64_t a0, uint64_t a1, const void *a2, size_t a3) { (voi
 uint64_t agb_build(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_key_base(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_composed(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 void agb_banners(void) {}
 uint64_t agb_notes_allowed(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_note(const void *a0, size_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
