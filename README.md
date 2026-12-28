@@ -196,8 +196,8 @@ Settings ▸ Appearance, or `config.toml`:
 | `background_opacity` | `0.1` to `1.0` | How much of the desktop the terminal covers. The desktop itself shows only with `glass` or `background_blur` |
 | `glass` | `false`, `true` | "Translucent window": the glass of macOS behind the terminal |
 | `background_blur` | `0` to `100` | Shows the desktop blurred this much, in place of the glass. It needs a `background_opacity` below `1.0` or `glass`, and has no effect in full screen |
-| `ignore_reduce_transparency` | `false`, `true` | While System Settings ▸ Accessibility ▸ Display has "Reduce transparency" on, windows are opaque, whatever the three settings above say. With `true` they stay as set |
-| `sidebar_tint` | `0` to `10` | Lighter than the terminal below `5`, darker above |
+| `ignore_reduce_transparency` | `false`, `true` | While System Settings ▸ Accessibility ▸ Display has "Reduce transparency" on, windows are opaque, whatever the three settings above say. With `true` they stay as set, save that macOS then has no glass: the bare desktop shows in its place, and `background_blur` softens it |
+| `sidebar_tint` | `0` to `10` | `5` is the usual shade, a little off the terminal. Below it the sidebar is lighter than the terminal, above it darker |
 | `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane opacity": how much is left of the panes of a split beside the one in focus |

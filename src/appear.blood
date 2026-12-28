@@ -27,6 +27,9 @@ priv fn ap_behind(cfg: BtConfig, reduced: bool) -> ApBehind {
 /// Whether the settings leave the terminal's background any transparency.
 priv fn ap_thin(cfg: BtConfig) -> bool { bt_effective_bg_alpha(cfg, false) < 1.0 }
 
+/// No word on the cursor's shape is longer.
+priv const AP_SHAPE_LEN: u64 = 8u64
+
 /// Tells AppKit whether the desktop shows through the window without a material.
 priv fn ap_sync_native(mut win: BtWin) needs { NvSys, ui.WindowHost } {
     if !win.sh.has_cap(ui.CAP_GLASS) { return }
@@ -46,6 +49,14 @@ priv fn ap_follow(mut app: BtApp, mux: view BtMux, now_ns: u64) -> bool needs { 
     true
 }
 
+/// Hears in `bytes`, which the pane was just fed, whether its program picked the cursor's shape. A read may end within a word.
+priv fn ap_hear(mut p: BtPaneEntry, bytes: [u8]) {
+    let whole: std.bytes.Bytes = std.mem.replace(mut p.shape_cut, std.bytes.Bytes.new())
+    whole.push_bytes(bytes)
+    if hd_shapes(whole.view_of()) is .Some(own) { p.shaped = own }
+    for i in whole.len().saturating_sub(AP_SHAPE_LEN)..whole.len() { if whole.byte(i) == 0x1Bu8 { p.shape_cut.push_bytes(whole.view_of()[i..whole.len()]); return } }
+}
+
 /// Shows the configured cursor while the program has not picked one: the library has a block for both.
 priv fn ap_cursor(mut p: BtPaneEntry, want: Option<vt.CursorShape>) {
     let own: vt.CursorShape = p.state.term.cursor().shape
@@ -59,30 +70,48 @@ priv fn ap_cursor(mut p: BtPaneEntry, want: Option<vt.CursorShape>) {
 /// How much of black, or below 0 of white, lies over the sidebar.
 priv fn ap_shift(cfg: BtConfig) -> f32 { (cfg.sidebar_tint.to_f32() - CFG_NO_TINT.to_f32()) * 0.06 }
 
-/// The sidebar's ground under its rows and buttons.
-priv fn ap_ground(pal: ChPalette) -> ui.Color {
-    let base: ui.Color = bar_ground(pal, 0.72)
-    if pal.shift > 0.0 { ui.Color.over_srgb(base, shade(1.0), pal.shift) } else if pal.shift < 0.0 { ui.Color.over_srgb(base, ch_white(1.0), -pal.shift) } else { base }
+/// The wash of the tint over `base`.
+priv fn ap_wash(pal: ChPalette, base: ui.Color) -> ui.Color {
+    if pal.shift == 0.0 { base } else { ui.Color.over_srgb(base, if pal.shift > 0.0 { shade(1.0) } else { ch_white(1.0) }, std.f32.abs(pal.shift)) }
 }
 
-priv fn ap_mix_one(under: u8, over: u8, part: f32) -> u8 { (under.to_f32() * (1.0 - part) + over.to_f32() * part + 0.5).to_u8() }
-priv fn ap_mix(under: ui.terminal.Srgb, over: ui.terminal.Srgb, part: f32) -> ui.terminal.Srgb {
-    ui.terminal.Srgb { r: ap_mix_one(under.r, over.r, part), g: ap_mix_one(under.g, over.g, part), b: ap_mix_one(under.b, over.b, part) }
+/// The sidebar itself. Without a tint it stands out a little from the terminal; a tint counts from the terminal.
+priv fn ap_side(pal: ChPalette) -> ui.Color { if pal.shift == 0.0 { filled(pal, ap_ground(pal), FILL_CARD) } else { ap_ground(pal) } }
+
+/// The ground for the fills of its rows and buttons.
+priv fn ap_ground(pal: ChPalette) -> ui.Color { ap_wash(pal, bar_ground(pal, 0.72)) }
+
+/// A selected row of the sidebar: the theme's own selection, about half of it while another window is in front. The tint goes
+/// over it too, or some tints would make the sidebar the same color.
+priv fn ap_selected(pal: ChPalette) -> ui.Color {
+    let own: ui.Color = ui.terminal.srgb_to_ui(pal.selection, 1.0)
+    ap_wash(pal, if pal.focused { own } else { ui.Color.over_srgb(ch_bg(pal, 1.0), own, 0.55) })
 }
 
-/// A selected row of the sidebar: the theme's own selection, about half of it while another window is in front.
-priv fn ap_selected(pal: ChPalette) -> ui.terminal.Srgb {
-    if pal.focused { return pal.selection }
-    let wash: u8 = if pal.shift > 0.0 { 0u8 } else { 255u8 }
-    ap_mix(ap_mix(pal.bg, ui.terminal.Srgb { r: wash, g: wash, b: wash }, std.f32.abs(pal.shift)), pal.selection, 0.55)
+priv fn ap_light(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+priv fn ap_contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y): (f32, f32) = (ap_light(a), ap_light(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
 }
 
 /// What is drawn on a selected row takes its shades from this: the row may be light in a dark theme. The ink is the one with
 /// the higher contrast, and the two are level at this lightness.
 priv fn ap_on_selected(pal: ChPalette) -> ChPalette {
-    let c: ui.Color = ui.terminal.srgb_to_ui(ap_selected(pal), 1.0)
-    ChPalette { is_dark: 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.19, ..pal }
+    let row: ui.Color = ap_selected(pal)
+    ChPalette { is_dark: ap_light(row) < 0.19, under: .Some(row), ..pal }
 }
+
+/// `c` moved toward the ink as far as it takes to stand out from `ground`.
+priv fn ap_apart(pal: ChPalette, c: ui.Color, ground: ui.Color, least: f32) -> ui.Color {
+    for k in 0u64..10u64 {
+        let mixed: ui.Color = ui.Color.over_srgb(c, ch_ink(pal), k.to_f32() * 0.1)
+        if ap_contrast(mixed, ground) >= least { return mixed }
+    }
+    ch_ink(pal)
+}
+
+/// A color with a meaning, as it can be seen on a selected row; elsewhere it stays.
+priv fn ap_seen(pal: ChPalette, c: ui.Color) -> ui.Color { if pal.under is .Some(row) { ap_apart(pal, c, row, 3.0) } else { c } }
 
 /// The size of the texts in palettes, pickers, the switcher and the lists of the title bar, against the usual one.
 priv fn ap_scale(cfg: BtConfig) -> f32 { cfg.interface_font.to_f32() / CFG_FONT_PT.to_f32() }
