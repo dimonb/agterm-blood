@@ -135,7 +135,8 @@ uint64_t agb_build(uint8_t *out, size_t cap) {
     }
 }
 
-/// The program in the foreground of `shell`'s terminal, as JSON: pid, start, argv, exe, cwd.
+/// The program in the foreground of `shell`'s terminal, as JSON: pid, start, argv, whether some of those may be missing
+/// (`cut`), exe, cwd.
 /// Returns the length, 0 when it cannot be read.
 uint64_t agb_front(uint64_t shell, uint8_t *out, size_t cap) {
     @autoreleasepool {
@@ -155,13 +156,12 @@ uint64_t agb_front(uint64_t shell, uint8_t *out, size_t cap) {
                 if (group[i] > 1 && group[i] != leader && (!pid || group[i] < pid) && argv_of(group[i], NULL)) pid = group[i];
             argv = pid ? argv_of(pid, &cut) : nil;
         }
-        // This is run again, so it has to be whole.
-        if (!argv || cut || !info_of(pid, &b)) return 0;
+        if (!argv || !info_of(pid, &b)) return 0;
         char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
         proc_pidpath(pid, exe, sizeof exe);
         struct proc_vnodepathinfo v;
         NSString *cwd = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) == (int)sizeof v ? @(v.pvi_cdir.vip_path) : nil;
-        NSDictionary *said = @{ @"pid" : @(pid), @"start" : @(started(&b)), @"argv" : argv, @"exe" : @(exe) ?: @"", @"cwd" : cwd ?: @"" };
+        NSDictionary *said = @{ @"pid" : @(pid), @"start" : @(started(&b)), @"argv" : argv, @"exe" : @(exe) ?: @"", @"cut" : @(cut), @"cwd" : cwd ?: @"" };
         NSData *json = [NSJSONSerialization dataWithJSONObject:said options:0 error:nil];
         if (!json || json.length > cap) return 0;
         memcpy(out, json.bytes, json.length);
