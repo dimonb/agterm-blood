@@ -383,10 +383,18 @@ Closing a session ends its shell. Scratch terminals, overlays and the quick term
 under such a process all the same, so that another Mac can show it.
 `AGTERM_BLOOD_HOLD=0` turns this off.
 
-A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, its
-shells keep running for 15 seconds, and `session.undo` or `recent.open` brings them back; after that a reopened session
-starts new ones. When one `session.close` or `session.terminate` named several of a window, `session.undo` takes the id
-of any and brings all back; `recent.open` opens one. A companion that closed with its parent comes back by the parent's id.
+A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, the
+shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
+after that a reopened session starts new ones. As in agterm, a script has to ask for this: `session close` and `session
+terminate` end the shells at once, with `--undoable` they wait and the answer has an `undoID`. Several sessions that one
+command closes always wait and come back together: `session.undo` takes the id of any of a window, `recent.open` opens
+one. `workspace.delete` from a script is final too; a workspace deleted in the app comes back with one undo. A companion
+that closed with its parent comes back by the parent's id.
+
+A session comes back in the window that has its parent or its workspace, else in the one named by `--window`, else in
+the one it was closed in, else in the one in front; never in a remote window. Its scratch terminal and its overlay end with
+the close and do not come back, unlike in agterm. After a close the last used session of the same workspace comes on
+screen, if the sidebar shows one there, else the last used one that it shows anywhere.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
 ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
@@ -421,8 +429,8 @@ palette, or use the CLI:
   numbers has none until it is restarted: its banner comes at once and its count with the next report, also when that
   Mac did not count it.
 - A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
-  yours. Hiding and showing it here does the same there and needs the connection. A pane closed here stays away until you
-  split again.
+  yours. Hiding, showing and turning it here does the same there and needs the connection. A pane closed here stays
+  away until you split again.
 - A companion made there later comes under the row by itself, without being selected. One you close here does not come
   back, nor does one that was there when you attached the row without it.
 - A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
@@ -436,9 +444,10 @@ palette, or use the CLI:
   again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the schedule.
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
   here, nor of a split hidden or shown, until you ask or the connection is made anew.
-- Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
+- Closing the row here ends nothing there; closing the session there closes the row, at once or when its undo time is
+  over.
   `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
-  only there, within its undo time.
+  only there, with `--undoable` and within its undo time.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
   `--name`, `--wait`, a tint and a place.
 - What is made from such a row is made on its Mac: a duplicate, which comes right after it here, a new companion, a
@@ -582,10 +591,11 @@ workspaces to put in focus and take out. Return toggles a row and leaves the lis
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
-screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
-close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
-leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
-row does nothing.
+screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close, a snooze
+or another view brought on screen is not noted, and one that the sidebar does not show now is passed by. With no close
+to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a close made in a window
+that is gone since. The command palette lists every action with its key. As in agterm, it leaves out some that have
+nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -627,8 +637,8 @@ The menus **File**, **View** and **Navigate** hold the commands of the palette w
 follows another one, or the leader, or that a row of macOS has too, is not shown. A row is off where its command would do
 nothing. Under a dialog, the dashboard or a zoomed terminal most are off, but not font sizes, the reloads, the zoom, Help
 and what closes the dashboard. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions in the window that has their
-workspace, but not in another window that has a dialog, the dashboard or a zoomed terminal open. In a remote window both
-are about the sessions of its host.
+workspace, else in the one they were closed in, but not in another window that has a dialog, the dashboard or a zoomed
+terminal open. In a remote window both are about the sessions of its host.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
 **File ▸ Rename Window…** and **Delete Window**, the same rows of the palette and the actions `rename_window` and
@@ -656,10 +666,11 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
-- Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `session close
-  --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick result` and
-  `pick cancel` with `--window`, `ask open` with `--pane`, `--pane-id` or `--style gui` (only `askPending` in `tree`
-  tells of that one). It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+- Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `font` with a target,
+  window or pane when no page is there, `theme set NAME --dark`, `pick result` and `pick cancel` with `--window`, `ask
+  open` with `--pane`, `--pane-id` or `--style gui` (only `askPending` in `tree` tells of that one). It refuses `theme
+  set` without a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+- A link in a HUD is underlined, but a click does not open it. The spinner of a HUD stands still.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
