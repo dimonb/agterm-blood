@@ -1,0 +1,436 @@
+/// Several sessions selected in the sidebar: the ⌘- and ⇧-clicks that select them, and what a row's menu and a drag then do
+/// to all of them. As in agterm nothing else goes by the selection: the keys, the menu bar and the control socket act on
+/// the session on screen, or on those they name.
+namespace bterm
+
+/// Sessions selected together, by their ids. They count only while `active` is the session on screen: whatever else
+/// brings another one there selects that one alone.
+@derive(Eq, Show)
+priv struct SlPick {
+    priv ids: Vec<str>,
+    priv active: str,
+    /// Where a ⇧-click begins its range.
+    priv anchor: str,
+}
+
+/// What a click on a session's row does to the selection.
+@derive(Copy, Eq, Show)
+priv enum SlClick {
+    /// Selects the row alone.
+    Only,
+    /// Adds the row, or takes it out.
+    Toggle,
+    /// Selects all rows up to this one.
+    Range,
+}
+
+priv fn sl_click_of(mods: u32, platform: ui.terminal.HostPlatform) -> SlClick {
+    let keys: vt.KeyMods = ui.terminal.mods_from_host_for(mods, platform)
+    if keys.shift { return .Range }
+    if keys.super_key || (keys.ctrl && !(platform is .MacOs)) { .Toggle } else { .Only }
+}
+
+priv fn sl_active(m: BtWinModel) -> str { match tr_active_session(m.tree, m.ws) { .Some(i) => m.tree.sessions[i].id.clone(), .None => "" } }
+
+/// The selected sessions from top to bottom, those in folded groups too: the one on screen alone unless several are. None
+/// when the view on show leaves that one out.
+priv fn sl_ids(m: BtWinModel) -> Vec<str> {
+    let active: str = sl_active(m)
+    let out: Vec<str> = Vec.new<str>()
+    let order: Vec<u64> = tr_order(m.tree)
+    if m.side_pick is .Some(p) && p.active == active {
+        for i in order { if p.ids.contains(m.tree.sessions[i].id) { out.push(m.tree.sessions[i].id.clone()) } }
+        if out.contains(active) { return out }
+        out.clear()
+    }
+    for i in order { if m.tree.sessions[i].id == active { out.push(active.clone()) } }
+    out
+}
+
+/// Whether the session is one of several that are selected.
+priv fn sl_has(m: BtWinModel, id: str) -> bool { m.side_pick is .Some(p) && p.ids.contains(id) && p.active == sl_active(m) }
+
+/// What the menu of the session's row and a drag of the row are about: all selected sessions when it is one of several,
+/// else none but itself, for which the list is empty.
+priv fn sl_with(m: BtWinModel, id: str) -> Vec<str> {
+    if !sl_has(m, id) { return Vec.new<str>() }
+    let all: Vec<str> = sl_ids(m)
+    if all.len() > 1u64 && all.contains(id) { all } else { Vec.new<str>() }
+}
+
+priv fn sl_set(mut m: BtWinModel, move ids: Vec<str>, anchor: str) {
+    let active: str = sl_active(m)
+    m.side_pick = if ids.len() > 1u64 { .Some(SlPick { ids: move ids, active, anchor: anchor.clone() }) } else { .None }
+    m.dirty = true
+}
+
+/// Drops from the selection what closed or lost its row, and all of it once another session is on screen.
+priv fn sl_settle(mut m: BtWinModel) {
+    let .Some(p) = m.side_pick.clone() else { return }
+    let ids: Vec<str> = sl_ids(m)
+    if ids == p.ids && p.active == sl_active(m) { return }
+    sl_set(mut m, move ids, p.anchor)
+}
+
+/// The sessions whose rows lie between those of `from` and `to`, these two included.
+priv fn sl_range(t: TrTree, from: str, to: str) -> Vec<str> {
+    let rows: Vec<TrRow> = tr_rows(t)
+    let .Some(b) = tr_row_of(t, rows.view_of(), false, to) else { return [to.clone()] }
+    let a: u64 = tr_row_of(t, rows.view_of(), false, from) ?? b
+    let out: Vec<str> = Vec.new<str>()
+    for r in std.num.min(a, b)..std.num.max(a, b) + 1u64 { if rows[r] is .Session { idx, .. } { out.push(t.sessions[idx].id.clone()) } }
+    out
+}
+
+/// A ⌘- or ⇧-click on the row of session `i`. The session comes on screen when it is selected now, else the one there stays
+/// while it is still selected, else the last selected one takes its place.
+priv fn sl_clicked(mut app: BtApp, win_id: u64, i: u64, how: SlClick, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    // The next click begins no double click with this one.
+    app.wins[wi].model.side_click = .None
+    let (id, active): (str, str) = (app.wins[wi].model.tree.sessions[i].id.clone(), sl_active(app.wins[wi].model))
+    let ids: Vec<str> = Vec.new<str>()
+    let anchor: str = match app.wins[wi].model.side_pick { .Some(p) if p.active == active => p.anchor.clone(), _ => active.clone() }
+    if how == .Range {
+        ids = sl_range(app.wins[wi].model.tree, anchor, id)
+    } else {
+        let was: Vec<str> = sl_ids(app.wins[wi].model)
+        for x in was { if x != id { ids.push(x.clone()) } }
+        if !was.contains(id) { ids.push(id.clone()) }
+    }
+    // The only one that is selected stays.
+    if ids.is_empty() { return }
+    let to: str = if ids.contains(id) { id } else if ids.contains(active) { active.clone() } else { ids[ids.len() - 1u64].clone() }
+    if to != active && tr_find_session(app.wins[wi].model.tree, to) is .Some(k) {
+        sn_open(mut app.wins[wi].model.tree, k)
+        let tab: TabId = app.wins[wi].model.tree.sessions[k].tab
+        bt_show_tab(mut app, win_id, tab, mux, now_ns)
+    }
+    let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    sl_set(mut app.wins[at].model, move ids, if how == .Range { anchor } else { to })
+}
+
+/// A control request about several sessions at once.
+priv fn sl_request(cmd: str, ids: [str], args: [(str, str)]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", cmd)
+    w.key("args")
+    w.begin_object()
+    for a in args { w.field_str(a.0, a.1) }
+    ms_write_strings(mut w, "targets", ids)
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// `session.companion.move` to a place among the companions of `parent`.
+priv fn sl_nest_request(id: str, parent: str, index: u64, window: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "session.companion.move")
+    w.field_str("target", id)
+    w.key("args")
+    w.begin_object()
+    w.field_str("window", window)
+    w.field_str("parent", parent)
+    w.field_u64("index", index)
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// An item that sends the same request about each of the sessions, for commands that take only one.
+priv fn sl_each(m: BtWinModel, label: str, cmd: str, ids: [str], args: [(str, str)]) -> MnItem {
+    let all: Vec<(str, str)> = [("window", m.uuid.clone())]
+    for a in args { all.push((a.0.clone(), a.1.clone())) }
+    let lines: Vec<str> = Vec.new<str>()
+    for id in ids { lines.push(mn_request(cmd, id, all.view_of())) }
+    MnItem { label: label.clone(), act: .RunAll(move lines) }
+}
+
+/// The same ids with that of the session on screen last. When all of them lose their rows, the window goes on to another
+/// session once, and not from one to the next.
+priv fn sl_leaving(m: BtWinModel, ids: [str]) -> Vec<str> {
+    let active: str = sl_active(m)
+    let out: Vec<str> = Vec.new<str>()
+    for id in ids { if id != active { out.push(id.clone()) } }
+    if bk_known(ids, active) { out.push(active) }
+    out
+}
+
+/// Those of the sessions that go by themselves: a companion goes with its parent.
+priv fn sl_roots(t: TrTree, ids: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for id in ids { if tr_find_session(t, id) is .Some(i) && !bk_known(ids, t.sessions[i].parent) { out.push(id.clone()) } }
+    out
+}
+
+/// The workspaces the sessions can move to: those that not all of them are in. Only top-level sessions move, with their
+/// companions; any other companion stays with its parent.
+priv fn sl_places(m: BtWinModel, ids: [str]) -> Vec<MnItem> {
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    for w in m.tree.workspaces {
+        let any: bool = false
+        for s in m.tree.sessions { if bk_known(ids, s.id) && s.parent.is_empty() && s.workspace != w.id { any = true } }
+        if any { out.push(MnItem { label: mn_name(w.name), act: .Run(sl_request("session.move", ids, [("window", m.uuid.clone()), ("workspace", w.id.clone())])) }) }
+    }
+    out
+}
+
+/// The colors for several rows. A color is checked when all have it, and each row keeps the place its tint has; one
+/// without a tint gets it on `start`.
+priv fn sl_tints(m: BtWinModel, ids: [str], start: u8) -> Vec<MnItem> {
+    let rows: Vec<(str, str, u8)> = Vec.new<(str, str, u8)>()
+    for id in ids { if tr_find_session(m.tree, id) is .Some(i) { rows.push((id.clone(), m.tree.sessions[i].tint.clone(), m.tree.sessions[i].tint_on)) } }
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    if rows.is_empty() { return out }
+    let (first, place): (str, u8) = (rows[0u64].1.clone(), if rows[0u64].1.is_empty() { start } else { rows[0u64].2 })
+    let (one, tinted, level): (bool, bool, bool) = (true, true, true)
+    for r in rows {
+        if r.1 != first { one = false }
+        if r.1.is_empty() { tinted = false }
+        if (if r.1.is_empty() { start } else { r.2 }) != place { level = false }
+    }
+    let colors: Vec<(str, str)> = [("None", "")]
+    for t in SB_TINTS { colors.push((mn_capital(t.0), t.0.clone())) }
+    if one && sb_parse_hex(first) is .Some(_) { colors.push(("Custom ${first}", first.clone())) }
+    for c in colors {
+        let lines: Vec<str> = Vec.new<str>()
+        for r in rows { lines.push(mn_tint_request(false, r.0, m.uuid, c.1, if r.1.is_empty() && !c.1.is_empty() { start } else { 0u8 })) }
+        out.push(MnItem { label: c.0.clone(), act: .RunAll(move lines), on: one && first == c.1, swatch: c.1.clone() })
+    }
+    out.push(mn_rule())
+    out.push(MnItem { label: "Show On", act: .Nothing, head: true })
+    for p in MN_TINT_ON { out.push(MnItem { on: level && place == p.0, ..mn_when(tinted, MnItem { label: p.1.clone(), act: .TintOn(p.0) }) }) }
+    out
+}
+
+/// The menu of a row that is selected with others: what agterm's has for several.
+priv fn sl_items(m: BtWinModel, ids: [str], start: u8) -> Vec<MnItem> {
+    let t: view TrTree = m.tree
+    let linked: bool = match t.mirror { .Some(far) => far.state == "connected", .None => true }
+    let (busy, idle, bare): (Vec<str>, Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
+    for id in ids {
+        let .Some(i) = tr_find_session(t, id) else { continue }
+        if t.sessions[i].mark.status is .Idle { idle.push(id.clone()) } else { busy.push(id.clone()) }
+        if !t.sessions[i].flagged { bare.push(id.clone()) }
+    }
+    let n: u64 = ids.len()
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    if !busy.is_empty() { out.push(mn_when(linked, sl_each(m, "Clear Statuses", "session.status", busy.view_of(), [("status", "idle")]))) }
+    if !idle.is_empty() { out.push(mn_when(linked, sl_each(m, "Mark for Attention", "session.status", idle.view_of(), [("status", "completed")]))) }
+    out.push(mn_rule())
+    out.push(mn_when(linked, mn_sub("Move to", sl_places(m, ids))))
+    out.push(mn_when(linked, if bare.is_empty() { sl_each(m, "Unflag Sessions", "session.flag", sl_leaving(m, ids).view_of(), [("mode", "off")]) } else { sl_each(m, "Flag Sessions", "session.flag", bare.view_of(), [("mode", "on")]) }))
+    let times: Vec<MnItem> = Vec.new<MnItem>()
+    for k in PL_TIMES { times.push(sl_each(m, k.1, "session.snooze", sl_leaving(m, ids).view_of(), [("for", k.0.clone())])) }
+    out.push(mn_when(linked, mn_sub("Snooze ${n} Sessions", move times)))
+    out.push(mn_when(linked, mn_sub("Tint", sl_tints(m, ids, start))))
+    out.push(mn_rule())
+    if t.mirror is .Some(far) {
+        out.push(sl_each(m, "Detach ${n} Sessions", "session.detach", sl_roots(t, ids).view_of(), []))
+        out.push(mn_when(linked, MnItem { label: "Terminate ${n} on ${ch_truncate_utf8(far.host, 20u64)}", act: .Run(sl_request("session.close", sl_roots(t, ids).view_of(), [("window", m.uuid.clone())])) }))
+        return out
+    }
+    out.push(MnItem { label: "Close ${n} Sessions", act: .Close })
+    out
+}
+
+/// Puts the tint of each of the sessions on its icon, its name or both.
+priv fn sl_tint_on(mut app: BtApp, win_id: u64, ids: [str], on: u8, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let lines: Vec<str> = Vec.new<str>()
+    for id in ids {
+        let .Some(i) = tr_find_session(app.wins[wi].model.tree, id) else { continue }
+        let tint: str = app.wins[wi].model.tree.sessions[i].tint.clone()
+        if !tint.is_empty() { lines.push(mn_tint_request(false, id, app.wins[wi].model.uuid, tint, on)) }
+    }
+    bt_run_requests(mut app, win_id, lines.view_of(), true, mux, now_ns)
+}
+
+/// Closes the sessions, with one question for all when something runs in them.
+priv fn sl_close(mut app: BtApp, win_id: u64, ids: [str], mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let m: view BtWinModel = app.wins[wi].model
+    let running: u64 = 0u64
+    // The companions that close only because their parent does.
+    let more: Vec<str> = Vec.new<str>()
+    for s in m.tree.sessions {
+        let own: bool = bk_known(ids, s.id)
+        if !own && !bk_known(ids, s.parent) { continue }
+        if !own { more.push(sb_session_label(m, s)) }
+        if tr_tab_index(m.ws, s.tab) is .Some(ti) { running += bt_count_running_in_tab(m, ti) }
+    }
+    if !app.cfg.confirm_close || running == 0u64 { sl_close_now(mut app, win_id, ids, mux, now_ns); return }
+    let all: Vec<str> = Vec.new<str>()
+    for id in ids { all.push(id.clone()) }
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.overlay = BtOverlay.Confirm { kind: .CloseSessions(move all), running_count: running, title: sl_named(more.view_of()) }
+    app.wins[wi].model.dirty = true
+}
+
+/// How many sessions a question names, and how much of each name.
+priv const SL_NAMED: u64 = 3u64
+priv const SL_NAME_CHARS: u64 = 32u64
+
+/// The names of sessions as a sentence has them. The programs in them choose most, so each is cut and quoted.
+priv fn sl_named(names: [str]) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for n in names { if out.len() < SL_NAMED { out.push("“${ch_truncate_utf8(ch_quotable(n), SL_NAME_CHARS)}”") } }
+    let rest: str = if names.len() > SL_NAMED { " and ${names.len() - SL_NAMED} more" } else { "" }
+    "${std.text.join(out, ", ")}${rest}"
+}
+
+/// The same after the question. Some may have closed meanwhile.
+priv fn sl_close_now(mut app: BtApp, win_id: u64, ids: [str], mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let left: Vec<str> = Vec.new<str>()
+    for id in ids { if tr_find_session(app.wins[wi].model.tree, id) is .Some(_) { left.push(id.clone()) } }
+    if left.is_empty() { return }
+    bt_run_request(mut app, win_id, sl_request("session.close", left.view_of(), [("window", app.wins[wi].model.uuid.clone())]), mux, now_ns)
+}
+
+/// Where a drag of several sessions would land: nowhere when nothing would change, or when not all of them can go there.
+priv fn sl_drop(t: TrTree, rows: [TrRow], ids: [str], y: f32) -> MnDrop {
+    let .Some((to, below)) = mn_row_under(t, rows, y) else { return .Nowhere }
+    let part: i64 = std.f32.floor(below * 4.0 / sb_row_h(t, rows[to])).to_i64()
+    let drop: MnDrop = match rows[to] {
+        .Workspace(_) => .Into(to),
+        .Session { idx, .. } => {
+            let up: str = t.sessions[idx].parent.clone()
+            let tops: bool = false
+            for id in ids { if tr_find_session(t, id) is .Some(i) && t.sessions[i].parent.is_empty() { tops = true } }
+            // Only a top-level session takes others in, and none does in the flagged view.
+            let whole: bool = t.flagged_only || !up.is_empty()
+            if tops && !up.is_empty() && !tr_flat(t) {
+                // They cannot go among another's companions, only below all of them.
+                let end: u64 = to
+                while end + 1u64 < rows.len() && rows[end + 1u64] is .Session { idx: k, .. } && t.sessions[k].parent == up { end += 1u64 }
+                .Beside { row: end, after: true }
+            } else if part == 0i64 || (whole && part == 1i64) { .Beside { row: to, after: false } }
+            else if part == 3i64 || whole { .Beside { row: to, after: true } }
+            else { .Into(to) }
+        }
+    }
+    if sl_drop_requests(t, rows, ids, drop, "").is_empty() { .Nowhere } else { drop }
+}
+
+/// The control requests such a drop makes, in order. None for one that is refused or changes nothing.
+priv fn sl_drop_requests(t: TrTree, rows: [TrRow], ids: [str], drop: MnDrop, window: str) -> Vec<str> {
+    let none: Vec<str> = Vec.new<str>()
+    if tr_flat(t) { return if drop is .Beside { row, after } { sl_flag_requests(t, rows, ids, row, after, window) } else { none } }
+    let (tops, nested, strays): (u64, u64, u64) = (0u64, 0u64, 0u64)
+    for id in ids {
+        let .Some(i) = tr_find_session(t, id) else { return none }
+        if t.sessions[i].parent.is_empty() { tops += 1u64; continue }
+        nested += 1u64
+        // It has no place away from its parent unless that one moves as well.
+        if !bk_known(ids, t.sessions[i].parent) { strays += 1u64 }
+    }
+    // In the flagged view a drag changes no companion's parent, which may have no row there.
+    let stay: bool = t.flagged_only && tops == 0u64
+    match drop {
+        .Nowhere => none,
+        .Into(to) => match rows[to] {
+            .Workspace(w) => {
+                let place: str = t.workspaces[w].id.clone()
+                if tops == 0u64 { return if stay { none } else { sl_promote_requests(ids, "workspace", place, window) } }
+                if strays > 0u64 { return none }
+                let members: Vec<u64> = tr_workspace_sessions(t, place)
+                // All go to its end, also those that are in it.
+                if members.is_empty() { return [sl_request("session.move", ids, [("window", window.clone()), ("workspace", place)])] }
+                sl_block_request(t, ids, members[members.len() - 1u64], true, window)
+            }
+            .Session { idx, .. } => sl_nest_requests(t, ids, idx, tops == 0u64 || nested == 0u64, window),
+        },
+        .Beside { row, after } => {
+            let .Session { idx, .. } = rows[row] else { return none }
+            let up: str = t.sessions[idx].parent.clone()
+            if up.is_empty() {
+                if tops == 0u64 { return if stay { none } else { sl_promote_requests(ids, if after { "after" } else { "before" }, t.sessions[idx].id, window) } }
+                return if strays > 0u64 { none } else { sl_block_request(t, ids, idx, after, window) }
+            }
+            if tops == 0u64 { return sl_block_request(t, ids, idx, after, window) }
+            // Below a companion is for them below its whole group.
+            if strays > 0u64 || !after { none } else { sl_block_request(t, ids, idx, true, window) }
+        }
+    }
+}
+
+/// The rows of the sidebar by their ids.
+priv fn sl_shown(t: TrTree) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for r in tr_rows(t) { out.push(match r { .Workspace(w) => t.workspaces[w].id.clone(), .Session { idx, .. } => t.sessions[idx].id.clone() }) }
+    out
+}
+
+/// `session.move` of them all to one side of session `near`, if that changes anything.
+priv fn sl_block_request(t: TrTree, ids: [str], near: u64, after: bool, window: str) -> Vec<str> {
+    let .Some(b) = tr_block(t, ids, "", .Some((near, after))) else { return Vec.new<str>() }
+    if !tr_block_moves(t, b) { return Vec.new<str>() }
+    if t.flagged_only {
+        // Most sessions have no row in that view. A move among those would show nothing.
+        let then: TrTree = t.clone()
+        let _ = tr_move_block(mut then, b)
+        if sl_shown(then) == sl_shown(t) { return Vec.new<str>() }
+    }
+    [sl_request("session.move", ids, [("window", window.clone()), (if after { "after" } else { "before" }, t.sessions[near].id.clone())])]
+}
+
+/// Companions that become sessions of their own, one after the other and in order.
+priv fn sl_promote_requests(ids: [str], key: str, place: str, window: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let near: str = place.clone()
+    for id in ids {
+        out.push(mn_request("session.companion.promote", id, [("window", window.clone()), (key.clone(), near.clone())]))
+        if key == "after" { near = id.clone() }
+    }
+    out
+}
+
+/// Makes the sessions the first companions of session `up`. `same`: they are all top-level ones, or all companions.
+priv fn sl_nest_requests(t: TrTree, ids: [str], up: u64, same: bool, window: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parent: str = t.sessions[up].id.clone()
+    if !same || !t.sessions[up].parent.is_empty() || bk_known(ids, parent) || tr_snoozed(t, up) { return out }
+    let there: bool = tr_companion_count(t, up) >= ids.len()
+    let slot: u64 = 0u64
+    for k in 0..ids.len() {
+        if there && t.sessions[up + 1u64 + k].id != ids[k] { there = false }
+        out.push(sl_nest_request(ids[k], parent, slot, window))
+        // The companions a session brings along come right after it.
+        slot += 1u64
+        if tr_find_session(t, ids[k]) is .Some(i) && t.sessions[i].parent.is_empty() { slot += tr_companion_count(t, i) }
+    }
+    if there { Vec.new<str>() } else { out }
+}
+
+/// Puts the sessions together at a gap of the flat flagged view: before the first other row below it, else after the last
+/// one above.
+priv fn sl_flag_requests(t: TrTree, rows: [TrRow], ids: [str], row: u64, after: bool, window: str) -> Vec<str> {
+    let shown: Vec<str> = Vec.new<str>()
+    for r in rows { if r is .Session { idx, .. } { shown.push(t.sessions[idx].id.clone()) } }
+    let gap: u64 = if after { row + 1u64 } else { row }
+    let (near, key): (str, str) = ("", "before")
+    for k in gap..shown.len() { if near.is_empty() && !bk_known(ids, shown[k]) { near = shown[k].clone() } }
+    if near.is_empty() {
+        key = "after"
+        for k in 0u64..std.num.min(gap, shown.len()) { if !bk_known(ids, shown[k]) { near = shown[k].clone() } }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    if near.is_empty() { return out }
+    let then: Vec<str> = Vec.new<str>()
+    for x in shown {
+        if bk_known(ids, x) { continue }
+        if x == near && key == "before" { for id in ids { then.push(id.clone()) } }
+        then.push(x.clone())
+        if x == near && key == "after" { for id in ids { then.push(id.clone()) } }
+    }
+    if then == shown { return out }
+    for id in ids {
+        out.push(mn_request("session.flag", id, [("window", window.clone()), ("mode", "move"), (key.clone(), near.clone())]))
+        if key == "after" { near = id.clone() }
+    }
+    out
+}

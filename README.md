@@ -125,8 +125,8 @@ A binary from `make build` has no bundle and tells only its version.
 Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the command line, which in agterm goes
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it, reads and chooses from the menu bar and the Dock's menu, gives
-the app folders, answers its folder dialog and reads the dialog of an install.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
+the Dock's menu, gives the app folders, answers its folder dialog and reads the dialog of an install.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -208,8 +208,28 @@ place. Return, Tab, a click elsewhere or any other command keeps what was typed;
 the automatic one of a session back. When the sidebar is hidden or has no such row, a dialog asks instead. A click on a
 workspace's icon or arrow folds it at once, one on its name half a second later, when no second click came.
 
-A session dragged over a folded workspace unfolds it after 0.65 s. Moved off or cancelled, it folds again; a session dropped
-into it leaves it open.
+A ⌘-click adds a session to the selected ones or takes it out, a ⇧-click selects all rows up to it, and a plain click,
+a key or a command that goes to another session selects that one alone. The last one clicked is on screen. A right click
+on one of several selected sessions opens a menu about all of them: clear or set their status, move, flag, snooze, tint
+and close them. The close asks once, names up to three of the companions that go too and counts the rest, and one ⌘Z
+brings all back. A right click on another row is about that row alone. **The keys, the menu bar and `keymap.conf` act on
+the session on screen, not on the selection**: ⌘W closes one. A script finds the selected ones in `sidebarSelection` of
+`agtermctl tree --json`.
+
+A drag of a selected session takes all of them along, in their order: beside a session, into a workspace, or onto a
+session, whose first companions they become. Several dropped on another session's companion go below all of that session's.
+A companion among them moves with its parent or with other companions, not together with other sessions. The drop does
+nothing where not all of them can go. In the flagged view a drag of one or of several changes no session's parent.
+`session.move` with several targets moves those that can go and tells in `affected` how many did. In a remote window the
+host gets the steps of a drop or of a menu item one after the other. The first it refuses ends a drop; the menu goes on
+with the other rows.
+
+Folders dropped from Finder on the sidebar open as sessions, up to 20 at once, in the workspace under them. Below the last
+row that is the only one the focus filter shows, else the current one. Files among them are left out. The flagged view, a
+projection and a remote window take no folders.
+
+A session or a folder dragged over a folded workspace unfolds it after 0.65 s. Moved off or cancelled, it folds again;
+what is dropped into it leaves it open.
 
 A right click on a row opens its menu, whose items stay as they were when it opened. For a session: move it to a
 workspace, a companion under another session, snooze it, or choose the color it is tinted and whether its icon, its name or
@@ -307,8 +327,10 @@ A `completed` status comes back too, if the shell it was reported from still run
 Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app.
 `AGTERM_BLOOD_HOLD=0` turns this off.
 
-A closed session stays in `recent.list` (the last 20). For 15 seconds its shells keep running, and
-`session.undo` or `recent.open` brings them back; after that a reopened session starts new ones.
+A closed session stays in `recent.list` (the last 20, and any whose shells still run). For 15 seconds its shells keep
+running, and `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones. When
+one `session.close` or `session.terminate` named several of a window, `session.undo` takes the id of any and brings all
+back; `recent.open` opens one. A companion that closed with its parent comes back by the parent's id.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
 ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
@@ -519,7 +541,6 @@ remote window takes no folders, as its sessions run on the other Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
 - Files and pictures pasted into or dropped on a session of another Mac.
-- Folders dropped on the sidebar.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
