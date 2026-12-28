@@ -1132,6 +1132,9 @@ uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
 @interface AgbDrops : NSObject
 @property uint64_t win, host, wake;
 @property(strong) NSData *areas;
+/// Whether the drag over the window has a folder, and whether the app was told that it is over a place for folders.
+@property BOOL folders, hangs;
+@property NSPoint hung;
 @end
 
 @implementation AgbDrops
@@ -1186,17 +1189,33 @@ size_t agb_drop_picture(uint8_t *out, size_t cap) {
     return n;
 }
 
-/// The point of the drag from the view's top left, and whether a terminal takes a drop there.
-static BOOL drop_at(NSView *view, id<NSDraggingInfo> drag, NSPoint *at) {
+static BOOL dragged_folders(NSPasteboard *board) {
+    for (NSURL *url in [board readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }]) {
+        BOOL folder = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&folder] && folder) return YES;
+    }
+    return NO;
+}
+
+/// Tells the app where a drag hangs over its place for folders, or that it is there no more.
+static void drag_hangs(AgbDrops *d, BOOL there, NSPoint at) {
+    if (there ? d.hangs && NSEqualPoints(at, d.hung) : !d.hangs) return;
+    d.hangs = there;
+    d.hung = at;
+    post(d.host, d.wake, @{ @"kind" : @"hang", @"win" : @(d.win), @"there" : @(there), @"x" : @(at.x), @"y" : @(at.y) });
+}
+
+/// The point of the drag from the view's top left, and what is taken there: 0 nothing, 1 anything, 2 folders.
+static int drop_at(NSView *view, id<NSDraggingInfo> drag, NSPoint *at) {
     AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
     NSPoint p = [view convertPoint:drag.draggingLocation fromView:nil];
     if (!view.isFlipped) p.y = view.bounds.size.height - p.y;
     *at = p;
     const float *a = d.areas.bytes;
     for (size_t i = 0; i + 5 <= d.areas.length / sizeof(float); i += 5) {
-        if (p.x >= a[i] && p.x <= a[i] + a[i + 2] && p.y >= a[i + 1] && p.y <= a[i + 1] + a[i + 3]) return a[i + 4] != 0;
+        if (p.x >= a[i] && p.x <= a[i] + a[i + 2] && p.y >= a[i + 1] && p.y <= a[i + 1] + a[i + 3]) return (int)a[i + 4];
     }
-    return NO;
+    return 0;
 }
 
 /// The view that draws the terminals belongs to Blood's window library, which has no file drops, so its class gets
@@ -1205,22 +1224,41 @@ static void teach_drops(Class c) {
     NSDragOperation (^over)(NSView *, id<NSDraggingInfo>) = ^NSDragOperation(NSView *view, id<NSDraggingInfo> drag) {
         NSPoint at;
         BOOL some = [drag.draggingPasteboard availableTypeFromArray:dragged_types()] != nil;
-        return drop_at(view, drag, &at) && some ? NSDragOperationCopy : NSDragOperationNone;
+        AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
+        int takes = drop_at(view, drag, &at);
+        BOOL hangs = takes == 2 && d.folders;
+        drag_hangs(d, hangs, at);
+        return hangs || (takes == 1 && some) ? NSDragOperationCopy : NSDragOperationNone;
+    };
+    // The files are looked at once for a drag: `over` runs with each move of the mouse.
+    NSDragOperation (^enter)(NSView *, id<NSDraggingInfo>) = ^NSDragOperation(NSView *view, id<NSDraggingInfo> drag) {
+        AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
+        d.folders = dragged_folders(drag.draggingPasteboard);
+        return over(view, drag);
+    };
+    void (^leave)(NSView *, id<NSDraggingInfo>) = ^(NSView *view, id<NSDraggingInfo> drag) {
+        drag_hangs(objc_getAssociatedObject(view, &kDrops), NO, NSZeroPoint);
     };
     BOOL (^take)(NSView *, id<NSDraggingInfo>) = ^BOOL(NSView *view, id<NSDraggingInfo> drag) {
         NSPoint at;
-        if (!drop_at(view, drag, &at)) return NO;
-        NSDictionary *what = dragged(drag.draggingPasteboard);
-        if (!what) return NO;
         AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
+        int takes = drop_at(view, drag, &at);
+        NSDictionary *what = takes == 1 || (takes == 2 && d.folders) ? dragged(drag.draggingPasteboard) : nil;
+        if (!what) {
+            drag_hangs(d, NO, at);
+            return NO;
+        }
+        // The drop itself ends it.
+        d.hangs = NO;
         NSMutableDictionary *event = [@{ @"kind" : @"drop", @"win" : @(d.win), @"x" : @(at.x), @"y" : @(at.y) } mutableCopy];
         [event addEntriesFromDictionary:what];
         post(d.host, d.wake, event);
         return YES;
     };
     NSString *answers = [NSString stringWithFormat:@"%s@:@", @encode(NSDragOperation)];
-    class_addMethod(c, @selector(draggingEntered:), imp_implementationWithBlock(over), answers.UTF8String);
+    class_addMethod(c, @selector(draggingEntered:), imp_implementationWithBlock(enter), answers.UTF8String);
     class_addMethod(c, @selector(draggingUpdated:), imp_implementationWithBlock(over), answers.UTF8String);
+    class_addMethod(c, @selector(draggingExited:), imp_implementationWithBlock(leave), "v@:@");
     NSString *says = [NSString stringWithFormat:@"%s@:@", @encode(BOOL)];
     class_addMethod(c, @selector(performDragOperation:), imp_implementationWithBlock(take), says.UTF8String);
 }
@@ -1289,7 +1327,7 @@ uint64_t agb_clip_test(const uint8_t *things, size_t things_len, uint8_t *out, s
     return copy_out([text dataUsingEncoding:NSUTF8StringEncoding], out, cap);
 }
 
-uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *things, size_t things_len) {
+uint64_t agb_drop_test(uint64_t win, double x, double y, uint64_t hold, const uint8_t *things, size_t things_len) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return 0;
     NSView<NSDraggingDestination> *view = (id)shell_view(w);
@@ -1298,7 +1336,9 @@ uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *things, 
     put_things(drag.draggingPasteboard, str(things, things_len));
     drag.draggingLocation = [view convertPoint:NSMakePoint(x, view.isFlipped ? y : view.bounds.size.height - y) toView:nil];
     id<NSDraggingInfo> info = (id)drag;
-    BOOL took = [view draggingEntered:info] == NSDragOperationCopy && [view performDragOperation:info];
+    BOOL took = [view draggingEntered:info] == NSDragOperationCopy;
+    if (!hold) took = took && [view performDragOperation:info];
+    if (!took) [view draggingExited:info];
     [drag.draggingPasteboard releaseGlobally];
     return took;
 }
