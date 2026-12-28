@@ -37,7 +37,7 @@ void agb_menu(const void *a0, size_t a1, uint64_t a2, uint64_t a3, const void *a
 uint64_t agb_menu_test(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_menu_read(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_menu_takes(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
-void agb_folder(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; }
+void agb_folder(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 void agb_open_test(const void *a0, size_t a1) { (void)a0; (void)a1; }
 void agb_activate(void) {}
 void agb_alert(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }
@@ -64,6 +64,7 @@ uint64_t agb_front(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1;
 uint64_t agb_running(uint64_t a0, uint64_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_build(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_key_base(uint64_t a0) { (void)a0; return 0; }
 void agb_banners(void) {}
 uint64_t agb_notes_allowed(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_note(const void *a0, size_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
@@ -72,6 +73,7 @@ void agb_badge(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; }
 void agb_bounce(uint64_t a0) { (void)a0; }
 void agb_notes_settings(void) {}
 void agb_menu_keys(void) {}
+void agb_function_keys(void) {}
 // Nobody sits at a server, so any sound is fine and none plays.
 uint64_t agb_sound(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 1; }
 uint64_t agb_still(void) { return 0; }

@@ -329,7 +329,7 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
     if s.hud is .Some(h) {
         w.key("hud")
         w.begin_object()
-        ec_hud_node(mut w, h)
+        ec_hud_node(mut w, s, h)
         w.field_bool("markdown", false)
         w.end_object()
     }
@@ -673,6 +673,8 @@ priv fn ca_session_new(
     let (tint, tint_on): (str, u8) = match nt_new_tint(args) { .Ok(t) => t, .Err(e) => return .Fail(e) }
     // The session it goes beside, whose workspace it takes.
     let anchor: str = ""
+    // The name of a workspace to add, once its directory is known to do.
+    let adds: str = ""
     if parent is .Some(p) {
         wi = p.wi
         place.parent = app.wins[wi].model.tree.sessions[p.i].id.clone()
@@ -701,13 +703,18 @@ priv fn ca_session_new(
             for w in app.wins[wi].model.tree.workspaces { if w.name == name && place.workspace.is_empty() { place.workspace = w.id.clone() } }
             if place.workspace.is_empty() {
                 if !ca_bool(args, "createWorkspace") { return .Fail("no workspace named \"${name}\" (pass --create-workspace to add it)") }
-                place.workspace = bt_fresh_id()
-                let _ = tr_add_workspace(mut app.wins[wi].model.tree, place.workspace, name, false)
+                adds = name.clone()
             }
         }
     }
     let win_id: u64 = app.wins[wi].model.win_id
-    if cwd.is_empty() { cwd = bt_focused_cwd(app, win_id) }
+    cwd = if cwd.is_empty() { bt_focused_cwd(app, win_id) } else { bh_expand(cwd, app.home) }
+    // A shell starts at home instead, but a command belongs where it was meant to run.
+    if !app.is_demo && !(ca_str(args, "command") ?? "").is_empty() && bh_start(cwd, "").1 { return .Fail("cannot start in ${cwd}") }
+    if !adds.is_empty() {
+        place.workspace = bt_fresh_id()
+        let _ = tr_add_workspace(mut app.wins[wi].model.tree, place.workspace, adds, false)
+    }
     let away: bool = match parent { .Some(p) => sn_family_away(app.wins[wi].model.tree, p.i), .None => false }
     let made: Result<str, str> = bt_create_session(
         mut app, win_id, place, cwd, ca_str(args, "command") ?? "", !ca_bool(args, "noSelect") && !away, mux, now_ns)
@@ -841,7 +848,7 @@ priv fn ca_close(
     ms_write_strings(mut w, "closed", closed.view_of())
     if closed.len() > 0u64 && app.agent.recent.len() > 0u64 {
         let last: view RcEntry = app.agent.recent[app.agent.recent.len() - 1u64]
-        w.field_str("undoID", last.saved.id)
+        if last.live_until_ns > now_ns { w.field_str("undoID", last.saved.id) }
         w.field_str("recentID", last.saved.id)
     }
     w.end_object()
@@ -1053,7 +1060,7 @@ priv fn ca_input(
     let key: bool = kind == ui.engine.EV_KEY
     let mods: u32 = (ca_u64(args, "mods") ?? 0u64).to_u32() | (if !key && ca_str(args, "button") == .Some("right") { 1u32 << ui.engine.BUTTON_SHIFT } else { 0u32 })
     let a: i32 = if key { (ca_u64(args, "key") ?? 0u64).to_i32() } else { ((ca_f64(args, "x") ?? 0.0f64) * 16.0f64).to_i32() }
-    let b: i32 = if key { 0i32 } else { ((ca_f64(args, "y") ?? 0.0f64) * 16.0f64).to_i32() }
+    let b: i32 = if key { (ca_u64(args, "code") ?? 0u64).to_i32() } else { ((ca_f64(args, "y") ?? 0.0f64) * 16.0f64).to_i32() }
     let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }, "", mux, now_ns)
     .Done
 }
@@ -1665,12 +1672,38 @@ priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_n
     let .Some(place) = position else { return .Fail("invalid position: ${name}") }
     let hide: f64 = ca_f64(args, "hideAfter") ?? 0.0f64
     if !(hide >= 0.0f64 && hide <= 86_400.0f64) { return .Fail("${cmd}: --hide-after must be 0...86400 seconds") }
+    let pane: Option<PaneId> = match ca_hud_pane(app.wins[at.wi].model, at.i, args, cmd == "session.hud.open") { .Ok(p) => p, .Err(e) => return .Fail(e.clone()) }
     app.wins[at.wi].model.tree.sessions[at.i].hud = .Some(TrHud {
         message, detail: ca_str(args, "detail") ?? "", position: place,
         background: ca_str(args, "color") ?? "", ink: ca_str(args, "textColor") ?? "", spinner: ca_str(args, "spinner") ?? "",
         hide_after: hide, until_ns: if hide > 0.0f64 { now_ns + (hide * 1_000.0f64).to_u64() * 1_000_000u64 } else { 0u64 },
+        pane,
     })
     .Id(id)
+}
+
+/// The pane a message panel goes over, or none for the whole session. A panel that opens needs one that can be seen, also in the place of another.
+priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, fresh: bool) -> Result<Option<PaneId>, str> {
+    let s: view TrSession = m.tree.sessions[si]
+    let at: Option<u64> = match ca_str(args, "pane") {
+        .None => .None,
+        .Some("left") | .Some("top") | .Some("primary") => .Some(0u64),
+        .Some("right") | .Some("bottom") | .Some("split") => .Some(1u64),
+        .Some(_) => return .Err("hud pane must be left or right"),
+    }
+    let token: str = ca_str(args, "paneID") ?? ""
+    if !token.is_empty() {
+        for c in s.covers { if c.kind == .Scratch && c.id == token { return .Err("hud pane must be left or right") } }
+        let hit: Option<u64> = .None
+        for k in 0..s.panes.len() { if s.panes[k].id == token { hit = .Some(k) } }
+        if hit is .None && at is .None { return .Err("unknown pane id: ${token}") }
+        if hit is .Some(_) { at = hit }
+    }
+    let .Some(k) = at else { return .Ok(.None) }
+    if k >= s.panes.len() { return .Err(if fresh { "pane not visible" } else { "session has no split" }) }
+    let pane: PaneId = s.panes[k].pane
+    if fresh && !tr_pane_shown(m.ws, s, pane) { return .Err("pane not visible") }
+    .Ok(.Some(pane))
 }
 
 /// The longest text of a picker's row, in bytes.
@@ -1807,7 +1840,7 @@ priv fn ca_notify(mut app: BtApp, target: str, args: std.json.DocNode) -> CaRes 
 }
 
 /// Raises the next or previous open window, wrapping at both ends.
-priv fn ca_window_go(mut app: BtApp, to: str) -> CaRes needs { ui.WindowHost } {
+priv fn ca_window_go(mut app: BtApp, to: str, mux: view BtMux, now_ns: u64) -> CaRes needs { BtPaneHost } {
     if to != "next" && to != "prev" { return .Fail("window.go requires --to next or prev") }
     let open: Vec<u64> = Vec.new<u64>()
     let at: u64 = 0u64
@@ -1821,6 +1854,7 @@ priv fn ca_window_go(mut app: BtApp, to: str) -> CaRes needs { ui.WindowHost } {
     let wi: u64 = open[if to == "next" { (at + 1u64) % open.len() } else { (at + open.len() - 1u64) % open.len() }]
     bt_show_window(mut app.wins[wi])
     app.focused_win_id = app.wins[wi].model.win_id
+    let _ = bh_front(mut app, app.focused_win_id, mux, now_ns)
     .Id(app.wins[wi].model.uuid.clone())
 }
 
@@ -1835,7 +1869,7 @@ priv fn ca_window_cmd(
         app.wins[wi].model.tree.title = (ca_str(args, "name") ?? "").trim().clone()
         return .Id(app.wins[wi].model.uuid.clone())
     }
-    if cmd == "window.go" { return ca_window_go(mut app, ca_str(args, "to") ?? "") }
+    if cmd == "window.go" { return ca_window_go(mut app, ca_str(args, "to") ?? "", mux, now_ns) }
     let win_id: u64 = match ca_window(app, target) { .Ok(id) => id, .Err(e) => return .Fail(e) }
     let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
     let id: str = app.wins[wi].model.uuid.clone()
@@ -1876,6 +1910,7 @@ priv fn ca_window_cmd(
         "window.select" => {
             bt_show_window(mut app.wins[wi])
             app.focused_win_id = win_id
+            let _ = bh_front(mut app, win_id, mux, now_ns)
         }
         "window.close" => bt_close_window_force(mut app, win_id, mux),
         "window.rename" => {
@@ -1964,6 +1999,7 @@ priv fn ca_run(
         "window.input" => ca_input(mut app, args, mux, now_ns),
         "clipboard.set" => cp_command(mut app, to, args),
         "palette.open" => xt_palette(mut app, ca_str(args, "query") ?? "", now_ns),
+        "job.started" => ca_job_started(mut app, args),
         "job.done" => ca_job_done(mut app, args, mux, now_ns),
         "install.done" => is_done(mut app, args, now_ns),
         "remote.list" | "remote.menu" | "remote.done" | "remote.state" | "remote.clear" | "session.remote.new" | "zmx.tree" | "zmx.attach" | "zmx.attach.group" => rm_command(mut app, cmd, target, args, mux, now_ns),

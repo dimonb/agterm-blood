@@ -10,6 +10,8 @@ priv struct JbHook {
     priv hook: KfHook,
     /// The job running for it, 0 when idle.
     priv job: u64,
+    /// The shell of that job, 0 until it said so.
+    priv pid: u64 = 0u64,
     priv since_ns: u64,
     /// Sequence numbers of the events still to run.
     priv queue: Vec<JbTurn>,
@@ -34,6 +36,7 @@ priv struct JbCommand {
     priv session: str,
     priv error_hud: bool,
     priv position: str,
+    priv error_pane: str = "",
 }
 
 priv struct JbState {
@@ -92,7 +95,7 @@ priv fn bt_load_keymap(mut app: BtApp) needs { std.sys.Env, std.sys.Fs, ui.Windo
         kf_apply(mut app.keymap, text, app.platform)
     }
     app.hotkey_needs_sync = true
-    app.leader = Vec.new<BtChord>()
+    ld_end(mut app)
     bt_refresh_palette_entries_all(mut app)
 }
 
@@ -103,8 +106,9 @@ priv fn bt_load_hooks(mut app: BtApp) needs { std.sys.Env, std.sys.Fs } {
     let unread: Vec<KfNote> = Vec.new<KfNote>()
     let text: str = jb_read("${dir}/hooks.conf", mut unread)
     let (found, notes) = kf_hooks(text)
-    // Keeps the hooks that run now when their file cannot be read.
+    // Keeps the hooks that run now when their file cannot be read. Their next failure is told again all the same.
     if unread.len() > 0u64 {
+        for k in 0..app.agent.jobs.hooks.len() { app.agent.jobs.hooks[k].told = false }
         app.agent.jobs.notes = move unread
         return
     }
@@ -188,6 +192,8 @@ priv fn jb_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.o
             // A script that never reads its input is fine.
             let _: Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str("${words[5u64]}\n"))
             child.close_stdin()
+            // Only a hook has input, and only of a hook the pid is asked.
+            jb_send(words[0u64], "${mn_request("job.started", "", [("id", words[1u64].clone()), ("pid", "${child.pid()}")])}\n")
         }
         let exit: std.sys.Exit = if capture {
             let out: std.sys.Output = child.close()?
@@ -225,13 +231,37 @@ priv fn jb_send(path: str, line: str) needs { std.sys.Unix, std.os.Libc } {
     }
 }
 
+/// The host that the shell in `pane` runs on, or that of the one under an overlay, and the pane it is in. `.None` on this
+/// Mac: also for the scratch terminal and a split of one's own in the row of another Mac's session.
+priv fn jb_host(s: TrSession, pane: PaneId) -> Option<(str, PaneId)> {
+    let .Some(f) = s.far else { return .None }
+    let under: PaneId = pane
+    for c in s.covers {
+        if c.pane != pane { continue }
+        if c.kind == .Scratch || s.panes.is_empty() { return .None }
+        under = c.base ?? s.panes[0u64].pane
+    }
+    for p in s.panes { if p.pane == under && !p.far.is_empty() { return .Some((dm_sanitize_line_bounded(f.host, 255u64, true), under)) } }
+    .None
+}
+
+/// Where a command of a pane in `cwd` starts: a path of another host, or one that is gone, is no place here.
+priv fn jb_place(cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let here: bool = cwd.starts_with("/") && (try { cio_stat_follow(cwd)?.kind is .Dir } catch { std.sys.IoError { .. } => false })
+    if here { cwd.clone() } else { home.clone() }
+}
+
 /// The values a custom command sees, empty without a session.
 priv fn jb_command_vars(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
     let m: view BtWinModel = app.wins[wi].model
+    let role: str = "left"
+    if bt_find_pane_session(m, pane) is .Some((_, ti)) { role = tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)) }
+    let far: Option<(str, PaneId)> = .None
     let (session, name, workspace, place): (str, str, str, str) = match bt_find_pane_session(m, pane) {
         .Some((si, _)) => {
             let s: view TrSession = m.tree.sessions[si]
             let title: str = match tr_find_workspace(m.tree, s.workspace) { .Some(w) => m.tree.workspaces[w].name.clone(), .None => "" }
+            far = jb_host(s, pane)
             (s.id.clone(), sb_session_label(m, s), s.workspace.clone(), title)
         }
         .None => ("", "", "", ""),
@@ -240,29 +270,34 @@ priv fn jb_command_vars(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
         .Some(pi) => (m.panes[pi].cwd.clone(), m.panes[pi].state.term.selected_text()),
         .None => ("", ""),
     }
-    let role: str = "left"
-    if bt_find_pane_session(m, pane) is .Some((_, ti)) { role = tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)) }
+    // Its directory is on that Mac too, so it is not the pane's own.
+    let host: str = ""
+    if far is .Some((h, under)) {
+        host = h.clone()
+        cwd = match bt_find_pane_idx(m.panes.view_of(), under) { .Some(pi) => m.panes[pi].far_cwd.clone(), .None => "" }
+    }
     [
-        ("AGT_SESSION_ID", session), ("AGT_SESSION_NAME", name), ("AGT_SESSION_PWD", cwd), ("AGT_SESSION_HOST", ""),
+        ("AGT_SESSION_ID", session), ("AGT_SESSION_NAME", name), ("AGT_SESSION_PWD", cwd), ("AGT_SESSION_HOST", host),
         ("AGT_WORKSPACE_ID", workspace), ("AGT_WORKSPACE_NAME", place), ("AGT_WINDOW_ID", m.uuid.clone()), ("AGT_WINDOW_NAME", dm_sanitize_title(tb_window_name(m))),
         ("AGT_PANE", role), ("AGT_PANE_ID", tr_pane_id(m.tree, pane)), ("AGT_SELECTION", picked), ("AGT_SOCKET", ct_socket_path(app.agent.state_dir)),
     ]
 }
 
 /// Starts the custom command `at` for a pane. The answer names what kept it from starting.
-priv fn bt_run_command(mut app: BtApp, wi: u64, pane: PaneId, at: u64) -> Result<(), str> needs { NvSys, ui.desktop.Host, std.Log, std.sys.Process, std.sys.Env } {
+priv fn bt_run_command(mut app: BtApp, wi: u64, pane: PaneId, at: u64) -> Result<(), str> needs { NvSys, ui.desktop.Host, std.Log, std.sys.Process, std.sys.Env, std.sys.Fs } {
     if at >= app.keymap.commands.len() { return .Err("no such command") }
     let vars: Vec<(str, str)> = jb_command_vars(app, wi, pane)
     let shell: str = kf_expand(app.keymap.commands[at].shell, vars.view_of())
     let error_hud: bool = app.keymap.commands[at].error_hud
-    let cwd: str = vars[2u64].1.clone()
+    let cwd: str = jb_place(vars[2u64].1, app.home)
     let job: u64 = jb_start(mut app.agent, shell, vars.view_of(), cwd, "", error_hud)
     let name: str = app.keymap.commands[at].name.clone()
     if job == 0u64 {
         bn_failed(app, "command-failure:${name}", "Command failed", "${name} (cannot start)")
         return .Err("cannot start ${name}")
     }
-    app.agent.jobs.commands.push(JbCommand { job, name, session: vars[0u64].1.clone(), error_hud, position: app.keymap.commands[at].position.clone() })
+    po_ran(mut app.agent, name)
+    app.agent.jobs.commands.push(JbCommand { job, name, session: vars[0u64].1.clone(), error_hud, position: app.keymap.commands[at].position.clone(), error_pane: app.keymap.commands[at].error_pane.clone() })
     .Ok(())
 }
 
@@ -308,6 +343,7 @@ priv fn bt_start_hooks(mut app: BtApp, now_ns: u64) needs { NvSys, ui.desktop.Ho
         let shell: str = app.agent.jobs.hooks[k].hook.shell.clone()
         let job: u64 = jb_start(mut app.agent, shell, turn.env.view_of(), "", turn.input, false)
         app.agent.jobs.hooks[k].job = job
+        app.agent.jobs.hooks[k].pid = 0u64
         app.agent.jobs.hooks[k].since_ns = now_ns
         if job == 0u64 { jb_hook_failed(mut app, k, "cannot start", now_ns) }
     }
@@ -323,11 +359,28 @@ priv fn jb_hook_failed(mut app: BtApp, k: u64, why: str, now_ns: u64) needs { Nv
     bn_failed(app, "hook-failure:${kind}:${shell}", "Hook failed", "on ${kind} ${shell} (${why})")
 }
 
+/// A number that `jb_main` sends as text, 0 for anything else.
+priv fn jb_number(args: std.json.DocNode, key: str) -> u64 {
+    try { std.num.parse_u64(ca_str(args, key) ?? "0")? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+/// `job.started`, sent by `jb_main`: the process of a hook's shell.
+priv fn ca_job_started(mut app: BtApp, args: std.json.DocNode) -> CaRes {
+    let job: u64 = jb_number(args, "id")
+    let pid: u64 = jb_number(args, "pid")
+    for k in 0..app.agent.jobs.hooks.len() {
+        if job == 0u64 || app.agent.jobs.hooks[k].job != job { continue }
+        app.agent.jobs.hooks[k].pid = pid
+        return .Done
+    }
+    .Fail("no such job")
+}
+
 /// `job.done`, sent by `jb_main`: tells the user about a failure once.
 priv fn ca_job_done(
     mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
-    let job: u64 = try { std.num.parse_u64(ca_str(args, "id") ?? "0")? } catch { _ => 0u64 }
+    let job: u64 = jb_number(args, "id")
     let code: u64 = ca_u64(args, "code") ?? 1u64
     let text: str = ca_str(args, "text") ?? ""
     if job == 0u64 { return .Fail("no such job") }
@@ -352,20 +405,25 @@ priv fn ca_job_done(
             let title: str = "${c.name} failed (exit ${code})"
             bn_failed(app, "command-failure:${c.name}", "Command failed", "${c.name} (exit ${code})")
             if c.error_hud && !c.session.is_empty() {
-                let w: std.json.Writer = std.json.Writer.new()
-                w.begin_object()
-                w.field_str("cmd", "session.hud.open")
-                w.field_str("target", c.session)
-                w.key("args")
-                w.begin_object()
-                w.field_str("message", title)
-                w.field_str("detail", text)
-                w.field_str("position", c.position)
-                w.field_f64("hideAfter", 10.0f64)
-                w.end_object()
-                w.end_object()
-                let shown: CaRes = ca_run(mut app, std.json.Writer.finish(move w), mux, now_ns)
-                if !(shown is .Fail(_)) { return .Done }
+                // Over the whole session when the pane is not on screen.
+                for pane in [c.error_pane, ""] {
+                    let w: std.json.Writer = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("cmd", "session.hud.open")
+                    w.field_str("target", c.session)
+                    w.key("args")
+                    w.begin_object()
+                    w.field_str("message", title)
+                    w.field_str("detail", text)
+                    w.field_str("position", c.position)
+                    if !pane.is_empty() { w.field_str("pane", pane) }
+                    w.field_f64("hideAfter", 10.0f64)
+                    w.end_object()
+                    w.end_object()
+                    let shown: CaRes = ca_run(mut app, std.json.Writer.finish(move w), mux, now_ns)
+                    if !(shown is .Fail(_)) { return .Done }
+                    if pane.is_empty() { break }
+                }
             }
             bt_set_toast(mut app, window, title, now_ns)
         }
@@ -381,10 +439,12 @@ priv fn ca_conf(
     match cmd {
         "keymap.reload" => {
             bt_load_keymap(mut app)
+            pb_tell(app, "Keymap", app.keymap.notes.len())
             .Result("{\"count\":${app.keymap.notes.len()}}")
         }
         "hooks.reload" => {
             bt_load_hooks(mut app)
+            pb_tell(app, "Hooks", app.agent.jobs.notes.len())
             .Result("{\"count\":${app.agent.jobs.notes.len()}}")
         }
         "keymap.run" | "keymap.run.pane" => {
@@ -433,6 +493,9 @@ priv fn jb_action_json(mut w: std.json.Writer, km: BtKeymap, name: str, action: 
             if b.action == action && !kf_from_file(km, b.chord) { single = .Some(0u64); keys.push(tr_lower(b.raw_chord)) }
         }
     }
+    // Keys that go to a pane as long as nothing else has them.
+    let plain: str = match action { .FocusLeft => "ctrl+1", .FocusRight => "ctrl+2", _ => "" }
+    if km_parse_chord(plain, .MacOs) is .Some(c) && !ld_begins(km, c) { keys.push(plain) }
     w.begin_object()
     w.field_str("action", name)
     if single is .Some(k) { w.field_str("chord", keys[k]); let _ = keys.try_remove(k) }
@@ -461,6 +524,7 @@ priv fn jb_keymap_json(km: BtKeymap, path: str) -> str {
         if !c.keys.is_empty() { w.field_str("shortcut", c.keys) }
         w.field_bool("errorHud", c.error_hud)
         w.field_str("errorPosition", c.position)
+        if !c.error_pane.is_empty() { w.field_str("errorPane", c.error_pane) }
         w.field_bool("repeats", c.repeat)
         w.end_object()
     }
@@ -485,6 +549,7 @@ priv fn jb_hooks_json(agent: BtAgent, path: str, now_ns: u64) -> str {
         w.field_str("kind", h.hook.kind)
         w.field_str("command", h.hook.shell)
         w.field_u64("line", h.hook.line)
+        if h.job != 0u64 && h.pid != 0u64 { w.field_u64("runningPid", h.pid) }
         if h.job != 0u64 { w.field_f64("elapsedSeconds", dm_elapsed_ns(h.since_ns, now_ns).to_f64() / 1.0e9f64) }
         w.field_u64("pending", h.queue.len())
         w.field_u64("dropped", h.dropped)

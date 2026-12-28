@@ -135,12 +135,23 @@ own link between Macs, which this app replaces: `zmx.present` `catalog.op` `cata
 
 ## Title bar
 
-It names the workspace, the session and, when you gave it a name, the window; a session of another Mac has a cloud and
-the name of its host behind it. The context of the session follows; without one the high bar shows what its terminal
-says of itself, else its directory. On the left are the buttons for the sidebar and for going back and forward through
-the sessions you visited, on the right those for the scratch terminal, the split, the overlays, the dashboard and the
-quick terminal. The pictures show what is on screen and what is only hidden. A bar with no room for all of it drops the
-title first, then buttons from the left.
+It names the session and, when you gave it a name, the window; a session of another Mac has a cloud and the name of its
+host behind it. The context of the session follows; without one the high bar shows what its terminal says of itself,
+else its directory. On the left is the button for the sidebar, on the right those for the recent sessions, the scratch
+terminal, the split, the dashboard and the quick terminal. The pictures show what is on screen and what is only hidden.
+A bar with no room for all of it drops the title first, then buttons from the left.
+
+More can be switched on, see [What the window shows](#what-the-window-shows): the workspace's name, the steps back and
+forward through the sessions you visited, the overlays, and three more lists. A button with nothing to list is dimmed.
+
+| Button | Its list |
+|---|---|
+| Recent sessions | The last ten other sessions of the window, as ⌃Tab has them |
+| Snoozed sessions | Those of every window and when each is back. The row under the pointer has a button that wakes it, a right click opens the menu of its snooze |
+| Attention | The sessions of every window that have a status, as ⌃⇧I has them. The bell is filled and colored while one is blocked |
+| Custom commands | Those of `keymap.conf`. Of more than five, the five run most stand over the others; `custom-command-usage.json` in the state directory counts the runs |
+
+A click on a row goes to the session or runs the command. The arrow keys, Return and Escape work too.
 
 `toolbar` in `config.toml`, or Settings ▸ Appearance, sets its size on a Mac:
 
@@ -148,8 +159,32 @@ title first, then buttons from the left.
 toolbar = "compact"   # one line; "normal" is higher and has the context on a line of its own; "hidden" has no bar
 ```
 
+A double click on the bar beside its buttons does what System Settings ▸ Desktop & Dock has for one: by default the window
+takes all the room there is, and the next one gives it its size back.
+
 A hidden bar takes the window's own three buttons with it, and they come back in full screen. The three points at the
 top edge still move the window.
+
+## What the window shows
+
+Settings ▸ Interface has a switch for each part of the title bar and the sidebar, and Settings ▸ Notifications one for the
+attention button. In `config.toml` they are two lists, of what is hidden although it shows by default, and the reverse:
+
+```toml
+hidden_elements = ["split", "sessionIcons"]
+shown_elements = ["workspaceName", "backForward"]
+attention_button = true
+```
+
+| Where | Shown by default | Hidden by default |
+|---|---|---|
+| Title | `sessionName` `windowName` `sessionContext` `remoteHost` | `workspaceName` |
+| Title bar | `sidebarToggle` `recentSessions` `scratch` `split` `dashboard` `quickTerminal` | `backForward` `snoozed` `overlayToggle` `customCommands` |
+| Sidebar | `newWorkspace` `newSession` `flaggedView` `focusFilter` `workspaceAddSession` `workspaceIcons` `sessionIcons` `workspaceChevrons` `sessionProgress` | |
+
+What is hidden still has its key, its menu item and its command. The marks go with the icon that carries them: that a
+workspace is in the focus filter, that a session is split or on another Mac, and a tint of the icon alone. A lost connection
+is then told by the tip of the name. A switch flipped in the settings drops names from its list that this app does not know.
 
 ## Sidebar
 
@@ -168,7 +203,7 @@ move` puts a session elsewhere. A remote window has its order on this Mac.
 `session info --markdown` takes bold, code, links without their target, and `^[text](color: "green")` or `^[text](dim:
 true)` for the twelve colors of a tint.
 
-The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
+Two buttons at the end of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
 
 A double click on a session, or on the name of a workspace, or **Rename** in its menu, opens the name for typing in its
@@ -204,6 +239,29 @@ workspace, a companion under another session, snooze it, or choose the color it 
 both take it. For a workspace: flag or unflag all its sessions, and tint it. The arrow keys go in and out of the submenus.
 **Reveal in Finder** opens the directory of the focused pane, and is dimmed when that is gone or on another Mac.
 
+## Behavior
+
+Settings ▸ Behavior, for the scroll speed Settings ▸ Terminal, for `session_info` and
+`sidebar_active_window_only` Settings ▸ Interface, or `config.toml`:
+
+| Key | Values | |
+|---|---|---|
+| `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window the directory is one over there, and the one in focus is that of the host when this Mac does not know it. A shell that cannot start in its directory starts at home instead, with a message, and runs nothing there. A new window starts in the directory of the terminal in focus whatever is set here, and a companion in that of its session |
+| `new_session_placement` | `end`, `after-current` | At the end of its workspace, or after the selected session and its companions when that is in the workspace |
+| `confirm_close` | `true`, `false` | Whether closing a session, a window or a workspace asks while a shell in it runs, idle or not |
+| `confirm_quit` | `true`, `false` | The same for quitting. Without this line quitting goes by `confirm_close`; changing that in Settings first writes this line, so that quitting stays as it is. "Don't ask again" in the question turns it off |
+| `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions. In a remote window the host's setting says whether the shells wait, and the one here whether Undo Close is offered |
+| `scroll_speed` | `1` to `10` | How many times further a wheel or a trackpad scrolls, in the history and in programs that follow the mouse. Those get at most 16 lines at once, which a notch of a wheel reaches at `6` |
+| `workspace_click_folds` | `true`, `false` | Off, only the mark, the icon and the menu of a workspace fold it |
+| `session_info` | `always`, `flagged`, `off` | Where the line of `session info` shows: in every view, or in the flagged view only. The line stays set, and trouble with a connection always shows |
+| `sidebar_active_window_only` | `false`, `true` | The window that comes to the front shows its sidebar and the others hide theirs. A click that brings a sidebar back with its window does nothing else |
+| `quick_terminal_size` | `0`, `40`, `50`, `60`, `70`, `80`, `90` | Percent of the screen's width and height; `0` is a size of its own. It counts from the next time the quick terminal shows |
+
+The page has two more, which their commands set too: what a start restores (`restore mode`) and how the flagged view
+lists sessions (`sidebar flagged-layout`). A request to the control socket keeps to what it says: without a directory
+`session new` starts in that of the terminal in focus, and it goes to the end. Its `--cwd` may begin with `~`,
+and `agbloodctl` takes a relative one from the directory it is called in, save with `--remote`.
+
 ## Notifications
 
 A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. Without a title it has the session's
@@ -222,7 +280,8 @@ clears the count and takes its notifications out of Notification Center. A key c
 `session type` leaves it.
 
 A custom command or a hook that fails while the app is in the background posts a notification, a hook once until it
-succeeds or the hooks are reloaded.
+succeeds or the hooks are reloaded. Lines of `keymap.conf` or `hooks.conf` that were not taken post one at the start and at
+each reload, in front too.
 
 macOS asks once whether AgtermBlood may notify, and notifications wait for the answer. If it is no, `notify` says so in
 `result.text`, and so does Settings ▸ Notifications, which leads to the place in System Settings. That page, or
@@ -232,6 +291,7 @@ macOS asks once whether AgtermBlood may notify, and notifications wait for the a
 |---|---|---|
 | `notification_banners` | `true`, `false` | Without banners the counts and events stay, and `notify` says that it posted none |
 | `notification_badges` | `true`, `false` | Whether counts show on rows and the Dock icon. They are kept meanwhile |
+| `attention_button` | `false`, `true` | "Show attention indicator": the bell in the [title bar](#title-bar) |
 | `badge_reset` | `first-key`, `enter`, `never` | Which key typed in a session clears its count |
 | `dock_bounce` | `off`, `once`, `until-focused` | How the Dock icon bounces for one that comes in the background, with banners off too |
 | `notification_sound` | a system sound, `""` | What the banner of a session plays; that of a failed command or hook is silent |
@@ -260,8 +320,8 @@ Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 | `auto_follow_seconds` | `0`, `5`, `10`, `30`, `60`, `300` | After so long without a key or a click the window goes to the session `blocked` longest, once per wait |
 | `auto_follow_from_active` | `true`, `false` | Whether it also leaves a session whose agent is at work |
 
-Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the switcher, the
-dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is
+Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the switcher,
+a list of the title bar, the dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is
 not followed. From the quick terminal the attention keys step in the window behind it.
 
 ## Snoozed sessions
@@ -294,14 +354,14 @@ when the app quits, crashes or is replaced, and the next start finds it again wi
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
 A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
-Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app; a scratch runs under such a process all the
-same, so that another Mac can show it.
+Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app; a scratch runs
+under such a process all the same, so that another Mac can show it.
 `AGTERM_BLOOD_HOLD=0` turns this off.
 
-A closed session stays in `recent.list` (the last 20, and any whose shells still run). For 15 seconds its shells keep
-running, and `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones. When
-one `session.close` or `session.terminate` named several of a window, `session.undo` takes the id of any and brings all
-back; `recent.open` opens one. A companion that closed with its parent comes back by the parent's id.
+A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, its
+shells keep running for 15 seconds, and `session.undo` or `recent.open` brings them back; after that a reopened session
+starts new ones. When one `session.close` or `session.terminate` named several of a window, `session.undo` takes the id
+of any and brings all back; `recent.open` opens one. A companion that closed with its parent comes back by the parent's id.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
 ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
@@ -487,11 +547,34 @@ do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.
 
 `keymap.conf` and `hooks.conf` in `~/.config/agterm-blood` (`config/` inside `AGTERM_BLOOD_STATE_DIR` when that is
 set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
-`--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
-`keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
+`--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. The first launch writes
+a `keymap.conf` of comments, with every action and its key; a file that is there is never touched. `agtermctl keymap reload`
+and `hooks reload` apply an edit. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
+was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
-default key.
+default key. A key is a name, `f1` to `f20`, or any one character that a keyboard types, such as `cmd+é`. Unlike in agterm, a
+character needs a modifier in every `map` line: alone it would no longer reach the shell.
+
+A sequence waits a second and a half for its next key, then ends, as it does when the app loses the keyboard. Esc ends it
+and goes nowhere; another key ends it and goes to the shell. After a `--repeat` line its last key fires again alone while it is
+held, and until half a second after it is let go. Held down, the keys that go to another session, workspace, window or pane
+repeat, and so do those for the font size, the size of a split, scrolling and text; those that open, close or switch something
+do not.
+
+⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
+
+⌘W closes one thing at a time, whatever lies on top: a palette, dialog or question, the zoom, the quick terminal (which it
+hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the
+session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
+
+A command starts in the directory of its pane. When that is on another Mac, or gone, it starts in the home folder, and
+`AGT_SESSION_PWD` still has the path. `AGT_SESSION_HOST` is the host of a session from another Mac, and empty for one of this
+Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
+
+The event `pane.focused` tells of a session whose focus went to its other pane and stayed there for a tenth of a second.
+`progress` tells when the bar of a terminal starts, pauses, fails, resumes or goes away, and why it went; not of each
+percentage. A bar goes away by itself 15 seconds after the last report.
 
 ## Menus and folders
 
@@ -523,11 +606,11 @@ remote window takes no folders, as its sessions run on the other Mac.
   --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set
   NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with
   `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
-  `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
+  `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
   `--op-id` and `--attach-pending`.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
-- `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`
-  and `delete_window`. The hook kinds `pane.focused`, `progress` and `opener.run`.
+- `open` lines in `keymap.conf`; zooming the quick terminal. The actions `rename_window` and `delete_window`. The hook
+  kind `opener.run`.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.

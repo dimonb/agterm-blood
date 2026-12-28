@@ -86,6 +86,8 @@ priv struct BtWin {
     tracker: ui.terminal.InputTracker,
     last_ime: DmCursorIme,
     ime_has_state: bool = false,
+    /// Keys come as they are, past the input method: the next one may be of a sequence.
+    ime_off: bool = false,
     /// The scene placed the input cursor in a field of its own in the last frame.
     scene_ime: bool = false,
     /// How far the palette's field has slid its line to the left to show the caret.
@@ -103,6 +105,10 @@ priv struct BtWin {
     priv frame: str = "",
     last_chrome_dark: bool = true,
     dragging: bool = false,
+    /// When its sidebar came on screen because the window came to the front, 0 once a press followed.
+    priv raised_ns: u64 = 0u64,
+    /// The mouse button that raised it is still down.
+    priv raise_click: bool = false,
     drag_split: Option<SplitId> = .None,
     /// The drag moves the sidebar's edge, and `drag_container_start` is where the pointer holds it.
     drag_side: bool = false,
@@ -161,11 +167,7 @@ priv struct BtApp {
     cfg: BtConfig,
     cfg_store: BtConfigStore,
     keymap: BtKeymap,
-    /// The keys of a sequence typed so far, and when a repeating one lets go.
-    leader: Vec<BtChord> = Vec.new<BtChord>(),
-    leader_until_ns: u64 = 0u64,
-    /// The text of a key a sequence took is still to come.
-    leader_text: bool = false,
+    leader: LdState = LdState {},
     wins: Vec<BtWin>,
     focused_win_id: u64 = 0u64,
     next_win_id: u64 = 1u64,
@@ -491,11 +493,7 @@ priv fn bt_apply_mux_events(
     if events.len() == 0u64 {
         return
     }
-    let close_hint: str = if app.platform is ui.terminal.HostPlatform.MacOs {
-        "\r\n[press Enter, Space, or Cmd+W to close]\r\n"
-    } else {
-        "\r\n[press Enter, Space, or Ctrl+Shift+W to close]\r\n"
-    }
+    let close_hint: str = "\r\n[press Enter or Space to close]\r\n"
     for ev in move events {
         match move ev {
             .Output { mux_id, bytes } => {
@@ -542,16 +540,26 @@ priv fn bt_apply_mux_events(
             }
             .Exited { mux_id, exit_status, status } => {
                 if bt_find_pane_by_mux(app.wins.view_of(), mux_id) is .Some((win_id, pane_id)) {
+                    let bar: bool = false
                     dm_record_initial_cmd_exit(app.initial_cmd_mux_id, mux_id, exit_status, mut app.initial_cmd_exit_code)
                     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
                             app.wins[wi].model.panes[pi].running = false
                             app.wins[wi].model.panes[pi].state.set_password_input(false)
                             app.wins[wi].model.panes[pi].exit_status = status.clone()
+                            if app.wins[wi].model.panes[pi].progress is .Some(_) {
+                                bar = true
+                                app.wins[wi].model.panes[pi].progress = .None
+                                app.wins[wi].model.panes[pi].progress_until_ns = 0u64
+                                app.wins[wi].model.dirty = true
+                            }
                         }
                     }
                     let far: Option<RmEnd> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(w0) { rm_exit(app.wins[w0].model.tree, pane_id, exit_status) } else { .None }
                     let closes: bool = if far is .Some(end) { end == .Gone } else { bt_closes_on_exit(mut app, win_id, pane_id, mux_id, exit_status) }
+                    if bar && bt_find_win_idx(app.wins.view_of(), win_id) is .Some(w1) {
+                        wt_end(mut app, w1, pane_id, if closes { "closed" } else if far == .Some(.Lost) { "link-lost" } else { "exited" })
+                    }
                     if closes {
                         bt_close_pane_force(mut app, win_id, pane_id, mux, now_ns)
                     } else if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
@@ -641,7 +649,7 @@ priv fn bt_win_due_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.toast_until_ns))
     }
     if w.model.follow.due_ns > 0u64 { wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.model.follow.due_ns)) }
-    for due in [tp_due(w.model), rn_due(w.model), mn_spring_due(w.model)] { if due is .Some(_) { wait = dm_clamp_deadline_ms(wait, now_ns, due) } }
+    for due in [tp_due(w.model), rn_due(w.model), mn_spring_due(w.model), wt_due(w.model)] { if due is .Some(_) { wait = dm_clamp_deadline_ms(wait, now_ns, due) } }
     if sb_pulses(w.model) { wait = dm_clamp_deadline_ms(wait, now_ns, .Some((now_ns / BT_PULSE_NS + 1u64) * BT_PULSE_NS)) }
     if tr_active_session(w.model.tree, w.model.ws) is .Some(si) {
         if w.model.tree.sessions[si].ask is .Some(ask) && ask.until_ns > 0u64 { wait = dm_clamp_deadline_ms(wait, now_ns, .Some(ask.until_ns)) }
@@ -711,6 +719,7 @@ priv fn bt_compute_due_ms(app: BtApp, calm: bool, now_ns: u64) -> (u64, bool) {
     for w in app.wins { own = bt_win_due_ms(w, now_ns, own) }
     if app.inline_locals.len() > 0u64 { return (std.num.min(own, 4u64), false) }
     if app.agent.clearing { return (std.num.min(own, 50u64), false) }
+    if app.leader.until_ns != 0u64 { own = dm_clamp_deadline_ms(own, now_ns, .Some(app.leader.until_ns + 1u64)) }
     if bt_links_due_ms(app, now_ns) is .Some(ms) { return (std.num.min(own, ms), false) }
     // A page that follows a log is as fresh as this wait is short.
     let idle: u64 = if !app.agent.page_live.is_empty() { bt_IDLE_POLL_MS / 2u64 } else if calm { bt_CALM_POLL_MS } else { bt_IDLE_POLL_MS }
@@ -888,7 +897,10 @@ priv fn bt_run_app_inner(
     if !app.serving { NvSys.term_wakes() }
     NvSys.banners()
     let _ = NvSys.notes_allowed(0u64)
+    pb_tell(app, "Keymap", app.keymap.notes.len())
+    pb_tell(app, "Hooks", app.agent.jobs.notes.len())
     NvSys.menu_keys()
+    NvSys.function_keys()
     // The last wait ended with nothing to do, so what follows from the state of the app still stands.
     let calm: bool = false
     let synced_ns: u64 = 0u64
@@ -970,6 +982,7 @@ priv fn bt_run_app_inner(
             if app.serving && !app.quitting { continue }
             break
         }
+        ld_expire(mut app, post_ns)
         if bt_tick_windows(mut app, mux, post_ns, .None) { calm = false }
         if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
             app.last_cfg_poll_ns = post_ns
@@ -985,7 +998,10 @@ priv fn bt_run_app_inner(
             bt_ask_expire(mut app, post_ns)
             bt_notes_expire(mut app, post_ns)
         }
-        for w in app.wins { if w.model.dirty || w.model.tree.rev != w.model.tree.seen_rev { calm = false } }
+        for w in app.wins {
+            if w.model.dirty || w.model.tree.rev != w.model.tree.seen_rev { calm = false }
+            if wt_due(w.model) is .Some(due) && post_ns >= due { calm = false }
+        }
         if !calm { touched = true }
         let whole: bool = !calm || dm_elapsed_ns(synced_ns, post_ns) >= bt_CALM_SYNC_NS
         if whole {
@@ -1059,6 +1075,7 @@ priv fn bt_run_with_control(
     }
     app.agent.build = ca_build()
     bt_agent_load(mut app.agent)
+    po_load_runs(mut app.agent)
     rp_init(mut app.agent)
     bt_keep_init(mut app.agent)
     app.agent.hidden = std.sys.Env.var("AGTERM_BLOOD_HIDDEN") == .Some("1")
@@ -1067,6 +1084,7 @@ priv fn bt_run_with_control(
     fp_clear(app.agent.state_dir)
     // A watcher that outlived the last run of the app must not pass for one of this run.
     app.agent.remote.next = bt_wall_ms()
+    if !app.serving { let _ = sr_write(jb_config_dir(app.agent), app.platform) }
     bt_load_keymap(mut app)
     bt_load_hooks(mut app)
     let rc: u8 = 1u8
@@ -1165,7 +1183,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         .Demo => "",
     }
     let initial_cwd: str = match parsed.cwd {
-        .Some(d) => d.clone(),
+        .Some(d) => bh_typed(d),
         .None => "",
     }
     let app: BtApp = BtApp {

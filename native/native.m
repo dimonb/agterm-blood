@@ -96,6 +96,20 @@ uint64_t agb_typed_key(uint64_t scalar) {
     return key;
 }
 
+/// What the key types in the layout in use now with nothing held, 0 for a key that types nothing alone.
+uint64_t agb_key_base(uint64_t vk) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) return 0;
+    CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    UInt32 dead = 0;
+    UniChar out[4];
+    UniCharCount n = 0;
+    OSStatus err = data ? UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data), (UInt16)vk, kUCKeyActionDown, 0, LMGetKbdType(),
+                                         kUCKeyTranslateNoDeadKeysMask, &dead, 4, &n, out) : 1;
+    CFRelease(source);
+    return err == noErr && n == 1 ? out[0] : 0;
+}
+
 // MARK: - pages
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
@@ -1012,7 +1026,16 @@ uint64_t agb_window_reframe(uint64_t win, const uint8_t *frame, size_t frame_len
     return agb_window_state(win, at, 8) && agb_window_move(win, at[0], at[1], -1) == 1;
 }
 
-/// `op`: 0 zoom, 1 full screen, 2 minimize, 3 restore, 4 raise.
+/// What System Settings has for a double click on a title bar. The key is missing until the user changes it, and the
+/// default is to zoom. "Fill" zooms too, the nearest that a window can be told.
+static void title_double(NSWindow *w) {
+    if (w.styleMask & NSWindowStyleMaskFullScreen) return;
+    NSString *what = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
+    if ([what isEqualToString:@"Minimize"]) [w performMiniaturize:nil];
+    else if (![what isEqualToString:@"None"]) [w zoom:nil];
+}
+
+/// `op`: 0 zoom, 1 full screen, 2 minimize, 3 restore, 4 raise, 5 what a double click on the title bar does.
 uint64_t agb_window_do(uint64_t win, uint64_t op) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return 0;
@@ -1022,6 +1045,7 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
         case 2: [w miniaturize:nil]; break;
         case 3: [w deminiaturize:nil]; break;
         case 4: [w makeKeyAndOrderFront:nil]; break;
+        case 5: title_double(w); break;
         default: return 0;
     }
     return 1;
@@ -1129,6 +1153,9 @@ uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
 static char kDrops;
 
 static NSData *g_dropped;
+
+/// No bar of the app is higher.
+static const CGFloat kDoubleBand = 80;
 
 /// Files, links, text, a picture: what a drag has to offer for one of these to be of use here.
 static NSArray<NSPasteboardType> *dragged_types(void) {
@@ -1249,6 +1276,24 @@ static void teach_drops(Class c) {
     class_addMethod(c, @selector(performDragOperation:), imp_implementationWithBlock(take), says.UTF8String);
 }
 
+/// Tells the app of a double click near the top of its window, which may be one on the title bar. AppKit does nothing with
+/// it there: the app's view fills the window, also under the bar, and no view of a title bar gets the click.
+static void watch_double_clicks(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+        NSWindow *w = e.clickCount == 2 ? e.window : nil;
+        NSView *view = w && [g_windows.objectEnumerator.allObjects containsObject:w] ? shell_view(w) : nil;
+        AgbDrops *d = view ? objc_getAssociatedObject(view, &kDrops) : nil;
+        if (!d || w.attachedSheet) return e;
+        NSPoint p = [view convertPoint:e.locationInWindow fromView:nil];
+        if (!view.isFlipped) p.y = view.bounds.size.height - p.y;
+        // The window's own three buttons lie over the bar.
+        NSView *hit = [w.contentView.superview hitTest:e.locationInWindow];
+        if (p.y < 0 || p.y > kDoubleBand || [hit isKindOfClass:NSControl.class]) return e;
+        post(d.host, d.wake, @{ @"kind" : @"double", @"win" : @(d.win), @"x" : @(p.x), @"y" : @(p.y) });
+        return e;
+    }];
+}
+
 void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, size_t count) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return;
@@ -1256,6 +1301,7 @@ void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, s
     AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
     if (!d) {
         static Class taught;
+        if (!taught) watch_double_clicks();
         if (taught != view.class) teach_drops(taught = view.class);
         d = [AgbDrops new];
         objc_setAssociatedObject(view, &kDrops, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1621,7 +1667,7 @@ void agb_open_test(const uint8_t *paths, size_t paths_len) {
     [(id<NSApplicationDelegate>)NSApp.delegate application:NSApp openURLs:urls];
 }
 
-void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_t *place, size_t place_len) {
+void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_t *place, size_t place_len, const uint8_t *message, size_t message_len) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w || w.attachedSheet) return;
     NSString *to = str(place, place_len);
@@ -1631,7 +1677,7 @@ void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_
     panel.allowsMultipleSelection = NO;
     panel.directoryURL = [NSURL fileURLWithPath:str(from, from_len) isDirectory:YES];
     panel.prompt = @"Open";
-    panel.message = @"Choose a directory for the new session";
+    panel.message = str(message, message_len);
     [panel beginSheetModalForWindow:w completionHandler:^(NSModalResponse pressed) {
         NSString *path = panel.URL.path;
         if (pressed == NSModalResponseOK && path) post(g_menu_host, g_menu_wake, @{ @"kind" : @"folder", @"win" : @(win), @"place" : to, @"path" : path });
@@ -1784,6 +1830,34 @@ void agb_menu_keys(void) {
     for (NSMenuItem *top in NSApp.mainMenu.itemArray)
         for (NSMenuItem *item in top.submenu.itemArray)
             if (item.action == @selector(toggleFullScreen:) && (item.keyEquivalentModifierMask & NSEventModifierFlagCommand)) item.keyEquivalent = @"";
+}
+
+/// The window library knows the function keys up to F12 and leaves out the rest, F13 to F20. This puts a press of one in
+/// its queue as the library would, under the code AppKit has for it. A page with the keyboard keeps its keys.
+void agb_function_keys(void) {
+    Method next = class_getInstanceMethod(object_getClass(NSApp), @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    if (!next) return;
+    typedef NSEvent *(*Next)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+    static Next was;
+    if (was) return;
+    was = (Next)method_getImplementation(next);
+    method_setImplementation(next, imp_implementationWithBlock(^NSEvent *(NSApplication *app, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL take) {
+        NSEvent *e = was(app, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), mask, until, mode, take);
+        if (!e || !take || e.type != NSEventTypeKeyDown || ![mode isEqualToString:NSDefaultRunLoopMode]) return e;
+        static const unsigned short codes[] = { kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20 };
+        for (int i = 0; i < 8; i++) {
+            if (codes[i] != e.keyCode) continue;
+            NSView *view = e.window ? shell_view(e.window) : nil;
+            AgbDrops *d = view ? objc_getAssociatedObject(view, &kDrops) : nil;
+            NSResponder *first = e.window.firstResponder;
+            if (!d || (first != e.window && first != view)) return e;
+            NSEventModifierFlags f = e.modifierFlags;
+            uint64_t held = (f & NSEventModifierFlagCommand ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0) | (f & NSEventModifierFlagOption ? 4 : 0) |
+                (f & NSEventModifierFlagControl ? 8 : 0) | (e.isARepeat ? 16 : 0);
+            blood_ui_post_event(d.host, 7, held, NSF13FunctionKey + i, e.keyCode);
+        }
+        return e;
+    }));
 }
 
 /// Playing the first sound of a process can take most of a second, so it never happens on the UI thread.
