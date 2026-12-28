@@ -272,7 +272,7 @@ so only the window here gets it.
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
 reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
-a web address gets no such bridge. Links leaving the page open in the browser after a question. A page gets the keyboard
+a web address gets no such bridge. Links leaving the page open in the browser after a question, if the user pressed them and not a script. A page gets the keyboard
 from a click or from the app, never by asking for it.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
@@ -360,8 +360,8 @@ default key.
   `--text`), syntax colors; markdown in a HUD or an info line.
 - Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new, `workspace
   new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close --undoable`,
-  `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when
-  it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`,
+  `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick open --session`,
+  `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`,
   `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
   lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,

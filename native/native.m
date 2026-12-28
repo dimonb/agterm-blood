@@ -113,6 +113,11 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 - (void)_setShouldSuppressFirstResponderChanges:(BOOL)on;
 @end
 
+@interface WKNavigationAction (AgbPrivate)
+/// Whether it came of a key, a click or the like of the user, also when a script or a redirect was in between.
+@property(nonatomic, readonly) BOOL _isUserInitiated;
+@end
+
 @interface AgbWebView : WKWebView
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
@@ -190,8 +195,9 @@ static __weak NSWindow *g_used;
 @property(strong) AgbWebView *web;
 // `file` is the one the page was opened with, none for a web address.
 @property(strong) NSURL *home, *grant, *file;
+// The address of the document on screen. `web.URL` is that of a load still to come, and a page can start one that never does.
+@property(strong) NSURL *shown;
 @property(copy) NSString *session, *window;
-@property BOOL asked;
 @end
 
 /// Queues an event and wakes the app with `wake` on `host`.
@@ -208,13 +214,27 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     post(page.host, page.wake, e);
 }
 
+static BOOL same_site(NSURL *a, NSURL *b) {
+    return [a.scheme.lowercaseString isEqual:b.scheme.lowercaseString] && [a.host.lowercaseString isEqual:b.host.lowercaseString] &&
+           (a.port ?: @0).intValue == (b.port ?: @0).intValue;
+}
+
 @implementation AgbPage
+/// Where the page is. One that may go to other sites counts as there once their document shows.
+- (NSURL *)at { return (self.flags & AgbBrowse) ? (self.shown ?: self.home) : self.web.URL; }
 - (void)report {
-    NSString *title = self.web.title ?: @"", *at = self.web.URL.absoluteString ?: @"";
+    NSString *title = self.web.title ?: @"", *at = [self at].absoluteString ?: @"";
     emit(self, @"state", @{ @"title" : title, @"url" : at, @"loading" : @(self.web.isLoading),
                             @"back" : @(self.web.canGoBack), @"forward" : @(self.web.canGoForward) });
 }
-- (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x { [self report]; }
+- (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x {
+    if (same_site(self.web.URL, self.shown)) self.shown = self.web.URL;
+    [self report];
+}
+- (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
+    self.shown = w.URL;
+    [self report];
+}
 
 - (BOOL)allows:(NSURL *)url {
     NSString *scheme = url.scheme.lowercaseString;
@@ -227,12 +247,11 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     if (![scheme isEqual:@"http"] && ![scheme isEqual:@"https"]) return NO;
     if (!self.home || self.home.isFileURL) return NO;
     if (self.flags & AgbBrowse) return YES;
-    return [scheme isEqual:self.home.scheme.lowercaseString] && [url.host.lowercaseString isEqual:self.home.host.lowercaseString] &&
-           (url.port ?: @0).intValue == (self.home.port ?: @0).intValue;
+    return same_site(url, self.home);
 }
 
 /// Whether a page goes on over plain http to a site that is not on this Mac or its network: `pg_exposed`, for where a
-/// redirect, a script or a link leads. The transport security of the bundle lets addresses by number through.
+/// redirect, a script or a link leads: change both together. The transport security of the bundle lets addresses by number through.
 - (BOOL)exposed:(NSURL *)url {
     if (![url.scheme.lowercaseString isEqual:@"http"]) return NO;
     NSString *host = url.host.lowercaseString ?: @"";
@@ -247,19 +266,25 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     return !host.length || ([host containsString:@"."] && ![host hasSuffix:@".local"] && ![host hasSuffix:@".localhost"]);
 }
 
-- (void)offer:(NSURL *)url {
+/// Asks whether to open the link in the browser, and returns whether it does. The question takes the keyboard, and a
+/// script can press a link too, so only the user's own press in a page on screen gets it, and Return does not open the link.
+- (BOOL)offer:(WKNavigationAction *)a {
+    NSURL *url = a.request.URL;
     NSString *scheme = url.scheme.lowercaseString;
-    if (self.asked || !([scheme isEqual:@"http"] || [scheme isEqual:@"https"]) || !self.box.window.isVisible) return;
-    self.asked = YES;
+    NSWindow *window = self.box.window;
+    if (a.navigationType != WKNavigationTypeLinkActivated) return NO;
+    if ([a respondsToSelector:@selector(_isUserInitiated)] && !a._isUserInitiated) return NO;
+    if (!([scheme isEqual:@"http"] || [scheme isEqual:@"https"])) return NO;
+    if (!window.isVisible || window.attachedSheet || self.web.isHiddenOrHasHiddenAncestor) return NO;
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Open this link in the browser?";
     alert.informativeText = [NSString stringWithFormat:@"%@://%@", scheme, url.host ?: @""];
-    [alert addButtonWithTitle:@"Open"];
     [alert addButtonWithTitle:@"Cancel"];
-    [alert beginSheetModalForWindow:self.box.window completionHandler:^(NSModalResponse r) {
-        self.asked = NO;
-        if (r == NSAlertFirstButtonReturn) [NSWorkspace.sharedWorkspace openURL:url];
+    [alert addButtonWithTitle:@"Open"];
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse r) {
+        if (r == NSAlertSecondButtonReturn) [NSWorkspace.sharedWorkspace openURL:url];
     }];
+    return YES;
 }
 
 - (void)webView:(WKWebView *)w decidePolicyForNavigationAction:(WKNavigationAction *)a
@@ -268,10 +293,10 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     BOOL frame = a.targetFrame && !a.targetFrame.isMainFrame;
     // A frame may show what an image could: any web page, but only files inside the grant.
     BOOL ok = a.targetFrame && ([self allows:a.request.URL] || (frame && !a.request.URL.isFileURL));
-    BOOL exposed = ok && !frame && [self exposed:a.request.URL];
+    BOOL exposed = ok && [self exposed:a.request.URL];
     if (exposed) ok = NO;
-    if (!ok && a.navigationType == WKNavigationTypeLinkActivated) [self offer:a.request.URL];
-    else if (exposed) emit(self, @"failed", @{ @"error" : [NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host] });
+    BOOL asked = !ok && [self offer:a];
+    if (exposed && !frame && !asked) emit(self, @"failed", @{ @"error" : [NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host] });
     done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r
@@ -285,11 +310,15 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
 }
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
 - (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
-- (void)webViewWebContentProcessDidTerminate:(WKWebView *)w { emit(self, @"failed", @{ @"error" : @"the page's process ended" }); }
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
+    self.shown = nil;
+    [self report];
+    emit(self, @"failed", @{ @"error" : @"the page's process ended" });
+}
 - (void)webViewDidClose:(WKWebView *)w { emit(self, @"close", nil); }
 - (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c
     forNavigationAction:(WKNavigationAction *)a windowFeatures:(WKWindowFeatures *)f {
-    if (a.navigationType == WKNavigationTypeLinkActivated) [self offer:a.request.URL];
+    [self offer:a];
     return nil;
 }
 - (void)webView:(WKWebView *)w runOpenPanelWithParameters:(WKOpenPanelParameters *)p initiatedByFrame:(WKFrameInfo *)f
@@ -344,8 +373,8 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
 }
 /// What the page is outside the app: its own file, never one it went on to, or the web address it shows.
 - (NSURL *)outside {
-    NSString *scheme = self.web.URL.scheme.lowercaseString;
-    return self.file ?: ([@[ @"http", @"https" ] containsObject:scheme ?: @""] ? self.web.URL : self.home);
+    NSURL *at = [self at];
+    return self.file ?: ([@[ @"http", @"https" ] containsObject:at.scheme.lowercaseString ?: @""] ? at : self.home);
 }
 @end
 
@@ -500,6 +529,8 @@ void agb_page_label(uint64_t ident, const uint8_t *title, size_t title_len, cons
                     const uint8_t *tip, size_t tip_len) {
     AgbPage *p = g_pages[@(ident)];
     p.label.stringValue = str(title, title_len);
+    // Alone it can be a site, whose end says whose it is.
+    p.label.lineBreakMode = source_len ? NSLineBreakByTruncatingTail : NSLineBreakByTruncatingMiddle;
     p.source.stringValue = source_len ? [@"·  " stringByAppendingString:str(source, source_len)] : @"";
     p.source.hidden = source_len == 0;
     p.label.toolTip = p.source.toolTip = str(tip, tip_len);
