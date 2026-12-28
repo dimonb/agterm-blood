@@ -1,0 +1,275 @@
+/// Tests of what `tree` and `version` report.
+namespace bterm
+
+priv fn rtt_tree(mut app: BtApp, mux: view BtMux, now_ns: u64) -> str needs { BtHost } { ca_line(ca_run(mut app, "{\"cmd\":\"tree\"}", mux, now_ns)) }
+
+/// The part of `tree` between `from` and the next `to`.
+priv fn rtt_part(all: str, from: str, to: str) -> str {
+    let a: u64 = all.find(from) ?? all.len()
+    let rest: str = all[a..all.len()].clone()
+    let b: u64 = rest.find(to) ?? rest.len()
+    rest[0u64..b].clone()
+}
+
+test "the program in front of a pane is told by its arguments, and a shell by its name" {
+    assert rp_told(["-zsh"], "") == (Vec.new<str>(), "zsh") && rp_told(["-/bin/zsh", "-l"], "") == (Vec.new<str>(), "zsh")
+    assert rp_told(["/bin/bash", "--rcfile", "/x/rc", "-i"], "") == (Vec.new<str>(), "bash")
+    assert rp_told(["-sleep", "9", ""], "").0 == ["sleep", "9", ""] && rp_told(["-sleep", "9"], "").1 == ""
+    // A shell that runs something is a program.
+    assert rp_told(["/bin/sh", "build.sh"], "").0 == ["/bin/sh", "build.sh"] && rp_told(["zsh", "-c", "make"], "zsh").0.len() == 3u64
+    // A shell this app does not know is one when it is the user's own.
+    assert rp_told(["-nu", "-l"], "").0 == ["nu", "-l"] && rp_told(["-nu", "-l"], "nu") == (Vec.new<str>(), "nu")
+    assert rp_told(["nu", "x.nu"], "nu").0.len() == 2u64
+}
+
+test "a build is named by its bundle's version and commit" {
+    assert ca_build_of("") == CaBuild {} && ca_build_of("\nabc") == CaBuild {}
+    assert ca_build_of("0.1.0\nabc1234") == CaBuild { version: CA_VERSION, commit: "abc1234" }
+    assert ca_build_of("0.2.0\n") == CaBuild { version: "0.2.0-blood" } && ca_build_of("0.2.0\nunknown") == ca_build_of("0.2.0\n")
+}
+
+test "tree reports the quick terminal, the history, idle time, commands that hold their pane, holders, mail and progress" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        let ms: u64 = 1_000_000u64
+        let plain: str = rtt_tree(mut app, mux, 0u64)
+        assert plain.contains("\"quickVisible\":false,\"canGoBack\":false,\"canGoForward\":false") && !plain.contains("idleMs")
+        for key in ["pendingMessages", "scratchPendingMessages", "scratchCwd", "ommandWait", "oreground", "\"progress\"", "commit"] { assert !plain.contains(key) }
+        assert plain.contains("\"backedByZmx\":false") && !plain.contains("\"backedByZmx\":true")
+        assert plain.contains("\"app\":{\"version\":\"${CA_VERSION}\"}")
+
+        // Any activity of the user counts, and only in its own window.
+        fw_act(mut app.wins[0u64].model, 5u64 * ms)
+        assert rtt_tree(mut app, mux, 12u64 * ms).contains("\"idleMs\":7,")
+
+        app.wins[0u64].model.visited = ["b", "a"].to_vec()
+        app.wins[0u64].model.visit_at = 1u64
+        assert rtt_tree(mut app, mux, 0u64).contains("\"canGoBack\":true,\"canGoForward\":false")
+        app.wins[0u64].model.visited = ["a", "b"].to_vec()
+        app.wins[0u64].model.visit_at = 0u64
+        assert rtt_tree(mut app, mux, 0u64).contains("\"canGoBack\":false,\"canGoForward\":true")
+
+        // Waiting is a matter of the command, so without one it is not told.
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.wait = true
+        assert !rtt_tree(mut app, mux, 0u64).contains("ommandWait")
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.made = "make"
+        let held: str = rtt_tree(mut app, mux, 0u64)
+        assert rtt_part(held, "\"id\":\"a\"", "\"id\":\"b\"").contains("\"commandWait\":true") && !rtt_part(held, "\"id\":\"b\"", "sidebarVisible").contains("ommandWait")
+
+        // A scratch terminal, out of sight, with a bar and an unread message, and an overlay with a bar.
+        for (kind, id) in [(TrCoverKind.Scratch, "scr"), (TrCoverKind.Overlay, "ovr")] {
+            let .Some(pane) = ly_new_tab(mut app.wins[0u64].model.ws) else { assert false; return }
+            let tab: TabId = app.wins[0u64].model.ws.tabs[app.wins[0u64].model.ws.active].id
+            app.wins[0u64].model.panes.push(dmtm_bt_pane(pane))
+            let at: u64 = app.wins[0u64].model.panes.len() - 1u64
+            app.wins[0u64].model.panes[at].cwd = "/${id}"
+            app.wins[0u64].model.panes[at].progress = .Some(PaneProgress { state: .Normal, progress: .Some(40u8) })
+            app.wins[0u64].model.tree.sessions[0u64].covers.push(TrCover { kind, tab, pane, id: id.clone(), hold: false, percent: 0u64, hidden: true })
+        }
+        let own: str = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].id.clone()
+        for to in ["scr", own.clone(), own.clone(), "gone"] { app.agent.mail.push(MsMail { id: "", from: "", to: "", pane: to.clone(), ts: 0.0f64, body: "" }) }
+        let full: str = rtt_part(rtt_tree(mut app, mux, 0u64), "\"id\":\"a\"", "\"id\":\"b\"")
+        assert full.contains("\"scratchPaneID\":\"scr\",\"scratchPendingMessages\":1,\"scratchCwd\":\"/scr\"")
+        assert full.contains("\"paneID\":\"${own}\",\"backedByZmx\":false,\"pendingMessages\":2}") && full.contains("\"paneID\":\"scr\",\"pendingMessages\":1}")
+        assert full.contains("\"paneID\":\"ovr\"}")
+        assert full.contains("{\"pane\":\"scratch\",\"state\":\"set\",\"percent\":40},{\"pane\":\"overlay\",\"state\":\"set\",\"percent\":40}")
+
+        // A pane not shown yet since the start has its holder all the same, and a shown one while it is connected.
+        app.agent.kept.push(kp_name(own))
+        assert !rtt_tree(mut app, mux, 0u64).contains("\"backedByZmx\":true")
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane) else { assert false; return }
+        app.wins[0u64].model.panes[pi].held = true
+        app.wins[0u64].model.panes[pi].running = true
+        let around: CaAround = ca_around(app.agent)
+        let pane: PaneId = app.wins[0u64].model.panes[pi].id
+        assert rtt_tree(mut app, mux, 0u64).contains("\"backedByZmx\":true")
+        assert ca_held(app.wins[0u64].model, pane, own, around) && ca_held(app.wins[0u64].model, PaneId { raw: 999u64 }, own, around)
+        assert !ca_held(app.wins[0u64].model, PaneId { raw: 999u64 }, "", around)
+        app.wins[0u64].model.panes[pi].running = false
+        app.wins[0u64].model.panes[pi].held = false
+
+        // The quick terminal is one for all windows.
+        let .Some(quick) = dmtm_bt_multi_win() else { assert false; return }
+        quick.model.is_quick = true
+        quick.model.win_id = 9u64
+        quick.visible = true
+        app.wins.push(move quick)
+        assert rtt_tree(mut app, mux, 0u64).contains("\"quickVisible\":true")
+        assert ca_tree(mut app, 0u64, 12u64 * ms).contains("\"idleMs\":7,") && !ca_tree(mut app, 1u64, 12u64 * ms).contains("idleMs")
+        app.wins[1u64].visible = false
+        assert rtt_tree(mut app, mux, 0u64).contains("\"quickVisible\":false")
+        assert !ca_line(ca_run(mut app, "{\"cmd\":\"version\"}", mux, 0u64)).contains("installed")
+        app.agent.build = CaBuild { version: CA_VERSION, commit: "abc1234" }
+        let mine: str = "\"app\":{\"version\":\"${CA_VERSION}\",\"commit\":\"abc1234\"}"
+        assert rtt_tree(mut app, mux, 0u64).contains(mine) && ca_version(app.agent, CaBuild {}) == "{${mine}}"
+        assert ca_version(app.agent, CaBuild { version: "0.2.0-blood" }) == "{${mine},\"installed\":{\"version\":\"0.2.0-blood\"}}"
+    }
+}
+
+/// KERN_PROCARGS2 as macOS answers it: `argc`, the path padded to 8 bytes, and what the program has there now.
+priv fn rtt_raw(argc: u8, path: str, there: [str]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in [argc, 0u8, 0u8, 0u8] { out.push_byte(b) }
+    out.push_str(path)
+    out.push_byte(0u8)
+    while (out.len() - 4u64) % 8u64 != 0u64 { out.push_byte(0u8) }
+    for s in there { out.push_str(s); out.push_byte(0u8) }
+    move out
+}
+
+/// The arguments found in it, each ended by a `|`, and a `+` when some may be missing.
+priv fn rtt_args(raw: std.bytes.Bytes) -> str needs { NvSys } {
+    let at: [u64; 2] = [0u64; 2]
+    let n: u64 = NvSys.args_in(raw.view_of(), mut at)
+    let all: str = std.text.from_utf8_lossy(raw.view_of()[at[0u64]..at[0u64] + n]).replace("\0", "|")
+    if at[1u64] != 0u64 { "${all}+" } else { all }
+}
+
+test "arguments are read without the environment behind them" {
+    provide { NvSys } {
+        assert rtt_args(rtt_raw(2u8, "/bin/sleep", ["sleep", "5", "TOKEN=x"])) == "sleep|5|"
+        // Empty arguments, also the first, are arguments.
+        assert rtt_args(rtt_raw(2u8, "/bin/sleep", ["", "5", "TOKEN=x"])) == "|5|" && rtt_args(rtt_raw(3u8, "/x/node", ["", "", "t.js", "TOKEN=x"])) == "||t.js|"
+        // A title took the place of several arguments, and the environment follows sooner than their number says.
+        assert rtt_args(rtt_raw(3u8, "/x/node", ["my title", "TOKEN=x", "KEY=y"])) == "my title|+" && rtt_args(rtt_raw(3u8, "/x/node", ["title", "", "TOKEN=x"])) == "title|+"
+        assert rtt_args(rtt_raw(3u8, "/x/nginx", ["nginx: master process /x/nginx", "TOKEN=x", "KEY=y"])) == "nginx: master process /x/nginx|+"
+        assert rtt_args(rtt_raw(2u8, "/x/node", ["my title over TOK", "secret"])) == "my title over TOK|+" && rtt_args(rtt_raw(2u8, "/x/node", ["npm run dev", ""])) == "npm run dev|+"
+        assert rtt_args(rtt_raw(3u8, "/x/perl", ["perl", "    ", "TOKEN=x"])) == "perl|+" && rtt_args(rtt_raw(2u8, "/x/node", ["node12345", "TOKEN=x"])) == "node12345|+"
+        // Who is called by its own name has no title, and may be given such words.
+        assert rtt_args(rtt_raw(3u8, "/usr/bin/make", ["make", "CC=clang", "all", "TOKEN=x"])) == "make|CC=clang|all|"
+        assert rtt_args(rtt_raw(2u8, "/bin/zsh", ["-zsh", "A=1", "TOKEN=x"])) == "-zsh|A=1|"
+        assert rtt_args(rtt_raw(3u8, "/x/Python", ["python3.12", "a.py", "A=1", "TOKEN=x"])) == "python3.12|a.py|A=1|"
+        assert rtt_args(rtt_raw(2u8, "/x/My App/run", ["./My App/run", "A=1"])) == "./My App/run|A=1|"
+        // `sh` is another shell on a Mac.
+        assert rtt_args(rtt_raw(4u8, "/bin/bash", ["/bin/sh", "./configure", "CC=clang", "--prefix=/x"])) == "/bin/sh|./configure|CC=clang|--prefix=/x|"
+        assert rtt_args(rtt_raw(3u8, "/bin/bash", ["sh", "-c", "A=1 x"])) == "sh|-c|A=1 x|"
+        assert rtt_args(rtt_raw(5u8, "/usr/bin/awk", ["awk", "-F", "  ", "1", "OFS=x", "TOKEN=x"])) == "awk|-F|  |1|OFS=x|"
+        assert rtt_args(rtt_raw(2u8, "/usr/bin/perl", ["perl5.34", "A=1"])) == "perl5.34|A=1|" && rtt_args(rtt_raw(2u8, "/x/7", ["7", "A=1"])) == "7|A=1|"
+        // Another name alone is no title.
+        assert rtt_args(rtt_raw(3u8, "/x/vim", ["vi", "+3", "a b=c"])) == "vi|+3|a b=c|"
+        // An answer that ends too soon has none.
+        assert rtt_args(rtt_raw(3u8, "/bin/sleep", ["sleep", "5"])) == "" && rtt_args(rtt_raw(1u8, "/bin/sleep", [])) == "" && rtt_args(std.bytes.Bytes.new()) == ""
+    }
+}
+
+test "tree reads the arguments of a program that runs, and of nobody else's" {
+    if std.os.target_os() != 1u8 { return () }
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        let long: str = "x".repeat(5_000u64)
+        let p: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", "x=1; read x; :", "n", "", "ü", long.clone()], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        let pid: u64 = pty.Pty.process_id(p).raw().to_u64()
+        app.wins[0u64].model.panes[0u64].running = true
+        app.wins[0u64].model.panes[0u64].shell = pid
+        let want: str = "\"foreground\":[\"/bin/sh\",\"-c\",\"x=1; read x; :\",\"n\",\"\",\"ü\",\"${long}\"]"
+        let told: bool = false
+        for _ in 0u64..200u64 {
+            if rtt_tree(mut app, mux, 0u64).contains(want) { told = true; break }
+            NvSys.nap(10u64)
+        }
+        // The number of a process that is not the parent's child belongs to somebody else by now.
+        let room: buf<u8> = std.buf.filled<u8>(64u64, 0u8)
+        let others: u64 = { let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, 64u64); NvSys.running(1u64, pid, mut into) }
+        app.wins[0u64].model.panes[0u64].shell = 0u64
+        let _ = pty.Pty.kill_and_close(move p)
+        assert told && others == 0u64
+
+        // One that wrote a title cannot run again, but it is known, so that `session.restart` can end it.
+        let q: pty.Pty = pty.Pty.spawn("/usr/bin/perl", ["-e", "$$0 = 'a title'; sleep 60", "x"], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        let titled: u64 = pty.Pty.process_id(q).raw().to_u64()
+        let front: Option<RpFront> = .None
+        for _ in 0u64..200u64 {
+            front = rp_front(titled)
+            if front is .Some(f) && f.cut { break }
+            NvSys.nap(10u64)
+        }
+        let _ = pty.Pty.kill_and_close(move q)
+        let .Some(f) = front else { assert false; return }
+        assert f.cut && f.pid == titled && f.start != 0u64 && f.argv.len() == 1u64 && f.argv[0u64].starts_with("a title")
+        assert rp_replayable(f, []) is .Err(_)
+    }
+}
+
+test "a session made with --wait keeps its command's pane, but not its split, and not a plain shell" {
+    provide {
+        ui.terminal.KittyTransferSys, NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        let _ = ca_line(ca_run(mut app, "{\"cmd\":\"session.new\",\"args\":{\"command\":\"make\",\"wait\":true}}", mux, 0u64))
+        let si: u64 = app.wins[0u64].model.tree.sessions.len() - 1u64
+        assert si == 1u64 && app.wins[0u64].model.tree.sessions[si].panes[0u64].again == TrAgain { made: "make", wait: true }
+        let left: PaneId = app.wins[0u64].model.tree.sessions[si].panes[0u64].pane
+        let id: str = app.wins[0u64].model.tree.sessions[si].id.clone()
+        let _ = ca_line(ca_run(mut app, "{\"cmd\":\"session.split\",\"target\":\"${id}\",\"args\":{\"mode\":\"on\"}}", mux, 0u64))
+        assert app.wins[0u64].model.tree.sessions[si].panes.len() == 2u64
+        let right: PaneId = app.wins[0u64].model.tree.sessions[si].panes[1u64].pane
+        let told: str = rtt_tree(mut app, mux, 0u64)
+        assert told.contains("\"commandWait\":true") && !told.contains("splitCommandWait")
+        app.wins[0u64].model.tree.sessions[si].panes[1u64].again = TrAgain { made: "make", wait: true }
+        assert rtt_tree(mut app, mux, 0u64).contains("\"splitCommandWait\":true")
+        app.wins[0u64].model.tree.sessions[si].panes[1u64].again = TrAgain {}
+
+        for (pane, mux_id) in [(left, 77u64), (right, 78u64)] {
+            if bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) is .None { app.wins[0u64].model.panes.push(dmtm_bt_pane(pane)) }
+            let pi: u64 = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) ?? 0u64
+            app.wins[0u64].model.panes[pi].mux_id = mux_id
+            app.wins[0u64].model.panes[pi].running = true
+            app.wins[0u64].model.panes[pi].exited_banner = false
+        }
+        for mux_id in [78u64, 77u64] {
+            let events: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+            events.push(BtMuxEvent.Exited { mux_id, exit_status: pty.ExitStatus.Exited(0u32), status: "" })
+            bt_apply_mux_events(mut app, move events, mux, 0u64)
+        }
+        assert bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), right) is .None
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), left) else { assert false; return }
+        assert app.wins[0u64].model.panes[pi].exited_banner
+
+        // Its command again after a start holds, and so does what a holder keeps; a shell in its place closes the pane, and
+        // the next start is asked anew.
+        let ok: pty.ExitStatus = pty.ExitStatus.Exited(0u32)
+        rp_replay(mut app, 0u64, left, 77u64, false, mux)
+        assert !bt_closes_on_exit(mut app, 1u64, left, 77u64, ok)
+        app.wins[0u64].model.panes[pi].held = true
+        rp_replay(mut app, 0u64, left, 77u64, true, mux)
+        app.wins[0u64].model.panes[pi].held = false
+        assert !bt_closes_on_exit(mut app, 1u64, left, 77u64, ok)
+        rp_replay(mut app, 0u64, left, 77u64, true, mux)
+        assert bt_closes_on_exit(mut app, 1u64, left, 77u64, ok)
+        assert app.wins[0u64].model.tree.sessions[si].panes[0u64].again.wait
+    }
+}
+
+test "a pane's --wait is saved with its command" {
+    let (t, ws) = trt_make(["a"])
+    let pane: PaneId = ws.tabs[0u64].focused
+    t.sessions[0u64].panes.push(TrPane { pane, id: "p1", cwd: "", again: TrAgain { made: "make", wait: true } })
+    let text = std.json.encode<SsFile>(SsFile { version: SS_VERSION, windows: [ss_capture("win", "", t, ws)] })
+    let back = std.json.decode<SsFile>(text)?
+    let t2 = ss_restore_tree(back.windows[0u64])
+    let (ws2, _) = ly_workspace_new()
+    assert ss_restore_sessions(back.windows[0u64], mut t2, mut ws2)
+    assert t2.sessions[0u64].panes[0u64].again == TrAgain { made: "make", wait: true }
+    // What was saved before panes had this.
+    let old = std.json.decode<SsFile>(text.replace(",\"wait\":true", ""))?
+    assert !old.windows[0u64].sessions[0u64].nodes[0u64].again.wait && old.windows[0u64].sessions[0u64].nodes[0u64].again.made == "make"
+}
