@@ -417,8 +417,8 @@ The menus **File**, **View** and **Navigate** hold the commands of the palette w
 follows another one, or the leader, or that a row of macOS has too, is not shown. A row is off where its command would do
 nothing. Under a dialog, the dashboard or a zoomed terminal most are off, but not font sizes, the reloads, the zoom, Help
 and what closes the dashboard. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions in the window that has their
-workspace, unless that has a dialog, the dashboard or a zoomed terminal open. In a remote window both are about the
-sessions of its host.
+workspace, but not in another window that has a dialog, the dashboard or a zoomed terminal open. In a remote window both
+are about the sessions of its host.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
 The Dock icon's menu acts on the window that had the focus last: a new session or window, the quick terminal, the
