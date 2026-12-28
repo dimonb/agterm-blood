@@ -499,7 +499,8 @@ A remote window shows a whole window of another Mac: `agtermctl window remote op
 workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, copying, renaming, moving, flagging and
 closing sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show
 up here. ⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it
-back, and Terminate ends it. While the Mac can't be reached the last sidebar stays, with the reason on top.
+back, and Terminate ends it. Detached ones also show while the window over there has no others. While the Mac can't be
+reached the last sidebar stays, with the reason on top.
 
 A page that is a session there shows in the remote window too, and as a companion under an attached row, in a view of
 its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. In a remote window ⌘W hides
