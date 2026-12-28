@@ -296,8 +296,8 @@ Closing a session ends its shell. Scratch terminals, overlays and the quick term
 
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). For 15 seconds its shells keep
 running, and `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones. When
-one `session.close` or `session.terminate` named several of a window, `session.undo` takes any of their ids and brings all
-back; `recent.open` opens one.
+one `session.close` or `session.terminate` named several of a window, `session.undo` takes the id of any and brings all
+back; `recent.open` opens one. A companion that closed with its parent comes back by the parent's id.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
 ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
