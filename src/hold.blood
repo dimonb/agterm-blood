@@ -38,6 +38,8 @@ priv const HD_MISSED: u8 = 23u8
 priv const HD_MORE: u8 = 24u8
 /// This holder ends, and another one will be there under its name in a moment.
 priv const HD_AGAIN: u8 = 25u8
+/// First of all to every window: when this holder began and how many notifications its programs have sent (see `ta_parse`).
+priv const HD_NOTED: u8 = 26u8
 
 /// Bits of the byte after `takes` in a hello. For a window that only looks for what lives: no program is started, one
 /// without a program closes the connection, and the lead stays with the window that has it.
@@ -239,6 +241,9 @@ priv struct HdScreen {
     /// it yet either.
     priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv missed: HdMissed = HdMissed {},
+    /// Notifications of the program so far, and when the holder began, in milliseconds.
+    priv sent: u64 = 0u64,
+    priv born: u64 = 0u64,
 }
 
 /// What the program announced while no window was attached, ready to be sent: the first window that comes gets it.
@@ -267,25 +272,29 @@ priv fn hd_note(n: DmReadyNotif) -> str {
     "\x1b]99;i=${id}:d=0:e=1;${title}\x1b\\\x1b]99;i=${id}:p=body:e=1;${body}\x1b\\"
 }
 
-/// Keeps what a window would have shown or counted.
-priv fn hd_miss(mut m: HdMissed, ev: vt.Event) {
+/// Keeps what a window would have shown or counted when it is `alone`, without a window. Returns whether it was a notification.
+priv fn hd_miss(mut m: HdMissed, ev: vt.Event, alone: bool) -> bool {
     match ev {
-        .Bell => { m.bell = true }
+        .Bell => { if alone { m.bell = true } }
         .OscExt(.Progress { state, progress }) => {
+            if !alone { return false }
             let kind: u64 = match state { .Hidden => 0u64, .Normal => 1u64, .Error => 2u64, .Indeterminate => 3u64, .Paused => 4u64 }
             let share: str = match progress { .Some(p) => ";${p}", .None => "" }
             m.progress = if kind == 0u64 { "" } else { "\x1b]9;4;${kind}${share}\x1b\\" }
         }
         .OscExt(ext) => match dm_osc_notif(ext, mut m.pending) {
             .Post(ready) => {
+                if !alone { return true }
                 m.notes.push(HdNote { name: (ready.identifier ?? "").clone(), text: hd_note(ready) })
                 hd_bound(mut m)
+                return true
             }
             .Dismiss(id) => m.notes.retain(|n| n.name != id),
             _ => {}
         },
         _ => {}
     }
+    false
 }
 
 /// Drops the oldest notifications over the bounds.
@@ -408,7 +417,7 @@ priv fn hd_screen_feed(mut s: HdScreen, data: [u8], alone: bool) -> (std.bytes.B
     let events: Vec<vt.Event> = Vec.new<vt.Event>()
     s.term.drain_events(mut events)
     let replies: std.bytes.Bytes = std.bytes.Bytes.new()
-    for e in move events { if e is .Reply(b) { replies.push_bytes(b.view_of()) } else if alone { hd_miss(mut s.missed, e) } }
+    for e in move events { if e is .Reply(b) { replies.push_bytes(b.view_of()) } else if hd_miss(mut s.missed, e, alone) { s.sent += 1u64 } }
     (whole, replies)
 }
 
@@ -453,6 +462,8 @@ priv struct HdPeer {
     priv given: HdMissed = HdMissed {},
     /// Where a dropped answer was cut (see `hd_drops`).
     priv cut: u8 = 0u8,
+    /// It has had its `HD_NOTED`.
+    priv numbered: bool = false,
 }
 
 priv fn hd_drop_peer(mut peers: Vec<HdPeer>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.os.Libc } {
@@ -583,9 +594,17 @@ priv fn hd_pass_missed(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen) {
     peers[i].given = move now
 }
 
+/// Tells a window how far the numbers of the notifications are, once: from then on it counts what it is sent.
+priv fn hd_number(mut p: HdPeer, screen: HdScreen) {
+    if p.numbered { return }
+    p.numbered = true
+    hd_put(mut p.wire.tx, HD_NOTED, std.bytes.of_str("${screen.born}-${screen.sent}"))
+}
+
 /// Brings window `i`, which just said hello, up to date. `resized`: its size is new to the program. What was missed goes
 /// first, for it is older than the screen, and only to a window that knows it from live output.
 priv fn hd_greet(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, secret: bool, again: bool, resized: bool) {
+    hd_number(mut peers[i], screen)
     hd_pass_missed(mut peers, i, mut screen)
     let brief: bool = peers[i].brief
     hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen, brief, again)))
@@ -772,7 +791,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
     let pty_watch: u8 = 0u8
     let screen: HdScreen = HdScreen {
         term: vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 24u64, cols: 80u64 }, scrollback: .Lines(scrollback) }),
-        rows: scrollback, under: "",
+        rows: scrollback, under: "", born: bt_wall_ms(),
     }
     screen.term.feed_str(HD_CURSOR_BLINKS)
     let owner: u64 = 0u64
@@ -860,7 +879,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                             .Some(ui.terminal.LocalSession.spawn_with_env(words[3u64], words[4u64..words.len()], words[2u64], size, [])?)
                                         } catch { err => { dm_report_io("holder: cannot start the program", err); .None } }
                                         match move started {
-                                            .Some(l) => held.push(move l),
+                                            .Some(l) => { held.push(move l); hd_number(mut peers[i], screen) }
                                             .None => {
                                                 hd_put(mut peers[i].wire.tx, HD_EXIT, hd_exit_payload(.Exited(127u32)).view_of())
                                                 hd_flush(mut peers[i].wire)

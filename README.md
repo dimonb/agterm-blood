@@ -385,9 +385,14 @@ palette, or use the CLI:
 
 - ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
-- Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too, and the
-  badge as far as it rose while connected. An info line or a HUD of this Mac goes before the host's, and a HUD leaves
-  when its time is over there. The terminal takes the size of whoever typed last.
+- Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too. An info line
+  or a HUD of this Mac goes before the host's, and a HUD leaves when its time is over there. One over a pane lies over
+  the same terminal here, on whichever side that stands, or over the whole session when it is not on screen. The terminal
+  takes the size of whoever typed last.
+- Each notification of the session counts here once: through the pane, or by that Mac's next report when the pane was
+  not connected, still logged in or has ended. Those sent before the row was attached, or while the whole link was down, do
+  not count. A row closed here and brought back counts what came meanwhile, as long as the link stayed up: the
+  last row from a Mac keeps it for its undo time.
 - A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
   yours. Hiding and showing it here does the same there and needs the connection. A pane closed here stays away until you
   split again.
@@ -425,6 +430,13 @@ workspace ▸ Open Remote Window…, or pick it in the command palette. Creating
 sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show up here.
 ⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
 Mac can't be reached the last sidebar stays, with the reason on top.
+
+A page that is a session there shows in the remote window too, in a view of its own on this Mac: it is loaded and scrolled
+here, and what is typed into it stays here. A web address is opened from this Mac, so one that only that Mac can reach, such
+as `localhost`, is refused with a message. An HTML, text or markdown file comes over with ssh, and again at a reload: of
+`--cwd` the whole folder, up to 1000 files and 32 MB, without links and names that start with a dot. The copies are
+deleted when the page closes and when the app quits. Such a page has no `agterm` object, and cannot be opened in the browser
+or shown in Finder.
 
 ## Paste and drop
 
@@ -597,7 +609,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 ## Not there yet
 
 - The iPhone app. A host running the original agterm can't be attached.
-- In a remote window: pages as sessions, dragging a session in from another window.
+- In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a session of another Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
