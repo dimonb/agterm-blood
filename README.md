@@ -442,8 +442,8 @@ palette, or use the CLI:
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too. An info line
   or a HUD of this Mac goes before the host's, and a HUD leaves when its time is over there. One over a pane lies over
-  the same terminal here, on whichever side that stands, or over the whole session when it is not on screen. The terminal
-  takes the size of whoever typed last.
+  the same terminal here, on whichever side that stands, or over the whole session when it is not on screen; over a
+  terminal of this Mac it always has its frame. The terminal takes the size of whoever typed last.
 - Each notification of the session counts here once: through the pane, or by that Mac's next report when the pane was
   not connected, still logging in or has ended. Those sent before the row was attached, or while the whole link was down, do
   not count. A row closed here and brought back counts what came meanwhile, as long as the link stayed up: the
@@ -707,11 +707,11 @@ remote window takes no folders, as its sessions run on the other Mac.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a session of another Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
-  `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
+  `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `font` with a target,
-  window or pane when no page is there, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It
-  refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+  window or pane when no page is there. It refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+- A link in a HUD is underlined, but a click does not open it. The spinner of a HUD stands still.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
