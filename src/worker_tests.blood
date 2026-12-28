@@ -25,3 +25,73 @@ test "only a little output of panes nobody sees may wait" {
     assert !bt_mux_can_wait([wkt_out(3u64, "a"), BtMuxEvent.StreamClosed { mux_id: 3u64 }], quiet, little)
     assert !bt_mux_can_wait([BtMuxEvent.Password { mux_id: 3u64, enabled: true }], quiet, little)
 }
+
+/// Both ends of a socket.
+priv struct WktPair { here: std.os.Fd, there: std.os.Fd }
+
+priv fn wkt_pair() -> Option<WktPair> needs { std.sys.Unix } {
+    let got: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try std.sys.Unix.pair_nonblocking()
+    match move got { .Ok(p) => { let (here, there) = move p; .Some(WktPair { here: move here, there: move there }) }, .Err(_) => .None }
+}
+
+/// A holder that always has more to say: `mb` megabytes of output in a file.
+priv fn wkt_file(path: str, mb: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HD_CHUNK * 17u64)
+    let text: str = "x".repeat(HD_CHUNK)
+    for _ in 0..16u64 { hd_put(mut tx, HD_OUTPUT, std.bytes.of_str(text)) }
+    let made: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .CreateNew)
+    let .Ok(fd) = move made else { return .None }
+    let whole: bool = true
+    for _ in 0..mb { if whole { whole = try { std.sys.Fs.write_all(fd, tx.view_of())?; true } catch { _ => false } } }
+    std.os.close_quiet(move fd)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Read)
+    match move opened { .Ok(f) => if whole { .Some(move f) } else { std.os.close_quiet(move f); .None }, .Err(_) => .None }
+}
+
+test "a pane that always has more to read does not keep the others waiting" {
+    provide {
+        pty.PtySys, DmHostPostSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Poll.Live, std.sys.Unix.Live, std.os.Libc, std.Log.Null,
+        std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir: str = mtt_dir("fair")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let waker: std.sys.Waker = poller.waker(bt_MUX_WAKER_TOKEN)?
+        defer std.sys.Waker.release(move waker)
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>> = bt_mux_new_shared(move poller, 0u64)
+        defer bt_mux_release_shared(move shared)
+        let .Some(file) = wkt_file("${dir}/flood", 64u64) else { assert false; return }
+        bt_mux_push_cmd(shared, waker, BtMuxCmd.Add { mux_id: 1u64, local: io_of_link(HdLink { wire: hd_wire(move file), secret: false, exit: .None }) })
+        let .Some(pair) = wkt_pair() else { assert false; return }
+        let WktPair { here, there } = move pair
+        bt_mux_push_cmd(shared, waker, BtMuxCmd.Add { mux_id: 2u64, local: io_of_link(HdLink { wire: hd_wire(move here), secret: false, exit: .None }) })
+        let w: HdWire = hd_wire(move there)
+        let (sent, heard, ended): (bool, bool, bool) = (false, false, false)
+        let (since, before): (u64, u64) = (std.sys.Clock.now(), 0u64)
+        let parent_tid: u64 = std.perf.thread_id()
+        scope {
+            let worker = fork { bt_mux_worker_main(parent_tid, shared.share()) }
+            // The output is taken as fast as it is read, so that the first pane is never told to wait.
+            while !heard && !ended && dm_elapsed_ns(since, std.sys.Clock.now()) < 10_000_000_000u64 {
+                for ev in bt_mux_drain_events(shared, waker) {
+                    match ev {
+                        .Output { mux_id, bytes } => if mux_id == 2u64 { heard = true } else {
+                            if sent && !heard { before += bytes.len() }
+                            if !sent {
+                                sent = true
+                                hd_send_output(mut w, std.bytes.of_str("one line"))
+                                hd_flush(mut w)
+                            }
+                        },
+                        .Lost { .. } => { ended = true }
+                        _ => {}
+                    }
+                }
+            }
+            bt_mux_signal_shutdown(shared, waker)
+            std.tasks.Task.join_ok(move worker)
+        }
+        mtt_drop(move w)
+        assert heard && !ended && before < bt_MUX_MAX_RX_PER_PANE
+    }
+}

@@ -1,0 +1,201 @@
+/// Tests of a lost connection to a holder, with the real worker: what ends the pane, what does not, and what comes back.
+namespace bterm
+
+/// A turn of the main loop, as far as it is about programs.
+priv fn rlt_turn(mut app: BtApp, mux: view BtMux) needs { BtHost, ui.terminal.KittyTransferSys } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let events: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
+    bt_apply_mux_events(mut app, move events, mux, now_ns)
+    let _ = rl_step(mut app, mux, now_ns)
+    dm_sleep_backoff_ms(1u64)
+}
+
+/// The holder's end of the next connection the app makes, `.None` when it makes none for `ms`.
+priv fn rlt_accept(mut app: BtApp, mux: view BtMux, h: std.os.Fd, ms: u64) -> Option<HdWire> needs { BtHost, ui.terminal.KittyTransferSys } {
+    let since: u64 = std.sys.Clock.now()
+    while dm_elapsed_ns(since, std.sys.Clock.now()) < ms * 1_000_000u64 {
+        rlt_turn(mut app, mux)
+        if mtt_accept(h) is .Some(w) { return .Some(move w) }
+    }
+    .None
+}
+
+/// What the app said on this connection, once `count` frames are here.
+priv fn rlt_heard(mut w: HdWire, count: u64) -> Vec<(u8, Vec<u8>)> needs { std.os.Libc, std.sys.Clock } {
+    let out: Vec<(u8, Vec<u8>)> = Vec.new<(u8, Vec<u8>)>()
+    for _ in 0..2_000u64 {
+        while hd_frame(w.rx.view_of(), w.rx_off) is .Some(f) {
+            let body: Vec<u8> = Vec.new<u8>()
+            for b in w.rx.view_of()[f.start..f.end] { body.push(b) }
+            out.push((f.kind, move body))
+            hd_take(mut w, f.end)
+        }
+        if out.len() >= count { break }
+        if !hd_recv(mut w) { dm_sleep_backoff_ms(1u64) }
+    }
+    out
+}
+
+/// Answers a hello for the screen alone with `text`.
+priv fn rlt_answer(mut w: HdWire, text: str) needs { std.os.Libc } {
+    hd_send_output(mut w, std.bytes.of_str("${HD_CLEAR}${text}\x1b[?2026l"))
+    hd_put(mut w.tx, HD_MORE, [0u8])
+    hd_told(mut w, 1u64)
+    hd_flush(mut w)
+}
+
+/// Turns until b's pane is whole again or gone.
+priv fn rlt_settle(mut app: BtApp, mux: view BtMux) needs { BtHost, ui.terminal.KittyTransferSys } {
+    for _ in 0..2_000u64 {
+        rlt_turn(mut app, mux)
+        let pi: u64 = rlt_pane(app)
+        if pi == 99u64 || (app.adrift.is_empty() && app.wins[0u64].model.panes[pi].have != .Coming) { return }
+    }
+}
+
+/// b's pane, 99 once its session is closed.
+priv fn rlt_pane(app: BtApp) -> u64 { if app.wins[0u64].model.ws.tabs.len() < 2u64 { 99u64 } else { mtt_pane(app) } }
+
+priv fn rlt_text(app: BtApp) -> str { hd_plain(app.wins[0u64].model.panes[mtt_pane(app)].state.term, 0u64, .None) }
+
+priv fn rlt_bytes(text: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(text)
+    b
+}
+
+priv fn rlt_listen(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    try { .Some(mtt_holder(dir)?) } catch { _ => .None }
+}
+
+priv fn rlt_move(from: str, to: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.rename(from, to)?; true } catch { _ => false } }
+
+/// Everything that happens to one pane, in turn.
+priv fn rlt_story(mut app: BtApp, mux: view BtMux, dir: str) needs { BtHost, ui.terminal.KittyTransferSys } {
+    let .Some(h) = rlt_listen(dir) else { assert false; return }
+    let .Some(w) = mtt_dialed(mut app, h, "one") else { assert false; return }
+    assert mt_listen(mut app, mux, std.sys.Clock.now())
+    let (pane, mux_id): (PaneId, u64) = (app.wins[0u64].model.panes[mtt_pane(app)].id, app.wins[0u64].model.panes[mtt_pane(app)].mux_id)
+
+    // The connection breaks while the program lives. What is typed before there is a new one comes behind its hello.
+    mtt_drop(move w)
+    dm_sleep_backoff_ms(50u64)
+    bt_send_pty_bytes(mut app, mux_id, rlt_bytes("ls\r"), mux)
+    let .Some(second) = rlt_accept(mut app, mux, h, 2_000u64) else { assert false; return }
+    let heard: Vec<(u8, Vec<u8>)> = rlt_heard(mut second, 4u64)
+    assert heard.len() == 4u64 && heard[0u64].0 == HD_SIZE && heard[1u64].0 == HD_HELLO && heard[2u64].0 == HD_ASK && heard[3u64].0 == HD_INPUT
+    // It asks for what lives, so it does not take the lead, and for the screen alone, for nobody sees it.
+    assert hd_parse_how(heard[1u64].1.view_of()) == HD_LIVING | HD_BRIEF && std.bytes.eq(heard[3u64].1.view_of(), std.bytes.of_str("ls\r"))
+    assert app.adrift.len() == 1u64 && app.wins[0u64].model.panes[mtt_pane(app)].have == .Coming
+    rlt_answer(mut second, "two")
+    rlt_settle(mut app, mux)
+    let pi: u64 = mtt_pane(app)
+    assert rlt_text(app) == "two" && app.wins[0u64].model.panes[pi].have == .Screen && app.wins[0u64].model.panes[pi].running
+    assert app.wins[0u64].model.panes[pi].id == pane && app.wins[0u64].model.panes[pi].mux_id == mux_id && app.agent.kept == ["0123456789abcdef"]
+    assert !app.wins[0u64].model.ws.tabs[1u64].unread && ctt_broken(app) == ""
+
+    // The holder lets go of a window that has more than 8 MB to read. The worker stops reading at 8 MB, too.
+    let peers: Vec<HdPeer> = [kpt_peer(move second, HD_TAKES_ALL, true)]
+    let line: str = "${"y".repeat(1_022u64)}\r\n".repeat(64u64)
+    for _ in 0..4_000u64 {
+        hd_cast(mut peers, 0u64, std.bytes.of_str(line))
+        if peers[0u64].wire.gone { break }
+        hd_flush(mut peers[0u64].wire)
+    }
+    assert peers[0u64].wire.gone && hd_backlog(peers[0u64].wire) > HD_BACKLOG * 8u64
+    for p in move peers { let HdPeer { wire, .. } = move p; mtt_drop(move wire) }
+    let .Some(third) = rlt_accept(mut app, mux, h, 5_000u64) else { assert false; return }
+    rlt_answer(mut third, "three")
+    rlt_settle(mut app, mux)
+    assert rlt_text(app) == "three" && app.wins[0u64].model.panes[mtt_pane(app)].running && app.agent.kept == ["0123456789abcdef"]
+
+    // The holder lives, which here is this process, and takes no connection: the pane stays and says so, and comes back.
+    let path: str = "${kp_dir(dir)}/0123456789abcdef"
+    assert rlt_move(path, "${path}.away")
+    mtt_drop(move third)
+    for _ in 0..1_500u64 { rlt_turn(mut app, mux); if rlt_text(app).contains("lost") { break } }
+    assert rlt_text(app).contains("three") && rlt_text(app).contains("the shell lives on") && app.wins[0u64].model.panes[mtt_pane(app)].running
+    assert rlt_move("${path}.away", path)
+    let .Some(fourth) = rlt_accept(mut app, mux, h, 5_000u64) else { assert false; return }
+    rlt_answer(mut fourth, "four")
+    rlt_settle(mut app, mux)
+    assert rlt_text(app) == "four"
+
+    // The program ended: the pane goes with it, and nobody connects again.
+    hd_put(mut fourth.tx, HD_EXIT, hd_exit_payload(.Exited(0u32)).view_of())
+    hd_flush(mut fourth)
+    mtt_drop(move fourth)
+    for _ in 0..2_000u64 { rlt_turn(mut app, mux); if rlt_pane(app) == 99u64 { break } }
+    assert app.wins[0u64].model.ws.tabs.len() == 1u64 && app.adrift.is_empty()
+    for _ in 0..30u64 { rlt_turn(mut app, mux) }
+    if mtt_accept(h) is .Some(x) { mtt_drop(move x); assert false }
+    std.os.close_quiet(move h)
+}
+
+/// A holder that is gone, killed or with its Mac, took its program along.
+priv fn rlt_gone(mut app: BtApp, mux: view BtMux, dir: str) needs { BtHost, ui.terminal.KittyTransferSys } {
+    let .Some(h) = rlt_listen(dir) else { assert false; return }
+    let .Some(w) = mtt_dialed(mut app, h, "one") else { assert false; return }
+    assert mt_listen(mut app, mux, std.sys.Clock.now())
+    // The process here lives, so the pane is told of none.
+    app.wins[0u64].model.panes[mtt_pane(app)].holder = 0u64
+    dm_unlink("${kp_dir(dir)}/0123456789abcdef")
+    std.os.close_quiet(move h)
+    mtt_drop(move w)
+    let since: u64 = std.sys.Clock.now()
+    for _ in 0..2_000u64 { rlt_turn(mut app, mux); if rlt_pane(app) == 99u64 { break } }
+    assert rlt_pane(app) == 99u64 && app.adrift.is_empty() && dm_elapsed_ns(since, std.sys.Clock.now()) < RL_NOTE_NS
+}
+
+test "a pane lives through a lost connection to its holder, one that lets it go and one out of reach, and ends with its program or its holder" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, ui.terminal.KittyTransferSys, DmHostPostSys, std.sys.SystemEnv, std.sys.SystemFs,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        for ends in [false, true] {
+            let dir: str = mtt_dir("again")?
+            defer { let _ = ciot_remove_tree(dir) }
+            let .Some(app) = mtt_app(dir) else { assert false; return }
+            defer bt_consume_app(move app)
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            let waker: std.sys.Waker = poller.waker(bt_MUX_WAKER_TOKEN)?
+            defer std.sys.Waker.release(move waker)
+            let shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>> = bt_mux_new_shared(move poller, 0u64)
+            let parent_tid: u64 = std.perf.thread_id()
+            scope {
+                let worker = fork { bt_mux_worker_main(parent_tid, shared.share()) }
+                assert !bt_mux_is_inline_fallback(shared)
+                let mux: BtMux = BtMux.Active { shared: shared.share(), waker: waker.share() }
+                if ends { rlt_gone(mut app, mux, dir) } else { rlt_story(mut app, mux, dir) }
+                bt_mux_release(move mux)
+                bt_mux_signal_shutdown(shared, waker)
+                std.tasks.Task.join_ok(move worker)
+            }
+            bt_mux_release_shared(move shared)
+        }
+    }
+}
+
+test "a holder is taken for gone only when it neither answers nor runs" {
+    provide {
+        NvSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live,
+    } {
+        let dir: str = mtt_dir("left")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path: str = "${kp_dir(dir)}/0123456789abcdef"
+        let unknown: KpHolder = KpHolder { pid: 0u64, born: 0u64 }
+        assert !kp_outlives(path, unknown)
+        let h: std.os.Fd = mtt_holder(dir)?
+        assert kp_outlives(path, unknown)
+        let .Some(fd) = kp_connect(path) else { assert false; return }
+        let holder: KpHolder = kp_holder(fd.borrow().raw_fd())
+        std.os.close_quiet(move fd)
+        std.os.close_quiet(move h)
+        // Only the file is left.
+        assert !kp_outlives(path, unknown)
+        // This process listened there, and it runs. Linux does not say who it was.
+        assert kp_outlives(path, holder) == (std.os.target_os() == 1u8)
+        assert !kp_lives(unknown, true) && kp_lives(unknown, false)
+    }
+}
