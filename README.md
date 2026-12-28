@@ -405,8 +405,9 @@ has its history. Overlays and the quick terminal end with the app. `AGTERM_BLOOD
 terminals as well: then a start brings none back.
 
 When the shell of a session with companions exits, a fresh one starts in the same pane and directory, and the companions
-stay. A fresh one that ends within two seconds closes the session with its companions; Open Recent has them. Without
-companions the session closes, and of a split the other pane stays.
+stay. Another Mac that shows the session connects to the new shell. A fresh one that ends within two seconds closes the
+session with its companions; Open Recent has them. Without companions the session closes, and of a split the other pane
+stays.
 
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, the
 shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
