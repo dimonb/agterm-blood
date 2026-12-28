@@ -42,7 +42,8 @@ another file. A second instance on the same directory refuses to start.
 inside `AGTERM_BLOOD_STATE_DIR`. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
 another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
 it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
-is not plugged in, the files of the default one are used, and the diagnostics say so.
+is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all four files of the default one are used, and the
+diagnostics say so. While the app runs it looks again at each reload of these files or of `config.toml`, and before it opens one to edit.
 
 ## Linux x86-64 (experimental)
 
@@ -705,7 +706,7 @@ session stops them, with a message; `session.split` acts under either. A double 
 `open *.md,Makefile [--error-hud …] <shell line>` runs a command of your own on ⌘-click in place of the page that the app
 would show for the file: an image, markdown, HTML, a PDF or text. A selector is an extension, in any case, or a whole file name,
 which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
-with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane. It runs for
+with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
 a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
 overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line, and so does a file on another Mac. Each run is the event
 `opener.run`, also for hooks, and `keymap list` has the lines.
