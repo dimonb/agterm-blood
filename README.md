@@ -179,17 +179,18 @@ workspace's icon or arrow folds it at once, one on its name half a second later,
 A ⌘-click adds a session to the selected ones or takes it out, a ⇧-click selects all rows up to it, and a plain click,
 a key or a command that goes to another session selects that one alone. The last one clicked is on screen. A right click
 on one of several selected sessions opens a menu about all of them: clear or set their status, move, flag, snooze, tint
-and close them. The close asks once, names the companions that go too, and one ⌘Z brings all back. A right click on
-another row is about that row alone. **The keys, the menu bar and `keymap.conf` act on the session on screen, not on the
-selection**: ⌘W closes one. A script finds the selected ones in `sidebarSelection` of `agtermctl tree --json`.
+and close them. The close asks once, names up to three of the companions that go too and counts the rest, and one ⌘Z
+brings all back. A right click on another row is about that row alone. **The keys, the menu bar and `keymap.conf` act on
+the session on screen, not on the selection**: ⌘W closes one. A script finds the selected ones in `sidebarSelection` of
+`agtermctl tree --json`.
 
 A drag of a selected session takes all of them along, in their order: beside a session, into a workspace, or onto a
 session, whose first companions they become. Several dropped on another session's companion go below all of that session's.
 A companion among them moves with its parent or with other companions, not together with other sessions. The drop does
 nothing where not all of them can go. In the flagged view a drag of one or of several changes no session's parent.
-`session.move` with several targets moves those that can go and tells in `affected`
-how many did. In a remote window the host gets the steps of a drop or of a menu item one after the other. The first it
-refuses ends a drop; the menu goes on with the other rows.
+`session.move` with several targets moves those that can go and tells in `affected` how many did. In a remote window the
+host gets the steps of a drop or of a menu item one after the other. The first it refuses ends a drop; the menu goes on
+with the other rows.
 
 Folders dropped from Finder on the sidebar open as sessions, up to 20 at once, in the workspace under them. Below the last
 row that is the only one the focus filter shows, else the current one. Files among them are left out. The flagged view, a
