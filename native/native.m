@@ -96,6 +96,20 @@ uint64_t agb_typed_key(uint64_t scalar) {
     return key;
 }
 
+/// What the key types in the layout in use now with nothing held, 0 for a key that types nothing alone.
+uint64_t agb_key_base(uint64_t vk) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) return 0;
+    CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    UInt32 dead = 0;
+    UniChar out[4];
+    UniCharCount n = 0;
+    OSStatus err = data ? UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data), (UInt16)vk, kUCKeyActionDown, 0, LMGetKbdType(),
+                                         kUCKeyTranslateNoDeadKeysMask, &dead, 4, &n, out) : 1;
+    CFRelease(source);
+    return err == noErr && n == 1 ? out[0] : 0;
+}
+
 // MARK: - pages
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
@@ -1816,6 +1830,34 @@ void agb_menu_keys(void) {
     for (NSMenuItem *top in NSApp.mainMenu.itemArray)
         for (NSMenuItem *item in top.submenu.itemArray)
             if (item.action == @selector(toggleFullScreen:) && (item.keyEquivalentModifierMask & NSEventModifierFlagCommand)) item.keyEquivalent = @"";
+}
+
+/// The window library knows the function keys up to F12 and leaves out the rest, F13 to F20. This puts a press of one in
+/// its queue as the library would, under the code AppKit has for it. A page with the keyboard keeps its keys.
+void agb_function_keys(void) {
+    Method next = class_getInstanceMethod(object_getClass(NSApp), @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    if (!next) return;
+    typedef NSEvent *(*Next)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+    static Next was;
+    if (was) return;
+    was = (Next)method_getImplementation(next);
+    method_setImplementation(next, imp_implementationWithBlock(^NSEvent *(NSApplication *app, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL take) {
+        NSEvent *e = was(app, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), mask, until, mode, take);
+        if (!e || !take || e.type != NSEventTypeKeyDown || ![mode isEqualToString:NSDefaultRunLoopMode]) return e;
+        static const unsigned short codes[] = { kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20 };
+        for (int i = 0; i < 8; i++) {
+            if (codes[i] != e.keyCode) continue;
+            NSView *view = e.window ? shell_view(e.window) : nil;
+            AgbDrops *d = view ? objc_getAssociatedObject(view, &kDrops) : nil;
+            NSResponder *first = e.window.firstResponder;
+            if (!d || (first != e.window && first != view)) return e;
+            NSEventModifierFlags f = e.modifierFlags;
+            uint64_t held = (f & NSEventModifierFlagCommand ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0) | (f & NSEventModifierFlagOption ? 4 : 0) |
+                (f & NSEventModifierFlagControl ? 8 : 0) | (e.isARepeat ? 16 : 0);
+            blood_ui_post_event(d.host, 7, held, NSF13FunctionKey + i, e.keyCode);
+        }
+        return e;
+    }));
 }
 
 /// Playing the first sound of a process can take most of a second, so it never happens on the UI thread.
