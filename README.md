@@ -392,8 +392,8 @@ palette, or use the CLI:
   badge as far as it rose while connected. An info line or a HUD of this Mac goes before the host's, and a HUD leaves
   when its time is over there. The terminal takes the size of whoever typed last.
 - A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
-  yours. Hiding, showing and turning it here does the same there and needs the connection. A pane closed here stays away until you
-  split again.
+  yours. Hiding, showing and turning it here does the same there and needs the connection. A pane closed here stays
+  away until you split again.
 - A companion made there later comes under the row by itself, without being selected. One you close here does not come
   back, nor does one that was there when you attached the row without it, nor one that is a page without a terminal.
 - A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
@@ -407,7 +407,8 @@ palette, or use the CLI:
   again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the schedule.
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
   here, nor of a split hidden or shown, until you ask or the connection is made anew.
-- Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
+- Closing the row here ends nothing there; closing the session there closes the row, at once or when its undo time is
+  over.
   `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
   only there, with `--undoable` and within its undo time.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
@@ -536,11 +537,11 @@ workspaces to put in focus and take out. Return toggles a row and leaves the lis
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
-screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close or another
-view brought on screen is not noted, and one that the sidebar does not show now is passed by. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
-close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
-leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
-row does nothing.
+screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close, a snooze, a
+dropped folder or another view brought on screen is not noted, and one that the sidebar does not show now is passed by.
+With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a close made
+in a window that is gone since. The command palette lists every action with its key. As in agterm, it leaves out some
+that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -582,8 +583,8 @@ The menus **File**, **View** and **Navigate** hold the commands of the palette w
 follows another one, or the leader, or that a row of macOS has too, is not shown. A row is off where its command would do
 nothing. Under a dialog, the dashboard or a zoomed terminal most are off, but not font sizes, the reloads, the zoom, Help
 and what closes the dashboard. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions in the window that has their
-workspace, but not in another window that has a dialog, the dashboard or a zoomed terminal open. In a remote window both
-are about the sessions of its host.
+workspace, else in the one they were closed in, but not in another window that has a dialog, the dashboard or a zoomed
+terminal open. In a remote window both are about the sessions of its host.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
 The Dock icon's menu acts on the window that had the focus last: a new session or window, the quick terminal, the

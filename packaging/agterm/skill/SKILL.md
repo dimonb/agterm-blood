@@ -45,7 +45,7 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - `config reload` re-reads that `config.toml`. State is in `~/Library/Application Support/agterm-blood`, or where
 >   `AGTERM_STATE_DIR` says; the log query and the `agterm` directories named in troubleshooting.md are agterm's.
 > - Italic text and bold code in `session info --markdown` look like the rest: there are no such fonts.
-> - Accepted but not acted on yet: `window new --minimized`; `session select --no-reveal`; `session close --undoable`; `font`
+> - Accepted but not acted on yet: `window new --minimized`; `session select --no-reveal`; `font`
 >   with a target, window or pane; `theme set NAME --dark`; `pick open --session`, `--follow`, and `--timeout`
 >   together with `--no-block`; `ask open` with `--pane`, `--pane-id`, `--style gui`; `session hud` with
 >   `--font-size`, `--size-percent`, `--sticky`, `--no-frame`, `--markdown`, `--pane`, `--pane-id`. Refused: `theme

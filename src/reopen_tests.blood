@@ -64,10 +64,13 @@ test "a duplicate and a new parent start in the directory of the pane in focus" 
         let ti: u64 = tr_tab_index(app.wins[0u64].model.ws, app.wins[0u64].model.tree.sessions[i].tab) ?? 0u64
         let panes: Vec<PaneId> = ly_tab_panes(app.wins[0u64].model.ws.tabs[ti])
         for k in 0u64..2u64 { if bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), panes[k]) is .Some(pi) { app.wins[0u64].model.panes[pi].cwd = ["/left", "/right"][k].clone() } }
+        app.wins[0u64].model.tree.sessions[i].panes[0u64].cwd = "/left"
         for (k, dir) in [(0u64, "/left"), (1u64, "/right")] {
             app.wins[0u64].model.ws.tabs[ti].focused = panes[k]
             let id: str = agt_field(agt_run(mut app, "{\"cmd\":\"session.duplicate\",\"target\":\"b\"}", mux), "id")
             assert tr_find_session(app.wins[0u64].model.tree, id) is .Some(_) && bt_focused_cwd(app, 1u64) == dir && fwt_at(app, 0u64) == id
+            let under: str = agt_field(agt_run(mut app, "{\"cmd\":\"session.companion.new\",\"target\":\"b\",\"args\":{\"follow\":true}}", mux), "id")
+            assert fwt_at(app, 0u64) == under && bt_focused_cwd(app, 1u64) == dir
         }
         // A pane without a shell yet has the directory it was saved with.
         app.wins[0u64].model.tree.sessions[i].panes[1u64].cwd = "/saved"
@@ -140,6 +143,9 @@ test "a close can be undone when it says so, when it is one of several sessions,
         assert rc_undoable(app, 0u64, 0u64) == .Some("d")
         sl_close_now(mut app, 1u64, ["e"], mux, 0u64)
         assert rc_undoable(app, 0u64, 0u64) == .Some("e")
+        for id in ["d", "e"] { assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"${id}\"}", mux).contains("\"ok\":true") }
+        bt_menu_close(mut app, 1u64, true, "two", "Two", mux, 0u64)
+        assert tr_find_workspace(app.wins[0u64].model.tree, "two") is .None && rc_undoable(app, 0u64, 0u64) is .Some(_)
         for both in [false, true] {
             let ids: Vec<str> = if both { ["a", "b"] } else { ["a"] }
             let .Ok(doc) = (try std.json.Doc.parse(mn_close_request("session.close", ids.view_of(), "w1"))) else { assert false; return }
@@ -149,10 +155,17 @@ test "a close can be undone when it says so, when it is one of several sessions,
     }
 }
 
-test "a session reopened after a final close starts a new shell once the old one is gone" {
+/// A holder that takes a while to end, and removes its socket last.
+priv fn rot_ends(path: str) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    dm_sleep_backoff_ms(200u64)
+    dm_unlink(path)
+}
+
+test "a session reopened after a final close starts a new shell once the old one is gone, and not before" {
     provide {
         NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live,
         std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let dir: str = mtt_dir("reopen")?
         defer { let _ = ciot_remove_tree(dir) }
@@ -164,18 +177,104 @@ test "a session reopened after a final close starts a new shell once the old one
         app.agent.state_dir = dir.clone()
         app.agent.holder = "/bin/false"
         app.wins[0u64].model.tree.sessions[1u64].panes[0u64].id = "0123456789abcdef-b"
+        let open: str = "{\"cmd\":\"recent.open\",\"target\":\"b\"}"
         // Something answers there: a shell that still runs, or one that is about to end.
         let path: str = "${kp_dir(dir)}/0123456789abcdef"
         let old: std.os.Fd = std.sys.Unix.listen_with_mode(path, 8i32, 0o600u32)?
         for undoable in [true, false] {
             let now_ns: u64 = std.sys.Clock.now()
             assert ca_line(ca_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":${undoable}}}", mux, now_ns)).contains("\"ok\":true")
-            assert ca_line(ca_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"b\"}", mux, now_ns)).contains("\"ok\":true")
-            assert tr_find_session(app.wins[0u64].model.tree, "b") is .Some(_) && app.agent.recent.is_empty()
-            // The shell of the first close comes back with its session, that of the second is ended before.
-            assert (fo_kind(path) is .Some(_)) == undoable
+            let said: str = ca_line(ca_run(mut app, open, mux, now_ns))
+            // The shell of the first close comes back with its session. That of the second does not end, and keeps its socket.
+            assert said.contains(if undoable { "\"ok\":true" } else { "the closed session's shell did not end" }) && fo_kind(path) is .Some(_)
+            assert (tr_find_session(app.wins[0u64].model.tree, "b") is .Some(_)) == undoable && app.agent.recent.is_empty() == undoable
         }
+        let since: u64 = std.sys.Clock.now()
+        scope {
+            let worker = fork { rot_ends(path) }
+            assert ca_line(ca_run(mut app, open, mux, since)).contains("\"ok\":true")
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert dm_elapsed_ns(since, std.sys.Clock.now()) >= 200_000_000u64 && fo_kind(path) is .None
+        assert tr_find_session(app.wins[0u64].model.tree, "b") is .Some(_) && app.agent.recent.is_empty()
         std.os.close_quiet(move old)
+    }
+}
+
+test "a holder that died without a word leaves only its socket behind" {
+    provide {
+        NvSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.Log.Null,
+    } {
+        let dir: str = mtt_dir("died")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let name: str = "0123456789abcdef"
+        assert zx_end(kp_dir(dir), name)
+        std.os.close_quiet(mtt_holder(dir)?)
+        assert fo_kind("${kp_dir(dir)}/${name}") is .Some(_) && zx_end(kp_dir(dir), name) && fo_kind("${kp_dir(dir)}/${name}") is .None
+    }
+}
+
+test "a session that closes takes its scratch terminal and its overlay along" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for (cmd, covered, scratch, overlay) in [
+            ("session.close", "b", "\"mode\":\"on\"", false),
+            ("session.close", "b", "", true),
+            ("session.terminate", "b", "\"mode\":\"on\"", true),
+            ("session.close", "a", "\"mode\":\"on\"", false),
+            // A remote window loses it, and a session of another Mac ends.
+            ("mi_drop", "b", "\"mode\":\"on\"", true),
+            ("rh_close_rows", "b", "\"mode\":\"on\"", true),
+        ] {
+            for hidden in [false, true] {
+                let .Some(app) = ctt_app(["a", "b", "c"]) else { assert false; return }
+                defer bt_consume_app(move app)
+                app.agent.state_dir = "/state"
+                // In the last case it is the companion that has them, and its parent that closes.
+                if covered == "a" { assert agt_run(mut app, "{\"cmd\":\"session.companion.move\",\"target\":\"a\",\"args\":{\"parent\":\"b\"}}", mux).contains("\"ok\":true") }
+                if !scratch.is_empty() { assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"${covered}\",\"args\":{${scratch}}}", mux).contains("\"ok\":true") }
+                if overlay { assert agt_run(mut app, "{\"cmd\":\"session.overlay.open\",\"target\":\"${covered}\",\"args\":{\"command\":\"top\"}}", mux).contains("\"ok\":true") }
+                if hidden && !scratch.is_empty() { assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"${covered}\",\"args\":{\"mode\":\"off\"}}", mux).contains("\"ok\":true") }
+                bt_sync_tree(mut app, mux, FWT_S)
+                assert app.wins[0u64].model.ws.tabs.len() > 3u64
+                if cmd == "mi_drop" { mi_drop(mut app, 1u64, ["a", "c"], mux, FWT_S) }
+                else if cmd == "rh_close_rows" {
+                    app.wins[0u64].model.tree.sessions[snt_i(app, "b")].far = .Some(TrFar { host: "studio", session: "S1", name: "b", link: .Connected })
+                    assert rh_close_rows(mut app, "studio", ["S1"], mux, FWT_S) == ["b"]
+                } else { assert agt_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"b\"}", mux).contains("\"ok\":true") }
+                bt_sync_tree(mut app, mux, FWT_S)
+                let left: u64 = if covered == "a" { 1u64 } else { 2u64 }
+                assert app.wins[0u64].model.ws.tabs.len() == left && app.wins[0u64].model.tree.sessions.len() == left && ctt_broken(app) == ""
+                let panes: u64 = 0u64
+                for t in app.wins[0u64].model.ws.tabs { panes += ly_tab_terminals(t).len() }
+                assert app.wins[0u64].model.panes.len() == panes
+            }
+        }
+    }
+}
+
+test "a closed session comes back in the window that is asked for, else in the one it was closed in" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rft_two(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/state"
+        for window in ["win", "back", "active", ""] {
+            app.agent.recent.clear()
+            for wi in 0u64..2u64 { if tr_find_session(app.wins[wi].model.tree, "x") is .Some(_) { assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"x\",\"args\":{\"window\":\"${app.wins[wi].model.uuid}\"}}", mux).contains("\"ok\":true") } }
+            app.agent.recent[0u64].window = "back"
+            app.agent.recent[0u64].saved.sessions[0u64].workspace = bt_fresh_id()
+            assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"x\"${if window.is_empty() { "" } else { ",\"args\":{\"window\":\"${window}\"}" }}}", mux).contains("\"ok\":true")
+            assert tr_find_session(app.wins[if window == "win" { 0u64 } else { 1u64 }].model.tree, "x") is .Some(_)
+        }
     }
 }
 
@@ -229,27 +328,27 @@ test "a closed session comes back in the window it was closed in, whichever is i
         let place: str = app.agent.recent[0u64].saved.sessions[0u64].workspace.clone()
         let _ = tr_add_workspace(mut app.wins[0u64].model.tree, place, "Moved", false)
         for w in 0..app.wins[1u64].model.tree.workspaces.len() { if app.wins[1u64].model.tree.workspaces[w].id == place { app.wins[1u64].model.tree.workspaces[w].id = "other" } }
-        assert rc_home(app, "x", 1u64) == .Some(0u64)
+        assert rc_home(app, "x", 1u64, false) == .Some(0u64)
         app.agent.recent[0u64].saved.sessions[0u64].workspace = "nowhere"
-        assert rc_home(app, "x", 0u64) == .Some(1u64)
+        assert rc_home(app, "x", 0u64, false) == .Some(1u64)
         app.agent.recent[0u64].window = "closed"
-        assert rc_home(app, "x", 0u64) == .Some(0u64) && rc_home(app, "x", 1u64) == .Some(1u64)
+        assert rc_home(app, "x", 0u64, false) == .Some(0u64) && rc_home(app, "x", 1u64, false) == .Some(1u64)
         // A window with the sessions of another Mac takes none.
         app.wins[1u64].model.tree.mirror = .Some(TrMirror { host: "mac", window: "w1", state: "connected" })
-        assert rc_home(app, "x", 1u64) == .Some(0u64)
+        assert rc_home(app, "x", 1u64, false) == .Some(0u64)
         app.wins[0u64].model.is_quick = true
-        assert rc_home(app, "x", 1u64) is .None
+        assert rc_home(app, "x", 1u64, false) is .None
         app.wins[0u64].model.is_quick = false
         app.wins[1u64].model.tree.mirror = .None
         // A companion follows its parent, open or closed.
         app.agent.recent[0u64].saved.sessions[0u64].parent = "y"
-        assert rc_home(app, "x", 0u64) == .Some(1u64)
+        assert rc_home(app, "x", 0u64, false) == .Some(1u64)
         app.agent.recent[0u64].saved.sessions[0u64].parent = "up"
         let up: RcEntry = RcEntry { saved: app.agent.recent[0u64].saved.clone(), window: "back", live_until_ns: 0u64 }
         up.saved.id = "up"
         up.saved.sessions[0u64].parent = ""
         app.agent.recent.push(move up)
-        assert rc_home(app, "x", 0u64) == .Some(1u64)
+        assert rc_home(app, "x", 0u64, false) == .Some(1u64)
     }
 }
 
@@ -435,6 +534,21 @@ test "after a close the last used session of the same workspace comes on screen,
         asleep.wins[0u64].model.tree.focus_filter = true
         assert rot_after(mut asleep, mux, ["a"], false) == "c" && asleep.wins[0u64].model.tree.focus_filter
         assert rot_after(mut asleep, mux, ["c"], false) == "e" && !asleep.wins[0u64].model.tree.focus_filter
+        // Neither a snoozed parent that only the companion that closes has kept in the sidebar, nor one that a view lists for it.
+        for (used, listed, then) in [("c d a b", "", "b"), ("c a d b", "c b", "b"), ("c b a", "", "b")] {
+            let .Some(app) = rot_make(used) else { assert false; return }
+            defer bt_consume_app(move app)
+            assert agt_run(mut app, "{\"cmd\":\"session.companion.move\",\"target\":\"c\",\"args\":{\"parent\":\"a\"}}", mux).contains("\"ok\":true") && fwt_at(app, 0u64) == "c"
+            if listed.is_empty() {
+                app.wins[0u64].model.tree.sessions[snt_i(app, "a")].snooze_ms = 9_000_000_000_000u64
+                app.wins[0u64].model.tree.snooze_pin = "c"
+            } else {
+                app.wins[0u64].model.tree.projections.push(TrProjection { name: "p", sessions: listed.split(" ").map(|i| i.clone()) })
+                app.wins[0u64].model.tree.projection = "p"
+            }
+            assert !tr_hidden(app.wins[0u64].model.tree, snt_i(app, "a")) && tr_listed(app.wins[0u64].model.tree, snt_i(app, "a"))
+            assert rot_after(mut app, mux, ["c"], false) == then
+        }
         // One that is not on screen closes without a change.
         let .Some(quiet) = rot_make("a b c d e") else { assert false; return }
         defer bt_consume_app(move quiet)
