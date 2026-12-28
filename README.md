@@ -390,14 +390,16 @@ palette, or use the CLI:
   the same terminal here, on whichever side that stands, or over the whole session when it is not on screen. The terminal
   takes the size of whoever typed last.
 - Each notification of the session counts here once: through the pane, or by that Mac's next report when the pane was
-  not connected, still logged in or has ended. Those sent before the row was attached, or while the whole link was down, do
+  not connected, still logging in or has ended. Those sent before the row was attached, or while the whole link was down, do
   not count. A row closed here and brought back counts what came meanwhile, as long as the link stayed up: the
-  last row from a Mac keeps it for its undo time.
+  last row from a Mac keeps it for its undo time. A shell started by a version without these
+  numbers has none until it is restarted: its banner comes at once and its count with the next report, also when that
+  Mac did not count it.
 - A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
   yours. Hiding and showing it here does the same there and needs the connection. A pane closed here stays away until you
   split again.
 - A companion made there later comes under the row by itself, without being selected. One you close here does not come
-  back, nor does one that was there when you attached the row without it, nor one that is a page without a terminal.
+  back, nor does one that was there when you attached the row without it.
 - A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
   its status when that would end it there. A rename needs the connection; an empty name brings back the automatic one.
 - When the connection drops, the row's cloud is slashed, the line under it says why, and the pane keeps its last
@@ -426,17 +428,18 @@ palette, or use the CLI:
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
 
 A remote window shows a whole window of another Mac: `agtermctl window remote open studio.local`, right-click a
-workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, copying, renaming, moving, flagging and closing
-sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show up here.
-⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
-Mac can't be reached the last sidebar stays, with the reason on top.
+workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, copying, renaming, moving, flagging and
+closing sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show
+up here. ⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it
+back, and Terminate ends it. While the Mac can't be reached the last sidebar stays, with the reason on top.
 
-A page that is a session there shows in the remote window too, in a view of its own on this Mac: it is loaded and scrolled
-here, and what is typed into it stays here. A web address is opened from this Mac, so one that only that Mac can reach, such
-as `localhost`, is refused with a message. An HTML, text or markdown file comes over with ssh, and again at a reload: of
-`--cwd` the whole folder, up to 1000 files and 32 MB, without links and names that start with a dot. The copies are
-deleted when the page closes and when the app quits. Such a page has no `agterm` object, and cannot be opened in the browser
-or shown in Finder.
+A page that is a session there shows in the remote window too, and as a companion under an attached row, in a view of
+its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. ⌘W hides it; the × on its
+strip and `session overlay close` end it there in a remote window, and close only the row here for an attached one. A
+web address is opened from this Mac. `localhost` would be this Mac's own, so it is refused, also where such a page leads
+later. An HTML, text or markdown file comes over with ssh, and again at a reload: of `--cwd` the whole folder, up to
+1000 files and 32 MB, without links and names that start with a dot. The copies are deleted when the page closes and
+when the app quits. Such a page has no `agterm` object, and cannot be opened in the browser or shown in Finder.
 
 ## Paste and drop
 
