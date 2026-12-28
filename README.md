@@ -429,8 +429,9 @@ default key.
 The menus **File**, **View** and **Navigate** hold the commands of the palette with the keys they have now. A key that
 follows another one, or the leader, or that a row of macOS has too, is not shown. A row is off where its command would do
 nothing. Under a dialog, the dashboard or a zoomed terminal most are off, but not font sizes, the reloads, the zoom, Help
-and what closes the thing itself. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions in the window that has their
-workspace; in a remote window the menu has those of its host.
+and what closes the dashboard. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions in the window that has their
+workspace, but not in another window that has a dialog, the dashboard or a zoomed terminal open. In a remote window both
+are about the sessions of its host.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
 The Dock icon's menu acts on the window that had the focus last: a new session or window, the quick terminal, the
@@ -438,8 +439,8 @@ dashboard, up to ten recent sessions, and the sessions that need attention.
 
 ⌘O, or **Open Directory…** in the File menu, in the palette, in a workspace's menu and under the sidebar's **+**, picks a
 directory for a new session. A folder dropped on the Dock icon, or given with `open -a AgtermBlood <path>`, becomes a
-session in the window that had the focus last, or in a new one when none is left; a file opens the folder it lies in. A remote window takes no folders, as
-its sessions run on the other Mac.
+session in the window that had the focus last, or in a new one when none is left; a file opens the folder it lies in. A
+remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
