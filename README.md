@@ -257,7 +257,8 @@ clears the count and takes its notifications out of Notification Center. A key c
 `session type` leaves it.
 
 A custom command or a hook that fails while the app is in the background posts a notification, a hook once until it
-succeeds or the hooks are reloaded.
+succeeds or the hooks are reloaded. Lines of `keymap.conf` or `hooks.conf` that were not taken post one at the start and at
+each reload, in front too.
 
 macOS asks once whether AgtermBlood may notify, and notifications wait for the answer. If it is no, `notify` says so in
 `result.text`, and so does Settings ▸ Notifications, which leads to the place in System Settings. That page, or
@@ -515,11 +516,34 @@ do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.
 
 `keymap.conf` and `hooks.conf` in `~/.config/agterm-blood` (`config/` inside `AGTERM_BLOOD_STATE_DIR` when that is
 set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
-`--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
-`keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
+`--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. The first launch writes
+a `keymap.conf` of comments, with every action and its key; a file that is there is never touched. `agtermctl keymap reload`
+and `hooks reload` apply an edit. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
+was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
-default key.
+default key. A key is a name, `f1` to `f20`, or any one character that a keyboard types, such as `cmd+é`. Unlike in agterm, a
+character needs a modifier in every `map` line: alone it would no longer reach the shell.
+
+A sequence waits a second and a half for its next key, then ends, as it does when the app loses the keyboard. Esc ends it
+and goes nowhere; another key ends it and goes to the shell. After a `--repeat` line its last key fires again alone while it is
+held, and until half a second after it is let go. Held down, the keys that go to another session, workspace, window or pane
+repeat, and so do those for the font size, the size of a split, scrolling and text; those that open, close or switch something
+do not.
+
+⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
+
+⌘W closes one thing at a time, whatever lies on top: a palette, dialog or question, the zoom, the quick terminal (which it
+hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the
+session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
+
+A command starts in the directory of its pane. When that is on another Mac, or gone, it starts in the home folder, and
+`AGT_SESSION_PWD` still has the path. `AGT_SESSION_HOST` is the host of a session from another Mac, and empty for one of this
+Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
+
+The event `pane.focused` tells of a session whose focus went to its other pane and stayed there for a tenth of a second.
+`progress` tells when the bar of a terminal starts, pauses, fails, resumes or goes away, and why it went; not of each
+percentage. A bar goes away by itself 15 seconds after the last report.
 
 ## Menus and folders
 
@@ -551,11 +575,11 @@ remote window takes no folders, as its sessions run on the other Mac.
   --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set
   NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with
   `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
-  `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
+  `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
   `--op-id` and `--attach-pending`.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
-- `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`
-  and `delete_window`. The hook kinds `pane.focused`, `progress` and `opener.run`.
+- `open` lines in `keymap.conf`; zooming the quick terminal. The actions `rename_window` and `delete_window`. The hook
+  kind `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
   `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
