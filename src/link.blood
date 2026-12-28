@@ -61,10 +61,44 @@ priv fn lk_poll_read(mut l: HdLink, mut out: std.bytes.Bytes) -> ui.terminal.Pol
     }
 }
 
-priv fn io_poll_read(mut io: PaneIo, mut out: std.bytes.Bytes) -> ui.terminal.PollRead
-    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+/// The most that one read of a PTY gives on macOS, however much is asked for.
+priv const IO_PIECE: u64 = 1_024u64
+priv const IO_BURST: u64 = 65_536u64
+/// How long a full piece is worth waiting for the next one. Sleeping and waking up takes longer than that.
+priv const IO_LINGER_NS: u64 = 30_000u64
+
+/// Reads a program's output in one go, up to `IO_BURST` bytes. A program that prints a lot fills the PTY again
+/// within microseconds, so after a full piece this waits for more; after a smaller one it returns at once.
+priv fn io_read_burst(mut s: ui.terminal.LocalSession, mut out: std.bytes.Bytes) -> ui.terminal.PollRead
+    needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
 {
-    if io_is_kept(io) { lk_poll_read(mut io.kept[0u64], mut out) } else { io.own[0u64].poll_read(mut out)? }
+    let got: u64 = 0u64
+    let full: bool = false
+    let until_ns: u64 = 0u64
+    while got < IO_BURST {
+        // What is already read must reach the caller: a failure that lasts comes back at the next call.
+        let status: ui.terminal.PollRead = try { s.poll_read(mut out)? } catch { err => { if got > 0u64 { return .Ready(got) }; fail err } }
+        match status {
+            .Ready(n) => {
+                got += n
+                full = n >= IO_PIECE
+                until_ns = 0u64
+            }
+            .Pending => {
+                if !full { break }
+                let now_ns: u64 = std.sys.Clock.now()
+                if until_ns == 0u64 { until_ns = now_ns.saturating_add(IO_LINGER_NS) } else if now_ns >= until_ns { break }
+            }
+            .Eof => { return if got > 0u64 { .Ready(got) } else { .Eof } }
+        }
+    }
+    if got > 0u64 { .Ready(got) } else { .Pending }
+}
+
+priv fn io_poll_read(mut io: PaneIo, mut out: std.bytes.Bytes) -> ui.terminal.PollRead
+    needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
+{
+    if io_is_kept(io) { lk_poll_read(mut io.kept[0u64], mut out) } else { io_read_burst(mut io.own[0u64], mut out)? }
 }
 
 priv fn io_pending_tx_len(io: PaneIo) -> u64 {
