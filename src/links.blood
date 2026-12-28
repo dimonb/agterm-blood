@@ -7,6 +7,8 @@ namespace bterm
 priv struct LiClick {
     priv win: u64,
     priv pane: PaneId,
+    /// It was in a HUD over that pane.
+    priv hud: bool = false,
     /// As the program wrote it.
     priv text: str,
     /// The line of the file, where the terminal read it out of the text around the name; 0 for none.
@@ -15,6 +17,10 @@ priv struct LiClick {
     priv cwd: str = "",
     priv how: LiHow = .Plain,
 }
+
+/// Where in a window a link was clicked: the text of a pane, or a HUD over a pane, which stands for its session.
+@derive(Copy)
+priv enum LiFrom { Pane(PaneId), Hud(PaneId) }
 
 /// What the keys held with a click ask for: the way of the setting, the browser, or Finder.
 @derive(Copy, Eq, Show)
@@ -125,6 +131,9 @@ priv fn li_here(host: str, own: str) -> bool {
     host.is_empty() || li_bare(host) == "localhost" || (!li_bare(own).is_empty() && li_bare(host) == li_bare(own))
 }
 
+/// Whether a link starts with `file:`.
+priv fn li_file(text: str) -> bool { text.len() >= 5u64 && std.text.eq_ignore_ascii_case(text[0u64..text.floor_char_boundary(5u64)], "file:") }
+
 /// The path in a link, joined to `cwd` when it is relative. `.None` for a link that is no path of this Mac. A path is never read
 /// as an address, so `%`, `#` and `?` stay in its name.
 priv fn li_path(c: LiClick, home: str, own: str) -> Option<str> {
@@ -135,8 +144,9 @@ priv fn li_path(c: LiClick, home: str, own: str) -> Option<str> {
     if named && !first.is_empty() && !first.contains(":") && !first.starts_with("~") {
         return if c.cwd.starts_with("/") { .Some("${c.cwd}/${c.text}") } else { .None }
     }
-    if c.text.len() < 7u64 || !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(c.text[0u64..c.text.floor_char_boundary(7u64)]), "file://") { return .None }
-    let rest: str = c.text[7u64..].clone()
+    if !li_file(c.text) { return .None }
+    // `file:/x` is `file:///x`.
+    let rest: str = if c.text[5u64..].starts_with("//") { c.text[7u64..].clone() } else { c.text[5u64..].clone() }
     let slash: u64 = rest.find("/") ?? rest.len()
     if slash == rest.len() || !li_here(rest[0u64..slash].clone(), own) { return .None }
     let path: str = rest[slash..].clone()
@@ -197,7 +207,7 @@ priv fn li_route(c: LiClick, home: str, own: str) -> LiRoute {
         if li_guard(path) is .None { return .Barred }
         return .Files(li_places(path, c.line))
     }
-    if !ui.terminal.is_safe_uri_scheme(c.text) || (c.text.len() >= 5u64 && std.text.eq_ignore_ascii_case(c.text[0u64..c.text.floor_char_boundary(5u64)], "file:")) { return .Nothing }
+    if !ui.terminal.is_safe_uri_scheme(c.text) || li_file(c.text) { return .Nothing }
     .Web(c.text.clone())
 }
 
@@ -315,12 +325,12 @@ priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) need
     match route {
         .Nothing => {}
         .Session(id) => {
-            if c.how == .Reveal || app.wins[wi].model.is_quick || li_under_pane(app.wins[wi].model.tree, c.pane) is .None { return }
+            if c.how == .Reveal || c.hud || app.wins[wi].model.is_quick || li_under_pane(app.wins[wi].model.tree, c.pane) is .None { return }
             let why: str = li_go(mut app, id, if far is .Some(f) { f.0.clone() } else { "" }, mux, now_ns)
             if !why.is_empty() { bt_set_toast(mut app, c.win, why, now_ns) }
         }
         .Web(url) => {
-            if c.how == .Browser || app.agent.look.links == "browser" || !lk_open(mut app, c.win, c.pane, url, mux, now_ns) { li_out(mut app, .Url(url.clone())) }
+            if c.how == .Browser || c.hud || app.agent.look.links == "browser" || !lk_open(mut app, c.win, c.pane, url, mux, now_ns) { li_out(mut app, .Url(url.clone())) }
         }
         .Barred => bt_set_toast(mut app, c.win, "Not opened: the path can lead to another machine", now_ns),
         .Files(places) => {
@@ -329,7 +339,7 @@ priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) need
                 let is: u64 = NvSys.path_look(nv(place.path).view_of())
                 if is == LI_MISSING { continue }
                 if is == LI_BARRED { bt_set_toast(mut app, c.win, "Not opened: the file is on a disk of another machine", now_ns); return }
-                if is == LI_FILE && c.how != .Reveal && li_open(mut app, wi, c.pane, place, mux, now_ns) { return }
+                if is == LI_FILE && c.how != .Reveal && !c.hud && li_open(mut app, wi, c.pane, place, mux, now_ns) { return }
                 li_out(mut app, .File { path: place.path.clone(), line: .None, col: .None })
                 return
             }
@@ -537,16 +547,28 @@ priv fn li_open_to(s: ui.terminal.PaneState) -> bool {
 }
 
 /// The link that a press with ⌘ is on, `.None` to leave the press to the terminal.
-priv fn li_pressed(app: BtApp, wi: u64, pi: u64, input: ui.terminal.PaneInput) -> Option<LiClick> {
+priv fn li_pressed(app: BtApp, wi: u64, pi: u64, input: ui.terminal.PaneInput) -> Option<LiFound> {
     let .PointerDown { button: .Left, col, row, mods, .. } = input else { return .None }
     let s: view ui.terminal.PaneState = app.wins[wi].model.panes[pi].state
     if !mods.super_key || !li_open_to(s) { return .None }
-    let .Some(found) = li_at(s, row, col) else { return .None }
-    let c: LiClick = LiClick {
-        win: app.wins[wi].model.win_id, pane: app.wins[wi].model.panes[pi].id, text: found.text.clone(), line: found.line,
-        cwd: li_cwd(app, wi, pi), how: li_how(mods, app.agent.look.links, !(s.term.modes().mouse_tracking is vt.MouseTracking.None)),
+    li_at(s, row, col)
+}
+
+/// The one way to open a link, wherever in a window it was clicked: `text` as it was written, `line` when the terminal read one
+/// out of the text around it, else 0, and the keys held. `lk_clicks` follows it on the next pass. `false` for a link that leads
+/// nowhere.
+priv fn li_click(mut app: BtApp, wi: u64, from: LiFrom, text: str, line: u64, mods: vt.KeyMods) -> bool {
+    let (pane, hud): (PaneId, bool) = match from { .Pane(p) => (p, false), .Hud(p) => (p, true) }
+    let c: LiClick = LiClick { win: app.wins[wi].model.win_id, pane, hud, text: text.clone(), line }
+    let captured: bool = false
+    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) && !hud {
+        captured = !(app.wins[wi].model.panes[pi].state.term.modes().mouse_tracking is vt.MouseTracking.None)
+        c.cwd = li_cwd(app, wi, pi)
     }
-    if li_route(LiClick { cwd: "/", ..c.clone() }, app.home, app.local_host) is .Nothing { .None } else { .Some(c) }
+    c.how = li_how(mods, app.agent.look.links, captured)
+    if li_route(LiClick { cwd: if hud { "" } else { "/" }, ..c.clone() }, app.home, app.local_host) is .Nothing { return false }
+    app.agent.clicked.push(c)
+    true
 }
 
 /// Where the shell of a pane is, by its own word. One that is on another machine now, over ssh, is nowhere here.
