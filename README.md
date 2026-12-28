@@ -660,7 +660,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
-- `open` lines in `keymap.conf`; zooming the quick terminal. The hook kind `opener.run`.
+- `open` lines in `keymap.conf`; zooming the quick terminal. The action `attach_remote_attention`. The hook
+  kind `opener.run`.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
