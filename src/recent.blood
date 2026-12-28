@@ -13,6 +13,8 @@ priv struct RcEntry {
     priv live_until_ns: u64,
     /// The same for those that one command closed: one undo brings them all back. Empty when it closed alone.
     priv batch: str = "",
+    /// Its workspace was in the focus set, which it joins again when it comes back.
+    priv focused: bool = false,
     /// What was counted of its sessions from another Mac, by their ids, and the link to that Mac which they had.
     priv counted: Vec<RcCounted> = Vec.new<RcCounted>(),
     /// With a deleted workspace: its top-level sessions in their order, with those that have an entry of their own, and its
@@ -104,13 +106,13 @@ priv fn rc_capture(mut app: BtApp, wi: u64, si: u64, now_ns: u64) {
                 sessions.push(move s)
             }
         }
-        let place: str = match tr_find_workspace(m.tree, m.tree.sessions[si].workspace) { .Some(w) => m.tree.workspaces[w].name.clone(), .None => "" }
+        let (place, focused): (str, bool) = match tr_find_workspace(m.tree, m.tree.sessions[si].workspace) { .Some(w) => (m.tree.workspaces[w].name.clone(), m.tree.workspaces[w].focused), .None => ("", false) }
         RcEntry {
             saved: SsRecent {
                 id: m.tree.sessions[si].id.clone(), title: sb_session_label(m, m.tree.sessions[si]), workspace_name: place,
                 closed_ms: 0u64, sessions: move sessions,
             },
-            window: m.uuid.clone(), live_until_ns: now_ns + bh_grace(app.cfg), counted: move counted,
+            window: m.uuid.clone(), live_until_ns: now_ns + bh_grace(app.cfg), counted: move counted, focused,
         }
     }
     if entry.saved.sessions.is_empty() { return }
@@ -423,12 +425,14 @@ priv fn rc_place_of(agent: BtAgent, id: str, name: str) -> SsWorkspace {
     was
 }
 
-/// Adds the workspace to window `wi` unless it is there.
-priv fn rc_add_place(mut app: BtApp, wi: u64, was: SsWorkspace) {
-    if tr_find_workspace(app.wins[wi].model.tree, was.id) is .Some(_) { return }
+/// Adds the workspace to window `wi`, unless it is there.
+priv fn rc_add_place(mut app: BtApp, wi: u64, was: SsWorkspace) -> bool {
+    if tr_find_workspace(app.wins[wi].model.tree, was.id) is .Some(_) { return false }
     let at: u64 = tr_add_workspace(mut app.wins[wi].model.tree, was.id, was.name, was.collapsed)
     app.wins[wi].model.tree.workspaces[at].tint = was.tint.clone()
     app.wins[wi].model.tree.workspaces[at].tint_on = was.tint_on
+    app.wins[wi].model.tree.workspaces[at].focused = was.focused
+    true
 }
 
 /// Shows the session `id` as if the user had opened it.
@@ -439,7 +443,6 @@ priv fn rc_show(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64) needs { B
         sn_open(mut app.wins[wi].model.tree, i)
         let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
-        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(at) { ca_unhide_selected(mut app.wins[at].model) }
         bt_realize_active(mut app, win_id, mux, now_ns)
         return
     }
@@ -453,10 +456,8 @@ priv fn rc_open_place(mut app: BtApp, k: u64, wi: u64, undo: bool, show: bool, m
     let live: bool = app.agent.recent[k].live_until_ns > now_ns
     let .Some(place) = saved.place.clone() else { return .Fail("not a workspace") }
     if !live && !rc_let_go(app, saved.sessions.view_of()) { return .Fail("the shells of the deleted workspace did not end") }
-    let anew: bool = tr_find_workspace(app.wins[wi].model.tree, place.id) is .None
-    rc_add_place(mut app, wi, place)
     // As in agterm an undo puts it where it was.
-    if anew && undo { let (last, seat): (u64, u64) = (app.wins[wi].model.tree.workspaces.len() - 1u64, app.agent.recent[k].at); tr_seat_workspace(mut app.wins[wi].model.tree, last, seat) }
+    if rc_add_place(mut app, wi, place) && undo { let (last, seat): (u64, u64) = (app.wins[wi].model.tree.workspaces.len() - 1u64, app.agent.recent[k].at); tr_seat_workspace(mut app.wins[wi].model.tree, last, seat) }
     if place.focused && tr_find_workspace(app.wins[wi].model.tree, place.id) is .Some(at) { app.wins[wi].model.tree.workspaces[at].focused = true }
     let (back, left): (Vec<SsSession>, Vec<SsSession>) = (Vec.new<SsSession>(), Vec.new<SsSession>())
     for s in saved.sessions {
@@ -507,19 +508,17 @@ priv fn rc_command(
     if undo && target is .None { return .Fail("session.undo requires a target") }
     let hits: Vec<u64> = Vec.new<u64>()
     for k in 0..app.agent.recent.len() { if target is .Some(id) && app.agent.recent[k].saved.id.starts_with(id) { hits.push(k) } }
-    // A whole id is no prefix of another one.
-    for k in 0..app.agent.recent.len() { if target is .Some(id) && app.agent.recent[k].saved.id == id { hits = [k] } }
-    if target is .None && app.agent.recent.len() > 0u64 { hits.push(app.agent.recent.len() - 1u64) }
-    // A remote window knows a workspace it deleted by the last session in it, and an empty one by its own id. The answer
-    // names the same, and that window goes there.
+    // A whole id is no prefix of another one. A remote window knows a workspace it deleted by the last session in it, and an
+    // empty one by its own id. The answer names the same, and that window goes there.
     let inside: Option<str> = .None
-    if undo && hits.is_empty() && target is .Some(id) {
+    if undo && target is .Some(id) {
         for k in 0..app.agent.recent.len() {
             let r: view RcEntry = app.agent.recent[k]
-            if r.live_until_ns > now_ns && r.saved.place is .Some(p) && (p.id == id || r.saved.sessions.any(|s| s.id == id)) { hits.push(k) }
+            if r.live_until_ns > now_ns && r.saved.place is .Some(p) && (p.id == id || r.saved.sessions.any(|s| s.id == id)) { hits = [k]; inside = .Some(id.clone()) }
         }
-        inside = .Some(id.clone())
     }
+    for k in 0..app.agent.recent.len() { if target is .Some(id) && app.agent.recent[k].saved.id == id { hits = [k]; inside = .None } }
+    if target is .None && app.agent.recent.len() > 0u64 { hits.push(app.agent.recent.len() - 1u64) }
     if hits.len() > 1u64 { return .Fail("ambiguous recent item: ${target ?? ""}") }
     if hits.is_empty() {
         return .Fail(if undo { "the close is no longer undoable" } else if target is .Some(id) { "no such recent item: ${id}" } else { "no recently closed items" })
@@ -545,6 +544,7 @@ priv fn rc_bring(
     let saved: SsRecent = app.agent.recent[k].saved.clone()
     let live: bool = app.agent.recent[k].live_until_ns > now_ns
     let counted: Vec<RcCounted> = app.agent.recent[k].counted.clone()
+    let focused: bool = app.agent.recent[k].focused
     for s in saved.sessions { if rc_open(app, s.id) { return .Fail("the session is already open") } }
     if !live { for n in 0..saved.sessions.len() { saved.sessions[n].scratch = .None } }
     let up: str = saved.sessions[0u64].parent.clone()
@@ -556,7 +556,8 @@ priv fn rc_bring(
     if !live && !rc_let_go(app, saved.sessions.view_of()) { return .Fail("the closed session's shell did not end") }
     let place: str = saved.sessions[0u64].workspace.clone()
     let was: SsWorkspace = rc_place_of(app.agent, place, saved.workspace_name)
-    rc_add_place(mut app, wi, was)
+    was.focused = focused
+    let _ = rc_add_place(mut app, wi, was)
     for s in saved.sessions {
         if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { return .Fail("too many sessions") }
         let _ = ss_put_back(s, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
