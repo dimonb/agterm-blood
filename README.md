@@ -138,10 +138,10 @@ true)` for the twelve colors of a tint.
 The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
 
-A double click on a session, or on the name of a workspace, or **Rename** in its menu, opens the name for typing in its place. Return, Tab, a click elsewhere
-or any other command keeps what was typed; Escape drops it. An empty name brings the automatic one of a session back. When
-the sidebar is hidden or has no such row, a dialog asks instead. A click on a workspace's icon or arrow folds it at once,
-one on its name half a second later, when no second click came.
+A double click on a session, or on the name of a workspace, or **Rename** in its menu, opens the name for typing in its
+place. Return, Tab, a click elsewhere or any other command keeps what was typed; Escape drops it. An empty name brings
+the automatic one of a session back. When the sidebar is hidden or has no such row, a dialog asks instead. A click on a
+workspace's icon or arrow folds it at once, one on its name half a second later, when no second click came.
 
 A session dragged over a folded workspace unfolds it after 0.65 s. Moved off or cancelled, it folds again; a session dropped
 into it leaves it open.
