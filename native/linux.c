@@ -1,5 +1,6 @@
 // Linux has no windows or web views here, only `--serve`: these calls find nothing. Nor is there a reader of
-// the programs in the panes yet, so `session.restart` and the replay after a reboot need a Mac.
+// the programs in the panes yet, so `session.restart`, the replay after a reboot and the programs in `tree` need a Mac, as
+// does the commit in `version`, which is in the app's bundle.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -57,6 +58,8 @@ uint64_t agb_started(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_page_used(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_proc_alive(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_front(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+uint64_t agb_running(uint64_t a0, uint64_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+uint64_t agb_build(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
 void agb_banners(void) {}
 uint64_t agb_notes_allowed(uint64_t a0) { (void)a0; return 0; }
