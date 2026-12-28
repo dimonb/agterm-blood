@@ -186,6 +186,25 @@ What is hidden still has its key, its menu item and its command. The marks go wi
 workspace is in the focus filter, that a session is split or on another Mac, and a tint of the icon alone. A lost connection
 is then told by the tip of the name. A switch flipped in the settings drops names from its list that this app does not know.
 
+## Appearance
+
+Settings ▸ Appearance, or `config.toml`:
+
+| Key | Values | |
+|---|---|---|
+| `cursor_shape` | `default`, `block`, `bar`, `underline` | The cursor until a program picks a shape of its own, and again after it takes that back. `default` is a block. `cursor_blink` says whether it blinks |
+| `background_opacity` | `0.1` to `1.0` | How much of the desktop the terminal covers. The desktop itself shows only with `glass` or `background_blur` |
+| `glass` | `false`, `true` | "Translucent window": the glass of macOS behind the terminal |
+| `background_blur` | `0` to `100` | Shows the desktop blurred this much, in place of the glass. It needs a `background_opacity` below `1.0` or `glass`, and has no effect in full screen |
+| `ignore_reduce_transparency` | `false`, `true` | While System Settings ▸ Accessibility ▸ Display has "Reduce transparency" on, windows are opaque, whatever the three settings above say. With `true` they stay as set |
+| `sidebar_tint` | `0` to `10` | Lighter than the terminal below `5`, darker above |
+| `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
+| `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
+| `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane opacity": how much is left of the panes of a split beside the one in focus |
+
+The page has two more, which their commands set too: the density of the sidebar (`sidebar density`) and how heavy the names
+of workspaces are (`sidebar workspace-weight`). The selected row has the selection color of the theme.
+
 ## Sidebar
 
 The pointer over a workspace brings up a "+" that opens a session there. Rested on a row or a button for a second it
