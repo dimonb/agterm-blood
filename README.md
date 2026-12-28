@@ -601,9 +601,12 @@ remote window takes no folders, as its sessions run on the other Mac.
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
   --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME
-  --dark`, `ask open` with `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`,
-  `--sticky`, `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and
+  --dark`, `pick result` and `pick cancel` with `--window`, `ask open` with `--pane`, `--pane-id` or `--style gui` (only
+  `askPending` in `tree` tells of that one), `session hud` with `--font-size`, `--size-percent`, `--sticky`,
+  `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and
   `--attach-pending`.
+- A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
+  written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
 - `open` lines in `keymap.conf`; zooming the quick terminal. The actions `rename_window` and `delete_window`. The hook
   kind `opener.run`.

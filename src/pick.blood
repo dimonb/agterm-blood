@@ -23,16 +23,17 @@ priv const PK_TEXT_MAX: u64 = 1_024u64
 /// The status a row ends with, `Idle` for none. The errors leave out what was given.
 priv fn pk_mark(item: std.json.DocNode) -> Result<TrMark, str> {
     let mark: TrMark = TrMark {}
-    if ca_str(item, "status") is .Some(word) {
-        let .Some(status) = tr_status_parse(word) else { return .Err("invalid pick item status (idle|active|completed|blocked)") }
+    if rf_has(item, "status") {
+        let .Some(status) = tr_status_parse(ca_str(item, "status") ?? "") else { return .Err("invalid pick item status (idle|active|completed|blocked)") }
         mark.status = status
     }
-    if ca_str(item, "statusColor") is .Some(color) {
-        mark.color = sb_parse_hex(color)
+    if rf_has(item, "statusColor") {
+        let color: str = ca_str(item, "statusColor") ?? ""
+        mark.color = sb_parse_hex(if color.starts_with("#") { color } else { "#${color}" })
         if mark.color is .None { return .Err("invalid pick item color (expected #rrggbb)") }
     }
-    if ca_str(item, "statusShape") is .Some(shape) {
-        mark.shape = tr_shape_parse(shape)
+    if rf_has(item, "statusShape") {
+        mark.shape = tr_shape_parse(ca_str(item, "statusShape") ?? "")
         if mark.shape is .None { return .Err("invalid pick item shape (${tr_shape_names()})") }
     }
     .Ok(mark)
@@ -48,23 +49,33 @@ priv fn pk_parse(args: std.json.DocNode, id: str, now_ns: u64) -> Result<(BtPick
     let known: Set<str> = Set.new<str>()
     let labels: Vec<str> = Vec.new<str>()
     let rows: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
+    // One check of all rows after the other: which fault is told of does not depend on the order of the rows.
     for i in 0..items.len() {
         let .Some(item) = items.at(i) else { continue }
-        let (item_id, label, sub): (str, str, str) = (ca_str(item, "id") ?? "", ca_str(item, "label") ?? "", ca_str(item, "subtitle") ?? "")
-        let title: str = dm_sanitize_line_bounded(label, PK_TEXT_MAX, false)
-        if title.is_empty() { return .Err("pick item label must not be empty") }
-        if !known.insert(item_id.clone()) { return .Err("pick item ids must be unique") }
-        if ak_controls(label, false) || ak_controls(sub, false) { return .Err("item text must not contain control characters") }
+        labels.push(ca_str(item, "label") ?? "")
+        if dm_sanitize_line_bounded(labels[i], PK_TEXT_MAX, false).is_empty() { return .Err("pick item label must not be empty") }
+    }
+    for i in 0..items.len() {
+        let .Some(item) = items.at(i) else { continue }
+        ids.push(ca_str(item, "id") ?? "")
+        if !known.insert(ids[i].clone()) { return .Err("pick item ids must be unique") }
+    }
+    for i in 0..items.len() {
+        let .Some(item) = items.at(i) else { continue }
+        if ak_controls(labels[i], false) || ak_controls(ca_str(item, "subtitle") ?? "", false) { return .Err("item text must not contain control characters") }
+    }
+    for i in 0..items.len() {
+        let .Some(item) = items.at(i) else { continue }
         let mark: TrMark = match pk_mark(item) { .Ok(m) => m, .Err(e) => return .Err(e.clone()) }
-        ids.push(item_id)
-        labels.push(label)
+        let sub: str = ca_str(item, "subtitle") ?? ""
         rows.push(BtPaletteEntry {
-            title, category: "", shortcut: "", action: .Unbound, theme_idx: .None, sub: dm_sanitize_line_bounded(sub, PK_TEXT_MAX, false),
+            title: dm_sanitize_line_bounded(labels[i], PK_TEXT_MAX, false), category: "", shortcut: "", action: .Unbound, theme_idx: .None, sub: dm_sanitize_line_bounded(sub, PK_TEXT_MAX, false),
             mark, find: std.text.lower(ca_str(item, "search") ?? ""),
         })
     }
     // One that the query hides is fine: the first row is chosen then.
-    if ca_str(args, "selection") is .Some(want) && !known.contains(want) { return .Err("pick select must name an item id") }
+    let named: bool = match ca_str(args, "selection") { .Some(want) => known.contains(want), .None => !rf_has(args, "selection") }
+    if !named { return .Err("pick select must name an item id") }
     let until_ns: u64 = match ak_until(args, now_ns) { .Ok(at) => at, .Err(e) => return .Err(e.clone()) }
     .Ok((BtPick { id: id.clone(), prompt: ca_str(args, "prompt") ?? "", ids: move ids, labels: move labels, allow_custom, until_ns }, move rows))
 }
@@ -74,14 +85,9 @@ priv fn pk_shown(m: BtWinModel) -> bool {
     match m.overlay { .Palette { .. } => m.pick is .Some(_), .Prompt { asks, .. } => asks is .Caller, _ => false }
 }
 
-/// The open picker bound to each session, by session id.
-priv fn pk_bound(app: BtApp) -> Map<str, str> {
-    let out: Map<str, str> = Map.new<str, str>()
-    for w in app.wins { if w.model.pick is .Some(p) && !p.session.is_empty() { out.insert(p.session.clone(), p.id.clone()) } }
-    out
-}
-
-priv fn pk_open(mut app: BtApp, target: Option<str>, args: std.json.DocNode, now_ns: u64) -> CaRes needs { ui.WindowHost, std.sys.Random } {
+priv fn pk_open(
+    mut app: BtApp, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtPaneHost, std.sys.Random } {
     let (pick, rows): (BtPick, Vec<BtPaletteEntry>) = match pk_parse(args, bt_fresh_id(), now_ns) { .Ok(p) => move p, .Err(e) => return .Fail(e.clone()) }
     let window: Option<str> = ca_str(args, "window")
     let wi: u64 = 0u64
@@ -89,8 +95,6 @@ priv fn pk_open(mut app: BtApp, target: Option<str>, args: std.json.DocNode, now
         let at: CaAt = match ca_resolve(app, false, name, window) { .Ok(a) => a, .Err(e) => return .Fail(e) }
         wi = at.wi
         pick.session = app.wins[wi].model.tree.sessions[at.i].id.clone()
-        // It can be in another window by now, where its picker stayed behind.
-        if pk_bound(app).contains(pick.session) { return .Fail("pick already pending") }
     } else {
         let win_id: u64 = match ca_window(app, window) { .Ok(id) => id, .Err(e) => return .Fail(e) }
         wi = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
@@ -115,7 +119,13 @@ priv fn pk_open(mut app: BtApp, target: Option<str>, args: std.json.DocNode, now
     app.wins[wi].model.pick = .Some(move pick)
     app.wins[wi].model.field.set(query)
     app.wins[wi].model.dirty = true
-    if ca_bool(args, "follow") { bt_show_window(mut app.wins[wi]) }
+    if ca_bool(args, "follow") {
+        // The quick terminal has to know that it is on screen, or its key would show it once more.
+        if app.wins[wi].model.is_quick && !app.wins[wi].visible {
+            let quick: u64 = app.wins[wi].model.win_id
+            bt_show_quick_terminal(mut app, quick, mux, now_ns)
+        } else { bt_show_window(mut app.wins[wi]) }
+    }
     .Id(id)
 }
 
@@ -141,8 +151,10 @@ priv fn pk_result(a: AgAnswer) -> str {
     std.json.Writer.finish(move w)
 }
 
-priv fn pk_command(mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, now_ns: u64) -> CaRes needs { ui.WindowHost, std.sys.Random } {
-    if cmd == "pick.open" { return pk_open(mut app, target, args, now_ns) }
+priv fn pk_command(
+    mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtPaneHost, std.sys.Random } {
+    if cmd == "pick.open" { return pk_open(mut app, target, args, mux, now_ns) }
     let .Some(id) = target else { return .Fail("${cmd} requires a pick id") }
     for wi in 0..app.wins.len() {
         if app.wins[wi].model.pick is .Some(p) && tr_lower(p.id) == tr_lower(id) {
@@ -170,10 +182,9 @@ priv fn pk_expire(mut app: BtApp, now_ns: u64) {
     }
 }
 
-/// Cancels the picker of a session that is gone, in whatever window it is.
-priv fn pk_session_gone(mut app: BtApp, id: str) {
-    for wi in 0..app.wins.len() {
-        let its: bool = match app.wins[wi].model.pick { .Some(p) => p.session == id, .None => false }
-        if its { pk_end(mut app, wi) }
-    }
+/// Cancels the picker of a session that is gone from the window. Another window can have a session of the same id, with a
+/// picker of its own.
+priv fn pk_session_gone(mut app: BtApp, wi: u64, id: str) {
+    let its: bool = match app.wins[wi].model.pick { .Some(p) => p.session == id, .None => false }
+    if its { pk_end(mut app, wi) }
 }
