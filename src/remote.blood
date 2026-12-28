@@ -11,6 +11,8 @@ priv enum RmKind {
     Choose,
     Attach,
     New,
+    /// A new shell in the pane `daemon`.
+    Restart,
     Split,
     /// Only mirror the listing.
     Refresh,
@@ -24,6 +26,8 @@ priv enum RmKind {
     Terminate,
     /// The session's status or badge was seen here, or its split hidden or shown. Nobody waits for the answer.
     Told,
+    /// The files of the page `session`, into the folder `reply`.
+    Page,
     /// The listing that shows what a `Forward`, a `Rename` or a reattach did. The session it is about is then
     /// selected, when that was asked for.
     Shown,
@@ -43,10 +47,15 @@ priv struct RmJob {
     priv group: bool,
     /// With `Shown`, the answer already in hand.
     priv reply: str = "",
-    /// With `Rename` the row's id here, with `Terminate` the number of the `RmEnding`, with `Told` the reason, which is
-    /// `split` for a split.
+    /// The command about the row `row` that this does, see `origin.blood`; "" for any other request.
+    priv cmd: str = "",
+    /// The tint its new row gets here, and on what.
+    priv tint: str = "",
+    priv tint_on: u8 = 1u8,
+    /// With `Rename` and `cmd` the row's id here, with `Terminate` the number of the `RmEnding`, with `Told` the reason, which
+    /// is `split` for a split.
     priv row: str = "",
-    /// With `Told` the pane it is about, by the name of its holder there; for a split `off` or the way it goes.
+    /// With `Told` and `Restart` the pane it is about, by the name of its holder there; for a split `off` or the way it goes.
     priv daemon: str = "",
     /// The id here of the row whose split the host follows.
     priv split_row: str = "",
@@ -72,6 +81,8 @@ priv struct RmHost {
     /// starts over.
     priv trying: Option<u64> = .None,
     priv woken: bool = false,
+    /// Another number each time the host answers after it did not, 0 before the first.
+    priv link: u64 = 0u64,
 }
 
 priv struct RmState {
@@ -183,7 +194,7 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 let name: str = kp_name(tr_pane_id(m.tree, p))
                 if app.agent.kept.contains(name) { names.push((name, match bt_find_pane_idx(m.panes.view_of(), p) { .Some(pi) => m.panes[pi].progress, .None => .None })) }
             }
-            if names.len() != panes.len() || names.is_empty() || s.far is .Some(_) { continue }
+            if s.far is .Some(_) || (!pr_is_page(s) && (names.len() != panes.len() || names.is_empty())) { continue }
             w.begin_object()
             w.field_str("id", s.id)
             w.field_str("name", sb_session_label(m, s))
@@ -202,8 +213,10 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 if s.status_since_ms > 0u64 { w.field_f64("statusSince", s.status_since_ms.to_f64() / 1000.0f64) }
             }
             ec_entry(mut w, s)
+            fp_node(mut w, s)
+            og_scratch_node(mut w, app.agent, s)
             if s.unseen > 0u64 { w.field_u64("unseen", s.unseen) }
-            w.field_u64("notices", s.notices)
+            ta_node(mut w, app.agent, s.id)
             if s.flagged { w.field_bool("flagged", true) }
             if !s.tint.is_empty() {
                 w.field_str("tint", s.tint)
@@ -237,7 +250,6 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 }
                 for p in s.panes {
                     if p.pane != panes[k] { continue }
-                    w.field_u64("notices", p.notices)
                     let waiting: u64 = ms_pending(app.agent.mail.view_of(), p.id)
                     if waiting > 0u64 { w.field_u64("pendingMessages", waiting) }
                 }
@@ -471,6 +483,10 @@ priv fn rm_report(
         app.agent.remote.hosts[h].state = if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }
         app.agent.remote.hosts[h].error = why.clone()
         let first: bool = ok && !app.agent.remote.hosts[h].heard
+        if first {
+            app.agent.remote.hosts[h].link = app.agent.remote.next
+            app.agent.remote.next += 1u64
+        }
         app.agent.remote.hosts[h].heard = ok
         app.agent.remote.hosts[h].trying = .None
         let anew: bool = app.agent.remote.hosts[h].woken && word == "failed"
@@ -513,6 +529,7 @@ priv fn rm_report(
             return .Done
         }
         .Terminate => { rh_ended(mut app, job, root, why, ok, mux, now_ns); return .Done }
+        .Page => { fp_done(mut app, job, root, why, ok, now_ns); return .Done }
         _ => {}
     }
     if !job.then.is_empty() && (why.is_empty() || (ok && job.each)) {
@@ -526,10 +543,12 @@ priv fn rm_report(
         match rm_send(mut app.agent, move next, job.then[0u64]) { .Fail(e) => bt_set_toast(mut app, job.win_id, e, now_ns), _ => return .Done }
     }
     if (job.kind is .Split) && !why.is_empty() { rm_asked(mut app, job.host, job.session, false) }
+    // Without an answer the host may have done it.
+    if (job.kind is .Restart) && !why.is_empty() && (ok || why == FR_REFUSED) { og_lead(mut app, job.row, job.daemon, false) }
     let conn: u64 = job.conn
     let win_id: u64 = job.win_id
     // What the request did stands, even if the listing after it did not come.
-    let res: CaRes = if !why.is_empty() && !job.reply.is_empty() { .Result(job.reply.clone()) } else if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else { .Fail("${job.host}: ${why}") }
+    let res: CaRes = if !why.is_empty() && !job.reply.is_empty() { .Result(job.reply.clone()) } else if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else { .Fail(og_why(job, why, ok)) }
     match res {
         .Later => {}
         _ if conn != 0u64 => app.agent.remote.replies.push((conn, ca_line(res))),
@@ -546,12 +565,24 @@ priv fn rm_relist(mut agent: BtAgent, job: RmJob, move kind: RmKind, session: st
     next.workspace = job.workspace.clone()
     next.select = job.select
     next.reply = reply.clone()
-    match rm_send(mut agent, move next, RM_LIST) { .Fail(e) => .Fail(e.clone()), _ => .Later }
+    next.cmd = job.cmd.clone()
+    next.row = job.row.clone()
+    next.tint = job.tint.clone()
+    next.tint_on = job.tint_on
+    match rm_send(mut agent, move next, RM_LIST) {
+        .Fail(_) if !job.cmd.is_empty() && !reply.is_empty() => .Result(reply.clone()),
+        .Fail(e) => .Fail(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, session, e) }),
+        _ => .Later,
+    }
 }
 
 priv fn rm_finish(
     mut app: BtApp, move job: RmJob, root: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
+    if (job.kind is .Forward) && job.cmd == "session.scratch" {
+        og_forget_scratch(mut app, job.row)
+        return rm_relist(mut app.agent, job, .Shown, job.row, "{\"id\":\"${job.row}\"}")
+    }
     if job.kind is .Rename {
         rh_renamed(mut app, job)
         return rm_relist(mut app.agent, job, .Shown, "", "{\"id\":\"${job.row}\"}")
@@ -562,9 +593,12 @@ priv fn rm_finish(
         return rm_relist(mut app.agent, job, .Shown, made, if said is .Some(r) { r.encode() } else { "{}" })
     }
     let .Some(result) = root.get("result") else { return .Fail("${job.host} gave no result") }
+    if job.kind is .Restart { return rm_relist(mut app.agent, job, .Shown, "", og_restarted(mut app, job, result)) }
     if job.kind is .New || job.kind is .Split {
         // The other side did it; its listing says what to show.
         let made: str = ca_str(result, "id") ?? job.session
+        // It goes into a command that a message here recommends.
+        if (job.kind is .New) && !ms_is_uuid(made) { return .Fail("${job.host} did not name the session it created") }
         return rm_relist(mut app.agent, job, if job.kind is .New { .Attach } else { .Refresh }, made, "")
     }
     let .Some(remote) = result.get("remote") else { return .Fail("${job.host} runs another agterm") }
@@ -583,6 +617,7 @@ priv fn rm_finish(
         .Open => mi_open(mut app, job, remote, mux, now_ns),
         .Shown => {
             rm_mirror(mut app, job.host, root, true, mux, now_ns)
+            if job.cmd == "session.restart" { rm_revive(mut app, job.host, false, mux, now_ns) }
             if bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_session(app.wins[wi].model.tree, job.session) is .Some(si) && job.select {
                 sn_open(mut app.wins[wi].model.tree, si)
                 let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
@@ -635,7 +670,9 @@ priv fn rm_attach(
     mut app: BtApp, job: RmJob, list: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return .Fail("no such window") }
-    let .Some(entry) = rm_entry(list, job.session) else { return .Fail("${job.host} has no session ${job.session} to attach") }
+    let .Some(entry) = rm_entry(list, job.session) else {
+        return .Fail(if job.cmd.is_empty() { "${job.host} has no session ${job.session} to attach" } else { og_unshown(job, job.session, "the host does not list it") })
+    }
     if job.group && ca_str(entry, "parent") is .Some(_) { return .Fail("${job.session} is a companion") }
     let up: str = ""
     if ca_str(entry, "parent") is .Some(p) {
@@ -648,7 +685,9 @@ priv fn rm_attach(
         }
         if hits != 1u64 { up = "" }
     }
-    let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    if !job.cmd.is_empty() { up = match og_parent(app.wins[wi].model.tree, job) { .Ok(p) => p.clone(), .Err(e) => return .Fail(og_unshown(job, job.session, e)) } }
+    let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, job.session, e) }) }
+    if !job.cmd.is_empty() { og_settle(mut app.wins[wi].model.tree, job, id) }
     let members: std.json.Writer = std.json.Writer.new()
     members.begin_array()
     if job.group && entry.get("companions") is .Some(all) {
@@ -676,6 +715,7 @@ priv fn rm_attach(
             bt_realize_active(mut app, job.win_id, mux, now_ns)
         }
     }
+    if !job.cmd.is_empty() { return og_made(app.wins[wi].model.tree, job, id) }
     if !job.group { return .Id(id) }
     .Result("{\"id\":\"${id}\",\"remoteGroup\":{\"membershipKnown\":true,\"companions\":${std.json.Writer.finish(move members)}}}")
 }
@@ -705,6 +745,11 @@ priv fn rm_row(host: str, entry: std.json.DocNode, id: str, parent: str, workspa
             }
         }
     }
+    let page: Option<SsPage> = fp_of(entry)
+    if page is .Some(_) {
+        nodes.clear()
+        nodes.push(SsNode { pane: bt_fresh_id(), cwd: "", vertical: false, ratio: 0.5f64, first: 0u64, second: 0u64 })
+    }
     if nodes.is_empty() { return .Err("the session has no terminal to attach") }
     let focused: str = nodes[0u64].pane.clone()
     let root: u64 = 0u64
@@ -716,7 +761,7 @@ priv fn rm_row(host: str, entry: std.json.DocNode, id: str, parent: str, workspa
     .Ok(SsSession {
         id: id.clone(), workspace: workspace.clone(), parent: parent.clone(), name: name.clone(), context: ca_str(entry, "context") ?? "",
         flagged: false, collapsed: false, focused, root, nodes: move nodes, host: host.clone(), far: ca_str(entry, "id") ?? "", far_name: name,
-        split_hidden: ca_bool(entry, "splitHidden"), followed: ec_companions(entry),
+        split_hidden: ca_bool(entry, "splitHidden"), followed: ec_companions(entry), page,
     })
 }
 
@@ -739,68 +784,11 @@ priv fn rm_rings(far: TrFar, status: TrStatus, now: TrStatus, anew: bool) -> boo
     far.heard && far.link == .Connected && status is .Blocked && (anew || (!(far.said is .Blocked) && !(now is .Blocked)))
 }
 
-/// A program in `pane` sent a notification. The host counts it too, unless its user types there or it came too soon.
-priv fn rm_heard(mut m: BtWinModel, pane: PaneId) {
-    let .Some((si, _)) = bt_find_pane_session(m, pane) else { return }
-    if m.tree.sessions[si].far is .None { return }
-    for k in 0..m.tree.sessions[si].panes.len() {
-        if m.tree.sessions[si].panes[k].pane == pane { m.tree.sessions[si].panes[k].heard = m.tree.sessions[si].panes[k].heard.saturating_add(1u64) }
-    }
-}
-
-/// How many notifications of a row the host's report brings that did not come through the panes here. A pane that was
-/// connected since the last report brought its own; one that was not has them all in the report, and one that came or
-/// went between has the rest there. As in agterm those from before the link do not count.
-priv fn rm_news(mut m: BtWinModel, si: u64, mut far: TrFar, e: std.json.DocNode, unseen: u64) -> u64 {
-    let was: Option<u64> = far.notices
-    let told: Vec<(str, u64)> = std.mem.replace(mut far.pane_notices, Vec.new<(str, u64)>())
-    rm_note_listing(mut far, e)
-    // Of each pane here its holder, whether it was connected all the time, and what came through it.
-    let here: Vec<(str, bool, u64)> = Vec.new<(str, bool, u64)>()
-    let deaf: bool = true
-    for k in 0..m.tree.sessions[si].panes.len() {
-        let linked: bool = match bt_find_pane_idx(m.panes.view_of(), m.tree.sessions[si].panes[k].pane) {
-            .Some(pi) => m.panes[pi].running,
-            .None => false,
-        }
-        let p: TrPane = m.tree.sessions[si].panes[k].clone()
-        if linked || p.linked || p.heard > 0u64 { deaf = false }
-        here.push((p.far.clone(), linked && p.linked, p.heard))
-        m.tree.sessions[si].panes[k].linked = linked
-        m.tree.sessions[si].panes[k].heard = 0u64
-    }
-    let .Some(before) = was else { return 0u64 }
-    // A lower number is from a host that started again.
-    let more: u64 = (far.notices ?? 0u64).saturating_sub(before)
-    for (daemon, sent) in far.pane_notices {
-        let last: u64 = 0u64
-        for t in told { if t.0 == daemon { last = t.1 } }
-        let rise: u64 = sent.saturating_sub(last)
-        for h in here { if h.0 == daemon { rise = if h.1 { 0u64 } else { rise.saturating_sub(h.2) } } }
-        more = more.saturating_add(rise)
-    }
-    // A pane may have gone with its number, but the count still has it.
-    if deaf { std.num.max(more, unseen.saturating_sub(far.unseen)) } else { more }
-}
-
-/// Notes in `far` what the host's entry says of its notifications. A session has two panes at most, whatever it says.
-priv fn rm_note_listing(mut far: TrFar, e: std.json.DocNode) {
-    far.notices = .Some(ca_u64(e, "notices") ?? 0u64)
-    far.pane_notices.clear()
-    let .Some(panes) = e.get("panes") else { return }
-    for k in 0..panes.len() {
-        if far.pane_notices.len() == 2u64 { return }
-        if panes.at(k) is .Some(p) && ca_str(p, "daemon") is .Some(name) && rm_name_ok(name) {
-            far.pane_notices.push((name, ca_u64(p, "notices") ?? 0u64))
-        }
-    }
-}
-
 /// Takes the listing a row was made from as the first report about it, as far as notifications go: later ones count.
 priv fn rm_begin(mut t: TrTree, id: str, e: std.json.DocNode) {
     let .Some(si) = tr_find_session(t, id) else { return }
     let .Some(far) = t.sessions[si].far.clone() else { return }
-    rm_note_listing(mut far, e)
+    let _ = ta_report(mut far, e, [])
     far.unseen = ca_u64(e, "unseen") ?? 0u64
     t.sessions[si].far = .Some(move far)
 }
@@ -882,8 +870,7 @@ priv fn rm_mirror(
             } else {
                 far.heard = false
                 far.seen_told = 0u64
-                far.notices = .None
-                far.pane_notices.clear()
+                far.begun = false
                 // What was taken off here is news when the link is back.
                 if had { far.said = .Idle }
             }
@@ -917,7 +904,7 @@ priv fn rm_mirror(
                 far.name = name
                 tr_touch(mut app.wins[wi].model.tree)
             }
-            let more: u64 = rm_news(mut app.wins[wi].model, si, mut far, e, unseen)
+            let more: u64 = ta_report(mut far, e, ta_live(app.wins[wi].model, si).view_of())
             if more > 0u64 {
                 app.wins[wi].model.tree.sessions[si].unseen = app.wins[wi].model.tree.sessions[si].unseen.saturating_add(more)
                 app.wins[wi].model.dirty = true
@@ -928,7 +915,7 @@ priv fn rm_mirror(
                 // Those neither shown here nor on the host any more can go.
                 let used: Vec<str> = Vec.new<str>()
                 for p in app.wins[wi].model.tree.sessions[si].panes { if !p.far.is_empty() { used.push(p.far.clone()) } }
-                for p in far.pane_notices { if far.known.contains(p.0) && !used.contains(p.0) { used.push(p.0.clone()) } }
+                for name in ec_listed(e) { if far.known.contains(name) && !used.contains(name) { used.push(name.clone()) } }
                 far.known = move used
             }
             // What the user did to the split is on its way there, and this report is from before.
@@ -948,13 +935,17 @@ priv fn rm_mirror(
                     if ec_arrange(mut app.wins[wi].model, si, listed.view_of(), stacked, hidden) || added { grew = true }
                 }
             }
-            // Its side means the panes as they stand there now.
+            // Its pane is looked for among those that stand here now.
             if ec_hud(mut app.wins[wi].model, si, mut far, e, clock, now_ns) { app.wins[wi].model.dirty = true }
             if e.get("panes") is .Some(panes) {
                 ec_bars(mut app.wins[wi].model, si, panes)
                 ec_mail(mut app.wins[wi].model.tree.sessions[si], panes)
             }
+            let scratch: str = og_scratch_said(e)
+            let turned: bool = scratch != far.scratch
+            far.scratch = scratch.clone()
             app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+            if turned { og_scratch_apply(mut app, wi, si, scratch, mux, now_ns) }
         }
         if grew {
             let win_id: u64 = app.wins[wi].model.win_id
@@ -997,8 +988,17 @@ priv fn rm_pane(t: TrTree, pane: PaneId) -> Option<(str, str)> {
     for s in t.sessions {
         let .Some(f) = s.far else { continue }
         for p in s.panes { if p.pane == pane && !p.far.is_empty() { return .Some((f.host.clone(), p.far.clone())) } }
+        for c in s.covers { if c.pane == pane && !c.far.is_empty() { return .Some((f.host.clone(), c.far.clone())) } }
     }
     .None
+}
+
+/// The panes of a row that show a holder of another Mac, its scratch terminal included.
+priv fn rm_far_panes(s: TrSession) -> Vec<PaneId> {
+    let out: Vec<PaneId> = Vec.new<PaneId>()
+    for p in s.panes { if !p.far.is_empty() { out.push(p.pane) } }
+    for c in s.covers { if !c.far.is_empty() { out.push(c.pane) } }
+    out
 }
 
 /// What the end of its ssh means for an attached pane. `.None` for any other pane.
@@ -1076,18 +1076,19 @@ priv fn rm_todo(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
     app.agent.scripted = scripted
 }
 
-/// Runs what the UI left to do and keeps one watcher per host that has rows here.
+/// Runs what the UI left to do and keeps one watcher per host that has rows here, or one whose close can be undone.
 priv fn rm_tick(
     mut app: BtApp, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
     rm_todo(mut app, mux, now_ns)
+    fp_tick(mut app, now_ns)
     if app.agent.jobs.exe.is_empty() { return }
     let used: Vec<str> = Vec.new<str>()
     for w in app.wins { if w.model.tree.mirror is .Some(m) && !used.contains(m.host) { used.push(m.host.clone()) } }
     for w in app.wins { for s in w.model.tree.sessions { if s.far is .Some(f) && !used.contains(f.host) { used.push(f.host.clone()) } } }
     let k: u64 = 0u64
     while k < app.agent.remote.hosts.len() {
-        if used.contains(app.agent.remote.hosts[k].host) { k += 1u64 } else { let _ = app.agent.remote.hosts.try_remove(k) }
+        if used.contains(app.agent.remote.hosts[k].host) || rc_waits(app.agent, app.agent.remote.hosts[k].host, now_ns) { k += 1u64 } else { let _ = app.agent.remote.hosts.try_remove(k) }
     }
     for host in used {
         let has: bool = false

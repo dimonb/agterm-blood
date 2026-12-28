@@ -1,0 +1,231 @@
+/// What can be done to a session of another Mac only there: a copy or a companion of it, a new shell in one of its panes,
+/// its scratch terminal. The request goes to its host and what comes of it shows on this Mac's rows. When the host cannot be
+/// asked nothing happens here in its place, and a request without an answer is not sent again. As in agterm.
+namespace bterm
+
+priv const OG_COMMANDS: str = " session.duplicate session.restart session.companion.new session.companion.duplicate session.companion.page session.scratch "
+
+/// The row and its host when `cmd` is one that goes to it.
+priv fn og_row(app: BtApp, cmd: str, target: str, args: std.json.DocNode) -> Option<(CaAt, TrFar)> {
+    if !OG_COMMANDS.contains(" ${cmd} ") { return .None }
+    let .Ok(at) = ca_resolve(app, false, target, ca_str(args, "window")) else { return .None }
+    let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { return .None }
+    .Some((at, far))
+}
+
+/// What a command does, for the messages that say it did not.
+priv fn og_undone(cmd: str) -> str {
+    match cmd { "session.restart" => "nothing was restarted", "session.scratch" => "the scratch did not change", _ => "nothing was created" }
+}
+
+/// Why nobody can say what came of a request.
+priv fn og_unknown(job: RmJob, why: str) -> str {
+    let what: str = match job.cmd {
+        "session.restart" => "the pane was restarted",
+        "session.duplicate" => "the session was duplicated there",
+        "session.scratch" => "its scratch changed",
+        _ => "the companion was created there",
+    }
+    "${job.host} gave no answer (${why}); whether ${what} is unknown"
+}
+
+/// The host did it, and its row could not be made here.
+priv fn og_unshown(job: RmJob, made: str, why: str) -> str {
+    "created ${if job.cmd == "session.duplicate" { "session" } else { "companion" }} ${made} on ${job.host} but could not attach it: ${why}; `agtermctl zmx attach ${job.host} ${made}` attaches it"
+}
+
+/// What a failed request to a host says. `heard`: the host itself refused.
+priv fn og_why(job: RmJob, why: str, heard: bool) -> str {
+    if job.cmd.is_empty() { return "${job.host}: ${why}" }
+    if job.kind is .Attach { return og_unshown(job, job.session, why) }
+    // The login never got that far, so nothing was asked.
+    if heard { "${job.host}: ${why}" } else if why == FR_REFUSED { "${job.host}: ${why}; ${og_undone(job.cmd)}" } else { og_unknown(job, why) }
+}
+
+/// The holder there of the pane a request names, by its id or its side.
+priv fn og_daemon(s: TrSession, args: std.json.DocNode) -> Result<str, str> {
+    if ca_str(args, "pane") is .None && ca_str(args, "paneID") is .None { return .Err("name the pane with --pane left|right or --pane-id") }
+    match rp_pick(s, args, true, "session.restart does not address the scratch pane") { .Ok(k) => .Ok(s.panes[k].far.clone()), .Err(e) => .Err(e.clone()) }
+}
+
+/// Sends the request of a script or the user about a row to the row's host.
+priv fn og_send(mut app: BtApp, cmd: str, at: CaAt, far: TrFar, args: std.json.DocNode) -> CaRes needs { std.sys.Env, std.sys.Process } {
+    if far.link != .Connected { return .Fail("the session on ${far.host} is not connected; ${og_undone(cmd)}") }
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    let (id, place): (str, str) = (app.wins[at.wi].model.tree.sessions[at.i].id.clone(), app.wins[at.wi].model.tree.sessions[at.i].workspace.clone())
+    if cmd == "session.restart" {
+        let daemon: str = match og_daemon(app.wins[at.wi].model.tree.sessions[at.i], args) { .Ok(d) => d.clone(), .Err(e) => return .Fail(e.clone()) }
+        let job: RmJob = rm_job(mut app.agent, .Restart, win_id, far.host, far.session)
+        job.cmd = cmd.clone()
+        job.row = id.clone()
+        job.daemon = daemon.clone()
+        job.select = false
+        let res: CaRes = rm_send(mut app.agent, move job, mi_line(cmd, far.session, args, " window target pane paneID daemon ", [("daemon", daemon.clone())], false))
+        if !(res is .Fail(_)) { og_lead(mut app, id, daemon, true) }
+        return res
+    }
+    if cmd == "session.scratch" {
+        // The other Mac's own toggle could turn the wrong way: what shows here is what the user sees.
+        let .Some(on) = ca_toggle(ca_str(args, "mode"), "on", "off", og_scratch_shown(app.wins[at.wi].model, at.i)) else { return .Fail("invalid scratch mode") }
+        let job: RmJob = rm_job(mut app.agent, .Forward, win_id, far.host, far.session)
+        job.cmd = cmd.clone()
+        job.row = id
+        job.select = on && ca_bool(args, "follow") && sn_follows(app.wins[at.wi].model.tree, at.i)
+        return rm_send(mut app.agent, move job, mi_line(cmd, far.session, args, " window target mode follow ", [("mode", if on { "on" } else { "off" })], false))
+    }
+    let page: bool = cmd == "session.companion.page"
+    // The address would mean the other Mac there and this one here.
+    if page && ca_str(args, "url") is .Some(u) && pg_parse(u) is .Some(url) && fp_loopback(url) { return .Fail("a loopback page cannot be a companion of a remote session") }
+    let tint: (str, u8) = match nt_new_tint(args) { .Ok(t) => t.clone(), .Err(e) => return .Fail(e.clone()) }
+    let job: RmJob = rm_job(mut app.agent, .New, win_id, far.host, far.session)
+    job.cmd = cmd.clone()
+    job.row = id
+    job.workspace = place
+    // Under a snoozed parent it comes up as away as that is.
+    job.select = (if page { ca_bool(args, "follow") } else { !ca_bool(args, "noSelect") }) && (cmd == "session.duplicate" || !sn_family_away(app.wins[at.wi].model.tree, at.i))
+    job.tint = tint.0.clone()
+    job.tint_on = tint.1
+    rm_send(mut app.agent, move job, mi_line(cmd, far.session, args, if page { " window target follow " } else { " window target pane paneID tint tintOn " }, [], !page))
+}
+
+/// Where the new row of `job` goes: the session here it stands under, "" for one of its own. `.Err` when the row it was made
+/// for is gone.
+priv fn og_parent(t: TrTree, job: RmJob) -> Result<str, str> {
+    let .Some(i) = tr_find_session(t, job.row) else { return .Err("the row it was made for is closed") }
+    if job.cmd == "session.duplicate" { return .Ok("") }
+    .Ok(if t.sessions[i].parent.is_empty() { t.sessions[i].id.clone() } else { t.sessions[i].parent.clone() })
+}
+
+/// Gives the new row `id` its place and look.
+priv fn og_settle(mut t: TrTree, job: RmJob, id: str) {
+    if job.cmd == "session.duplicate" { let _ = tr_move_beside(mut t, id, job.row, true) }
+    let .Some(i) = tr_find_session(t, id) else { return }
+    if job.tint.is_empty() { return }
+    t.sessions[i].tint = job.tint.clone()
+    t.sessions[i].tint_on = job.tint_on
+}
+
+/// The answer to whoever asked for the row `id`.
+priv fn og_made(t: TrTree, job: RmJob, id: str) -> CaRes {
+    if job.cmd != "session.companion.duplicate" { return .Id(id.clone()) }
+    let parent: str = match tr_find_session(t, id) { .Some(i) => t.sessions[i].parent.clone(), .None => "" }
+    .Result("{\"id\":\"${id}\",\"parent\":\"${parent}\"}")
+}
+
+/// The pane of the row `row` that shows `daemon` waits for a new shell there, or no longer.
+priv fn og_lead(mut app: BtApp, row: str, daemon: str, on: bool) {
+    for wi in 0..app.wins.len() {
+        let .Some(si) = tr_find_session(app.wins[wi].model.tree, row) else { continue }
+        for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() {
+            if app.wins[wi].model.tree.sessions[si].panes[k].far == daemon { app.wins[wi].model.tree.sessions[si].panes[k].retry.lead = on }
+        }
+    }
+}
+
+/// What the end of its ssh means for the pane. Until the host has answered about a new shell asked for from here, there may be
+/// none for a moment.
+priv fn og_exit(app: BtApp, wi: u64, pane: PaneId, status: pty.ExitStatus) -> Option<RmEnd> {
+    if status == .Exited(RM_EXIT_GONE) && rm_pane(app.wins[wi].model.tree, pane) is .Some((host, daemon)) {
+        for j in app.agent.remote.jobs { if (j.kind is .Restart) && j.host == host && j.daemon == daemon { return .Some(.Lost) } }
+    }
+    rm_exit(app.wins[wi].model.tree, pane, status)
+}
+
+/// The host has a new shell in the pane, which connects again at once. Returns the host's answer in the terms of this Mac.
+priv fn og_restarted(mut app: BtApp, job: RmJob, said: std.json.DocNode) -> str {
+    let (side, pane_id): (str, str) = (ca_str(said, "pane") ?? "", "")
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            if app.wins[wi].model.tree.sessions[si].id != job.row { continue }
+            for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() {
+                if app.wins[wi].model.tree.sessions[si].panes[k].far != job.daemon { continue }
+                app.wins[wi].model.tree.sessions[si].panes[k].retry = RhRetry { due_ns: 0u64, follow: false, ..app.wins[wi].model.tree.sessions[si].panes[k].retry }
+                pane_id = app.wins[wi].model.tree.sessions[si].panes[k].id.clone()
+                side = if k == 0u64 { "left" } else { "right" }
+            }
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", job.row)
+    w.field_str("text", ca_str(said, "text") ?? "")
+    w.field_str("pane", side)
+    if said.get("restart") is .Some(r) {
+        w.key("restart")
+        w.begin_object()
+        w.field_str("paneID", pane_id)
+        for key in ["oldPid", "newPid"] { if ca_u64(r, key) is .Some(n) { w.field_u64(key, n) } }
+        if r.get("replayedArgv") is .Some(_) { ms_write_strings(mut w, "replayedArgv", ca_strings(r, "replayedArgv").view_of()) }
+        w.end_object()
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Which cover of the row is its scratch terminal. One that was closed stays in the list for a moment.
+priv fn og_scratch_at(m: BtWinModel, si: u64) -> Option<u64> {
+    let .Some(k) = tr_cover_of(m.tree.sessions[si], .Scratch) else { return .None }
+    if tr_tab_index(m.ws, m.tree.sessions[si].covers[k].tab) is .Some(_) { .Some(k) } else { .None }
+}
+
+priv fn og_scratch_shown(m: BtWinModel, si: u64) -> bool {
+    match og_scratch_at(m, si) { .Some(k) => !m.tree.sessions[si].covers[k].hidden, .None => false }
+}
+
+/// A session's scratch terminal in the listing, once it has a holder that another Mac can attach.
+priv fn og_scratch_node(mut w: std.json.Writer, agent: BtAgent, s: TrSession) {
+    let .Some(k) = tr_cover_of(s, .Scratch) else { return }
+    let name: str = kp_name(s.covers[k].id)
+    if !agent.kept.contains(name) || !s.covers[k].far.is_empty() { return }
+    w.key("scratch")
+    w.begin_object()
+    w.field_str("pane", "scratch")
+    w.field_str("daemon", name)
+    w.field_bool("shown", !s.covers[k].hidden)
+    w.end_object()
+}
+
+/// `TrFar.scratch` of a listed session.
+priv fn og_scratch_said(e: std.json.DocNode) -> str {
+    let .Some(x) = e.get("scratch") else { return "" }
+    match ca_str(x, "daemon") { .Some(name) if rm_name_ok(name) => "${name} ${ca_bool(x, "shown")}", _ => "" }
+}
+
+/// The next listing counts as a change, even one that says what the last did.
+priv fn og_forget_scratch(mut app: BtApp, row: str) {
+    for wi in 0..app.wins.len() {
+        if tr_find_session(app.wins[wi].model.tree, row) is .Some(si) && (app.wins[wi].model.tree.sessions[si].far.clone() is .Some(far)) {
+            far.scratch = "?"
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+        }
+    }
+}
+
+/// Shows, hides or closes the scratch terminal of a row as its host did: once for each change there, so what is done to it
+/// here stays until the next one. One that is hidden is attached when it first shows.
+priv fn og_scratch_apply(mut app: BtApp, wi: u64, si: u64, said: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let win_id: u64 = app.wins[wi].model.win_id
+    let words: Vec<str> = said.split(" ")
+    let (name, shown): (str, bool) = (words[0u64].clone(), words.len() > 1u64 && words[1u64] == "true")
+    if og_scratch_at(app.wins[wi].model, si) is .Some(k) {
+        if app.wins[wi].model.tree.sessions[si].covers[k].far == name {
+            bt_hide_cover(mut app.wins[wi].model, si, k, !shown)
+            return
+        }
+        let _ = bt_close_cover(mut app, win_id, si, .Scratch, mux, now_ns)
+    }
+    if name.is_empty() || !shown || si >= app.wins[wi].model.tree.sessions.len() { return }
+    if tr_cover_of(app.wins[wi].model.tree.sessions[si], .Scratch) is .Some(k) { let _ = app.wins[wi].model.tree.sessions[si].covers.try_remove(k) }
+    let before: u64 = app.wins[wi].model.ws.active
+    let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return }
+    let tab: TabId = app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active].id
+    let _ = ly_select_tab(mut app.wins[wi].model.ws, before)
+    // As in agterm it does not take the lead by itself.
+    app.wins[wi].model.tree.sessions[si].covers.push(TrCover {
+        kind: .Scratch, tab, pane, id: bt_fresh_id(), hold: false, percent: 0u64, hidden: false, far: name, retry: RhRetry { follow: true },
+    })
+    app.wins[wi].model.dirty = true
+    // A row that was never shown connects nothing yet.
+    let used: bool = app.wins[wi].model.tree.sessions[si].panes.any(|p| bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p.pane) is .Some(_))
+    if used && tr_tab_index(app.wins[wi].model.ws, tab) is .Some(ti) { bt_realize_tab(mut app, win_id, ti, mux, now_ns) }
+}
