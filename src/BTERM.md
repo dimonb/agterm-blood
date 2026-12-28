@@ -81,7 +81,7 @@ blood build --dev bterm.main -o /tmp/bterm
   bind configured fonts, and call `Window.set_logical_size` once after measuring real monospace
   font metrics (applying `font_size`, `line_height`, `cell_width`, `padding_x`, and `padding_y`)
   so the PTY grid matches the requested dimensions. On macOS, windows use `tabbed: true` so
-  `Cmd+W` is delivered to the app as `EV_KEY` to close panes/tabs instead of closing the window.
+  `Cmd+W` is delivered to the app as `EV_KEY` to close what lies on top instead of closing the window.
 - **Exit behavior:** in the multi-pane host, a pane whose child exits with status `0` closes
   automatically (closing its tab if last, its window if last, and exiting when no windows remain).
   Non-zero exits keep the pane open with an inline status banner until `Enter`, `Space`, or the
