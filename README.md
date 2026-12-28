@@ -145,8 +145,9 @@ Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
-the Dock's menu, gives the app folders and an appearance, answers its folder dialog and reads the dialog of an install
-or what went to the browser or Finder, which such an instance leaves out.
+the Dock's menu, gives the app folders and an appearance, answers its folder dialog, stands in for an input method with
+`compose` and `commit`, and reads the dialog of an install or what went to the browser or Finder, which such an instance
+leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -389,7 +390,8 @@ Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 | `auto_follow_from_active` | `true`, `false` | Whether it also leaves a session whose agent is at work |
 
 Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the switcher,
-a list of the title bar, the dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is
+a list of the title bar, the dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal or in
+the field of a question. A block you snoozed is
 not followed. From the quick terminal the attention keys step in the window behind it.
 
 ## Snoozed sessions
@@ -499,9 +501,9 @@ palette, or use the CLI:
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
   here, nor of a split hidden or shown, until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, at once or when its undo time is
-  over. A window that is closed there leaves the row and its shell.
-  `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
-  only there, with `--undoable` and within its undo time.
+  over. `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be
+  undone only there, with `--undoable` and within its undo time. When a whole window is closed there, the rows of its
+  sessions stay, and so do their shells.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
   `--name`, `--wait`, a tint and a place.
 - What is made from such a row is made on its Mac: a duplicate, which comes right after it here, a new companion, a
@@ -734,11 +736,11 @@ windows, with a mark at the open ones, and the palette has a row **Open Window: 
 opens it too, connects it to its shells, and where one has ended starts a new one, with its pinned command or the one the
 session was made with, but not with what else ran in it. With `AGTERM_BLOOD_HOLD=0` the shells end with the window. A click
 on a notification of a closed window opens it again. `window list` has closed windows with `open: false`, `window rename`,
-`window delete` and `zmx kill` take them, and any other command about one says to select it first. Overlays and closed
-sessions that could still be undone end with the close. After a start the windows that were open open again; when all were
-closed, the one closed last. **Delete Window** ends a window for good, with its shells. The last one, open or closed,
-cannot be deleted. A window whose last session ends is gone as well, as here none is ever empty, unlike in agterm; but when
-it was the only one open, the next start opens it and not a closed one.
+`window delete` and `zmx kill` take them, `window close` leaves one as it is, and any other command about one says to select
+it first. Overlays and closed sessions that could still be undone end with the close. After a start the windows that were
+open open again; when all were closed, the one closed last. **Delete Window** ends a window for good, with its shells. The
+last one, open or closed, cannot be deleted. A window whose last session ends is gone as well, as here none is ever empty,
+unlike in agterm; but when it was the only one open, the next start opens it and not a closed one.
 
 `window new --minimized` opens a window in the Dock. After that, and after `window minimize`, commands without a target go
 to a window that is not in the Dock, if there is one.
@@ -762,12 +764,12 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
   there. It refuses `session lead`, `--op-id` and `--attach-pending`.
 - A link in a HUD is underlined, but a click does not open it. The spinner of a HUD stands still.
-- A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
-  written as e and an accent in the `search` text of a row.
-- Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
+- A picker of a session that another Mac shows opens on this Mac only.
+- On Linux an é typed as one character does not find one written as e and an accent.
 - `open` lines in `keymap.conf`; zooming the quick terminal. The action `attach_remote_attention`. The hook
   kind `opener.run`.
-- No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
+- No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
+  presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
