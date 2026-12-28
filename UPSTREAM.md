@@ -1,8 +1,8 @@
 # Following agterm
 
 agterm-blood repeats the behavior of [agterm](https://github.com/umputun/agterm) but shares no code with it, so there
-is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm` and the theme in `tools/themes.py`: its changes are read,
-sorted and turned into issues here.
+is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm` and agterm's own theme in
+`tools/themes.py`: its changes are read, sorted and turned into issues here.
 
 ## Where we are
 
