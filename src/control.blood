@@ -109,6 +109,16 @@ priv struct CaAt {
     priv i: u64,
 }
 
+/// Whether a request that names a window means another one than `uuid`: "" when it does, or why no window has that name.
+priv fn ca_elsewhere(app: BtApp, window: Option<str>, uuid: str) -> Option<str> {
+    let .Some(name) = window else { return .None }
+    // A result outlives its window.
+    if tr_lower(name) == tr_lower(uuid) { return .None }
+    let win_id: u64 = match ca_window(app, .Some(name.clone())) { .Ok(id) => id, .Err(e) => return .Some(e.clone()) }
+    for w in app.wins { if w.model.win_id == win_id && w.model.uuid == uuid { return .None } }
+    .Some("")
+}
+
 /// Resolves a session or workspace target: `active` in the addressed window, an id in any window.
 priv fn ca_resolve(app: BtApp, workspace: bool, target: str, window: Option<str>) -> Result<CaAt, str> {
     let what: str = if workspace { "workspace" } else { "session" }
@@ -340,6 +350,8 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
         w.begin_object()
         w.field_str("id", a.id)
         w.field_str("title", a.title)
+        let side: str = ak_side(m, i, a.pane)
+        if !side.is_empty() { w.field_str("pane", side) }
         w.end_object()
     }
     if m.pick is .Some(p) && p.session == s.id {
@@ -469,7 +481,7 @@ priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.
     mi_node(mut w, t)
     ds_node(mut w, m)
     if m.pick is .Some(p) { w.field_str("pickPending", p.id) }
-    if ak_gui(m) is .Some(id) { w.field_str("askPending", id) }
+    if m.ask is .Some(a) { w.field_str("askPending", a.id) }
     ca_identity(mut w, "app", app.agent.build)
     w.end_object()
     w.end_object()
@@ -1440,6 +1452,8 @@ priv fn ca_session(
                 if rf_unknown(args, "to", " next prev close ") is .Some(_) { return .Fail("session.search --to must be next|prev|close") }
                 // To end a search nobody has to look at the session.
                 if ca_str(args, "to") != .Some("close") {
+                    if app.wins[wi].model.ask is .Some(_) { return .Fail("ask pending") }
+                    if pk_shown(app.wins[wi].model) { return .Fail("pick pending") }
                     sn_open(mut app.wins[wi].model.tree, at.i)
                     let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
                     bt_show_tab(mut app, win_id, tab, mux, now_ns)
@@ -1718,7 +1732,7 @@ priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_n
     let .Some(place) = position else { return .Fail("invalid position: ${name}") }
     let hide: f64 = ca_f64(args, "hideAfter") ?? 0.0f64
     if !(hide >= 0.0f64 && hide <= 86_400.0f64) { return .Fail("${cmd}: --hide-after must be 0...86400 seconds") }
-    let pane: Option<PaneId> = match ca_hud_pane(app.wins[at.wi].model, at.i, args, cmd == "session.hud.open") { .Ok(p) => p, .Err(e) => return .Fail(e.clone()) }
+    let pane: Option<PaneId> = match ca_hud_pane(app.wins[at.wi].model, at.i, args, false, cmd == "session.hud.open") { .Ok(p) => p, .Err(e) => return .Fail(e.clone()) }
     app.wins[at.wi].model.tree.sessions[at.i].hud = .Some(TrHud {
         message, detail: ca_str(args, "detail") ?? "", position: place,
         background: ca_str(args, "color") ?? "", ink: ca_str(args, "textColor") ?? "", spinner: ca_str(args, "spinner") ?? "",
@@ -1728,18 +1742,22 @@ priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_n
     .Id(id)
 }
 
-/// The pane a message panel goes over, or none for the whole session. A panel that opens needs one that can be seen, also in the place of another.
-priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, fresh: bool) -> Result<Option<PaneId>, str> {
+/// Which pane of a split a script means by its name.
+priv fn ca_pane_index(name: str) -> Option<u64> {
+    match name { "left" | "top" | "primary" => .Some(0u64), "right" | "bottom" | "split" => .Some(1u64), _ => .None }
+}
+
+/// The pane a message panel or a question (`asks`) goes over, or none for the whole session. A `fresh` panel needs one that can
+/// be seen, also in the place of another. A question waits under a zoom for the end of it.
+priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, asks: bool, fresh: bool) -> Result<Option<PaneId>, str> {
+    let what: str = if asks { "ask" } else { "hud" }
     let s: view TrSession = m.tree.sessions[si]
-    let at: Option<u64> = match ca_str(args, "pane") {
-        .None => .None,
-        .Some("left") | .Some("top") | .Some("primary") => .Some(0u64),
-        .Some("right") | .Some("bottom") | .Some("split") => .Some(1u64),
-        .Some(_) => return .Err("hud pane must be left or right"),
-    }
+    let named: Option<str> = ca_str(args, "pane")
+    let at: Option<u64> = match named { .Some(name) => ca_pane_index(name), .None => .None }
+    if named is .Some(_) && at is .None { return .Err("${what} pane must be left or right") }
     let token: str = ca_str(args, "paneID") ?? ""
     if !token.is_empty() {
-        for c in s.covers { if c.kind == .Scratch && c.id == token { return .Err("hud pane must be left or right") } }
+        for c in s.covers { if c.kind == .Scratch && c.id == token { return .Err("${what} pane must be left or right") } }
         let hit: Option<u64> = .None
         for k in 0..s.panes.len() { if s.panes[k].id == token { hit = .Some(k) } }
         if hit is .None && at is .None { return .Err("unknown pane id: ${token}") }
@@ -1748,7 +1766,7 @@ priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, fresh: bool)
     let .Some(k) = at else { return .Ok(.None) }
     if k >= s.panes.len() { return .Err(if fresh { "pane not visible" } else { "session has no split" }) }
     let pane: PaneId = s.panes[k].pane
-    if fresh && !tr_pane_shown(m.ws, s, pane) { return .Err("pane not visible") }
+    if fresh && !(if asks { tr_pane_laid(m.ws, s, pane) } else { tr_pane_shown(m.ws, s, pane) }) { return .Err("pane not visible") }
     .Ok(.Some(pane))
 }
 
@@ -1966,7 +1984,7 @@ priv fn ca_run(
         "insert" | "insert.submit" => xt_insert(mut app, cmd, args),
         "surface.zoom" => zm_command(mut app, to, args, mux, now_ns),
         "events.read" => ca_events(app.agent, args),
-        "ask.open" | "ask.result" | "ask.cancel" => ca_ask(mut app, cmd, target, args, now_ns),
+        "ask.open" | "ask.result" | "ask.cancel" => ca_ask(mut app, cmd, target, args, mux, now_ns),
         "msg.send" | "msg.read" | "msg.ack" => ca_msg(mut app, cmd, args),
         "pick.open" | "pick.result" | "pick.cancel" => pk_command(mut app, cmd, target, args, mux, now_ns),
         "notify" => ca_notify(mut app, to, args),
