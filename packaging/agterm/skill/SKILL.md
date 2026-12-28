@@ -47,9 +47,9 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Italic text and bold code in `session info --markdown` look like the rest: there are no such fonts.
 > - Accepted but not acted on yet: `session select --no-reveal`; `session close --undoable`; `font`
 >   with a target, window or pane; `theme set NAME --dark`; `pick result` and `pick cancel` with `--window`; `ask open`
->   with `--pane`, `--pane-id`, and `--style gui` save for `askPending` in `tree`; `session hud` with `--font-size`,
->   `--size-percent`, `--sticky`, `--no-frame`, `--markdown`, `--pane`, `--pane-id`. Refused: `theme set` without a
->   name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+>   with `--pane`, `--pane-id`, and `--style gui` save for `askPending` in `tree`. Refused: `theme set`
+>   without a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+> - A link in a `session hud --markdown` is underlined, but a click does not open it, and the spinner stands still.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 

@@ -654,13 +654,12 @@ remote window takes no folders, as its sessions run on the other Mac.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a session of another Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
-  `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
+  `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `session close
   --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick result` and
   `pick cancel` with `--window`, `ask open` with `--pane`, `--pane-id` or `--style gui` (only `askPending` in `tree`
-  tells of that one), `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme
-  set` without a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+  tells of that one). It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
