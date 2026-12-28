@@ -1,7 +1,7 @@
 # Following agterm
 
 agterm-blood repeats the behavior of [agterm](https://github.com/umputun/agterm) but shares no code with it, so there
-is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm`: its changes are read,
+is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm` and the theme in `tools/themes.py`: its changes are read,
 sorted and turned into issues here.
 
 ## Where we are
@@ -49,6 +49,7 @@ installed agterm's own `agtermctl` may drive this app too.
 | Bug fix | Check whether we have the same bug, see below |
 | Command, option, help or exit code of `agtermctl` | An issue for `ctl/`: its table is `ctl/src/table.blood` |
 | Agent skill or status scripts (`plugins/agterm/skills`, `agterm/Resources/agent-status`) | Take them into `packaging/agterm`, keep our changes, and update the commit in `NOTICE.md` |
+| Its theme, or the ghostty it is built with | Take the release of the themes that this ghostty has into `tools/themes.py`, run it, and update `NOTICE.md` |
 | iPhone app, push relay | Skip |
 | Refactoring, tests, CI, docs, site, release | Skip, unless behavior changed along the way |
 

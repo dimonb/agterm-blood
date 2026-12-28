@@ -87,6 +87,12 @@ test "following keeps what is on screen when it goes on and off" {
     assert th_rows("Nord", true)[0u64].theme_idx == .Some(TH_DEFAULT) && th_rows("light:Nord", true)[0u64].theme_idx == .Some(0u64)
 }
 
+/// The theme in the config file.
+priv fn tht_saved() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Ok(load) = cfg_parse_toml(std.sys.Fs.read_text("/cfg/config.toml")?) else { return "malformed" }
+    load.config.theme.clone()
+}
+
 test "the theme list opens on the theme in use, shows the selected one, and gives the old one back however it closes" {
     provide {
         NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
@@ -102,6 +108,11 @@ test "the theme list opens on the theme in use, shows the selected one, and give
         app.wins[0u64].model.system_dark = dark
         app.theme_override = .None
         let own: str = "Oxocarbon Dark"
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.write_atomic("/cfg/config.toml", std.bytes.of_str("theme = \"${own}\"\n"))?
+        app.cfg_store.path = "/cfg/config.toml"
+        bt_reload_config(mut app, win, mux, 0u64, false)
+        app.theme_override = .None
         let ways: [str; 3] = ["key", "command", "overlay"]
         for way in ways {
             app.cfg.theme = own.clone()
@@ -120,7 +131,8 @@ test "the theme list opens on the theme in use, shows the selected one, and give
             // Nothing found: the last one stays. Another setting that is saved now does not take it along.
             assert !th_follow(mut app, mux, 0u64) && app.wins[0u64].model.theme == btt_must_theme("Dracula")
             bt_handle_msg(mut app, win, .ToggleCursorBlink, mux, 0u64)
-            assert app.cfg.theme == own && app.wins[0u64].model.theme == btt_must_theme("Dracula")
+            assert app.cfg.theme == own && app.wins[0u64].model.theme == btt_must_theme("Dracula") && tht_saved()? == own
+            assert std.sys.Fs.read_text("/cfg/config.toml")?.contains("cursor_blink = ${app.cfg.cursor_blink}")
             if way == "key" { bt_handle_msg(mut app, win, .CloseOverlay, mux, 0u64) }
             else if way == "command" { bt_handle_msg(mut app, win, .OpenPalette, mux, 0u64) }
             else { app.wins[0u64].model.overlay = .Confirm { kind: .QuitApp, running_count: 0u64, title: "" } }
@@ -133,7 +145,24 @@ test "the theme list opens on the theme in use, shows the selected one, and give
         assert xt_palette(mut app, "dracula", "themes", 0u64) is .Done && th_follow(mut app, mux, 0u64)
         bt_handle_msg(mut app, win, .PalettePick(0u64), mux, 0u64)
         assert app.cfg.theme == (if dark { "light:One Light,dark:Dracula" } else { "light:Dracula,dark:Oxocarbon Dark" })
+        assert tht_saved()? == app.cfg.theme
         assert !th_follow(mut app, mux, 0u64) && app.wins[0u64].model.theme == btt_must_theme("Dracula")
+        // A name that is no theme's, or none for this appearance: the list opens on what is there in its place.
+        for spec in ["No Such Theme", if dark { "light:Nord" } else { "dark:Nord" }, "light:Nope,dark:Nope"] {
+            app.cfg.theme = spec.clone()
+            bt_apply_config_all(mut app, mux, 0u64, false)
+            let seen: ui.terminal.Theme = app.wins[0u64].model.theme
+            assert xt_palette(mut app, "", "themes", 0u64) is .Done && !th_follow(mut app, mux, 0u64) && app.wins[0u64].model.theme == seen
+            assert app.wins[0u64].model.overlay is .Palette { selected } && pl_entry(app.wins[0u64].model, selected) is .Some(k) && app.wins[0u64].model.palette_entries[k].on
+            app.wins[0u64].model.overlay = .None
+        }
+        // Started with `--light`: the list shows the config's theme too, and closing it brings that start's colors back.
+        app.cfg.theme = "Nord"
+        app.theme_override = .Some(.Light)
+        bt_apply_config_all(mut app, mux, 0u64, false)
+        assert xt_palette(mut app, "", "themes", 0u64) is .Done && th_follow(mut app, mux, 0u64) && app.wins[0u64].model.theme == btt_must_theme("Nord")
+        app.wins[0u64].model.overlay = .None
+        assert th_follow(mut app, mux, 0u64) && app.wins[0u64].model.theme == ui.terminal.Theme.light()
         assert xt_palette(mut app, "", "nope", 0u64) is .Fail(_)
     }
 }
@@ -177,6 +206,74 @@ test "the terminals go with the system's appearance, and a single theme stays" {
     }
 }
 
+test "a window that opens knows the system's appearance, and Settings there changes the theme on screen" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        if ui.host_capabilities().is_empty() { return }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.theme_override = .None
+        app.next_win_id = 10u64
+        for dark in [false, true] {
+            app.system_dark = dark
+            app.cfg.theme = "light:One Light,dark:Nord"
+            let .Some(win) = bt_open_window(mut app, mux, false, 80u64, 24u64, "", "", true, 0u64) else { assert false; return }
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win) else { assert false; return }
+            assert app.wins[wi].model.system_dark == dark && app.wins[wi].model.theme == btt_must_theme(if dark { "Nord" } else { "One Light" })
+            bt_handle_msg(mut app, win, .OpenSettings, mux, 0u64)
+            assert current_theme_index(app.wins[wi].model) == .Some(tht_index(if dark { "Nord" } else { "One Light" }))
+            bt_handle_msg(mut app, win, .PickTheme(tht_index("Vesper")), mux, 0u64)
+            assert app.cfg.theme == (if dark { "light:One Light,dark:Vesper" } else { "light:Vesper,dark:Nord" })
+            assert app.wins[wi].model.theme == btt_must_theme("Vesper")
+        }
+    }
+}
+
+test "Settings opens on the theme in use, however far down the list it is" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.theme_override = .None
+        app.cfg.theme = "Zenburn"
+        bt_apply_config_all(mut app, mux, 0u64, false)
+        bt_handle_msg(mut app, app.wins[0u64].model.win_id, .OpenSettings, mux, 0u64)
+        for _ in 0u64..2u64 { let _ = bt_win_step_host(mut app.wins[0u64]) }
+        assert app.wins[0u64].model.theme_reveal && app.wins[0u64].scene.scroll_of(th_list_id()) == 0.0
+        th_reveal(mut app.wins[0u64])
+        for _ in 0u64..2u64 { let _ = bt_win_step_host(mut app.wins[0u64]) }
+        let .Some(list) = app.wins[0u64].scene.rect_of(th_list_id()) else { assert false; return }
+        let .Some(row) = app.wins[0u64].scene.rect_of(th_list_id().index(tht_index("Zenburn"))) else { assert false; return }
+        assert !app.wins[0u64].model.theme_reveal && row.y >= list.y && row.y + row.h <= list.y + list.h
+        // The rows in view are drawn, not only kept in place.
+        assert app.wins[0u64].model.theme_at > 1000.0 && app.wins[0u64].model.theme_at == app.wins[0u64].scene.scroll_of(th_list_id())
+    }
+}
+
+test "the theme list shows the names, the default colors and which one is in use" {
+    let m = cht_model()
+    m.cfg.theme = ""
+    m.palette_list = .Themes
+    m.palette_entries = th_rows("", true)
+    bt_palette_list(mut m)
+    m.overlay = .Palette { selected: 0u64 }
+    assert m.palette_entries[0u64].on
+    let (_, spoken) = cht_render_a11y(m)
+    assert spoken.contains("Default Colors") && spoken.contains("Blood Dark") && spoken.contains("Return keeps it")
+    m.palette_entries = th_rows("light:Nord,dark:Dracula", true)
+    bt_palette_list(mut m)
+    let (_, both) = cht_render_a11y(m)
+    assert !both.contains("Default Colors")
+}
+
 test "Settings offers the installed fonts, and the one in the config also when it is not among them" {
     let m = cht_model()
     m.fonts = ["Fira Code", "Menlo"]
@@ -186,8 +283,10 @@ test "Settings offers the installed fonts, and the one in the config also when i
         assert rows.len() == want && rows[0u64].is_empty() && (own.is_empty() || rows[1u64].eq_ignore_ascii_case(own))
     }
     provide { NvSys } {
-        if std.os.target_os() == 0u8 {
-            let fonts: Vec<str> = th_fonts()
+        if std.os.target_os() == 1u8 {
+            let fonts: Vec<str> = th_fonts("")
+            // The rows stay where they are when another one than this is picked.
+            assert th_fonts("Berkeley Mono")[0u64] == "Berkeley Mono" && th_fonts("Berkeley Mono").len() == fonts.len() + 1u64 && th_fonts("menlo") == fonts
             assert fonts.contains("Menlo") && fonts.contains("Courier New") && !fonts.contains("Helvetica") && !fonts.contains("")
         }
     }
@@ -203,6 +302,9 @@ test "Settings shows both themes while it follows, and marks the one of the side
     assert current_theme_index(m) == .Some(tht_index("Nord"))
     m.theme_side = .Some(false)
     assert current_theme_index(m) == .Some(tht_index("One Light"))
+    // A side without a theme has the colors in its place.
+    m.cfg.theme = "dark:Nord"
+    assert current_theme_index(m) == .Some(1u64)
     m.theme_side = .None
     m.cfg.theme = ""
     m.theme = ui.terminal.Theme.dark()

@@ -6,6 +6,8 @@
 
 It is the release that ghostty 1.4.0 is built with, and so agterm. A name that src/themes.blood has already is left out.
 What the collection has no color for is worked out here: how strongly a selection covers the text, found text, links.
+A cursor or a selection that can hardly be told from what is under it gets another color. The collection's color of selected
+text is not used: this app has none.
 """
 import hashlib
 import re
