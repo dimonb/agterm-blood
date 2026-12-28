@@ -220,22 +220,33 @@ palette, or use the CLI:
 
 - ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
-- Name, status, context, badge and a split opened there show here too, the badge as far as it rose while connected. The
-  terminal takes the size of whoever typed last.
+- Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too, and the
+  badge as far as it rose while connected. An info line or a HUD of this Mac goes before the host's, and a HUD leaves
+  when its time is over there. The terminal takes the size of whoever typed last.
+- A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
+  yours. Hiding and showing it here does the same there and needs the connection. A pane closed here stays away until you
+  split again.
+- A companion made there later comes under the row by itself, without being selected. One you close here does not come
+  back, nor does one that was there when you attached the row without it, nor one that is a page without a terminal.
 - A new name, a cleared status and a badge seen here go to the other Mac too. Selecting the row or typing in it ends
   its status when that would end it there. A rename needs the connection; an empty name brings back the automatic one.
 - When the connection drops, the row's cloud is slashed, the line under it says why, and the pane keeps its last
-  screen under a panel with ssh's own message. It connects again by itself; any key, a click on the panel or
-  right-click ▸ Retry Connection does it at once. `tree` has the same under `presentation`.
-- When the ssh agent refuses to sign, as after a declined Touch ID prompt, nothing is tried again until you ask.
+  screen under a panel with ssh's own message. It connects again by itself after 1, 2, 4, 8 and 16 seconds, then every
+  30, and after eight failures about every five minutes; when the display wakes or the network changes, at once. So does
+  any key, a click on the panel or right-click ▸ Retry Connection. A pane that alone lost its connection comes back at
+  that Mac's next report, some ten seconds later. `tree` has the same under `presentation`.
+- When the ssh agent refuses to sign, as after a declined Touch ID prompt or one it gave up waiting for, nothing is tried
+  again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the schedule.
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
-  here until you ask or the connection is made anew.
+  here, nor of a split hidden or shown, until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
   `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
   only there, within its undo time.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
   `--name`, `--wait`, a tint and a place.
 - A new companion or scratch of such a row is a local shell.
+- `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
+  in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
   state, socket and commands, so its sessions show up in `agtermctl zmx tree HOST`.
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
@@ -377,7 +388,7 @@ default key.
   `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
   lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
+  `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress` and `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
   `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
