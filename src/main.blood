@@ -41,8 +41,14 @@ priv fn dm_clamp_deadline_ms(raw_ms: u64, now_ns: u64, deadline: Option<u64>) ->
 
 priv const bt_UI_QUIT_APP: u32 = ui.QUIT_APP
 priv const bt_UI_EV_REOPEN: u32 = ui.EV_REOPEN
-priv const bt_CONFIG_POLL_NS: u64 = 500_000_000u64
-priv const bt_IDLE_POLL_MS: u64 = 250u64
+priv const bt_CONFIG_POLL_NS: u64 = 900_000_000u64
+priv const bt_IDLE_POLL_MS: u64 = 1_250u64
+/// The same after a turn that had nothing to do. It is two blinks of the cursor long.
+priv const bt_CALM_POLL_MS: u64 = 2_450u64
+/// A cursor's blink this close to the end of the wait ends it, so that the two are one wake-up.
+priv const bt_IDLE_EARLY_NS: u64 = 200_000_000u64
+/// How often an app with nothing to do goes over its whole state all the same.
+priv const bt_CALM_SYNC_NS: u64 = 10_000_000_000u64
 
 priv enum BtMux {
     None,
@@ -67,6 +73,7 @@ priv struct BtWin {
     sh: ui.Window,
     scene: ui.Scene<BtMsg>,
     model: BtWinModel,
+    priv blink: BlPair = BlPair {},
     reg_face: u8,
     bold_face: u8,
     italic_face: u8,
@@ -565,11 +572,14 @@ priv fn bt_apply_mux_events(
     }
 }
 
+/// Ticks every pane, or only those at `seen` in each window. Returns whether one asked for something, beyond being drawn.
 priv fn bt_tick_windows(
     mut app: BtApp,
     mux: view BtMux,
     now_ns: u64,
-) needs { BtPaneHost } {
+    seen: Option<[Vec<u64>]>,
+) -> bool needs { BtPaneHost } {
+    let acted: bool = false
     let wi: u64 = 0u64
     while wi < app.wins.len() {
         let win_id: u64 = app.wins[wi].model.win_id
@@ -582,25 +592,32 @@ priv fn bt_tick_windows(
             app.wins[wi].toast_until_ns = 0u64
             app.wins[wi].model.dirty = true
         }
-        let pi: u64 = 0u64
-        while pi < app.wins[wi].model.panes.len() {
+        let k: u64 = 0u64
+        loop {
+            let pi: u64 = if seen is .Some(at) { if k < at[wi].len() { at[wi][k] } else { break } } else { k }
+            if pi >= app.wins[wi].model.panes.len() { break }
             let pid: PaneId = app.wins[wi].model.panes[pi].id
             let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            let off: bool = !app.wins[wi].model.panes[pi].state.cursor_blink_on
             app.wins[wi].model.panes[pi].state.tick(now_ns, mut actions)
+            if off { bl_stay_on(mut app.wins[wi].model.panes[pi].state, now_ns) }
             if actions.len() > 0u64 {
+                acted = true
                 bt_dispatch_pane_actions(mut app, win_id, pid, mut actions, mux, now_ns, false, false)
+                // What was asked for can close a pane, and `seen` holds places.
+                if seen is .Some(_) { return true }
             }
-            pi += 1u64
+            k += 1u64
         }
         wi += 1u64
     }
+    acted
 }
 
-priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
-    if w.model.dirty || w.input_dirty || w.first_frame || w.pending_show || bt_submit_pending(w) {
-        return 0u64
-    }
-    let wait: u64 = if w.scene.wants_frame() && cur_wait > 16u64 { 16u64 } else { cur_wait }
+/// Until the window itself has something to do. What its panes and its drawing wait for is in `bt_win_wait_ms`.
+priv fn bt_win_due_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
+    if w.model.dirty || w.input_dirty || w.first_frame || w.pending_show { return 0u64 }
+    let wait: u64 = cur_wait
     if w.model.bell_flash {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.bell_until_ns))
     }
@@ -613,22 +630,19 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
         if w.model.tree.sessions[si].ask is .Some(ask) && ask.until_ns > 0u64 { wait = dm_clamp_deadline_ms(wait, now_ns, .Some(ask.until_ns)) }
         if w.model.tree.sessions[si].hud is .Some(hud) && hud.until_ns > 0u64 { wait = dm_clamp_deadline_ms(wait, now_ns, .Some(hud.until_ns)) }
     }
+    wait
+}
+
+/// Until the window or one of the panes at `seen` is to be drawn or ticked.
+priv fn bt_win_wait_ms(w: BtWin, seen: [u64], now_ns: u64, cur_wait: u64) -> u64 {
+    if bt_submit_pending(w) { return 0u64 }
+    let wait: u64 = if w.scene.wants_frame() && cur_wait > 16u64 { 16u64 } else { cur_wait }
     let pane_dirty: bool = false
-    let pi: u64 = 0u64
-    while pi < w.model.panes.len() {
-        let in_active: bool = bt_pane_on_screen(w.model, w.model.panes[pi].id)
-        if in_active
-            && (w.model.panes[pi].state.dirty
-                || w.model.panes[pi].state.has_pending_snapshot()
-                || w.model.panes[pi].state.has_pending_media_sync())
-        {
-            pane_dirty = true
-        }
-        wait = dm_clamp_deadline_ms(wait, now_ns, w.model.panes[pi].state.next_tick_deadline_ns(now_ns))
-        if in_active {
-            wait = dm_clamp_deadline_ms(wait, now_ns, w.model.panes[pi].state.next_animation_deadline_ns())
-        }
-        pi += 1u64
+    for pi in seen {
+        let p: view ui.terminal.PaneState = w.model.panes[pi].state
+        if p.dirty || p.has_pending_snapshot() || p.has_pending_media_sync() { pane_dirty = true }
+        wait = dm_clamp_deadline_ms(wait, now_ns, p.next_tick_deadline_ns(now_ns))
+        wait = dm_clamp_deadline_ms(wait, now_ns, p.next_animation_deadline_ns())
     }
     if pane_dirty {
         if !w.has_presented {
@@ -639,30 +653,90 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     wait
 }
 
+/// When a pane that is not at `seen` in its window has something to do.
+priv fn bt_far_due_ns(app: BtApp, seen: [Vec<u64>], now_ns: u64) -> u64 {
+    let at: u64 = std.u64.MAX
+    for wi in 0..app.wins.len() {
+        for pi in 0..app.wins[wi].model.panes.len() {
+            if !seen[wi].contains(pi) && app.wins[wi].model.panes[pi].state.next_tick_deadline_ns(now_ns) is .Some(due) { at = std.num.min(at, due) }
+        }
+    }
+    at
+}
+
 /// Tells the reader which panes nobody sees, when that changed.
 priv fn bt_tell_quiet(mut app: BtApp, mux: view BtMux) {
-    let .Active { shared, .. } = mux else { return }
+    let .Active { shared, waker } = mux else { return }
     let quiet: Vec<u64> = Vec.new<u64>()
-    for w in app.wins { for p in w.model.panes { if !bt_pane_on_screen(w.model, p.id) { quiet.push(p.mux_id) } } }
+    for w in app.wins {
+        let seen: Vec<u64> = bt_seen_panes(w.model)
+        for i in 0..w.model.panes.len() { if !seen.contains(i) { quiet.push(w.model.panes[i].mux_id) } }
+    }
     if quiet == app.quiet { return }
     bt_mux_set_quiet(shared, quiet.view_of())
+    // The reader may be asleep for a second.
+    std.sys.Waker.wake(waker)
     app.quiet = move quiet
 }
 
-priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
-    let wait: u64 = if app.inline_locals.len() > 0u64 { 4u64 } else if app.agent.clearing { 50u64 } else { bt_IDLE_POLL_MS }
-    let wi: u64 = 0u64
-    while wi < app.wins.len() {
-        wait = bt_win_wait_ms(app.wins[wi], now_ns, wait)
-        if wait == 0u64 {
-            return 0u64
+/// Until the next whole turn of the loop, and whether that one only looks around: no window has anything to do by then.
+priv fn bt_compute_due_ms(app: BtApp, calm: bool, now_ns: u64) -> (u64, bool) {
+    let own: u64 = std.u64.MAX
+    for w in app.wins { own = bt_win_due_ms(w, now_ns, own) }
+    if app.inline_locals.len() > 0u64 { return (std.num.min(own, 4u64), false) }
+    if app.agent.clearing { return (std.num.min(own, 50u64), false) }
+    // A page that follows a log is as fresh as this wait is short.
+    let idle: u64 = if !app.agent.page_live.is_empty() { bt_IDLE_POLL_MS / 2u64 } else if calm { bt_CALM_POLL_MS } else { bt_IDLE_POLL_MS }
+    if own <= idle { (own, false) } else { (idle, true) }
+}
+
+/// Waits for something to do. A blinking cursor and a frame held back for its time are drawn here: they change nothing
+/// that a whole turn of the loop looks at. `rested`: the last wait returned true. Returns whether there was nothing to do.
+priv fn bt_wait_turn(
+    mut app: BtApp, mux: view BtMux, rested: bool, mut polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)>,
+) -> bool needs { BtPaneHost, std.sys.Poll } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let (due_ms, calm): (u64, bool) = bt_compute_due_ms(app, rested, start_ns)
+    let due_ns: u64 = start_ns.saturating_add(due_ms * 1_000_000u64)
+    // Neither changes before an event, which ends the wait; a blink is not to go over all the sessions.
+    let seen: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    for w in app.wins { seen.push(bt_seen_panes(w.model)) }
+    let far_ns: u64 = bt_far_due_ns(app, seen.view_of(), start_ns)
+    // Nothing was left in AppKit's queue: a rest will do, unless something ends it.
+    let none: bool = rested && !app.is_headless
+    loop {
+        let now_ns: u64 = std.sys.Clock.now()
+        let wait_ms: u64 = dm_clamp_deadline_ms(due_ms, now_ns, .Some(due_ns))
+        if far_ns != std.u64.MAX { wait_ms = dm_clamp_deadline_ms(wait_ms, now_ns, .Some(far_ns)) }
+        for wi in 0..app.wins.len() { wait_ms = bt_win_wait_ms(app.wins[wi], seen[wi].view_of(), now_ns, wait_ms) }
+        let ended: bool = false
+        if none && wait_ms > 0u64 {
+            ended = NvSys.rest(wait_ms) == 0u64
+            wait_ms = 0u64
         }
-        wi += 1u64
+        if !none || ended { bt_poll_all_windows(mut app, mux, wait_ms, mut polled) }
+        none = !app.is_headless
+        if polled.len() > 0u64 { return false }
+        let events: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
+        if events.len() > 0u64 { app.held = move events; return false }
+        let woke_ns: u64 = std.sys.Clock.now()
+        if woke_ns >= due_ns && !calm { return false }
+        // A drag of the window's edge draws, and takes output, inside the poll.
+        for w in app.wins { if w.model.dirty { return false } }
+        let still: Vec<bool> = Vec.new<bool>()
+        for wi in 0..app.wins.len() { still.push(bl_only(mut app.wins[wi], seen[wi].view_of(), woke_ns)) }
+        let far: bool = woke_ns >= far_ns
+        if bt_tick_windows(mut app, mux, woke_ns, if far { .None } else { .Some(seen.view_of()) }) { return false }
+        if far { far_ns = bt_far_due_ns(app, seen.view_of(), woke_ns) }
+        for wi in 0..app.wins.len() {
+            if app.wins[wi].model.dirty { return false }
+            if still[wi] { bl_step(mut app.wins[wi], seen[wi].view_of(), woke_ns) } else { bt_step_present_window(mut app.wins[wi], woke_ns, false, false) }
+            if app.wins[wi].model.dirty || app.wins[wi].model.pending_msgs.len() > 0u64 { return false }
+        }
+        // What ended the rest without an event of a window can be a click on a notification, which the next turn finds.
+        if ended && calm { return true }
+        if calm && woke_ns.saturating_add(bt_IDLE_EARLY_NS) >= due_ns { return true }
     }
-    if !app.cfg_store.path.is_empty() {
-        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(app.last_cfg_poll_ns.saturating_add(bt_CONFIG_POLL_NS)))
-    }
-    wait
 }
 
 priv fn bt_poll_all_windows(
@@ -777,6 +851,10 @@ priv fn bt_run_app_inner(
     NvSys.banners()
     let _ = NvSys.notes_allowed(0u64)
     NvSys.menu_keys()
+    // The last wait ended with nothing to do, so what follows from the state of the app still stands.
+    let calm: bool = false
+    let synced_ns: u64 = 0u64
+    let touched: bool = true
     while !app.quitting && (app.wins.len() > 0u64 || app.serving) {
         app.quit_prompted_this_tick = false
         if NvSys.term_asked() == 1u64 { break }
@@ -788,13 +866,19 @@ priv fn bt_run_app_inner(
             bt_poll_inline_locals(mut app, now_ns, mut mux_events)
         }
         if mux_events.len() > 0u64 {
+            calm = false
             bt_apply_mux_events(mut app, move mux_events, mux, now_ns)
+        }
+        if NvSys.events() != 0u64 { calm = false }
+        if !app.agent.remote.hosts.is_empty() && NvSys.woken() == 1u64 {
+            calm = false
+            rh_wake(mut app, now_ns)
         }
         bt_serve_control(mut app, ctl, mux, now_ns)
         bt_notif_clicks(mut app, mux, now_ns)
         pg_events(mut app, mux, now_ns)
         bt_reconcile_hotkey_and_liveness(mut app, mux, now_ns)
-        if !app.quitting {
+        if !app.quitting && !calm {
             bt_sync_tree(mut app, mux, now_ns)
             // After the first pass, which counts the restored selection as a visit and would end the status.
             dn_settle(mut app)
@@ -803,10 +887,9 @@ priv fn bt_run_app_inner(
             if app.serving && !app.quitting { continue }
             break
         }
-        bt_tell_quiet(mut app, mux)
-        let wait_ms: u64 = bt_compute_wait_ms(app, std.sys.Clock.now())
+        if !calm { bt_tell_quiet(mut app, mux) }
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
-        if app.serving { NvSys.nap(bt_SERVE_NAP_MS) } else { bt_poll_all_windows(mut app, mux, wait_ms, mut polled) }
+        if app.serving { NvSys.nap(bt_SERVE_NAP_MS) } else { calm = bt_wait_turn(mut app, mux, calm, mut polled) }
         let ev_now_ns: u64 = std.sys.Clock.now()
         for pair in move polled {
             let (wid, evs) = move pair
@@ -839,6 +922,7 @@ priv fn bt_run_app_inner(
         let post_ns: u64 = std.sys.Clock.now()
         let mux_events2: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
         if mux_events2.len() > 0u64 {
+            calm = false
             bt_apply_mux_events(mut app, move mux_events2, mux, post_ns)
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
@@ -846,7 +930,7 @@ priv fn bt_run_app_inner(
             if app.serving && !app.quitting { continue }
             break
         }
-        bt_tick_windows(mut app, mux, post_ns)
+        if bt_tick_windows(mut app, mux, post_ns, .None) { calm = false }
         if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
             app.last_cfg_poll_ns = post_ns
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
@@ -856,15 +940,31 @@ priv fn bt_run_app_inner(
                 break
             }
         }
-        bt_sync_tree(mut app, mux, post_ns)
+        if calm {
+            // What time alone brings; the rest follows from something that happened.
+            bt_ask_expire(mut app, post_ns)
+            bt_notes_expire(mut app, post_ns)
+        }
+        for w in app.wins { if w.model.dirty || w.model.tree.rev != w.model.tree.seen_rev { calm = false } }
+        if !calm { touched = true }
+        let whole: bool = !calm || dm_elapsed_ns(synced_ns, post_ns) >= bt_CALM_SYNC_NS
+        if whole {
+            synced_ns = post_ns
+            bt_sync_tree(mut app, mux, post_ns)
+        }
         rp_tick(mut app, post_ns, false)
-        bt_save_state(mut app, post_ns, false)
-        bt_reap_kept(mut app, post_ns)
-        ds_sync(mut app, mux, post_ns)
+        if touched || dm_elapsed_ns(app.agent.checked_ns, post_ns) >= bt_CALM_SYNC_NS {
+            bt_save_state(mut app, post_ns, false)
+            if app.agent.checked_ns == post_ns && !app.agent.unsaved { touched = false }
+        }
         vw_poll(mut app)
-        pg_place(mut app)
+        if whole {
+            bt_reap_kept(mut app, post_ns)
+            ds_sync(mut app, mux, post_ns)
+            pg_place(mut app)
+            dr_sync(mut app)
+        }
         cp_sync(mut app, mux, post_ns)
-        dr_sync(mut app)
         mb_sync(mut app)
         is_expire(mut app, post_ns)
         let win_ids: Vec<u64> = Vec.with_capacity<u64>(app.wins.len())
@@ -875,7 +975,7 @@ priv fn bt_run_app_inner(
         }
         for wid in move win_ids {
             if !app.serving && bt_find_win_idx(app.wins.view_of(), wid) is .Some(idx) {
-                bk_sync(mut app.wins[idx])
+                if whole { bk_sync(mut app.wins[idx]) }
                 bt_step_present_window(mut app.wins[idx], post_ns, false, false)
             }
             bt_drain_win_msgs(mut app, wid, mux, post_ns)
