@@ -129,6 +129,12 @@ A split session shows how it is split, also while the split is hidden; a workspa
 icon. A folded parent keeps its own status, and a stack beside it takes the color of the most urgent companion inside.
 In the flagged view, the dashboard and the palettes that list sessions a companion is called `parent › companion`.
 
+Flagged sessions have an order of their own: a new flag goes last, and a drag in the flat flagged view or `session flag
+move` puts a session elsewhere. A remote window has its order on this Mac.
+
+`session info --markdown` takes bold, code, links without their target, and `^[text](color: "green")` or `^[text](dim:
+true)` for the twelve colors of a tint.
+
 The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
 
@@ -449,13 +455,13 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Files and pictures pasted into or dropped on a session of another Mac.
 - Folders dropped on the sidebar.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
-  `--text`), syntax colors; markdown in a HUD or an info line.
-- Options of `agbloodctl` that the app takes and does not act on: `--tint` and `--tint-on` for something new,
-  `workspace new --after` and `--before`, `window new --minimized`, `session select --no-reveal`, `session close
-  --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick open
-  --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with `--pane`, `--pane-id` or
-  `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`, `--pane` or
-  `--pane-id`. It refuses `theme set` without a name, `session lead`, `session flag move`, `root` as a workspace,
+  `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
+  has no such fonts.
+- Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
+  --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set
+  NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with
+  `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
+  `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
   `--op-id` and `--attach-pending`.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`

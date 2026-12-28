@@ -147,6 +147,8 @@ priv enum CaBare {
     Main,
     /// The scratch terminal while it covers the session, else the focused pane.
     OnScreen,
+    /// As `OnScreen`, but another one when only that has a search open: the focus may have moved on meanwhile.
+    Searched,
     Focused,
 }
 
@@ -171,6 +173,15 @@ priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode, bare: CaBare) ->
                 .Some(k) if !s.covers[k].hidden => .Ok(s.covers[k].pane),
                 _ => .Ok(m.ws.tabs[ti].focused),
             },
+            .Searched => {
+                let .Ok(front) = ca_pane(m, si, args, .OnScreen) else { return .Err("session not realized") }
+                let found: Option<PaneId> = .None
+                for p in m.panes {
+                    let mine: bool = panes.any(|x| x == p.id) || s.covers.any(|c| c.pane == p.id)
+                    if mine && (p.state.overlay is ui.terminal.Overlay.Find(_)) && (found is .None || p.id == front) { found = .Some(p.id) }
+                }
+                .Ok(found ?? front)
+            }
         },
         "left" | "top" | "primary" => .Ok(panes[0u64]),
         "right" | "bottom" | "split" => if panes.len() > 1u64 { .Ok(panes[1u64]) } else { .Err("session has no split") },
@@ -231,9 +242,10 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
             if !pid.is_empty() { w.field_str("paneID", pid) }
             w.end_object()
         }
-        for c in s.covers {
+        for k in 0..s.covers.len() {
+            let c: view TrCover = s.covers[k]
             if c.kind == .Page { continue }
-            let kind: str = if c.kind == .Scratch { "scratch" } else if c.base is .Some(b) { if b == panes[0u64] { "overlay-left" } else { "overlay-right" } } else { "overlay" }
+            let kind: str = tr_cover_name(s, k)
             let seen: bool = active && front == c.tab && !c.hidden && (c.base is .None || ly_shows(m.ws, ti, c.pane))
             w.begin_object()
             w.field_str("id", "surface:${s.id}:${kind}")
@@ -330,6 +342,9 @@ priv fn ca_tree(m: BtWinModel, now_ns: u64) -> str {
     fw_node(mut w, m, now_ns)
     w.field_str("snoozeWakeMode", m.cfg.snooze_wake)
     w.field_str("sidebarMode", if t.flagged_only { "flagged" } else { "tree" })
+    let flagged: Vec<str> = Vec.new<str>()
+    for i in tr_flagged(t) { flagged.push(t.sessions[i].id.clone()) }
+    if !flagged.is_empty() { ms_write_strings(mut w, "flaggedOrder", flagged.view_of()) }
     pn_node(mut w, t)
     mi_node(mut w, t)
     ds_node(mut w, m)
@@ -405,14 +420,8 @@ priv fn ca_event_json(e: AgEvent) -> str {
 
 priv fn ca_events(agent: BtAgent, args: std.json.DocNode) -> CaRes {
     let limit: u64 = ca_u64(args, "limit") ?? 100u64
-    if limit == 0u64 || limit > 1_000u64 { return .Fail("event limit must be between 1 and 1000") }
-    let kinds: Vec<str> = ca_strings(args, "kinds")
-    let after_node: Option<u64> = match ca_str(args, "after") {
-        .Some(text) => try { .Some(std.num.parse_u64(text)?) } catch { _ => .None },
-        .None => ca_u64(args, "after"),
-    }
+    let kinds: Vec<str> = rf_kinds(args)
     let run: Option<str> = ca_str(args, "run")
-    if run is .Some(_) != (after_node is .Some(_)) { return .Fail("events.read requires --run and --after together") }
     let next: u64 = agent.seq
     let w: std.json.Writer = std.json.Writer.new()
     let failure: str = ""
@@ -423,7 +432,7 @@ priv fn ca_events(agent: BtAgent, args: std.json.DocNode) -> CaRes {
     w.key("items")
     w.begin_array()
     if run is .Some(r) {
-        let after: u64 = after_node ?? 0u64
+        let after: u64 = rf_cursor(args) ?? 0u64
         let oldest: u64 = if agent.events.is_empty() { agent.seq + 1u64 } else { agent.events[0u64].seq }
         if tr_lower(r) != tr_lower(agent.run_id) {
             failure = "event run changed"
@@ -552,6 +561,9 @@ priv fn ca_session_new(
     place.name = ca_str(args, "name") ?? ""
     let wi: u64 = 0u64
     let cwd: str = ca_str(args, "cwd") ?? ""
+    let (tint, tint_on): (str, u8) = match nt_new_tint(args) { .Ok(t) => t, .Err(e) => return .Fail(e) }
+    // The session it goes beside, whose workspace it takes.
+    let anchor: str = ""
     if parent is .Some(p) {
         wi = p.wi
         place.parent = app.wins[wi].model.tree.sessions[p.i].id.clone()
@@ -559,6 +571,11 @@ priv fn ca_session_new(
             let s: view TrSession = app.wins[wi].model.tree.sessions[p.i]
             if s.panes.len() > 0u64 { cwd = s.panes[0u64].cwd.clone() }
         }
+    } else if rf_any(args, ["after", "before"]) {
+        let at: CaAt = match ca_resolve(app, false, ca_str(args, "after") ?? ca_str(args, "before") ?? "", .Some(ca_str(args, "window") ?? "active")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+        wi = at.wi
+        anchor = app.wins[wi].model.tree.sessions[at.i].id.clone()
+        place.workspace = app.wins[wi].model.tree.sessions[at.i].workspace.clone()
     } else {
         let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
         wi = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
@@ -571,9 +588,10 @@ priv fn ca_session_new(
                 .Err(e) => return .Fail(e),
             }
         } else if ca_str(args, "workspaceName") is .Some(name) {
+            if name.trim().is_empty() { return .Fail("workspace name must not be blank") }
             for w in app.wins[wi].model.tree.workspaces { if w.name == name && place.workspace.is_empty() { place.workspace = w.id.clone() } }
             if place.workspace.is_empty() {
-                if !ca_bool(args, "createWorkspace") { return .Fail("workspace not found: ${name}") }
+                if !ca_bool(args, "createWorkspace") { return .Fail("no workspace named \"${name}\" (pass --create-workspace to add it)") }
                 place.workspace = bt_fresh_id()
                 let _ = tr_add_workspace(mut app.wins[wi].model.tree, place.workspace, name, false)
             }
@@ -585,18 +603,12 @@ priv fn ca_session_new(
     let made: Result<str, str> = bt_create_session(
         mut app, win_id, place, cwd, ca_str(args, "command") ?? "", !ca_bool(args, "noSelect") && !away, mux, now_ns)
     let id: str = match made { .Ok(id) => id, .Err(e) => return .Fail(e) }
-    if tr_find_session(app.wins[wi].model.tree, id) is .Some(si) { app.wins[wi].model.tree.sessions[si].hold = ca_bool(args, "wait") }
-    for beside in ["after", "before"] {
-        if ca_str(args, beside) is .Some(target) {
-            match ca_resolve(app, false, target, .None) {
-                .Ok(at) if at.wi == wi => {
-                    let anchor: str = app.wins[wi].model.tree.sessions[at.i].id.clone()
-                    let _ = tr_move_beside(mut app.wins[wi].model.tree, id, anchor, beside == "after")
-                }
-                _ => {}
-            }
-        }
+    if tr_find_session(app.wins[wi].model.tree, id) is .Some(si) {
+        app.wins[wi].model.tree.sessions[si].hold = ca_bool(args, "wait")
+        app.wins[wi].model.tree.sessions[si].tint = tint
+        app.wins[wi].model.tree.sessions[si].tint_on = tint_on
     }
+    if !anchor.is_empty() { let _ = tr_move_beside(mut app.wins[wi].model.tree, id, anchor, rf_has(args, "after")) }
     .Id(id)
 }
 
@@ -615,7 +627,7 @@ priv fn ca_split(
     let shown: bool = panes.len() > 1u64 && !hidden
     // From a Mac that shows this session too: the focus here is not its user's.
     let keep: bool = ca_str(args, "focus") == .Some("keep")
-    let .Some(want) = ca_toggle(ca_str(args, "mode"), "on", "off", shown) else { return .Fail("invalid split mode") }
+    let .Some(want) = ca_toggle(ca_str(args, "mode"), "on", "off", shown) else { return .Fail("invalid split mode: ${ca_str(args, "mode") ?? ""}") }
     if want == shown { return .Id(id) }
     if !want || hidden {
         if app.wins[at.wi].model.tree.sessions[at.i].far is .Some(f) && f.link != .Connected { return .Fail("the origin of this session is not connected") }
@@ -648,7 +660,7 @@ priv fn ca_resize(
     let .Split { id, ratio, .. } = app.wins[at.wi].model.ws.tabs[ti].nodes[root] else { return .Fail("session has no split") }
     let next: f64 = match ca_f64(args, "ratio") {
         .Some(r) => r,
-        .None => match ca_f64(args, "ratioDelta") { .Some(d) => ratio.to_f64() + d, .None => return .Fail("session.resize requires a ratio") },
+        .None => ratio.to_f64() + (ca_f64(args, "ratioDelta") ?? 0.0f64),
     }
     let clamped: f32 = ly_clamp_ratio(next.to_f32())
     let before: u64 = app.wins[at.wi].model.ws.active
@@ -721,15 +733,11 @@ priv fn ca_close(
 }
 
 priv fn ca_move(mut app: BtApp, ids: [str], args: std.json.DocNode) -> CaRes {
-    let given: u64 = 0u64
-    for key in ["workspace", "after", "before", "to"] { if ca_str(args, key) is .Some(_) { given += 1u64 } }
-    if given != 1u64 { return .Fail("session.move takes one of a workspace, --to, --after or --before") }
-    if ids.len() > 1u64 && ca_str(args, "to") is .Some(_) { return .Fail("session.move --to moves one session") }
     for id in ids {
         let at: CaAt = match ca_resolve(app, false, id, ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
         let nested: bool = !app.wins[at.wi].model.tree.sessions[at.i].parent.is_empty()
         if ca_str(args, "to") is .Some(to) {
-            if !tr_reorder(mut app.wins[at.wi].model.tree, id, to) { return .Fail("session.move --to must be up, down, top or bottom") }
+            if !tr_reorder(mut app.wins[at.wi].model.tree, id, to) { return .Fail("session.move --to must be up|down|top|bottom") }
             continue
         }
         let mine: bool = ca_moves_selected(app.wins[at.wi].model, id)
@@ -920,6 +928,27 @@ priv fn ca_keep_visible(
     }
 }
 
+/// Gives a session just flagged the last place, and frees that of one that is not any more.
+priv fn ca_flags_changed(mut app: BtApp, wi: u64) {
+    let known: Vec<str> = app.wins[wi].model.tree.flagged_order.clone()
+    tr_settle_flags(mut app.wins[wi].model.tree, known.view_of())
+    tr_touch(mut app.wins[wi].model.tree)
+}
+
+/// `session.flag move`: another place in the order of the flagged sessions.
+priv fn ca_move_flag(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes {
+    let after: bool = rf_has(args, "after")
+    let window: Option<str> = .Some(app.wins[at.wi].model.uuid.clone())
+    let near: CaAt = match ca_resolve(app, false, ca_str(args, if after { "after" } else { "before" }) ?? "", window) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+    if near.i == at.i { return .Fail("a session cannot be its own anchor") }
+    let t: view TrTree = app.wins[at.wi].model.tree
+    if !t.sessions[at.i].flagged || !t.sessions[near.i].flagged { return .Fail("session.flag move needs a flagged session and a flagged anchor") }
+    let id: str = t.sessions[at.i].id.clone()
+    tr_move_flag(mut app.wins[at.wi].model.tree, at.i, near.i, after)
+    app.wins[at.wi].model.dirty = true
+    .Id(id)
+}
+
 /// Moves on from the session on screen when a snooze hides it. One that only the view leaves out stays.
 priv fn ca_leave_snoozed(mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
     app.wins[wi].model.dirty = true
@@ -933,24 +962,32 @@ priv fn ca_flag(
 ) needs { BtPaneHost } {
     if app.wins[wi].model.tree.sessions[i].flagged == on { return }
     app.wins[wi].model.tree.sessions[i].flagged = on
-    tr_touch(mut app.wins[wi].model.tree)
+    ca_flags_changed(mut app, wi)
+    ca_leave_unflagged(mut app, wi, mux, now_ns)
+}
+
+/// Goes to a shown session when a flag that is gone took the selected one out of the flagged view. A flag hides nothing in
+/// the other views: a projection goes by its own list, the tree by its workspaces.
+priv fn ca_leave_unflagged(
+    mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64,
+) needs { BtPaneHost } {
     app.wins[wi].model.dirty = true
-    // A flag hides nothing in the other views: a projection goes by its own list, the tree by its workspaces.
     let t: view TrTree = app.wins[wi].model.tree
     if t.flagged_only && t.projection.is_empty() { ca_keep_visible(mut app, wi, mux, now_ns) }
 }
 
 /// `session.search`: drives the pane's own find bar.
-priv fn ca_search(mut app: BtApp, wi: u64, pane: PaneId, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtPaneHost } {
-    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
+priv fn ca_search(mut app: BtApp, wi: u64, id: str, pane: PaneId, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtPaneHost } {
+    let to: str = ca_str(args, "to") ?? ""
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return if to == "close" { .Id(id.clone()) } else { .Fail("session not realized") } }
     let win_id: u64 = app.wins[wi].model.win_id
     app.wins[wi].model.dirty = true
-    let to: str = ca_str(args, "to") ?? ""
+    let open: bool = app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.Find(_)
     if to == "close" {
-        bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.CloseOverlay, mux, now_ns)
-        return .Done
+        if open { bt_send_pane_input(mut app, win_id, pane, ui.terminal.PaneInput.CloseOverlay, mux, now_ns) }
+        return .Id(id.clone())
     }
-    if !(app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.Find(_)) { bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.OpenFind, mux, now_ns) }
+    if !open { bt_send_pane_input(mut app, win_id, pane, ui.terminal.PaneInput.OpenFind, mux, now_ns) }
     if ca_str(args, "text") is .Some(needle) { app.wins[wi].model.panes[pi].state.set_find_query(needle) }
     if to == "next" || to == "prev" { app.wins[wi].model.panes[pi].state.find_next(if to == "next" { 1i64 } else { -1i64 }) }
     let (count, active): (u64, u64) = match app.wins[wi].model.panes[pi].state.overlay { .Find(bar) => (bar.matches.len(), bar.active), _ => (0u64, 0u64) }
@@ -1002,11 +1039,23 @@ priv fn ca_workspace(
     mut app: BtApp, cmd: str, target: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtPaneHost, std.sys.Clock, std.sys.Random } {
     if cmd == "workspace.new" {
-        let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
-        let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+        let (tint, tint_on): (str, u8) = match nt_new_tint(args) { .Ok(t) => t, .Err(e) => return .Fail(e) }
+        let (wi, seat): (u64, Option<u64>) = (0u64, .None)
+        if rf_any(args, ["after", "before"]) {
+            let at: CaAt = match ca_resolve(app, true, ca_str(args, "after") ?? ca_str(args, "before") ?? "", .Some(ca_str(args, "window") ?? "active")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+            wi = at.wi
+            seat = .Some(if rf_has(args, "after") { at.i + 1u64 } else { at.i })
+        } else {
+            let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+            wi = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+        }
         let id: str = bt_fresh_id()
-        let name: str = ca_str(args, "name") ?? "workspace ${app.wins[wi].model.tree.workspaces.len() + 1u64}"
-        let _ = tr_add_workspace(mut app.wins[wi].model.tree, id, name, ca_bool(args, "collapsed"))
+        let name: str = (ca_str(args, "name") ?? "").trim()
+        if name.is_empty() { name = "workspace ${app.wins[wi].model.tree.workspaces.len() + 1u64}" }
+        let k: u64 = tr_add_workspace(mut app.wins[wi].model.tree, id, name, ca_bool(args, "collapsed"))
+        app.wins[wi].model.tree.workspaces[k].tint = tint
+        app.wins[wi].model.tree.workspaces[k].tint_on = tint_on
+        if seat is .Some(n) { tr_seat_workspace(mut app.wins[wi].model.tree, k, n) }
         return .Id(id)
     }
     if cmd == "workspace.filter" {
@@ -1035,7 +1084,7 @@ priv fn ca_workspace(
             ca_keep_visible(mut app, at.wi, mux, now_ns)
         }
         "workspace.tint" => {
-            let (tint, on): (str, u8) = match nt_parse_tint(args, app.wins[at.wi].model.tree.workspaces[at.i].tint_on, app.wins[at.wi].model.tree.workspaces[at.i].tint) { .Ok(t) => t, .Err(e) => return .Fail(e) }
+            let (tint, on): (str, u8) = match nt_parse_tint(cmd, args, app.wins[at.wi].model.tree.workspaces[at.i].tint_on, app.wins[at.wi].model.tree.workspaces[at.i].tint) { .Ok(t) => t, .Err(e) => return .Fail(e) }
             app.wins[at.wi].model.tree.workspaces[at.i].tint = tint
             app.wins[at.wi].model.tree.workspaces[at.i].tint_on = on
         }
@@ -1043,9 +1092,10 @@ priv fn ca_workspace(
             let members: Vec<u64> = tr_workspace_sessions(app.wins[at.wi].model.tree, id)
             let every: bool = members.len() > 0u64
             for i in members { if !app.wins[at.wi].model.tree.sessions[i].flagged { every = false } }
-            let .Some(on) = ca_toggle(ca_str(args, "mode"), "on", "off", every) else { return .Fail("invalid flag mode") }
+            let .Some(on) = ca_toggle(ca_str(args, "mode"), "on", "off", every) else { return .Fail("invalid workspace flag mode: ${ca_str(args, "mode") ?? ""}") }
             for i in members { app.wins[at.wi].model.tree.sessions[i].flagged = on }
-            ca_keep_visible(mut app, at.wi, mux, now_ns)
+            ca_flags_changed(mut app, at.wi)
+            ca_leave_unflagged(mut app, at.wi, mux, now_ns)
         }
         // `mode` toggle is this app's own, for the key.
         "workspace.collapse" => { app.wins[at.wi].model.tree.workspaces[at.i].collapsed = ca_str(args, "mode") != .Some("toggle") || !app.wins[at.wi].model.tree.workspaces[at.i].collapsed }
@@ -1095,6 +1145,17 @@ priv fn ca_session(
 ) -> CaRes needs { BtHost } {
     if cmd == "session.new" { return ca_session_new(mut app, args, .None, mux, now_ns) }
     if cmd == "session.go" { return ca_go(mut app, args, mux, now_ns) }
+    if cmd == "session.flag" && nt_clears(args) {
+        // About the whole window: the target does not matter, and there may be none.
+        let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+        let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+        for i in 0..app.wins[wi].model.tree.sessions.len() { app.wins[wi].model.tree.sessions[i].flagged = false }
+        // A session that comes back after this goes last too.
+        app.wins[wi].model.tree.flagged_order = Vec.new<str>()
+        tr_touch(mut app.wins[wi].model.tree)
+        app.wins[wi].model.dirty = true
+        return .Done
+    }
     if cmd == "session.duplicate" || cmd == "session.companion.move" || cmd == "session.companion.promote" || cmd == "session.companion.convert" {
         return match ca_resolve(app, false, target, ca_str(args, "window")) { .Ok(at) => ca_regroup(mut app, cmd, at, args, mux, now_ns), .Err(e) => .Fail(e.clone()) }
     }
@@ -1141,18 +1202,13 @@ priv fn ca_session(
         }
         "session.background" => bk_command(mut app, at, args),
         "session.context" => {
-            app.wins[wi].model.tree.sessions[at.i].context = ca_str(args, "text") ?? ""
+            app.wins[wi].model.tree.sessions[at.i].context = (ca_str(args, "text") ?? "").trim()
             tr_touch(mut app.wins[wi].model.tree)
             .Id(id)
         }
-        "session.flag" if ca_str(args, "mode") == .Some("clear") => {
-            for i in 0..app.wins[wi].model.tree.sessions.len() { app.wins[wi].model.tree.sessions[i].flagged = false }
-            tr_touch(mut app.wins[wi].model.tree)
-            ca_keep_visible(mut app, wi, mux, now_ns)
-            .Id(id)
-        }
+        "session.flag" if ca_str(args, "mode") == .Some("move") => ca_move_flag(mut app, at, args),
         "session.flag" => {
-            let .Some(on) = ca_toggle(ca_str(args, "mode"), "on", "off", app.wins[wi].model.tree.sessions[at.i].flagged) else { return .Fail("invalid flag mode") }
+            let .Some(on) = ca_toggle(ca_str(args, "mode"), "on", "off", app.wins[wi].model.tree.sessions[at.i].flagged) else { return .Fail("invalid flag mode: ${ca_str(args, "mode") ?? ""}") }
             ca_flag(mut app, wi, at.i, on, mux, now_ns)
             .Id(id)
         }
@@ -1200,13 +1256,17 @@ priv fn ca_session(
             if picked.is_empty() { .Fail("no selection") } else { ca_one("text", picked) }
         }
         "session.paste" | "session.paste.text" | "session.selectall" | "session.search" => {
-            let bare: CaBare = if cmd == "session.search" { .OnScreen } else { .Main }
+            let bare: CaBare = if cmd == "session.search" { .Searched } else { .Main }
             let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, bare) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             if cmd == "session.search" {
-                sn_open(mut app.wins[wi].model.tree, at.i)
-                let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
-                bt_show_tab(mut app, win_id, tab, mux, now_ns)
-                return ca_search(mut app, wi, pane, args, mux, now_ns)
+                if rf_unknown(args, "to", " next prev close ") is .Some(_) { return .Fail("session.search --to must be next|prev|close") }
+                // To end a search nobody has to look at the session.
+                if ca_str(args, "to") != .Some("close") {
+                    sn_open(mut app.wins[wi].model.tree, at.i)
+                    let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
+                    bt_show_tab(mut app, win_id, tab, mux, now_ns)
+                }
+                return ca_search(mut app, wi, id, pane, args, mux, now_ns)
             }
             let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
             if cmd == "session.selectall" {
@@ -1743,6 +1803,8 @@ priv fn ca_run(
     let args: std.json.DocNode = match root.get("args") { .Some(a) => a, .None => root }
     let target: Option<str> = ca_str(root, "target")
     let to: str = target ?? "active"
+    let wrong: str = rf_refusal(cmd, args)
+    if !wrong.is_empty() { return .Fail(wrong) }
     let barred: str = pr_refusal(app, cmd, to, args)
     if !barred.is_empty() { return .Fail(barred) }
     if mi_forward(mut app, cmd, target, args, now_ns) is .Some(sent) { return sent.clone() }
