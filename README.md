@@ -119,10 +119,32 @@ own link between Macs, which this app replaces: `zmx.present` `catalog.op` `cata
 
 ## Notifications
 
-A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. A click goes to the session it came
-from. The session on screen posts none, except through `notify`, and a snoozed one stays quiet. Coming to a session
-takes its notifications out of Notification Center. macOS has to allow them for AgtermBlood in System Settings ▸
-Notifications; while it does not, they are dropped without a word.
+A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. Without a title it has the session's
+name. A click goes to the session it came from. Each one raises the session's unseen count, on its row, its workspace
+and, for all windows together, on the Dock icon (99 at most), and sends a `notify` event, which runs `notify` hooks.
+
+Of the programs' notifications those less than a second after the last one are dropped, whatever session they come from,
+and for five seconds one that only repeats it. `notify` has no such limit.
+
+The pane you type in posts none, except through `notify`. A snoozed session shows no banner and its count is in no
+total until it wakes; `tree` reports it as `unseen` all the same. Coming to a session, its other pane or its window
+clears the count and takes its notifications out of Notification Center. A key clears the count alone, and
+`session type` leaves it.
+
+A custom command or a hook that fails while the app is in the background posts a notification, a hook once until it
+succeeds or the hooks are reloaded.
+
+macOS asks once whether AgtermBlood may notify, and notifications wait for the answer. If it is no, `notify` says so in
+`result.text`, and so does Settings ▸ Notifications, which leads to the place in System Settings. That page, or
+`config.toml`, has the rest:
+
+| Key | Values | |
+|---|---|---|
+| `notification_banners` | `true`, `false` | Without banners the counts and events stay, and `notify` says that it posted none |
+| `notification_badges` | `true`, `false` | Whether counts show on rows and the Dock icon. They are kept meanwhile |
+| `badge_reset` | `first-key`, `enter`, `never` | Which key typed in a session clears its count |
+| `dock_bounce` | `off`, `once`, `until-focused` | How the Dock icon bounces for one that comes in the background, with banners off too |
+| `notification_sound` | a system sound, `""` | What the banner of a session plays; that of a failed command or hook is silent |
 
 ## Agent status
 
@@ -184,9 +206,9 @@ palette, or use the CLI:
 
 - ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
-- Name, status with its color, shape and blinking, context, badge, info line, HUD and progress bars show here too. An
-  info line or a HUD of this Mac goes before the host's, and a HUD leaves when its time is over there. The terminal takes
-  the size of whoever typed last.
+- Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too, and the
+  badge as far as it rose while connected. An info line or a HUD of this Mac goes before the host's, and a HUD leaves
+  when its time is over there. The terminal takes the size of whoever typed last.
 - A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
   yours. Hiding and showing it here does the same there. A pane closed here stays away until you split again.
 - A companion made there later comes under the row by itself, without being selected. One you close here does not come
