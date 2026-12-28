@@ -180,6 +180,7 @@ priv struct BtApp {
     inline_locals: Vec<BtInlineLocal>,
     /// Connections to holders that are not a pane's yet.
     priv meeting: Vec<MtLink> = Vec.new<MtLink>(),
+    priv adrift: Vec<RlPane> = Vec.new<RlPane>(),
     /// The panes the reader was last told nobody sees.
     quiet: Vec<u64>,
     ev_buf: buf<ui.engine.HostEvent>,
@@ -498,6 +499,7 @@ priv fn bt_apply_mux_events(
     for ev in move events {
         match move ev {
             .Output { mux_id, bytes } => {
+                rl_heard(mut app, mux_id)
                 if bt_find_pane_by_mux(app.wins.view_of(), mux_id) is .Some((win_id, pane_id)) {
                     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
                     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { continue }
@@ -527,7 +529,8 @@ priv fn bt_apply_mux_events(
                 cp_write(mut app, win_id, pane_id, text)
             },
             .Missed { mux_id, text } => mt_missed(mut app, mux_id, text, now_ns),
-            .Whole { mux_id } => mt_whole(mut app, mux_id),
+            .Whole { mux_id, brief } => mt_whole(mut app, mux_id, brief, mux, now_ns),
+            .Lost { mux_id } => rl_lost(mut app, mux_id, now_ns),
             .Password { mux_id, enabled } => {
                 if bt_find_pane_by_mux(app.wins.view_of(), mux_id) is .Some((win_id, pane_id)) {
                     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -556,7 +559,7 @@ priv fn bt_apply_mux_events(
                             if !app.wins[wi2].model.panes[pi2].exited_banner {
                                 app.wins[wi2].model.panes[pi2].exited_banner = true
                                 app.wins[wi2].model.panes[pi2].far_end = far
-                                if far is .Some(_) { rh_pane_ended(mut app, wi2, pi2, now_ns) }
+                                if far is .Some(_) { rh_pane_ended(mut app, wi2, pi2, exit_status, now_ns) }
                                 let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
                                 // A pane of another Mac keeps its last screen, under a panel.
                                 if far is .None { dm_feed_text(mut app.wins[wi2].model.panes[pi2].state, std.text.concat(status, close_hint), now_ns, mut actions) }
@@ -693,13 +696,22 @@ priv fn bt_tell_quiet(mut app: BtApp, mux: view BtMux) {
     app.quiet = move quiet
 }
 
+/// Until a connection to a holder, a first one or one made again, needs the loop.
+priv fn bt_links_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
+    match (mt_due_ms(app, now_ns), rl_due_ms(app, now_ns)) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, b) => b,
+    }
+}
+
 /// Until the next whole turn of the loop, and whether that one only looks around: no window has anything to do by then.
 priv fn bt_compute_due_ms(app: BtApp, calm: bool, now_ns: u64) -> (u64, bool) {
     let own: u64 = std.u64.MAX
     for w in app.wins { own = bt_win_due_ms(w, now_ns, own) }
     if app.inline_locals.len() > 0u64 { return (std.num.min(own, 4u64), false) }
     if app.agent.clearing { return (std.num.min(own, 50u64), false) }
-    if mt_due_ms(app, now_ns) is .Some(ms) { return (std.num.min(own, ms), false) }
+    if bt_links_due_ms(app, now_ns) is .Some(ms) { return (std.num.min(own, ms), false) }
     // A page that follows a log is as fresh as this wait is short.
     let idle: u64 = if !app.agent.page_live.is_empty() { bt_IDLE_POLL_MS / 2u64 } else if calm { bt_CALM_POLL_MS } else { bt_IDLE_POLL_MS }
     if own <= idle { (own, false) } else { (idle, true) }
@@ -733,7 +745,7 @@ priv fn bt_wait_turn(
         // With no time to rest, events are read all the same: a timer that is late every time would shut them out.
         if !rests || ended { bt_poll_all_windows(mut app, mux, wait_ms, mut polled) }
         none = !app.is_headless
-        if polled.len() > 0u64 { return false }
+        if polled.len() > 0u64 || NvSys.term_asked() == 1u64 { return false }
         let events: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
         if events.len() > 0u64 { app.held = move events; return false }
         let woke_ns: u64 = std.sys.Clock.now()
@@ -768,9 +780,17 @@ priv fn bt_poll_all_windows(
     }
     let ids: Vec<u64> = [first_id]
     for w in app.wins { if w.model.win_id != first_id { ids.push(w.model.win_id) } }
-    for id in ids {
-        let evs: Vec<(ui.engine.HostEvent, str)> = lv_poll(mut app, mux, id, if id == first_id { wait_ms } else { 0u64 })
-        if evs.len() > 0u64 { out.push((id, move evs)) }
+    let wait: u64 = wait_ms
+    loop {
+        for id in ids {
+            let evs: Vec<(ui.engine.HostEvent, str)> = lv_poll(mut app, mux, id, if id == first_id { wait } else { 0u64 })
+            if evs.len() > 0u64 { out.push((id, move evs)) }
+            if id == first_id { NvSys.taken_mark() }
+        }
+        // A poll takes the events of all windows from AppKit. One for a window that was already read lies where a rest does
+        // not see it, so it is read now. Once there is something, the next wait is a poll, and that one sees it.
+        if out.len() > 0u64 || NvSys.taken_more() == 0u64 { return }
+        wait = 0u64
     }
 }
 
@@ -865,6 +885,7 @@ priv fn bt_run_app_inner(
     }
     bt_sync_hotkey(mut app, mux, now0)
     NvSys.watch_term()
+    if !app.serving { NvSys.term_wakes() }
     NvSys.banners()
     let _ = NvSys.notes_allowed(0u64)
     NvSys.menu_keys()
@@ -900,6 +921,7 @@ priv fn bt_run_app_inner(
             // After the first pass, which counts the restored selection as a visit and would end the status.
             dn_settle(mut app)
         }
+        if !app.quitting && rl_step(mut app, mux, now_ns) { calm = false }
         if !app.quitting && mt_step(mut app, mux) { calm = false }
         if app.quitting || app.wins.len() == 0u64 {
             if app.serving && !app.quitting { continue }
@@ -907,7 +929,7 @@ priv fn bt_run_app_inner(
         }
         if !calm { bt_tell_quiet(mut app, mux) }
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
-        if app.serving { NvSys.nap(mt_due_ms(app, now_ns) ?? bt_SERVE_NAP_MS) } else { calm = bt_wait_turn(mut app, mux, calm, mut polled) }
+        if app.serving { NvSys.nap(bt_links_due_ms(app, now_ns) ?? bt_SERVE_NAP_MS) } else { calm = bt_wait_turn(mut app, mux, calm, mut polled) }
         let ev_now_ns: u64 = std.sys.Clock.now()
         for pair in move polled {
             let (wid, evs) = move pair

@@ -265,8 +265,11 @@ priv enum BtMuxEvent {
     Copied { mux_id: u64, text: str },
     /// What the program announced while no window was attached.
     Missed { mux_id: u64, text: str },
-    /// The history asked for is in the output before this.
-    Whole { mux_id: u64 },
+    /// The replay asked for is in the output before this. `brief`: it was the screen alone.
+    Whole { mux_id: u64, brief: bool },
+    /// The connection to the pane's holder is gone, without a word about the program. What is sent to the pane from now on
+    /// waits for the `Add` or the `Remove` that has to follow.
+    Lost { mux_id: u64 },
     Exited { mux_id: u64, exit_status: pty.ExitStatus, status: str },
     StreamClosed { mux_id: u64 },
 }
@@ -303,6 +306,8 @@ priv struct BtMuxSlot {
     closed_sent: bool,
     last_pw: bool,
     last_pw_check_ns: u64,
+    /// What was sent since its connection failed, before that is found out by reading; see `BtMuxAdrift`.
+    left: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>(),
 }
 
 /// Allocates heap-boxed shared state for the multiplexed PTY worker (single-element `Vec`
@@ -567,7 +572,8 @@ priv fn bt_mux_flush_tx_parts(
         let flush_err: bool = io_flush(mut local)
         if flush_err {
             io_clear_tx(mut local)
-            dm_shrink_tx_out(mut tx_buf, mut tx_off)
+            // The next connection to a holder takes it.
+            if !io_is_kept(local) { dm_shrink_tx_out(mut tx_buf, mut tx_off) }
             return
         }
     }
@@ -594,7 +600,7 @@ priv fn bt_mux_flush_tx_parts(
         } else {
             if hard_err {
                 io_clear_tx(mut local)
-                dm_shrink_tx_out(mut tx_buf, mut tx_off)
+                if !io_is_kept(local) { dm_shrink_tx_out(mut tx_buf, mut tx_off) }
             }
             break
         }
@@ -614,6 +620,7 @@ priv fn bt_mux_send_tx_slot(
     if data.len == 0u64 {
         return
     }
+    if slot.left.len() > 0u64 { bt_mux_leave(mut slot.left, data); return }
     if slot.tx_off < slot.tx_buf.len() {
         bt_mux_queue_tx_bytes(mut slot, data)
         bt_mux_flush_tx_slot(mut slot)
@@ -623,6 +630,7 @@ priv fn bt_mux_send_tx_slot(
         let flush_err: bool = io_flush(mut slot.local)
         if flush_err {
             io_clear_tx(mut slot.local)
+            if io_is_kept(slot.local) { bt_mux_leave(mut slot.left, data) }
             return
         }
     }
@@ -645,6 +653,7 @@ priv fn bt_mux_send_tx_slot(
             sent += take_now
         } else if hard_err {
             io_clear_tx(mut slot.local)
+            if io_is_kept(slot.local) { bt_mux_leave(mut slot.left, data[sent..data.len]) }
             return
         } else {
             break
@@ -727,8 +736,45 @@ priv fn bt_mux_pw_every(slot: BtMuxSlot, now_ns: u64) -> u64 {
     if slot.quiet || dm_elapsed_ns(slot.busy_ns, now_ns) >= bt_MUX_BUSY_NS { bt_MUX_REST_PW_NS } else { dm_LINE_MODE_CHECK_INTERVAL_NS }
 }
 
-priv fn bt_mux_send(mut slots: Vec<BtMuxSlot>, mux_id: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+/// What was not sent to a pane whose connection is lost.
+priv struct BtMuxAdrift {
+    mux_id: u64,
+    /// Each send by itself, for the holder judges every piece by its start: an answer of the terminal, or typing.
+    left: Vec<std.bytes.Bytes>,
+}
+
+priv fn bt_mux_leave(mut left: Vec<std.bytes.Bytes>, bytes: [u8]) needs { std.Log } {
+    let size: u64 = bytes.len()
+    for b in left { size += b.len() }
+    if size > bt_MUX_MAX_TX_PER_PANE {
+        std.Log.log(.Warn, "bterm", "too much waits for a lost connection; dropping a write", [.Uint("incoming", bytes.len())])
+        return
+    }
+    let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+    piece.push_bytes(bytes)
+    left.push(move piece)
+}
+
+/// Takes what waits for this pane.
+priv fn bt_mux_take_adrift(mut adrift: Vec<BtMuxAdrift>, mux_id: u64) -> Vec<std.bytes.Bytes> {
+    for i in 0..adrift.len() {
+        if adrift[i].mux_id != mux_id { continue }
+        let .Some(a) = adrift.try_remove(i) else { break }
+        let BtMuxAdrift { left, .. } = move a
+        return move left
+    }
+    Vec.new<std.bytes.Bytes>()
+}
+
+priv fn bt_mux_send(
+    mut slots: Vec<BtMuxSlot>, mut adrift: Vec<BtMuxAdrift>, mux_id: u64, bytes: [u8],
+) needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     if bytes.len() == 0u64 { return }
+    for i in 0..adrift.len() {
+        if adrift[i].mux_id != mux_id { continue }
+        bt_mux_leave(mut adrift[i].left, bytes)
+        return
+    }
     if bt_mux_find_slot(slots, mux_id) is .Some(idx) && !slots[idx].draining {
         slots[idx].busy_ns = std.sys.Clock.now()
         bt_mux_send_tx_slot(mut slots[idx], bytes)
@@ -766,6 +812,7 @@ priv fn bt_mux_worker_main(
         return
     }
     let slots: Vec<BtMuxSlot> = Vec.new<BtMuxSlot>()
+    let adrift: Vec<BtMuxAdrift> = Vec.new<BtMuxAdrift>()
     let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
     let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bt_MUX_READ_CAP)
     let out_events: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
@@ -798,7 +845,7 @@ priv fn bt_mux_worker_main(
         })
         let .Some(cmds) = move step_opt else {
             // What was sent before the end still goes out: a shell in a holder lives on, and may wait for an answer.
-            for (mux_id, bytes) in bt_mux_unsent(shared) { bt_mux_send(mut slots, mux_id, bytes.view_of()) }
+            for (mux_id, bytes) in bt_mux_unsent(shared) { bt_mux_send(mut slots, mut adrift, mux_id, bytes.view_of()) }
             break
         }
         for cmd in move cmds {
@@ -806,6 +853,7 @@ priv fn bt_mux_worker_main(
                 .Add { mux_id, local } => {
                     bt_mux_remove_slot(mut slots, mut poller, mux_id)
                     let pty_fd: i32 = io_raw_fd(local)
+                    let left: Vec<std.bytes.Bytes> = bt_mux_take_adrift(mut adrift, mux_id)
                     slots.push(BtMuxSlot {
                         mux_id,
                         local: move local,
@@ -821,11 +869,14 @@ priv fn bt_mux_worker_main(
                         last_pw: false,
                         last_pw_check_ns: 0u64,
                     })
+                    let at: u64 = slots.len() - 1u64
+                    for b in left { bt_mux_send_tx_slot(mut slots[at], b.view_of()) }
                 }
                 .Remove { mux_id } => {
                     bt_mux_remove_slot(mut slots, mut poller, mux_id)
+                    let _ = bt_mux_take_adrift(mut adrift, mux_id)
                 }
-                .Send { mux_id, bytes } => bt_mux_send(mut slots, mux_id, bytes.view_of())
+                .Send { mux_id, bytes } => bt_mux_send(mut slots, mut adrift, mux_id, bytes.view_of())
                 .History { mux_id, size, shown } => if bt_mux_find_slot(slots, mux_id) is .Some(idx) && !slots[idx].draining {
                     io_history(mut slots[idx].local, size, shown)
                     slots[idx].ready = true
@@ -893,7 +944,8 @@ priv fn bt_mux_worker_main(
                             }
                             .Eof => {
                                 slots[i].draining = true
-                                dm_shrink_tx_out(mut slots[i].tx_buf, mut slots[i].tx_off)
+                                // What waits for a holder waits on; see `BtMuxAdrift`.
+                                if !io_is_lost(slots[i].local) { dm_shrink_tx_out(mut slots[i].tx_buf, mut slots[i].tx_off) }
                                 let sfd: i32 = slots[i].fd
                                 let reg: u8 = slots[i].reg_state
                                 if sfd >= 0i32 && reg != 0u8 {
@@ -925,7 +977,7 @@ priv fn bt_mux_worker_main(
                     }
                 }
                 if io_take_copied(mut slots[i].local) is .Some(text) { out_events.push(BtMuxEvent.Copied { mux_id: slot_id, text }) }
-                if io_take_told(mut slots[i].local) { out_events.push(BtMuxEvent.Whole { mux_id: slot_id }) }
+                if io_take_told(mut slots[i].local) is .Some(brief) { out_events.push(BtMuxEvent.Whole { mux_id: slot_id, brief }) }
                 if !slots[i].draining {
                     // On a common beat, so that a hundred panes are one wake-up.
                     let every_ns: u64 = bt_mux_pw_every(slots[i], now_ns)
@@ -939,7 +991,16 @@ priv fn bt_mux_worker_main(
                     }
                 }
             }
-            if slots[i].draining {
+            if slots[i].draining && io_is_lost(slots[i].local) {
+                let left: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+                if slots[i].tx_off < slots[i].tx_buf.len() { bt_mux_leave(mut left, slots[i].tx_buf.view_of()[slots[i].tx_off..slots[i].tx_buf.len()]) }
+                let later: Vec<std.bytes.Bytes> = std.mem.replace(mut slots[i].left, Vec.new<std.bytes.Bytes>())
+                for b in move later { left.push(move b) }
+                adrift.push(BtMuxAdrift { mux_id: slot_id, left: move left })
+                out_events.push(BtMuxEvent.Lost { mux_id: slot_id })
+                bt_mux_remove_slot(mut slots, mut poller, slot_id)
+                removed = true
+            } else if slots[i].draining {
                 match io_try_wait(mut slots[i].local) {
                     .Some(st) => {
                         let status: str = dm_format_exit_status(st)
@@ -1056,6 +1117,8 @@ priv fn bt_mux_worker_main(
             wi += 1u64
         }
         if hit_read_cap {
+            // There is more to read at once, but only the poller tells that other panes have something too.
+            let _ = dm_poll_wait(mut poller, mut poll_events, .Some(0u64), mut reported_poll_err)
             continue
         }
         let timeout_ns: Option<u64> = if need_short_poll {
