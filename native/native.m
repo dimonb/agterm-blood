@@ -1224,8 +1224,11 @@ static BOOL stock_has(NSString *key, NSEventModifierFlags mods) {
 @interface AgbMenu : NSMenu <NSMenuDelegate>
 @end
 
+/// While the bar looks for a key, no menu shows any, nor does a submenu that AppKit fills for it.
+static BOOL g_asked;
+
 @implementation AgbMenu {
-    BOOL _asked, _open;
+    BOOL _open;
 }
 
 - (instancetype)initWithTitle:(NSString *)title {
@@ -1245,7 +1248,7 @@ static BOOL stock_has(NSString *key, NSEventModifierFlags mods) {
 /// Of two rows with one key AppKit empties one for good, and Window > Close changes its own with the window in front.
 /// So own rows have their keys only while the menu is open, and none that a stock row has then.
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    if (!_asked) [self show_keys:YES];
+    if (!g_asked) [self show_keys:YES];
 }
 
 - (void)menuWillOpen:(NSMenu *)menu { _open = YES; }
@@ -1256,12 +1259,12 @@ static BOOL stock_has(NSString *key, NSEventModifierFlags mods) {
 }
 
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
-    if (_asked) return NO;
-    _asked = YES;
+    if (g_asked) return NO;
+    g_asked = YES;
     [self show_keys:NO];
     BOOL took = [super performKeyEquivalent:event];
     [self show_keys:_open];
-    _asked = NO;
+    g_asked = NO;
     return took;
 }
 @end
@@ -1436,7 +1439,7 @@ void agb_activate(void) {
 
 @implementation UiAppDelegate (Agb)
 - (NSMenu *)applicationDockMenu:(NSApplication *)app {
-    // The Dock shows it while the app may make the next one, and the items do not hold their targets.
+    // The Dock shows it while the app may make the next one, which would free this one with its items.
     static NSMenu *shown;
     return shown = g_dock;
 }
