@@ -548,13 +548,13 @@ priv fn bt_closes_on_exit(mut app: BtApp, win_id: u64, pane: PaneId, mux_id: u64
     status.is_success() || mux_id != app.initial_cmd_mux_id
 }
 
-/// Asks for a new name of a session or workspace, starting from the one it has.
+/// Asks in a dialog for a new name of a session or workspace that the sidebar has no row for, starting from the one it has.
 priv fn bt_ask_name(mut m: BtWinModel, workspace: bool, id: str, name: str) {
     m.field.set(name)
     m.overlay = if workspace {
-        BtOverlay.Prompt { label: "Workspace name", asks: .WorkspaceName(id.clone()) }
+        BtOverlay.Prompt { label: "Workspace name", asks: .WorkspaceName { id: id.clone(), was: name.clone() } }
     } else {
-        BtOverlay.Prompt { label: "Session name", asks: .SessionName(id.clone()) }
+        BtOverlay.Prompt { label: "Session name", asks: .SessionName { id: id.clone(), was: name.clone() } }
     }
     m.dirty = true
 }
@@ -563,18 +563,17 @@ priv fn bt_is_far(t: TrTree, id: str) -> bool {
     match tr_find_session(t, id) { .Some(i) => t.sessions[i].far is .Some(_), .None => false }
 }
 
-/// Takes the text typed in the window's prompt. An empty one leaves the prompt open.
+/// Takes the text typed in the window's prompt. An empty one leaves the prompt open, except for a session: that gets its
+/// automatic name back.
 priv fn bt_answer_prompt(mut app: BtApp, win_id: u64) {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let text: str = app.wins[wi].model.field.value.clone()
     let asks: BtPromptFor = match app.wins[wi].model.overlay { .Prompt { asks, .. } => asks.clone(), _ => return }
-    // On another Mac an empty name brings the automatic one back.
-    let far: bool = match asks { .SessionName(id) => bt_is_far(app.wins[wi].model.tree, id), _ => false }
-    if text.is_empty() && !far { return }
+    if text.is_empty() && !(asks is .SessionName { .. }) { return }
     match asks {
         .Caller => { let _ = bt_answer_pick(mut app, win_id, std.u64.MAX) }
-        .SessionName(id) => bt_rename(mut app, wi, false, id, text),
-        .WorkspaceName(id) => bt_rename(mut app, wi, true, id, text),
+        .SessionName { id, was } => rn_take(mut app, wi, false, id, was, text),
+        .WorkspaceName { id, was } => rn_take(mut app, wi, true, id, was, text),
     }
     app.wins[wi].model.overlay = BtOverlay.None
     app.wins[wi].model.dirty = true
@@ -614,8 +613,7 @@ priv fn bt_exec_session_action(
         }
         .RenameWorkspace => {
             if tr_find_workspace(app.wins[wi].model.tree, app.wins[wi].model.tree.active_workspace) is .Some(w) {
-                let (id, name) = (app.wins[wi].model.tree.workspaces[w].id.clone(), app.wins[wi].model.tree.workspaces[w].name.clone())
-                bt_ask_name(mut app.wins[wi].model, true, id, name)
+                rn_begin(mut app, win_id, true, app.wins[wi].model.tree.workspaces[w].id.clone(), now_ns)
             }
             return
         }
@@ -624,10 +622,7 @@ priv fn bt_exec_session_action(
     let .Some(si) = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) else { return }
     let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
     match action {
-        .RenameSession => {
-            let name: str = app.wins[wi].model.tree.sessions[si].name.clone()
-            bt_ask_name(mut app.wins[wi].model, false, id, name)
-        }
+        .RenameSession => rn_begin(mut app, win_id, false, id, now_ns),
         .NewCompanion if mi_of(app, wi) is .Some(_) => mi_todo(mut app, wi, "session.companion.new", id, []),
         .NewCompanion => {
             let cwd: str = bt_focused_cwd(app, win_id)
@@ -695,7 +690,7 @@ priv const BT_NOTIFY_OWN: str = "notify"
 
 /// Whether the keys go to `pane` now, not to a sheet or its find bar: what it says needs no notification.
 priv fn bt_types_in(m: BtWinModel, pane: PaneId) -> bool {
-    if !m.is_focused || bt_modal(m) || ly_active_pane(m.ws) != .Some(pane) { return false }
+    if !m.is_focused || bt_modal(m) || m.rename is .Some(_) || ly_active_pane(m.ws) != .Some(pane) { return false }
     match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => m.panes[pi].state.overlay is ui.terminal.Overlay.None, .None => true }
 }
 
@@ -824,14 +819,20 @@ priv fn bt_handle_side_msg(
 ) needs { BtPaneHost, std.sys.Random } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     app.wins[wi].model.dirty = true
-    if bt_open_row_menu(mut app.wins[wi], msg) { return }
     match msg {
         .SideSession(raw) => {
-            if tr_find_tab(app.wins[wi].model.tree, TabId { raw }) is .Some(i) { sn_open(mut app.wins[wi].model.tree, i) }
+            if tr_find_tab(app.wins[wi].model.tree, TabId { raw }) is .Some(i) {
+                let id: str = app.wins[wi].model.tree.sessions[i].id.clone()
+                if rn_clicked(mut app.wins[wi], false, id, now_ns) { rn_begin(mut app, win_id, false, id, now_ns); return }
+                sn_open(mut app.wins[wi].model.tree, i)
+            }
             bt_show_tab(mut app, win_id, TabId { raw }, mux, now_ns)
         }
+        .SideWorkspace(w) => rn_workspace_clicked(mut app, win_id, w, now_ns),
         .SideFoldWorkspace(w) => {
             if w < app.wins[wi].model.tree.workspaces.len() && tr_has_rows(app.wins[wi].model.tree, w) {
+                let id: str = app.wins[wi].model.tree.workspaces[w].id.clone()
+                rn_unfold_later(mut app.wins[wi].model, id)
                 app.wins[wi].model.tree.workspaces[w].collapsed = !app.wins[wi].model.tree.workspaces[w].collapsed
                 tr_touch(mut app.wins[wi].model.tree)
             }
@@ -958,7 +959,9 @@ priv fn bt_sync_tree(
     bt_notes_expire(mut app, now_ns)
     for win_id in ids {
         sn_arrive(mut app, win_id, mux, now_ns)
-        let composing: bool = match bt_find_win_idx(app.wins.view_of(), win_id) { .Some(w) => fw_composing(app.wins[w].sh), .None => false }
+        rn_settle(mut app, win_id)
+        // A name being typed holds auto-follow up as unfinished text in a terminal does.
+        let composing: bool = match bt_find_win_idx(app.wins.view_of(), win_id) { .Some(w) => fw_composing(app.wins[w].sh) || app.wins[w].model.rename is .Some(_), .None => false }
         fw_tick(mut app, win_id, composing, mux, now_ns)
         bt_settle_covers(mut app, win_id, mux, now_ns)
         bt_realize_active(mut app, win_id, mux, now_ns)

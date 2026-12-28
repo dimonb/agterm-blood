@@ -3,19 +3,35 @@
 namespace bterm
 
 priv const MN_ROW_H_PT: f32 = 26.0
+priv const MN_RULE_H_PT: f32 = 9.0
+priv const MN_HEAD_H_PT: f32 = 22.0
 priv const MN_WIDTH_PT: f32 = 236.0
+/// Between a menu's edge and its first row.
+priv const MN_PAD_PT: f32 = 6.0
+/// How long a drag rests on a folded workspace before that unfolds, as in agterm.
+priv const MN_SPRING_NS: u64 = 650_000_000u64
 
 /// What a menu row does. `label` empty draws a rule, and `Nothing` under a label a dimmed item.
+@derive(Eq, Show)
 priv struct MnItem {
     priv label: str,
     priv act: MnAct,
     /// The choice in force, which gets a check mark.
     priv on: bool = false,
+    /// A title over the rows below it.
+    priv head: bool = false,
+    /// The tint whose color the row shows.
+    priv swatch: str = "",
+    /// What `Open` opens.
+    priv sub: Vec<MnItem> = Vec.new<MnItem>(),
 }
 
+@derive(Eq, Show)
 priv enum MnAct {
     /// A whole control request.
     Run(str),
+    /// The submenu beside the row.
+    Open,
     Rename,
     /// Asks first when something runs.
     Close,
@@ -23,7 +39,32 @@ priv enum MnAct {
     NewSession,
     /// The same in a directory picked in a dialog.
     OpenDirectory,
+    /// Where the row's tint shows, in the bits of `tint_on`.
+    TintOn(u8),
     Nothing,
+}
+
+/// A right-click menu while it is open. Its items are those of the moment it opened: what goes on meanwhile moves none
+/// of them under the pointer.
+@derive(Eq, Show)
+priv struct MnOpen {
+    /// The workspace or session `id` is what the menu is about.
+    priv workspace: bool,
+    priv id: str,
+    priv x: f32,
+    priv y: f32,
+    priv items: Vec<MnItem>,
+    priv picked: Option<u64> = .None,
+    priv under: Option<MnUnder> = .None,
+}
+
+/// The submenu of the row `at`. `y` is where that row is.
+@derive(Copy, Eq, Show)
+priv struct MnUnder {
+    priv at: u64,
+    priv y: f32,
+    /// The keys go to the submenu once a row of it is picked.
+    priv picked: Option<u64> = .None,
 }
 
 priv fn mn_request(cmd: str, target: str, args: [(str, str)]) -> str {
@@ -39,11 +80,48 @@ priv fn mn_request(cmd: str, target: str, args: [(str, str)]) -> str {
     std.json.Writer.finish(move w)
 }
 
+/// `session.tint` or `workspace.tint`. `on` 0 leaves it where the row shows its tint now.
+priv fn mn_tint_request(workspace: bool, id: str, window: str, color: str, on: u8) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", if workspace { "workspace.tint" } else { "session.tint" })
+    w.field_str("target", id)
+    w.key("args")
+    w.begin_object()
+    w.field_str("window", window)
+    w.field_str("color", color)
+    let parts: Vec<str> = Vec.new<str>()
+    if on & 1u8 != 0u8 { parts.push("icon") }
+    if on & 2u8 != 0u8 { parts.push("name") }
+    if !parts.is_empty() { ms_write_strings(mut w, "tintOn", parts.view_of()) }
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
 priv fn mn_run(label: str, cmd: str, target: str, args: [(str, str)]) -> MnItem {
     MnItem { label: label.clone(), act: .Run(mn_request(cmd, target, args)) }
 }
 
+/// The same in this window: another one may have a row of the same id, which a host gave both.
+priv fn mn_here(m: BtWinModel, label: str, cmd: str, target: str, args: [(str, str)]) -> MnItem {
+    let all: Vec<(str, str)> = [("window", m.uuid.clone())]
+    for a in args { all.push((a.0.clone(), a.1.clone())) }
+    mn_run(label, cmd, target, all.view_of())
+}
+
 priv fn mn_rule() -> MnItem { MnItem { label: "", act: .Nothing } }
+
+/// The item, dimmed unless `ok`.
+priv fn mn_when(ok: bool, move it: MnItem) -> MnItem {
+    if ok { it } else { MnItem { label: it.label.clone(), act: .Nothing } }
+}
+
+/// An item with a submenu, dimmed when that has nothing to choose.
+priv fn mn_sub(label: str, move sub: Vec<MnItem>) -> MnItem {
+    if mn_step(sub.view_of(), .None, false) is .None { return MnItem { label: label.clone(), act: .Nothing } }
+    MnItem { label: label.clone(), act: .Open, sub: move sub }
+}
 
 /// Stands for a session's id in the menu of the sidebar panel.
 priv const MN_PANEL: str = "sidebar-panel"
@@ -51,39 +129,108 @@ priv const MN_PANEL: str = "sidebar-panel"
 priv const MN_ADD: str = "add-session"
 
 /// A remote window runs its sessions on the other Mac, whose directories no dialog here can show.
-priv fn mn_directory(t: TrTree) -> MnItem { MnItem { label: "Open Directory…", act: if t.mirror is .None { .OpenDirectory } else { .Nothing } } }
+priv fn mn_directory(t: TrTree) -> MnItem { mn_when(t.mirror is .None, MnItem { label: "Open Directory…", act: .OpenDirectory }) }
 
-/// agterm's own menu, minus what this app has no command for.
-priv fn mn_items(m: BtWinModel, workspace: bool, id: str) -> Vec<MnItem> {
+/// A name that a program or another Mac chose, as a label.
+priv fn mn_name(raw: str) -> str {
+    let text: str = ch_truncate_utf8(ch_sanitize_title(raw), 26u64)
+    if text.is_empty() { "Untitled" } else { text }
+}
+
+priv fn mn_capital(word: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(word.len())
+    for i in 0..word.len() { out.push_byte(if i == 0u64 { std.text.ascii_upper(word.byte(i)) } else { word.byte(i) }) }
+    try { out.to_str()? } catch { _ => word.clone() }
+}
+
+/// Where a tint shows, as `MnAct.TintOn` counts it.
+priv const MN_TINT_ON: [(u8, str); 3] = [(1u8, "Icon"), (2u8, "Name"), (3u8, "Icon and Name")]
+
+/// The colors for a row whose tint is `tint` on `on`. A row without one gets its first on `start`.
+priv fn mn_tints(m: BtWinModel, workspace: bool, id: str, tint: str, on: u8, start: u8) -> Vec<MnItem> {
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    out.push(MnItem { label: "None", act: .Run(mn_tint_request(workspace, id, m.uuid, "clear", 0u8)), on: tint.is_empty() })
+    let place: u8 = if tint.is_empty() { start } else { 0u8 }
+    for t in SB_TINTS {
+        out.push(MnItem { label: mn_capital(t.0), act: .Run(mn_tint_request(workspace, id, m.uuid, t.0, place)), on: tint == t.0, swatch: t.0.clone() })
+    }
+    if tint.starts_with("#") { out.push(MnItem { label: "Custom ${tint}", act: .Run(mn_tint_request(workspace, id, m.uuid, tint, 0u8)), on: true, swatch: tint.clone() }) }
+    out.push(mn_rule())
+    out.push(MnItem { label: "Show On", act: .Nothing, head: true })
+    let now: u8 = if tint.is_empty() { start } else { on }
+    for p in MN_TINT_ON { out.push(MnItem { on: now == p.0, ..mn_when(!tint.is_empty(), MnItem { label: p.1.clone(), act: .TintOn(p.0) }) }) }
+    out
+}
+
+/// The workspaces the session `i` can move to. A companion becomes a session of its own there, its own workspace too.
+priv fn mn_places(m: BtWinModel, i: u64) -> Vec<MnItem> {
+    let s: view TrSession = m.tree.sessions[i]
+    let top: bool = s.parent.is_empty()
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    for w in m.tree.workspaces {
+        if top && w.id == s.workspace { continue }
+        out.push(mn_here(m, mn_name(w.name), if top { "session.move" } else { "session.companion.promote" }, s.id, [("workspace", w.id.clone())]))
+    }
+    out
+}
+
+/// The sessions the companion `i` can move under, by workspace: not its own parent, and none that is snoozed.
+priv fn mn_parents(m: BtWinModel, i: u64) -> Vec<MnItem> {
+    let s: view TrSession = m.tree.sessions[i]
+    let out: Vec<MnItem> = Vec.new<MnItem>()
+    for w in m.tree.workspaces {
+        let first: bool = true
+        for k in tr_workspace_sessions(m.tree, w.id) {
+            let p: view TrSession = m.tree.sessions[k]
+            if !p.parent.is_empty() || p.id == s.parent || tr_snoozed(m.tree, k) { continue }
+            if first { out.push(MnItem { label: mn_name(w.name), act: .Nothing, head: true }) }
+            first = false
+            out.push(mn_here(m, mn_name(sb_session_label(m, p)), "session.companion.move", s.id, [("parent", p.id.clone())]))
+        }
+    }
+    out
+}
+
+/// agterm's own menu, minus what this app has no command for. `reveal`: the session's directory is there to be shown.
+/// `start` is where a first tint shows.
+priv fn mn_items(m: BtWinModel, workspace: bool, id: str, reveal: bool = true, start: u8 = 1u8) -> Vec<MnItem> {
     let t: view TrTree = m.tree
     let out: Vec<MnItem> = Vec.new<MnItem>()
+    // What changes the host's rows waits for the link to it.
+    let linked: bool = match t.mirror { .Some(far) => far.state == "connected", .None => true }
     if workspace {
         let .Some(w) = tr_find_workspace(t, id) else { return out }
-        out.push(MnItem { label: "Rename", act: .Rename })
+        let members: Vec<u64> = tr_workspace_sessions(t, id)
+        out.push(mn_when(linked, MnItem { label: "Rename", act: .Rename }))
         out.push(MnItem { label: "Copy Name", act: .CopyName })
-        out.push(MnItem { label: "New Session", act: .NewSession })
+        out.push(mn_when(linked, MnItem { label: "New Session", act: .NewSession }))
         out.push(mn_directory(t))
         if t.mirror is .None { out.push(mn_run("Attach Remote…", "remote.menu", "", [("mode", "attach")])) }
         else { out.push(mn_run("Detached Sessions…", "window.remote.hidden", "", [("window", m.uuid.clone())])) }
         out.push(mn_run("Open Remote Window…", "remote.menu", "", [("mode", "window")]))
-        out.push(if t.workspaces[w].collapsed { mn_run("Expand Workspace", "workspace.expand", id, []) } else { mn_run("Collapse Workspace", "workspace.collapse", id, []) })
+        out.push(if t.workspaces[w].collapsed { mn_here(m, "Expand Workspace", "workspace.expand", id, []) } else { mn_here(m, "Collapse Workspace", "workspace.collapse", id, []) })
         out.push(mn_rule())
         let marks: u64 = 0u64
         for o in t.workspaces { if o.focused { marks += 1u64 } }
         let on: bool = t.workspaces[w].focused
-        out.push(mn_run(if on && t.focus_filter && marks == 1u64 { "Unfocus" } else { "Focus" }, "workspace.focus", id, [("mode", "toggle")]))
-        out.push(mn_run(if on { "Remove from Focus" } else { "Add to Focus" }, "workspace.focus", id, [("mode", if on { "off" } else { "add" })]))
+        // Each says what it will do, also when that has been done by the time it is picked.
+        let sole: bool = on && t.focus_filter && marks == 1u64
+        out.push(mn_here(m, if sole { "Unfocus" } else { "Focus" }, "workspace.focus", id, [("mode", if sole { "off" } else { "on" })]))
+        out.push(mn_here(m, if on { "Remove from Focus" } else { "Add to Focus" }, "workspace.focus", id, [("mode", if on { "off" } else { "add" })]))
         out.push(mn_rule())
-        out.push(mn_run("Flag or Unflag All Sessions", "workspace.flag", id, [("mode", "toggle")]))
-        if t.workspaces.len() > 1u64 {
-            out.push(mn_rule())
-            if t.mirror is .Some(far) {
-                out.push(mn_run("Detach Workspace", "workspace.detach", id, []))
-                out.push(mn_run("Delete on ${ch_truncate_utf8(far.host, 20u64)}", "workspace.delete", id, []))
-                return out
-            }
-            out.push(MnItem { label: "Delete Workspace", act: .Close })
+        let every: bool = !members.is_empty()
+        for i in members { if !t.sessions[i].flagged { every = false } }
+        out.push(mn_when(linked && !members.is_empty(), mn_here(m, if every { "Unflag All Sessions" } else { "Flag All Sessions" }, "workspace.flag", id, [("mode", if every { "off" } else { "on" })])))
+        out.push(mn_when(linked, mn_sub("Tint", mn_tints(m, true, id, t.workspaces[w].tint, t.workspaces[w].tint_on, start))))
+        out.push(mn_rule())
+        let spare: bool = t.workspaces.len() > 1u64
+        if t.mirror is .Some(far) {
+            out.push(mn_when(spare, mn_here(m, "Detach Workspace", "workspace.detach", id, [])))
+            out.push(mn_when(spare && linked, mn_here(m, "Delete on ${ch_truncate_utf8(far.host, 20u64)}", "workspace.delete", id, [])))
+            return out
         }
+        // The workspace that holds every session stays.
+        out.push(mn_when(spare && members.len() < t.sessions.len(), MnItem { label: "Delete Workspace", act: .Close }))
         return out
     }
     if id == MN_ADD {
@@ -98,31 +245,32 @@ priv fn mn_items(m: BtWinModel, workspace: bool, id: str) -> Vec<MnItem> {
     }
     let .Some(i) = tr_find_session(t, id) else { return out }
     let s: view TrSession = t.sessions[i]
-    out.push(if s.mark.status is .Idle { mn_run("Mark for Attention", "session.status", id, [("status", "completed")]) } else { mn_run("Clear Status", "session.status", id, [("status", "idle")]) })
+    let (idle, top): (bool, bool) = (s.mark.status is .Idle, s.parent.is_empty())
+    out.push(mn_when(linked, mn_here(m, if idle { "Mark for Attention" } else { "Clear Status" }, "session.status", id, [("status", if idle { "completed" } else { "idle" })])))
     out.push(mn_rule())
-    out.push(MnItem { label: "Rename", act: .Rename })
+    out.push(mn_when(linked, MnItem { label: "Rename", act: .Rename }))
     out.push(MnItem { label: "Copy Name", act: .CopyName })
-    out.push(mn_run("Duplicate Session", "session.duplicate", id, []))
+    out.push(mn_when(linked, mn_here(m, "Duplicate Session", "session.duplicate", id, [])))
     out.push(mn_rule())
-    out.push(mn_run("New Companion", "session.companion.new", id, []))
-    if s.parent.is_empty() { out.push(mn_run("Convert to Companion", "session.companion.convert", id, [])) }
-    else { out.push(mn_run("Make Top-Level", "session.companion.promote", id, [])) }
+    out.push(mn_when(linked, mn_here(m, "New Companion", "session.companion.new", id, [])))
+    // One attached from another Mac cannot be copied here, only by its host.
+    if !pr_is_page(s) { out.push(mn_when(linked && s.far is .None, mn_here(m, "Duplicate as Companion", "session.companion.duplicate", id, []))) }
+    if top { out.push(mn_when(linked, mn_here(m, "Convert to Companion", "session.companion.convert", id, []))) }
     out.push(mn_rule())
-    let cmd: str = if s.parent.is_empty() { "session.move" } else { "session.companion.promote" }
-    for w in t.workspaces {
-        if w.id != s.workspace && out.len() < 16u64 { out.push(mn_run("Move to ${ch_truncate_utf8(ch_sanitize_title(w.name), 20u64)}", cmd, id, [("workspace", w.id.clone())])) }
-    }
-    out.push(mn_run(if s.flagged { "Unflag" } else { "Flag" }, "session.flag", id, [("mode", "toggle")]))
-    if pl_owner(t, i) is .Some(_) { out.push(mn_run(pl_unsnooze(t, i), "session.unsnooze", id, [])) }
-    if t.mirror is .None { out.push(mn_run("Reveal in Finder", "session.reveal", id, [])) }
-    // It keeps its place when the link comes back under an open menu, so the items below do not move up to the pointer.
-    if s.far is .Some(f) {
-        out.push(if f.link != .Connected || f.quiet || rh_waits(m, s) { mn_run("Retry Connection", "session.reconnect", id, []) } else { MnItem { label: "Retry Connection", act: .Nothing } })
-    }
+    out.push(mn_when(linked, mn_sub("Move to", mn_places(m, i))))
+    if !top { out.push(mn_when(linked, mn_sub("Move Under", mn_parents(m, i)))) }
+    out.push(mn_when(linked, mn_here(m, if s.flagged { "Unflag" } else { "Flag" }, "session.flag", id, [("mode", if s.flagged { "off" } else { "on" })])))
+    let times: Vec<MnItem> = Vec.new<MnItem>()
+    for k in PL_TIMES { times.push(mn_here(m, k.1, "session.snooze", id, [("for", k.0.clone())])) }
+    out.push(mn_when(linked, mn_sub("Snooze", move times)))
+    if pl_owner(t, i) is .Some(_) { out.push(mn_when(linked, mn_here(m, pl_unsnooze(t, i), "session.unsnooze", id, []))) }
+    out.push(mn_when(linked, mn_sub("Tint", mn_tints(m, false, id, s.tint, s.tint_on, start))))
+    out.push(mn_when(reveal, mn_here(m, "Reveal in Finder", "session.reveal", id, [])))
+    if s.far is .Some(f) { out.push(mn_when(f.link != .Connected || f.quiet || rh_waits(m, s), mn_here(m, "Retry Connection", "session.reconnect", id, []))) }
     out.push(mn_rule())
     if t.mirror is .Some(far) {
-        out.push(mn_run("Detach", "session.detach", id, []))
-        out.push(mn_run("Terminate on ${ch_truncate_utf8(far.host, 20u64)}", "session.close", id, []))
+        out.push(mn_here(m, "Detach", "session.detach", id, []))
+        out.push(mn_when(linked, mn_here(m, "Terminate on ${ch_truncate_utf8(far.host, 20u64)}", "session.close", id, [])))
         return out
     }
     out.push(MnItem { label: "Close Session", act: .Close })
@@ -141,80 +289,183 @@ priv fn mn_step(items: [MnItem], from: Option<u64>, back: bool) -> Option<u64> {
     .None
 }
 
-priv fn bt_draw_menu(m: BtWinModel, pal: ChPalette, workspace: bool, id: str, x: f32, y: f32, picked: Option<u64>, mut v: ui.View<BtMsg>) {
-    mn_draw(m, pal, mn_items(m, workspace, id).view_of(), x, y, picked, mut v)
-}
+priv fn mn_row_h(it: MnItem) -> f32 { if it.label.is_empty() { MN_RULE_H_PT } else if it.head { MN_HEAD_H_PT } else { MN_ROW_H_PT } }
 
 priv fn mn_height(items: [MnItem]) -> f32 {
-    let h: f32 = 12.0
-    for it in items { h += if it.label.is_empty() { 9.0 } else { MN_ROW_H_PT } }
+    let h: f32 = 2.0 * MN_PAD_PT
+    for it in items { h += mn_row_h(it) }
     h
 }
 
-/// Draws a menu's items with its corner at `x`, `y`, or as near to it as the window leaves room for.
-priv fn mn_draw(m: BtWinModel, pal: ChPalette, items: [MnItem], x: f32, y: f32, picked: Option<u64>, mut v: ui.View<BtMsg>) {
-    let h: f32 = mn_height(items)
-    let left: f32 = std.f32.max(4.0, std.f32.min(x, m.win_w - MN_WIDTH_PT - 8.0))
-    let top: f32 = std.f32.max(4.0, std.f32.min(y, m.win_h - h - 8.0))
+/// Where a menu with its corner at `x`, `y` is drawn: there, or as near to it as the window leaves room for. One that is
+/// higher than the window scrolls.
+priv fn mn_rect(m: BtWinModel, items: [MnItem], x: f32, y: f32) -> LyRect {
+    let h: f32 = std.f32.min(mn_height(items), std.f32.max(m.win_h - 12.0, MN_ROW_H_PT + 2.0 * MN_PAD_PT))
+    LyRect { x: std.f32.max(4.0, std.f32.min(x, m.win_w - MN_WIDTH_PT - 8.0)), y: std.f32.max(4.0, std.f32.min(y, m.win_h - h - 8.0)), w: MN_WIDTH_PT, h }
+}
+
+/// The same for a submenu: beside the menu at `over`, on its left when there is no room on the right.
+priv fn mn_under_rect(m: BtWinModel, over: LyRect, items: [MnItem], y: f32) -> LyRect {
+    let right: f32 = over.x + over.w - 4.0
+    mn_rect(m, items, if right + MN_WIDTH_PT + 8.0 <= m.win_w { right } else { over.x - MN_WIDTH_PT + 4.0 }, y - MN_PAD_PT)
+}
+
+/// The panel of the open menu, or of its submenu.
+priv fn mn_panel_id(under: bool) -> ui.Id { ui.key("bt_root").child("bt_menu").child(if under { "under" } else { "at" }).child("panel") }
+
+/// What holds the rows of a panel that is `h` high: the panel, or the list that scrolls in it.
+priv fn mn_rows_id(under: bool, items: [MnItem], h: f32) -> ui.Id { if mn_height(items) > h { mn_panel_id(under).child("list") } else { mn_panel_id(under) } }
+
+/// Draws a menu's items, and the submenu that is open beside them.
+priv fn mn_draw(m: BtWinModel, pal: ChPalette, items: [MnItem], x: f32, y: f32, picked: Option<u64>, mut v: ui.View<BtMsg>, under: Option<MnUnder> = .None) {
+    let at: LyRect = mn_rect(m, items, x, y)
     // In the layer of the palette's sheet, or a click beside the panel would go to what is under it. It blocks nothing,
     // so that the palette's field keeps the focus.
     v.stack("bt_menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
         ch_backdrop(mut v, .CloseOverlay)
-        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.col("panel", ui.Box {
-                w: .Fixed { pt: MN_WIDTH_PT }, h: .Fixed { pt: h }, pad: ui.Insets.all(6.0),
-                // Over the palette's card, which is a sheet, only another sheet shows.
-                style: v.style(ui.Style { overlay: true, blocks_input: true, radius: 10.0, bg: .Some(ch_panel(pal)), border: .Some(ch_line(pal, 0.16)), border_w: 1.0 }),
-            }) { mut v =>
-                for i in 0..items.len() {
-                    if items[i].label.is_empty() {
-                        v.row_ix(i, ui.Box { h: .Fixed { pt: 9.0 }, align: .Center }) { mut v => ch_hairline_h(mut v, "rule", pal, 0.12) }
-                        continue
-                    }
-                    let dim: bool = items[i].act is .Nothing
-                    let on: bool = picked == .Some(i) && !dim
-                    let blue: ui.Color = ch_accent(pal, 1.0)
-                    v.row_ix(i, ui.Box {
-                        h: .Fixed { pt: MN_ROW_H_PT }, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
-                        style: v.style(ui.Style { radius: 6.0, bg: if on { .Some(blue) } else { .None }, hover_bg: if dim { .None } else { .Some(blue) } }),
-                    }) { mut v =>
-                        v.on_click(.MenuPick(i))
-                        v.describe(if dim { ui.DISABLED } else { 0u8 }, if items[i].on { "${items[i].label}, on" } else { items[i].label.clone() })
-                        let ink: ui.Color = if on { ch_white(1.0) } else if dim { ch_muted(pal) } else { ch_ink(pal) }
-                        v.text("label", items[i].label, ch_text_style(mut v, ink, 13.0, ui.FACE_REGULAR))
-                        if items[i].on {
-                            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                            ch_symbol(mut v, "checkmark", 14.0, 11.0, ink)
-                        }
-                    }
-                }
+        mn_draw_panel(pal, false, at, items, picked, if under is .Some(u) { .Some(u.at) } else { .None }, mut v)
+        if under is .Some(u) && u.at < items.len() { mn_draw_panel(pal, true, mn_under_rect(m, at, items[u.at].sub.view_of(), u.y), items[u.at].sub.view_of(), u.picked, .None, mut v) }
+    }
+}
+
+priv fn mn_draw_panel(pal: ChPalette, under: bool, at: LyRect, items: [MnItem], picked: Option<u64>, opened: Option<u64>, mut v: ui.View<BtMsg>) {
+    v.col(if under { "under" } else { "at" }, ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("panel", ui.Box {
+            w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, pad: ui.Insets.all(MN_PAD_PT),
+            // Over the palette's card, which is a sheet, only another sheet shows.
+            style: v.style(ui.Style { overlay: true, blocks_input: true, radius: 10.0, bg: .Some(ch_panel(pal)), border: .Some(ch_line(pal, 0.16)), border_w: 1.0 }),
+        }) { mut v =>
+            if mn_height(items) > at.h {
+                v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v => mn_draw_rows(pal, under, items, picked, opened, mut v) }
+            } else {
+                mn_draw_rows(pal, under, items, picked, opened, mut v)
             }
         }
     }
 }
 
+priv fn mn_draw_rows(pal: ChPalette, under: bool, items: [MnItem], picked: Option<u64>, opened: Option<u64>, mut v: ui.View<BtMsg>) {
+    let blue: ui.Color = ch_accent(pal, 1.0)
+    let colors: bool = false
+    for it in items { if !it.swatch.is_empty() { colors = true } }
+    for i in 0..items.len() {
+        let it: view MnItem = items[i]
+        if it.label.is_empty() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: MN_RULE_H_PT }, align: .Center }) { mut v => ch_hairline_h(mut v, "rule", pal, 0.12) }
+            continue
+        }
+        if it.head {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: MN_HEAD_H_PT }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.text("label", it.label, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_SEMIBOLD))
+            }
+            continue
+        }
+        let dim: bool = it.act is .Nothing
+        let on: bool = (picked == .Some(i) || opened == .Some(i)) && !dim
+        v.row_ix(i, ui.Box {
+            h: .Fixed { pt: MN_ROW_H_PT }, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+            style: v.style(ui.Style { radius: 6.0, bg: if on { .Some(blue) } else { .None }, hover_bg: if dim { .None } else { .Some(blue) } }),
+        }) { mut v =>
+            v.on_click(if under { BtMsg.MenuPickUnder(i) } else { BtMsg.MenuPick(i) })
+            v.describe(if dim { ui.DISABLED } else { 0u8 }, if it.on { "${it.label}, on" } else if it.act is .Open { "${it.label}, submenu" } else { it.label.clone() })
+            let ink: ui.Color = if on { ch_white(1.0) } else if dim { ch_muted(pal) } else { ch_ink(pal) }
+            if sb_tint(pal, it.swatch) is .Some(c) { ch_dot(mut v, "color", 10.0, c) } else if colors { v.spacer("color", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 }) }
+            v.text("label", it.label, ch_text_style(mut v, ink, 13.0, ui.FACE_REGULAR))
+            if it.on || it.act is .Open {
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                ch_symbol(mut v, if it.on { "checkmark" } else { "chevron.right" }, 14.0, if it.on { 11.0 } else { 9.0 }, ink)
+            }
+        }
+    }
+}
+
+/// Opens the menu of a workspace, a session, the panel or the footer's "+".
+priv fn mn_show(mut app: BtApp, wi: u64, workspace: bool, id: str, x: f32, y: f32) needs { std.sys.Fs } {
+    let reveal: bool = if workspace { false } else { sb_reveals(app.wins[wi].model, id) }
+    let items: Vec<MnItem> = mn_items(app.wins[wi].model, workspace, id, reveal, app.tint_on)
+    if items.is_empty() { return }
+    app.wins[wi].model.overlay = BtOverlay.Menu(MnOpen { workspace, id: id.clone(), x, y, items: move items })
+    app.wins[wi].model.dirty = true
+}
+
 /// Opens the menu of the row a right click hit. The click goes through the scene as a left one, whose
-/// message then names the row.
-priv fn bt_open_row_menu(mut win: BtWin, msg: BtMsg) -> bool {
-    let .Some(at) = win.menu_at else { return false }
+/// message then names the row. `false` when `msg` is of no right click.
+priv fn bt_open_row_menu(mut app: BtApp, wi: u64, msg: BtMsg) -> bool needs { std.sys.Fs } {
+    let .Some(at) = app.wins[wi].menu_at else { return false }
     let (workspace, id): (bool, str) = match msg {
-        .SideFoldWorkspace(w) | .SideNewIn(w) if w < win.model.tree.workspaces.len() => (true, win.model.tree.workspaces[w].id.clone()),
-        .SideSession(raw) | .SideFoldSession(raw) => match tr_find_tab(win.model.tree, TabId { raw }) {
-            .Some(i) => (false, win.model.tree.sessions[i].id.clone()),
+        .SideWorkspace(w) | .SideFoldWorkspace(w) | .SideNewIn(w) if w < app.wins[wi].model.tree.workspaces.len() => (true, app.wins[wi].model.tree.workspaces[w].id.clone()),
+        .SideSession(raw) | .SideFoldSession(raw) => match tr_find_tab(app.wins[wi].model.tree, TabId { raw }) {
+            .Some(i) => (false, app.wins[wi].model.tree.sessions[i].id.clone()),
             .None => return true,
         },
         .PanelFold => (false, MN_PANEL.clone()),
         _ => return true,
     }
-    win.model.overlay = BtOverlay.Menu { workspace, id, x: at.0, y: at.1, picked: .None }
+    mn_show(mut app, wi, workspace, id, at.0, at.1)
     true
+}
+
+/// Opens the submenu of row `at`, and `enter`s it for the keys.
+priv fn mn_enter(mut win: BtWin, at: u64, enter: bool) {
+    let open: MnOpen = match win.model.overlay { .Menu(open) => open.clone(), _ => return }
+    if at >= open.items.len() || !(open.items[at].act is .Open) { return }
+    let main: LyRect = mn_rect(win.model, open.items.view_of(), open.x, open.y)
+    let y: f32 = match win.scene.rect_of(mn_rows_id(false, open.items.view_of(), main.h).index(at)) { .Some(r) => r.y, .None => main.y }
+    let picked: Option<u64> = if enter { mn_step(open.items[at].sub.view_of(), .None, false) } else { .None }
+    win.model.overlay = BtOverlay.Menu(MnOpen { picked: .Some(at), under: .Some(MnUnder { at, y, picked }), ..open })
+    win.model.dirty = true
+}
+
+priv fn mn_within(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// The row of an open menu under the pointer.
+priv fn mn_row_at(win: BtWin, under: bool, items: [MnItem], h: f32) -> Option<u64> {
+    if !(win.scene.rect_of(mn_panel_id(under)) is .Some(p) && mn_within(p, win.pointer_x, win.pointer_y)) { return .None }
+    let rows: ui.Id = mn_rows_id(under, items, h)
+    for i in 0..items.len() { if win.scene.rect_of(rows.index(i)) is .Some(r) && mn_within(r, win.pointer_x, win.pointer_y) { return .Some(i) } }
+    .None
+}
+
+/// The pointer moved over the open menu, from `was`: the row under it is picked, and its submenu opens.
+priv fn mn_hover(mut win: BtWin, was: (f32, f32)) {
+    let open: MnOpen = match win.model.overlay { .Menu(open) => open.clone(), _ => return }
+    let main: LyRect = mn_rect(win.model, open.items.view_of(), open.x, open.y)
+    if open.under is .Some(u) {
+        let sub: view Vec<MnItem> = open.items[u.at].sub
+        let side: LyRect = mn_under_rect(win.model, main, sub.view_of(), u.y)
+        if win.scene.rect_of(mn_panel_id(true)) is .Some(p) && mn_within(p, win.pointer_x, win.pointer_y) {
+            let row: Option<u64> = match mn_row_at(win, true, sub.view_of(), side.h) { .Some(i) => if sub[i].act is .Nothing { .None } else { .Some(i) }, .None => .None }
+            win.model.overlay = BtOverlay.Menu(MnOpen { under: .Some(MnUnder { picked: row, ..u }), ..open })
+            return
+        }
+        // Rows the pointer crosses on its way to the submenu do not close it.
+        let on: f32 = if side.x > main.x { win.pointer_x - was.0 } else { was.0 - win.pointer_x }
+        if on > 0.0 && std.f32.abs(win.pointer_y - was.1) <= on * 3.0 { return }
+    }
+    let .Some(i) = mn_row_at(win, false, open.items.view_of(), main.h) else { return }
+    if open.items[i].act is .Open {
+        if !(open.under is .Some(u) && u.at == i && u.picked is .None) { mn_enter(mut win, i, false) }
+        return
+    }
+    win.model.overlay = BtOverlay.Menu(MnOpen { picked: if open.items[i].act is .Nothing { .None } else { .Some(i) }, under: .None, ..open })
+}
+
+/// Scrolls a menu that is higher than the window to the row the keys went to.
+priv fn mn_scroll(mut win: BtWin) {
+    let open: MnOpen = match win.model.overlay { .Menu(open) => open.clone(), _ => return }
+    let main: LyRect = mn_rect(win.model, open.items.view_of(), open.x, open.y)
+    let (under, h, at): (bool, f32, Option<u64>) = match open.under {
+        .Some(u) if u.picked is .Some(_) => (true, mn_under_rect(win.model, main, open.items[u.at].sub.view_of(), u.y).h, u.picked),
+        _ => (false, main.h, open.picked),
+    }
+    let list: ui.Id = mn_panel_id(under).child("list")
+    if h > 0.0 && at is .Some(i) { bt_scroll_to(mut win, list, list.index(i)) }
 }
 
 /// A click in the sidebar that does what a command does.
 priv fn bt_side_request(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     app.wins[wi].model.dirty = true
-    if bt_open_row_menu(mut app.wins[wi], msg) { return }
     let window: str = app.wins[wi].model.uuid.clone()
     let line: str = match msg {
         .SideNewIn(w) if w < app.wins[wi].model.tree.workspaces.len() => {
@@ -224,7 +475,7 @@ priv fn bt_side_request(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux
         .SideAdd => {
             let at: ui.Rect = app.wins[wi].scene.rect_of(sb_add_id()) ?? ui.Rect { x: 0.0, y: app.wins[wi].model.win_h, w: 0.0, h: 0.0 }
             let h: f32 = mn_height(mn_items(app.wins[wi].model, false, MN_ADD).view_of())
-            app.wins[wi].model.overlay = BtOverlay.Menu { workspace: false, id: MN_ADD.clone(), x: at.x, y: at.y - h - 4.0, picked: .None }
+            mn_show(mut app, wi, false, MN_ADD, at.x, at.y - h - 4.0)
             return
         }
         .SideFlaggedOnly => mn_request("sidebar.mode", "", [("mode", "toggle"), ("window", window)]),
@@ -250,30 +501,46 @@ priv fn bt_new_session_in(mut app: BtApp, wi: u64, w: u64, cwd: str, mux: view B
     bt_run_request(mut app, app.wins[wi].model.win_id, mn_request("session.new", "", args.view_of()), mux, now_ns)
 }
 
+/// A click on row `i` of the open menu, or with `under` of its submenu.
 priv fn bt_menu_pick(
-    mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64, under: bool = false,
 ) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if app.wins[wi].model.overlay is .Palette { .. } { pl_menu_pick(mut app, win_id, i, mux, now_ns); return }
-    let (workspace, id): (bool, str) = match app.wins[wi].model.overlay { .Menu { workspace, id, .. } => (workspace, id.clone()), _ => return }
-    let items: Vec<MnItem> = mn_items(app.wins[wi].model, workspace, id)
+    let open: MnOpen = match app.wins[wi].model.overlay { .Menu(open) => open.clone(), _ => return }
+    let act: MnAct = if under {
+        match open.under { .Some(u) if i < open.items[u.at].sub.len() => open.items[u.at].sub[i].act.clone(), _ => return }
+    } else if i < open.items.len() { open.items[i].act.clone() } else { return }
+    if act is .Open { mn_enter(mut app.wins[wi], i, false); return }
     app.wins[wi].model.overlay = BtOverlay.None
     app.wins[wi].model.dirty = true
-    if i >= items.len() { return }
-    let name: str = if workspace {
-        match tr_find_workspace(app.wins[wi].model.tree, id) { .Some(w) => app.wins[wi].model.tree.workspaces[w].name.clone(), .None => "" }
-    } else {
-        match tr_find_session(app.wins[wi].model.tree, id) { .Some(s) => sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[s]), .None => "" }
+    let id: str = open.id.clone()
+    if act is .Run(line) { bt_run_request(mut app, win_id, line, mux, now_ns); return }
+    if id == MN_ADD {
+        match act {
+            .NewSession => bt_exec_action(mut app, win_id, .NewTab, mux, now_ns),
+            .OpenDirectory => fo_ask(mut app, win_id, "", now_ns),
+            _ => {}
+        }
+        return
     }
-    match items[i].act {
-        .Run(line) => bt_run_request(mut app, win_id, line, mux, now_ns),
-        .Rename => bt_ask_name(mut app.wins[wi].model, workspace, id, name),
-        .Close => bt_menu_close(mut app, win_id, workspace, id, name, mux, now_ns),
+    // It may have closed under its menu.
+    let .Some(name) = rn_name(app.wins[wi].model, open.workspace, id) else { return }
+    match act {
+        .Rename => rn_begin(mut app, win_id, open.workspace, id, now_ns),
+        .Close => bt_menu_close(mut app, win_id, open.workspace, id, name, mux, now_ns),
         .CopyName => { let _ = app.wins[wi].sh.clipboard_write(name) }
-        .NewSession if id == MN_ADD => bt_exec_action(mut app, win_id, .NewTab, mux, now_ns),
         .NewSession => if tr_find_workspace(app.wins[wi].model.tree, id) is .Some(w) { bt_new_session_in(mut app, wi, w, "", mux, now_ns) },
-        .OpenDirectory => fo_ask(mut app, win_id, if id == MN_ADD { "" } else { id }, now_ns),
-        .Nothing => {}
+        .OpenDirectory => fo_ask(mut app, win_id, id, now_ns),
+        .TintOn(on) => {
+            app.tint_on = on
+            let t: view TrTree = app.wins[wi].model.tree
+            let tint: str = if open.workspace { match tr_find_workspace(t, id) { .Some(w) => t.workspaces[w].tint.clone(), .None => "" } } else { match tr_find_session(t, id) { .Some(s) => t.sessions[s].tint.clone(), .None => "" } }
+            if tint.is_empty() { return }
+            let window: str = app.wins[wi].model.uuid.clone()
+            bt_run_request(mut app, win_id, mn_tint_request(open.workspace, id, window, tint, on), mux, now_ns)
+        }
+        .Run(_) | .Open | .Nothing => {}
     }
 }
 
@@ -308,6 +575,20 @@ priv fn bt_run_request(
     }
 }
 
+/// A row of the sidebar while it is dragged. Workspaces unfold and fold under the drag, so it goes by its id.
+@derive(Eq, Show)
+priv struct MnDrag {
+    priv workspace: bool,
+    priv id: str,
+    /// Where the row was in the window when the drag began, from the list's top.
+    priv top: f32,
+    /// Where in the list the pointer is.
+    priv y: f32,
+    /// The folded workspace the drag rests on, and since when.
+    priv over: str = "",
+    priv since_ns: u64 = 0u64,
+}
+
 /// Where a drag of `row` would land.
 @derive(Eq, Show)
 priv enum MnDrop {
@@ -318,18 +599,11 @@ priv enum MnDrop {
     Into(u64),
 }
 
-/// `dy` is the pointer's distance below the dragged row's top edge.
-priv fn mn_drop(t: TrTree, rows: [TrRow], row: u64, dy: i64) -> MnDrop {
+/// `y` is where in the list the pointer holds `row`.
+priv fn mn_drop(t: TrTree, rows: [TrRow], row: u64, y: f32) -> MnDrop {
     if row >= rows.len() { return .Nowhere }
-    let y: f32 = dy.to_f32()
-    for r in 0u64..row { y += sb_row_h(t, rows[r]) }
-    if y < 0.0 { return .Nowhere }
-    let to: u64 = 0u64
-    while to < rows.len() && y >= sb_row_h(t, rows[to]) {
-        y -= sb_row_h(t, rows[to])
-        to += 1u64
-    }
-    if to >= rows.len() || to == row { return .Nowhere }
+    let .Some((to, y)) = mn_row_under(t, rows, y) else { return .Nowhere }
+    if to == row { return .Nowhere }
     let part: i64 = std.f32.floor(y * 4.0 / sb_row_h(t, rows[to])).to_i64()
     match rows[row] {
         .Workspace(_) => match rows[to] { .Workspace(_) => .Beside { row: to, after: to > row }, _ => .Nowhere },
@@ -343,6 +617,102 @@ priv fn mn_drop(t: TrTree, rows: [TrRow], row: u64, dy: i64) -> MnDrop {
                 else { .Into(to) }
             }
         },
+    }
+}
+
+/// The row at `y` of the list, and how far below its top that is.
+priv fn mn_row_under(t: TrTree, rows: [TrRow], y: f32) -> Option<(u64, f32)> {
+    let left: f32 = y
+    if left < 0.0 { return .None }
+    for r in 0..rows.len() {
+        let h: f32 = sb_row_h(t, rows[r])
+        if left < h { return .Some((r, left)) }
+        left -= h
+    }
+    .None
+}
+
+/// The pointer holds what was row `row` when the drag began, `dy` below its top.
+priv fn mn_drag(mut m: BtWinModel, row: u64, dy: i64, now_ns: u64) {
+    if m.side_drag is .None {
+        let rows: Vec<TrRow> = tr_rows(m.tree)
+        if row >= rows.len() { return }
+        let top: f32 = 0.0 - m.side_at
+        for r in 0u64..row { top += sb_row_h(m.tree, rows[r]) }
+        let (workspace, id): (bool, str) = match rows[row] { .Workspace(w) => (true, m.tree.workspaces[w].id.clone()), .Session { idx, .. } => (false, m.tree.sessions[idx].id.clone()) }
+        m.side_drag = .Some(MnDrag { workspace, id, top, y: 0.0 })
+    }
+    if m.side_drag.clone() is .Some(d) { m.side_drag = .Some(MnDrag { y: d.top + dy.to_f32() + m.side_at, ..d }) }
+    mn_hang(mut m, now_ns)
+}
+
+/// Finds where the drag would land now. A workspace that unfolded for it folds again once it is over another one.
+priv fn mn_hang(mut m: BtWinModel, now_ns: u64) {
+    let .Some(d) = m.side_drag.clone() else { return }
+    if !m.tree.peek.is_empty() {
+        let rows: Vec<TrRow> = tr_rows(m.tree)
+        let inside: bool = match mn_row_under(m.tree, rows.view_of(), d.y) {
+            .Some((r, _)) => match rows[r] { .Workspace(w) => m.tree.workspaces[w].id == m.tree.peek, .Session { idx, .. } => m.tree.sessions[idx].workspace == m.tree.peek },
+            .None => false,
+        }
+        if !inside { m.tree.peek = "" }
+    }
+    let rows: Vec<TrRow> = tr_rows(m.tree)
+    m.side_drop = match mn_dragged(m.tree, rows.view_of(), d) { .Some(row) => mn_drop(m.tree, rows.view_of(), row, d.y), .None => .Nowhere }
+    let over: str = if m.side_drop is .Into(to) && rows[to] is .Workspace(w) && tr_folded(m.tree, w) && tr_has_rows(m.tree, w) { m.tree.workspaces[w].id.clone() } else { "" }
+    let since_ns: u64 = if over == d.over { d.since_ns } else { now_ns }
+    m.side_drag = .Some(MnDrag { over, since_ns, ..d })
+    m.dirty = true
+}
+
+/// The row that is dragged, as the rows are now.
+priv fn mn_dragged(t: TrTree, rows: [TrRow], d: MnDrag) -> Option<u64> {
+    for r in 0..rows.len() {
+        let same: bool = match rows[r] { .Workspace(w) => d.workspace && t.workspaces[w].id == d.id, .Session { idx, .. } => !d.workspace && t.sessions[idx].id == d.id }
+        if same { return .Some(r) }
+    }
+    .None
+}
+
+/// When the workspace under a drag unfolds.
+priv fn mn_spring_due(m: BtWinModel) -> Option<u64> {
+    match m.side_drag { .Some(d) if !d.over.is_empty() => .Some(d.since_ns.saturating_add(MN_SPRING_NS)), _ => .None }
+}
+
+/// Unfolds the workspace a drag has rested on. It is only shown so, and stays folded in what is saved.
+priv fn mn_spring(mut m: BtWinModel, now_ns: u64) {
+    if !(mn_spring_due(m) is .Some(due) && now_ns >= due) { return }
+    if m.side_drag is .Some(d) { m.tree.peek = d.over.clone() }
+    mn_hang(mut m, now_ns)
+}
+
+/// The drag is over, dropped or not.
+priv fn mn_drag_end(mut m: BtWinModel) {
+    m.side_drag = .None
+    m.side_drop = .Nowhere
+    m.tree.peek = ""
+    m.dirty = true
+}
+
+/// Drops the dragged row where it is. The workspace that unfolded for it stays open when it took it in.
+priv fn mn_drop_here(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let rows: Vec<TrRow> = tr_rows(app.wins[wi].model.tree)
+    let lines: Vec<str> = Vec.new<str>()
+    let (id, peek): (str, str) = (if app.wins[wi].model.side_drag is .Some(d) { d.id.clone() } else { "" }, app.wins[wi].model.tree.peek.clone())
+    if app.wins[wi].model.side_drag is .Some(d) && mn_dragged(app.wins[wi].model.tree, rows.view_of(), d) is .Some(row) {
+        lines = mn_drop_requests(app.wins[wi].model.tree, rows.view_of(), row, app.wins[wi].model.side_drop)
+    }
+    mn_drag_end(mut app.wins[wi].model)
+    for line in lines { bt_run_request(mut app, win_id, line, mux, now_ns) }
+    if peek.is_empty() || lines.is_empty() { return }
+    let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(w) = tr_find_workspace(app.wins[at].model.tree, peek) else { return }
+    // A host moves its session later than this.
+    let there: bool = app.wins[at].model.tree.mirror is .Some(_) || (match tr_find_session(app.wins[at].model.tree, id) { .Some(i) => app.wins[at].model.tree.sessions[i].workspace == peek, .None => false })
+    if there {
+        app.wins[at].model.tree.workspaces[w].collapsed = false
+        tr_touch(mut app.wins[at].model.tree)
     }
 }
 
