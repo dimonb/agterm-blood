@@ -451,7 +451,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   from the order of the tree's workspaces. `--tint`/`--tint-on` create it with a
   row tint, as `workspace tint` sets one; `--tint-on` without `--tint` is refused, and an invalid value
   creates nothing.
-- `workspace rename <name> [--target] [--window W]`.
+- `workspace rename <name> [--target] [--window W]`. A blank name is an error.
 - `workspace delete [--target] [--window W]` — deletes the last named workspace too, which leaves only the top-level
   sessions.
 - `workspace select [--target] [--window W]`.
@@ -752,7 +752,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   workspace or parent that holds the session and without scrolling to it (a hotkey to a companion kept
   folded away); it lasts until another selection, a plain `session select` of it included, or a change of its
   parent. An app predating it reveals as before.
-- `session rename <name> [--target] [--window W]`. For an attached terminal session see Remote sessions.
+- `session rename <name> [--target] [--window W]`. A blank name brings the automatic one back. For an attached terminal session see Remote sessions.
 - `session reveal [--target] [--window W]` — select the target session's focused-pane working
   directory in Finder. Errors when that directory no longer exists.
 - `session go --to next|prev|next-visible|prev-visible|first|last|next-attention|prev-attention|back|forward|N [--window W]` — move the
@@ -1849,7 +1849,7 @@ shell (no controlling terminal — `/dev/tty` errors). See examples.md for usage
   Navigate ▸ Previous/Next Window and the `previous_window`/`next_window` keymap actions, which ship
   keyless.
 - `window close <id>` — close the on-screen window (the bundle is kept; reopen with select).
-- `window rename <id> <name>`.
+- `window rename <id> <name>`. A blank name is an error.
 - `window delete <id>` — keep-at-least-one; deleting the last errors.
 - `window resize <id> --width W --height H` — frame size in points. The window must be open. The size is
   clamped into `[window min size, the display's visible frame]`, so an oversized or under-min request is
