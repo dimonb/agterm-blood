@@ -1,0 +1,146 @@
+/// The switcher of recent sessions: Control-Tab opens it, Tab walks it while Control is held, and the release of Control
+/// goes to the session it stands on.
+namespace bterm
+
+priv const SW_MAX: u64 = 10u64
+priv const SW_WIDTH_PT: f32 = 460.0
+
+/// The sessions as they were when it opened, by id: walking them changes no order.
+priv struct SwList {
+    priv ids: Vec<str>,
+    priv at: u64 = 0u64,
+}
+
+/// The recent sessions that the sidebar lists, folded ones included and snoozed ones not, on the one before the
+/// current. `.None` with nowhere to go.
+priv fn sw_list(m: BtWinModel) -> Option<SwList> {
+    let t: view TrTree = m.tree
+    let shown: Vec<u64> = tr_order(t)
+    let ids: Vec<str> = Vec.new<str>()
+    for i in tr_recent(t) {
+        if ids.len() < SW_MAX && shown.contains(i) && !tr_snoozed(t, i) { ids.push(t.sessions[i].id.clone()) }
+    }
+    // A filter may hide the current one, and then the first in the list is the one before it.
+    let current: str = match tr_active_session(t, m.ws) { .Some(i) => t.sessions[i].id.clone(), .None => "" }
+    let at: u64 = if !ids.is_empty() && ids[0u64] == current { 1u64 } else { 0u64 }
+    if at < ids.len() { .Some(SwList { ids: move ids, at }) } else { .None }
+}
+
+priv fn sw_close(mut m: BtWinModel) {
+    if m.switcher is .None { return }
+    m.switcher = .None
+    m.dirty = true
+}
+
+/// Takes the keys of the switcher. `false` for an event that goes on as if there were none.
+priv fn sw_event(
+    mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64,
+) -> bool needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+    // What a command opened over the window meanwhile has the keys.
+    let free: bool = !app.wins[wi].model.is_quick && !fw_covered(app.wins[wi].model)
+    if !free { sw_close(mut app.wins[wi].model) }
+    let open: bool = app.wins[wi].model.switcher is .Some(_)
+    let repeat: bool = ev.kind == ui.engine.EV_KEY && ev.mods & ui.engine.MOD_REPEAT != 0u32
+    if ev.kind == ui.engine.EV_KEY && mods.ctrl && ev.a == ui.engine.HOST_KEY_TAB {
+        // Control may join a Tab that is held already, whose release is for whoever got the press.
+        if !repeat { app.wins[wi].model.switcher_tab = true }
+        app.leader = Vec.new<BtChord>()
+        app.leader_until_ns = 0u64
+        if !free { return true }
+        if app.wins[wi].model.switcher is .Some(list) {
+            let n: u64 = list.ids.len()
+            let at: u64 = (list.at + (if mods.shift { n - 1u64 } else { 1u64 })) % n
+            app.wins[wi].model.switcher = .Some(SwList { ids: list.ids.clone(), at })
+        } else {
+            app.wins[wi].model.switcher = sw_list(app.wins[wi].model)
+        }
+        app.wins[wi].model.dirty = true
+        return true
+    }
+    // Control may come up before Tab, and the switcher is closed by then.
+    if sw_claimed(mut app.wins[wi].model, ev, repeat) { return true }
+    if !open { return false }
+    match ev.kind {
+        ui.engine.EV_MODS => {
+            if mods.ctrl { return false }
+            // The program that saw Control go down sees it come up, before another one has the keyboard.
+            if ak_shown(app.wins[wi].model) is .Some(_) { bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform) }
+            else { bt_forward_to_active_pane(mut app, win_id, ev, "", mux, now_ns) }
+            sw_go(mut app, win_id, mux, now_ns)
+            true
+        }
+        ui.engine.EV_KEY if ev.a == ui.engine.HOST_KEY_ESCAPE => {
+            sw_close(mut app.wins[wi].model)
+            if !repeat { app.wins[wi].model.switcher_esc = true }
+            true
+        }
+        // A click is for what is under it, and a key without Control tells that its release was missed.
+        // Letters come as a commit, whose `mods` are no modifiers.
+        ui.engine.EV_DOWN | ui.engine.EV_COMMIT => { sw_close(mut app.wins[wi].model); false }
+        ui.engine.EV_KEY | ui.engine.EV_TEXT => {
+            if !mods.ctrl { sw_close(mut app.wins[wi].model) }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether the event is a repeat or the release of a key whose press the switcher took. The release, or a new press,
+/// ends that.
+priv fn sw_claimed(mut m: BtWinModel, ev: ui.engine.HostEvent, repeat: bool) -> bool {
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_KEY_UP { return false }
+    let tab: bool = ev.a == ui.engine.HOST_KEY_TAB
+    if !tab && ev.a != ui.engine.HOST_KEY_ESCAPE { return false }
+    let held: bool = if tab { m.switcher_tab } else { m.switcher_esc }
+    if !repeat { if tab { m.switcher_tab = false } else { m.switcher_esc = false } }
+    held && (repeat || ev.kind == ui.engine.EV_KEY_UP)
+}
+
+/// Goes to the session the switcher stands on, unless that is gone.
+priv fn sw_go(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(list) = std.mem.replace(mut app.wins[wi].model.switcher, .None) else { return }
+    app.wins[wi].model.dirty = true
+    fw_act(mut app.wins[wi].model, now_ns)
+    let .Some(i) = tr_find_session(app.wins[wi].model.tree, list.ids[list.at]) else { return }
+    let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
+    bt_show_tab(mut app, win_id, tab, mux, now_ns)
+}
+
+/// The list over the terminal's area, near its top.
+priv fn sw_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let .Some(list) = m.switcher else { return }
+    if fw_covered(m) { return }
+    let entries: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
+    let order: Vec<u64> = Vec.new<u64>()
+    let at: u64 = 0u64
+    for k in 0..list.ids.len() {
+        let .Some(i) = tr_find_session(m.tree, list.ids[k]) else { continue }
+        if k == list.at { at = entries.len() }
+        order.push(entries.len())
+        entries.push(sb_palette_entry(m, i, sb_session_place(m, i)))
+    }
+    if entries.is_empty() { return }
+    let side: f32 = bt_sidebar_w(m)
+    let width: f32 = ch_clamp_dim(m.win_w - side, SW_WIDTH_PT)
+    let top: f32 = if std.f32.is_finite(m.win_h) && m.win_h > 0.0 { std.f32.floor(m.win_h * 0.12) } else { 64.0 }
+    let row_h: f32 = PALETTE_TALL_ROW_HEIGHT_PT
+    let around: f32 = 2.0 * (PALETTE_LIST_PADDING_PT + SHEET_CONTOUR_PT)
+    let room: f32 = if std.f32.is_finite(m.win_h) { std.f32.max(row_h, m.win_h - top - around - 24.0) } else { row_h * SW_MAX.to_f32() }
+    let rows: PaletteWindow = palette_window(entries.view_of(), order.view_of(), entries.len(), at, .Flat, room, row_h)
+    v.stack("bt_switcher", ch_scrim_box(mut v, pal, FillStep { dark: 0.08, light: 0.04 })) { mut v =>
+        v.col("anchor", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: side, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("shadow", ch_shadow_box(mut v, pal, width, .Hug)) { mut v =>
+                v.col("card", ui.Box { style: ch_sheet_style(mut v, pal) }) { mut v =>
+                    v.describe_dialog()
+                    v.describe(0u8, "Recent Sessions, ${entries[at].title}")
+                    v.col("list", ui.Box { h: .Fixed { pt: rows.height + 2.0 * PALETTE_LIST_PADDING_PT }, pad: ui.Insets.all(PALETTE_LIST_PADDING_PT) }) { mut v =>
+                        for i in rows.start..rows.end { ch_palette_row(m, pal, entries[i], i, rows, row_h, width, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
