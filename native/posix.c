@@ -1,4 +1,5 @@
-// What the program needs from any Unix: signals, the wait of a windowless run, the terminal of `__attach`.
+// What the program needs from any Unix: signals, the wait of a windowless run, the terminal of `__attach`. And the part of
+// proc.m that needs no Mac, so that it is tested everywhere.
 
 #include <fcntl.h>
 #include <poll.h>
@@ -6,6 +7,8 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
@@ -102,4 +105,54 @@ uint64_t agb_wait_two(int32_t fd, uint64_t want_write, int32_t ms) {
     if (poll(p, 2, ms) <= 0) return 0;
     const short in = POLLIN | POLLHUP | POLLERR | POLLNVAL;
     return (p[0].revents & in ? 1 : 0) | (p[1].revents & in ? 2 : 0) | (p[1].revents & POLLOUT ? 4 : 0);
+}
+
+static const char *base_of(const char *s) {
+    const char *slash = strrchr(s, '/');
+    return slash ? slash + 1 : s;
+}
+
+/// The length of a program's name without its version: `python3.12` is the program `Python`.
+static size_t bare(const char *name) {
+    size_t n = strlen(name);
+    while (n && strchr("0123456789.", name[n - 1])) n--;
+    return n ? n : strlen(name);
+}
+
+/// Whether `arg` is how the program at `path` is called, and no title that it gave itself.
+static bool names(const char *arg, const char *path) {
+    if (*arg == '-') arg++;
+    if (strcmp(arg, path) == 0) return true;
+    if (strchr(arg, ' ')) return false;
+    size_t n = bare(base_of(arg));
+    return n && n == bare(base_of(path)) && strncasecmp(base_of(arg), base_of(path), n) == 0;
+}
+
+/// Finds the arguments in macOS's KERN_PROCARGS2: their number, the program's path, padding to 8 bytes, the arguments, and
+/// right after them the environment, where tokens are, with nothing to tell the two apart. A program that writes a title
+/// over its arguments leaves fewer of them than it had, so unless the first one, or a script's path after it, names the
+/// program, they end before anything like `NAME=value`. `out` gets where they start and whether some were left out so.
+/// Returns their length, each with its NUL, and 0 when there are none.
+uint64_t agb_args_in(const uint8_t *raw, size_t size, uint64_t *out, size_t n) {
+    int32_t argc = 0;
+    if (size <= sizeof argc || n < 2) return 0;
+    memcpy(&argc, raw, sizeof argc);
+    if (argc < 1 || argc > 4096) return 0;
+    const char *path = (const char *)raw + sizeof argc, *end = (const char *)raw + size;
+    size_t taken = strnlen(path, (size_t)(end - path)) + 1;
+    taken = (taken + 7) & ~(size_t)7;
+    if (taken >= (size_t)(end - path)) return 0;
+    const char *from = path + taken, *p = from;
+    bool known = false;
+    size_t cut = 0;
+    for (int32_t i = 0; i < argc; i++) {
+        size_t length = strnlen(p, (size_t)(end - p));
+        if (length == (size_t)(end - p)) return 0;
+        known |= i == 0 ? names(p, path) : i < 3 && strcmp(p, path) == 0;
+        if (i > 0 && !cut && *p != '-' && *p != '=' && strchr(p, '=')) cut = (size_t)(p - from);
+        p += length + 1;
+    }
+    out[0] = (uint64_t)(from - (const char *)raw);
+    out[1] = !known && cut;
+    return out[1] ? cut : (uint64_t)(p - from);
 }

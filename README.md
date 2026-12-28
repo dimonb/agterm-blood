@@ -111,9 +111,9 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 
 | Field | |
 |---|---|
-| `foreground` `foregroundShell`, and with `split` in front | The arguments of the program in front of a pane, or the name of the shell when that is a shell. Neither when macOS does not let them be read, as with `top` and `sudo`, or for a few seconds after a start, before the app is connected to the shell. An attached session shows its `ssh` |
+| `foreground` `foregroundShell`, and with `split` in front | The arguments of the program in front of a pane, or the name of the shell when that is a shell. Neither when macOS does not let them be read, as with `top` and `sudo`, nor while the app has no connection to the shell: for a moment after a start, and when the shell is gone until the session is shown. A program that gave itself a title shows that, up to the first `NAME=value`. An attached session shows its `ssh` |
 | `backedByZmx` | Whether a holder keeps the shell, so that it [outlives the app](#shells-outlive-the-app): for a session, all its panes |
-| `commandWait` `splitCommandWait` | The pane runs a command and stays when it ends |
+| `commandWait` `splitCommandWait` | The pane was made for a command with `--wait`, and stays when that ends |
 | `pendingMessages`, `scratchPendingMessages` | Messages not acknowledged yet. For a pane of another Mac, those waiting there at its last report |
 | `scratchCwd` `progress` | Also of a scratch terminal out of sight; `progress` has overlays too |
 | `quickVisible` | The same in every window |

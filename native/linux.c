@@ -1,5 +1,6 @@
 // Linux has no windows or web views here, only `--serve`: these calls find nothing. Nor is there a reader of
-// the programs in the panes yet, so `session.restart` and the replay after a reboot need a Mac.
+// the programs in the panes yet, so `session.restart`, the replay after a reboot and the programs in `tree` need a Mac, as
+// does the commit in `version`, which is in the app's bundle.
 
 #include <stddef.h>
 #include <stdint.h>
