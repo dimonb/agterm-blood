@@ -203,6 +203,8 @@ priv struct CaAround {
     priv kept: Set<str>,
     /// The name of the user's own shell.
     priv login: str,
+    /// The open picker of a session, by its id.
+    priv picks: Map<str, str> = Map.new<str, str>(),
 }
 
 priv fn ca_around(agent: BtAgent) -> CaAround needs { std.sys.Env } {
@@ -336,6 +338,12 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
         w.field_str("title", a.title)
         w.end_object()
     }
+    if around.picks.get_view(s.id) is .Some(id) {
+        w.key("pick")
+        w.begin_object()
+        w.field_str("id", id)
+        w.end_object()
+    }
     bk_node(mut w, m, s)
     w.field_bool("flagged", s.flagged)
     if !s.parent.is_empty() { w.field_str("parent", s.parent) }
@@ -412,7 +420,7 @@ priv fn ca_version(agent: BtAgent, there: CaBuild) -> str {
 }
 
 priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.sys.Env } {
-    let around: CaAround = ca_around(app.agent)
+    let around: CaAround = CaAround { picks: pk_bound(app), ..ca_around(app.agent) }
     let quick: bool = match bt_find_quick_win_id(app.wins.view_of()) { .Some(id) => app.wins.any(|x| x.model.win_id == id && x.visible), .None => false }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -456,6 +464,8 @@ priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.
     pn_node(mut w, t)
     mi_node(mut w, t)
     ds_node(mut w, m)
+    if m.pick is .Some(p) { w.field_str("pickPending", p.id) }
+    if ak_gui(m) is .Some(id) { w.field_str("askPending", id) }
     ca_identity(mut w, "app", app.agent.build)
     w.end_object()
     w.end_object()
@@ -628,12 +638,8 @@ priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes nee
         if mark.color is .None { return .Fail("invalid color (expected #rrggbb)") }
     }
     if ca_str(args, "shape") is .Some(shape) {
-        let names: str = ""
-        for k in 0..TR_SHAPES.len() {
-            names = if k == 0u64 { TR_SHAPES[k].0.clone() } else { "${names}|${TR_SHAPES[k].0}" }
-            if TR_SHAPES[k].0 == shape { mark.shape = .Some(k) }
-        }
-        if mark.shape is .None { return .Fail("invalid shape: ${shape} (${names})") }
+        mark.shape = tr_shape_parse(shape)
+        if mark.shape is .None { return .Fail("invalid shape: ${shape} (${tr_shape_names()})") }
     }
     match ca_status_pane(app.wins[at.wi].model, at.i, args) { .Ok(p) => { mark.pane = p }, .Err(e) => return .Fail(e.clone()) }
     let sound: str = ca_str(args, "sound") ?? ""
@@ -1697,85 +1703,6 @@ priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, fresh: bool)
     .Ok(.Some(pane))
 }
 
-/// The longest text of a picker's row, in bytes.
-priv const CA_PICK_TEXT_MAX: u64 = 1_024u64
-
-priv fn ca_pick(mut app: BtApp, cmd: str, target: str, args: std.json.DocNode) -> CaRes needs { ui.WindowHost, std.sys.Random } {
-    if cmd == "pick.open" {
-        let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
-        let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
-        if !(app.wins[wi].model.overlay is BtOverlay.None) { return .Fail("a dialog is already open") }
-        let .Some(items) = args.get("items") else { return .Fail("pick.open requires items") }
-        let custom: bool = ca_bool(args, "allowCustom")
-        if items.len() == 0u64 && !custom { return .Fail("pick.open requires at least one item") }
-        if items.len() > 1_000u64 { return .Fail("too many items (max 1000)") }
-        let ids: Vec<str> = Vec.new<str>()
-        let labels: Vec<str> = Vec.new<str>()
-        let rows: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
-        for i in 0..items.len() {
-            let .Some(item) = items.at(i) else { continue }
-            let label: str = ca_str(item, "label") ?? ""
-            let item_id: str = ca_str(item, "id") ?? ""
-            if ids.contains(item_id) { return .Fail("pick item ids must be unique") }
-            ids.push(item_id)
-            labels.push(label.clone())
-            // Names of another Mac come this way too. The caller gets its own label back.
-            let title: str = dm_sanitize_line_bounded(label, CA_PICK_TEXT_MAX, false)
-            if title.is_empty() { return .Fail("pick item label must not be empty") }
-            let sub: str = dm_sanitize_line_bounded(ca_str(item, "subtitle") ?? "", CA_PICK_TEXT_MAX, false)
-            rows.push(BtPaletteEntry { title, category: "", shortcut: "", action: .Unbound, theme_idx: .None, sub })
-        }
-        let query: str = ca_str(args, "query") ?? ""
-        let shown: Vec<u64> = km_filter_palette(rows.view_of(), query, false)
-        let chosen: u64 = 0u64
-        if ca_str(args, "selection") is .Some(want) { for k in 0..shown.len() { if ids[shown[k]] == want { chosen = k } } }
-        let id: str = bt_fresh_id()
-        let prompt: str = ca_str(args, "prompt") ?? ""
-        // Without rows there is nothing to pick from, only text to ask for.
-        app.wins[wi].model.overlay = if ids.is_empty() {
-            BtOverlay.Prompt { label: if prompt.is_empty() { "Text" } else { prompt.clone() }, asks: .Caller }
-        } else {
-            BtOverlay.Palette { selected: chosen }
-        }
-        app.wins[wi].model.palette_entries = move rows
-        app.wins[wi].model.palette_filtered = move shown
-        app.wins[wi].model.pick = .Some(BtPick { id: id.clone(), prompt, ids: move ids, labels: move labels, allow_custom: custom })
-        app.wins[wi].model.field.set(query)
-        app.wins[wi].model.dirty = true
-        return .Id(id)
-    }
-    for wi in 0..app.wins.len() {
-        if app.wins[wi].model.pick is .Some(p) && tr_lower(p.id) == tr_lower(target) {
-            if cmd == "pick.result" { return .Result("{\"pick\":{\"result\":\"pending\"}}") }
-            let id: str = p.id.clone()
-            bt_finish_pick(mut app, wi, AgAnswer { id, item: "", label: "", row: .None, custom: "" })
-            return .Done
-        }
-    }
-    for a in app.agent.answers {
-        if tr_lower(a.id) != tr_lower(target) { continue }
-        let w: std.json.Writer = std.json.Writer.new()
-        w.begin_object()
-        w.key("pick")
-        w.begin_object()
-        if a.row is .Some(row) {
-            w.field_str("result", "picked")
-            w.field_str("id", a.item)
-            w.field_str("label", a.label)
-            w.field_u64("index", row)
-        } else if !a.custom.is_empty() {
-            w.field_str("result", "custom")
-            w.field_str("query", a.custom)
-        } else {
-            w.field_str("result", "cancelled")
-        }
-        w.end_object()
-        w.end_object()
-        return .Result(std.json.Writer.finish(move w))
-    }
-    .Fail("no such pick")
-}
-
 priv fn ca_sidebar(
     mut app: BtApp, cmd: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtPaneHost } {
@@ -2008,7 +1935,7 @@ priv fn ca_run(
         "events.read" => ca_events(app.agent, args),
         "ask.open" | "ask.result" | "ask.cancel" => ca_ask(mut app, cmd, target, args, now_ns),
         "msg.send" | "msg.read" | "msg.ack" => ca_msg(mut app, cmd, args),
-        "pick.open" | "pick.result" | "pick.cancel" => ca_pick(mut app, cmd, to, args),
+        "pick.open" | "pick.result" | "pick.cancel" => pk_command(mut app, cmd, target, args, now_ns),
         "notify" => ca_notify(mut app, to, args),
         "theme.set" | "theme.list" => ca_theme(mut app, cmd, args, mux, now_ns),
         "font.inc" | "font.dec" | "font.reset" => {

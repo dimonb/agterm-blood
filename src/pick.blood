@@ -1,0 +1,179 @@
+/// The picker a script opens with `pick.open`: rows to choose from, or with none a line of text to ask for. It lies over
+/// its whole window. One bound to a session opens in that session's window and ends with the session.
+namespace bterm
+
+/// What `pick.open` asked for. Its rows are the window's `palette_entries`.
+priv struct BtPick {
+    priv id: str,
+    priv prompt: str,
+    priv ids: Vec<str>,
+    /// As the caller wrote them: the rows show them without marks that do harm.
+    priv labels: Vec<str>,
+    priv allow_custom: bool,
+    /// The session it is bound to, "" for none.
+    priv session: str = "",
+    /// When it cancels itself; 0 never.
+    priv until_ns: u64 = 0u64,
+}
+
+priv const PK_MAX_ITEMS: u64 = 1_000u64
+/// The longest text of a row, in bytes.
+priv const PK_TEXT_MAX: u64 = 1_024u64
+
+/// The status a row ends with, `Idle` for none. The errors leave out what was given.
+priv fn pk_mark(item: std.json.DocNode) -> Result<TrMark, str> {
+    let mark: TrMark = TrMark {}
+    if ca_str(item, "status") is .Some(word) {
+        let .Some(status) = tr_status_parse(word) else { return .Err("invalid pick item status (idle|active|completed|blocked)") }
+        mark.status = status
+    }
+    if ca_str(item, "statusColor") is .Some(color) {
+        mark.color = sb_parse_hex(color)
+        if mark.color is .None { return .Err("invalid pick item color (expected #rrggbb)") }
+    }
+    if ca_str(item, "statusShape") is .Some(shape) {
+        mark.shape = tr_shape_parse(shape)
+        if mark.shape is .None { return .Err("invalid pick item shape (${tr_shape_names()})") }
+    }
+    .Ok(mark)
+}
+
+/// Reads and checks a caller's picker, with agterm's limits and error texts.
+priv fn pk_parse(args: std.json.DocNode, id: str, now_ns: u64) -> Result<(BtPick, Vec<BtPaletteEntry>), str> {
+    let .Some(items) = args.get("items") else { return .Err("pick.open requires items") }
+    let allow_custom: bool = ca_bool(args, "allowCustom")
+    if items.len() == 0u64 && !allow_custom { return .Err("pick.open requires at least one item") }
+    if items.len() > PK_MAX_ITEMS { return .Err("too many items (max ${PK_MAX_ITEMS})") }
+    let ids: Vec<str> = Vec.new<str>()
+    let known: Set<str> = Set.new<str>()
+    let labels: Vec<str> = Vec.new<str>()
+    let rows: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
+    for i in 0..items.len() {
+        let .Some(item) = items.at(i) else { continue }
+        let (item_id, label, sub): (str, str, str) = (ca_str(item, "id") ?? "", ca_str(item, "label") ?? "", ca_str(item, "subtitle") ?? "")
+        let title: str = dm_sanitize_line_bounded(label, PK_TEXT_MAX, false)
+        if title.is_empty() { return .Err("pick item label must not be empty") }
+        if !known.insert(item_id.clone()) { return .Err("pick item ids must be unique") }
+        if ak_controls(label, false) || ak_controls(sub, false) { return .Err("item text must not contain control characters") }
+        let mark: TrMark = match pk_mark(item) { .Ok(m) => m, .Err(e) => return .Err(e.clone()) }
+        ids.push(item_id)
+        labels.push(label)
+        rows.push(BtPaletteEntry {
+            title, category: "", shortcut: "", action: .Unbound, theme_idx: .None, sub: dm_sanitize_line_bounded(sub, PK_TEXT_MAX, false),
+            mark, find: std.text.lower(ca_str(item, "search") ?? ""),
+        })
+    }
+    // One that the query hides is fine: the first row is chosen then.
+    if ca_str(args, "selection") is .Some(want) && !known.contains(want) { return .Err("pick select must name an item id") }
+    let until_ns: u64 = match ak_until(args, now_ns) { .Ok(at) => at, .Err(e) => return .Err(e.clone()) }
+    .Ok((BtPick { id: id.clone(), prompt: ca_str(args, "prompt") ?? "", ids: move ids, labels: move labels, allow_custom, until_ns }, move rows))
+}
+
+/// Whether the window's open list or prompt is a caller's.
+priv fn pk_shown(m: BtWinModel) -> bool {
+    match m.overlay { .Palette { .. } => m.pick is .Some(_), .Prompt { asks, .. } => asks is .Caller, _ => false }
+}
+
+/// The open picker bound to each session, by session id.
+priv fn pk_bound(app: BtApp) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    for w in app.wins { if w.model.pick is .Some(p) && !p.session.is_empty() { out.insert(p.session.clone(), p.id.clone()) } }
+    out
+}
+
+priv fn pk_open(mut app: BtApp, target: Option<str>, args: std.json.DocNode, now_ns: u64) -> CaRes needs { ui.WindowHost, std.sys.Random } {
+    let (pick, rows): (BtPick, Vec<BtPaletteEntry>) = match pk_parse(args, bt_fresh_id(), now_ns) { .Ok(p) => move p, .Err(e) => return .Fail(e.clone()) }
+    let window: Option<str> = ca_str(args, "window")
+    let wi: u64 = 0u64
+    if target is .Some(name) {
+        let at: CaAt = match ca_resolve(app, false, name, window) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+        wi = at.wi
+        pick.session = app.wins[wi].model.tree.sessions[at.i].id.clone()
+        // It can be in another window by now, where its picker stayed behind.
+        if pk_bound(app).contains(pick.session) { return .Fail("pick already pending") }
+    } else {
+        let win_id: u64 = match ca_window(app, window) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+        wi = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
+    }
+    if pk_shown(app.wins[wi].model) { return .Fail("pick already pending") }
+    if !(app.wins[wi].model.overlay is BtOverlay.None) { return .Fail("a dialog is already open") }
+    // One closed a moment ago may not have been answered for yet.
+    bt_cancel_pick(mut app, wi)
+    let query: str = ca_str(args, "query") ?? ""
+    let shown: Vec<u64> = km_filter_pick(rows.view_of(), query)
+    let chosen: u64 = 0u64
+    if ca_str(args, "selection") is .Some(want) { for k in 0..shown.len() { if pick.ids[shown[k]] == want { chosen = k } } }
+    let id: str = pick.id.clone()
+    // Without rows there is nothing to pick from, only text to ask for.
+    app.wins[wi].model.overlay = if rows.is_empty() {
+        BtOverlay.Prompt { label: if pick.prompt.is_empty() { "Text" } else { pick.prompt.clone() }, asks: .Caller }
+    } else {
+        BtOverlay.Palette { selected: chosen }
+    }
+    app.wins[wi].model.palette_entries = move rows
+    app.wins[wi].model.palette_filtered = move shown
+    app.wins[wi].model.pick = .Some(move pick)
+    app.wins[wi].model.field.set(query)
+    app.wins[wi].model.dirty = true
+    if ca_bool(args, "follow") { bt_show_window(mut app.wins[wi]) }
+    .Id(id)
+}
+
+/// The `result` object of `pick.result` for a finished picker.
+priv fn pk_result(a: AgAnswer) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("pick")
+    w.begin_object()
+    if a.row is .Some(row) {
+        w.field_str("result", "picked")
+        w.field_str("id", a.item)
+        w.field_str("label", a.label)
+        w.field_u64("index", row)
+    } else if !a.custom.is_empty() {
+        w.field_str("result", "custom")
+        w.field_str("query", a.custom)
+    } else {
+        w.field_str("result", "cancelled")
+    }
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn pk_command(mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, now_ns: u64) -> CaRes needs { ui.WindowHost, std.sys.Random } {
+    if cmd == "pick.open" { return pk_open(mut app, target, args, now_ns) }
+    let .Some(id) = target else { return .Fail("${cmd} requires a pick id") }
+    for wi in 0..app.wins.len() {
+        if app.wins[wi].model.pick is .Some(p) && tr_lower(p.id) == tr_lower(id) {
+            if cmd == "pick.result" { return .Result("{\"pick\":{\"result\":\"pending\"}}") }
+            pk_end(mut app, wi)
+            return .Done
+        }
+    }
+    for a in app.agent.answers { if tr_lower(a.id) == tr_lower(id) { return if cmd == "pick.cancel" { .Done } else { .Result(pk_result(a)) } } }
+    .Fail("unknown pick: ${id}")
+}
+
+/// Cancels the window's picker and closes its list. Whatever else is on the screen by now stays there.
+priv fn pk_end(mut app: BtApp, wi: u64) {
+    let shown: bool = pk_shown(app.wins[wi].model)
+    bt_cancel_pick(mut app, wi)
+    if shown { app.wins[wi].model.overlay = BtOverlay.None }
+}
+
+/// Cancels the pickers whose time is up.
+priv fn pk_expire(mut app: BtApp, now_ns: u64) {
+    for wi in 0..app.wins.len() {
+        let over: bool = match app.wins[wi].model.pick { .Some(p) => p.until_ns > 0u64 && now_ns >= p.until_ns, .None => false }
+        if over { pk_end(mut app, wi) }
+    }
+}
+
+/// Cancels the picker of a session that is gone, in whatever window it is.
+priv fn pk_session_gone(mut app: BtApp, id: str) {
+    for wi in 0..app.wins.len() {
+        let its: bool = match app.wins[wi].model.pick { .Some(p) => p.session == id, .None => false }
+        if its { pk_end(mut app, wi) }
+    }
+}

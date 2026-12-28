@@ -1,0 +1,205 @@
+namespace bterm
+
+priv fn pkt_open(mut app: BtApp, args: str, target: str, mux: view BtMux, now_ns: u64) -> str needs { BtHost } {
+    ca_line(ca_run(mut app, "{\"cmd\":\"pick.open\"${if target.is_empty() { "" } else { ",\"target\":\"${target}\"" }},\"args\":{${args}}}", mux, now_ns))
+}
+
+priv fn pkt_ask(mut app: BtApp, cmd: str, id: str, mux: view BtMux) -> str needs { BtHost } { agt_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"${id}\"}", mux) }
+
+priv const PKT_ROWS: str = "\"items\":[{\"id\":\"x\",\"label\":\"Ex\"},{\"id\":\"y\",\"label\":\"Why\"}]"
+
+test "a picker with wrong rows or options is refused with agterm's words, and opens nothing" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let row: fn(str) -> str = { more => "\"items\":[{\"id\":\"x\",\"label\":\"Ex\"${more}}]" }
+        for want in [
+            ("", "pick.open requires items"),
+            ("\"items\":[]", "pick.open requires at least one item"),
+            ("\"items\":[{\"id\":\"x\",\"label\":\"\"}]", "pick item label must not be empty"),
+            ("\"items\":[{\"id\":\"x\",\"label\":\"a\"},{\"id\":\"x\",\"label\":\"b\"}]", "pick item ids must be unique"),
+            ("\"items\":[{\"id\":\"x\",\"label\":\"a\\u0007\"}]", "item text must not contain control characters"),
+            (row(",\"subtitle\":\"a\\nb\""), "item text must not contain control characters"),
+            (row(",\"subtitle\":\"a\\u007f\""), "item text must not contain control characters"),
+            (row(",\"status\":\"bored\""), "invalid pick item status (idle|active|completed|blocked)"),
+            (row(",\"status\":\"active\",\"statusColor\":\"red\""), "invalid pick item color (expected #rrggbb)"),
+            (row(",\"statusShape\":\"blob\""), "invalid pick item shape (circle|square|triangle|triangle-down|play|diamond|capsule|seal|star|bolt|bell|checkmark)"),
+            ("${PKT_ROWS},\"selection\":\"z\"", "pick select must name an item id"),
+            ("\"items\":[],\"allowCustom\":true,\"selection\":\"x\"", "pick select must name an item id"),
+            ("${PKT_ROWS},\"timeout\":0", "timeout must be more than 0 and at most 86400 seconds"),
+            ("${PKT_ROWS},\"timeout\":86401", "timeout must be more than 0 and at most 86400 seconds"),
+            ("${PKT_ROWS},\"timeout\":\"5\"", "timeout must be more than 0 and at most 86400 seconds"),
+        ] {
+            assert pkt_open(mut app, want.0, "", mux, 0u64).contains(want.1)
+            assert app.wins[0u64].model.overlay is .None && app.wins[0u64].model.pick is .None
+        }
+        assert pkt_open(mut app, PKT_ROWS, "nobody", mux, 0u64).contains("no such session")
+        assert !agt_field(pkt_open(mut app, "${PKT_ROWS},\"selection\":\"y\"", "", mux, 0u64), "id").is_empty()
+        assert app.wins[0u64].model.overlay == .Palette { selected: 1u64 }
+        assert pkt_open(mut app, PKT_ROWS, "", mux, 0u64).contains("pick already pending")
+        assert pkt_ask(mut app, "pick.result", "other", mux).contains("unknown pick: other")
+        assert agt_run(mut app, "{\"cmd\":\"pick.result\"}", mux).contains("pick.result requires a pick id")
+    }
+}
+
+test "a picker whose time is up is cancelled, wakes the loop for it, and takes no late answer" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Live, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let id: str = agt_field(pkt_open(mut app, "${PKT_ROWS},\"timeout\":2.5", "", mux, FWT_S), "id")
+        app.wins[0u64].model.dirty = false
+        app.wins[0u64].input_dirty = false
+        app.wins[0u64].first_frame = false
+        app.wins[0u64].pending_show = false
+        let wait: u64 = bt_win_due_ms(app.wins[0u64], FWT_S, 90_000u64)
+        assert wait >= 2_400u64 && wait <= 2_501u64
+        bt_ask_expire(mut app, FWT_S * 3u64)
+        assert pkt_ask(mut app, "pick.result", id, mux).contains("\"pending\"")
+        bt_ask_expire(mut app, FWT_S * 4u64)
+        assert pkt_ask(mut app, "pick.result", id, mux).contains("\"cancelled\"")
+        assert app.wins[0u64].model.pick is .None && app.wins[0u64].model.overlay is .None
+
+        // Return after a sleep of the Mac, before the loop has looked at the time.
+        for args in [PKT_ROWS, "\"items\":[],\"allowCustom\":true,\"query\":\"some\""] {
+            let late: str = agt_field(pkt_open(mut app, "${args},\"timeout\":1", "", mux, FWT_S), "id")
+            let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0i32), "", mux, FWT_S * 9u64)
+            assert pkt_ask(mut app, "pick.result", late, mux).contains("\"cancelled\"")
+            assert app.wins[0u64].model.pick is .None && app.wins[0u64].model.overlay is .None
+        }
+
+        // What replaced the picker stays.
+        let hid: str = agt_field(pkt_open(mut app, "${PKT_ROWS},\"timeout\":1", "", mux, FWT_S), "id")
+        app.wins[0u64].model.overlay = .Settings { tab: .Appearance }
+        bt_ask_expire(mut app, FWT_S * 9u64)
+        assert pkt_ask(mut app, "pick.result", hid, mux).contains("\"cancelled\"") && app.wins[0u64].model.overlay is .Settings { .. }
+    }
+}
+
+test "a picker of a session opens in its window, is told of in tree, and ends with the session or the window" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, ui.terminal.KittyTransferSys, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Live, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.focused_win_id = 1u64
+        fwt_fill(mut app, 1u64, ["docs", "logs", "more"])
+        let far: str = "{\"cmd\":\"tree\",\"args\":{\"window\":\"far\"}}"
+        let near: str = "{\"cmd\":\"tree\",\"args\":{\"window\":\"main\"}}"
+        assert !agt_run(mut app, far, mux).contains("ickPending") && !agt_run(mut app, far, mux).contains("\"pick\"")
+        let id: str = agt_field(pkt_open(mut app, PKT_ROWS, "logs", mux, 0u64), "id")
+        // The session is not on screen, and stays so.
+        assert app.wins[0u64].model.overlay is .None && app.wins[1u64].model.overlay is .Palette { .. } && fwt_at(app, 1u64) == "docs"
+        let said: str = agt_run(mut app, far, mux)
+        assert said.contains("\"pickPending\":\"${id}\"") && said.split("\"pick\":{\"id\":\"${id}\"}").len() == 2u64
+        assert !agt_run(mut app, near, mux).contains(id)
+        assert pkt_open(mut app, PKT_ROWS, "logs", mux, 0u64).contains("pick already pending")
+        // One of the window alone is not of a session.
+        let own: str = agt_field(pkt_open(mut app, PKT_ROWS, "", mux, 0u64), "id")
+        let here: str = agt_run(mut app, near, mux)
+        assert here.contains("\"pickPending\":\"${own}\"") && !here.contains("\"pick\":")
+
+        assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"docs\"}", mux).contains("\"ok\":true")
+        bt_drop_closed(mut app, 1u64)
+        assert pkt_ask(mut app, "pick.result", id, mux).contains("\"pending\"")
+        assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"logs\"}", mux).contains("\"ok\":true")
+        bt_drop_closed(mut app, 1u64)
+        assert pkt_ask(mut app, "pick.result", id, mux).contains("\"cancelled\"")
+        assert app.wins[1u64].model.overlay is .None && app.wins[0u64].model.pick is .Some(_)
+        // Cancelling what is over already changes nothing.
+        assert pkt_ask(mut app, "pick.cancel", id, mux).contains("\"ok\":true") && !pkt_ask(mut app, "pick.cancel", id, mux).contains("cancelled")
+
+        let last: str = agt_field(pkt_open(mut app, PKT_ROWS, "more", mux, 0u64), "id")
+        assert !last.is_empty()
+        bt_close_window_force(mut app, 2u64, mux)
+        assert pkt_ask(mut app, "pick.result", last, mux).contains("\"cancelled\"")
+    }
+}
+
+test "tree tells of an open question of the gui style by itself, and of any question on its session" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Live, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let open: fn(str, str) -> str = { id, more => "{\"cmd\":\"ask.open\",\"target\":\"${id}\",\"args\":{\"title\":\"T\",\"buttons\":[{\"id\":\"a\",\"label\":\"A\"}]${more}}}" }
+        let tree: str = "{\"cmd\":\"tree\",\"args\":{\"window\":\"main\"}}"
+        let plain: str = agt_field(agt_run(mut app, open("web", ""), mux), "id")
+        let said: str = agt_run(mut app, tree, mux)
+        assert said.contains("\"ask\":{\"id\":\"${plain}\"") && !said.contains("askPending")
+        let hidden: str = agt_field(agt_run(mut app, open("api", ",\"style\":\"gui\""), mux), "id")
+        assert agt_run(mut app, tree, mux).contains("\"askPending\":\"${hidden}\"")
+        // Of two the one on screen counts.
+        assert pkt_ask(mut app, "ask.cancel", plain, mux).contains("\"ok\":true")
+        let shown: str = agt_field(agt_run(mut app, open("web", ",\"style\":\"gui\""), mux), "id")
+        assert agt_run(mut app, tree, mux).contains("\"askPending\":\"${shown}\"")
+        let _ = ly_select_tab(mut app.wins[0u64].model.ws, 1u64)
+        assert agt_run(mut app, tree, mux).contains("\"askPending\":\"${hidden}\"")
+        for id in [shown, hidden] { let _ = pkt_ask(mut app, "ask.cancel", id, mux) }
+        assert !agt_run(mut app, tree, mux).contains("askPending")
+    }
+}
+
+priv fn pkt_row(title: str, find: str) -> BtPaletteEntry {
+    BtPaletteEntry { title: title.clone(), category: "", shortcut: "", action: .Unbound, theme_idx: .None, sub: "zebra", find: std.text.lower(find) }
+}
+
+test "a word finds a caller's row by its hidden text only as written, after those with it in the label" {
+    let rows: Vec<BtPaletteEntry> = [pkt_row("notes", "the deploy failed"), pkt_row("deploy", ""), pkt_row("web", "last DEPLOY of été"), pkt_row("d-e-p-l-o-y", "x")]
+    let found: fn([BtPaletteEntry], str) -> str = { all, query => std.text.join(km_filter_pick(all, query).map(|i| "${i}"), ",") }
+    assert found(rows.view_of(), "") == "0,1,2,3" && found(rows.view_of(), " \n ") == "0,1,2,3"
+    assert found(rows.view_of(), "deploy") == "1,3,0,2" && found(rows.view_of(), "Deploy") == "1,3,0,2"
+    assert found(rows.view_of(), "ÉTÉ") == "2" && found(rows.view_of(), "web deploy") == "2" && found(rows.view_of(), "failed notes") == "0"
+    // Letters apart count in a label only, and what a second line says never does.
+    assert found(rows.view_of(), "dply") == "3,1" && found(rows.view_of(), "fld").is_empty() && found(rows.view_of(), "zebra").is_empty()
+}
+
+test "a caller's row ends in its status, and its hidden text is never shown" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let rows: str = "\"items\":[{\"id\":\"p\",\"label\":\"Prod\",\"search\":\"Secret Word\",\"status\":\"blocked\",\"statusColor\":\"#102030\",\"statusShape\":\"star\"},{\"id\":\"s\",\"label\":\"Stage\",\"status\":\"idle\"}]"
+        assert !agt_field(pkt_open(mut app, rows, "", mux, 0u64), "id").is_empty()
+        let mark: TrMark = app.wins[0u64].model.palette_entries[0u64].mark
+        assert mark.status == .Blocked && mark.color == .Some(0x102030u32) && TR_SHAPES[mark.shape ?? 0u64].0 == "star"
+        let (_, drawn) = cht_render_a11y(app.wins[0u64].model)
+        assert drawn.contains("Prod, blocked") && drawn.contains("Stage") && !drawn.contains("Stage, idle") && !drawn.lower().contains("secret")
+        for c in std.bytes.of_str("secret") { let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_TEXT, 0u32, 0i32, c.to_i32()), "", mux, 0u64) }
+        assert app.wins[0u64].model.palette_filtered.len() == 1u64 && app.wins[0u64].model.palette_filtered[0u64] == 0u64
+    }
+}
+
+test "names of another Mac with control characters still make a list" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, ui.terminal.KittyTransferSys, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test,
+        std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Test, std.sys.Random.Fixed, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        assert rm_offer(mut app, 1u64, "${RM_PICK_SESSION}host", "P", [("a", "we\u{7}b", "x\ny")], mux, 0u64) is .Id(_)
+        assert plt_titles(app.wins[0u64].model.palette_entries.view_of()) == "we b/x y"
+        assert app.wins[0u64].model.pick is .Some(p) && p.id == "${RM_PICK_SESSION}host" && p.prompt == "P" && p.ids[0u64] == "a"
+    }
+}
