@@ -328,6 +328,7 @@ priv fn ca_tree(m: BtWinModel, now_ns: u64) -> str {
     if m.zoom is .Some(z) { w.field_str("zoomedSurface", z.id) }
     lk_node(mut w, t)
     fw_node(mut w, m, now_ns)
+    w.field_str("snoozeWakeMode", m.cfg.snooze_wake)
     w.field_str("sidebarMode", if t.flagged_only { "flagged" } else { "tree" })
     pn_node(mut w, t)
     mi_node(mut w, t)
@@ -580,8 +581,9 @@ priv fn ca_session_new(
     }
     let win_id: u64 = app.wins[wi].model.win_id
     if cwd.is_empty() { cwd = bt_focused_cwd(app, win_id) }
+    let away: bool = match parent { .Some(p) => sn_family_away(app.wins[wi].model.tree, p.i), .None => false }
     let made: Result<str, str> = bt_create_session(
-        mut app, win_id, place, cwd, ca_str(args, "command") ?? "", !ca_bool(args, "noSelect"), mux, now_ns)
+        mut app, win_id, place, cwd, ca_str(args, "command") ?? "", !ca_bool(args, "noSelect") && !away, mux, now_ns)
     let id: str = match made { .Ok(id) => id, .Err(e) => return .Fail(e) }
     if tr_find_session(app.wins[wi].model.tree, id) is .Some(si) { app.wins[wi].model.tree.sessions[si].hold = ca_bool(args, "wait") }
     for beside in ["after", "before"] {
@@ -750,7 +752,7 @@ priv fn ca_moves_selected(m: BtWinModel, id: str) -> bool {
     match tr_active_session(m.tree, m.ws) { .Some(i) => m.tree.sessions[i].id == id || m.tree.sessions[i].parent == id, .None => false }
 }
 
-/// Turns the filter off when the selected session was moved to a workspace it hides.
+/// Turns the filter off when the selected session is in a workspace it hides, after a move or when none other was awake.
 priv fn ca_unhide_selected(mut m: BtWinModel) {
     let .Some(i) = tr_active_session(m.tree, m.ws) else { return }
     let .Some(w) = tr_find_workspace(m.tree, m.tree.sessions[i].workspace) else { return }
@@ -787,13 +789,19 @@ priv fn ca_regroup(
         let .Some(target) = ca_str(args, "parent") else { return .Fail("session.companion.move needs a parent") }
         let to: CaAt = match ca_resolve(app, false, target, .Some(app.wins[wi].model.uuid.clone())) { .Ok(a) => a, .Err(e) => return .Fail(e) }
         let parent: str = app.wins[to.wi].model.tree.sessions[to.i].id.clone()
-        if tr_move_under(mut app.wins[wi].model.tree, id, parent, ca_u64(args, "index")) is .Err(e) { return .Fail(e.clone()) }
-        if tr_find_session(app.wins[wi].model.tree, parent) is .Some(p) && tr_snoozed(app.wins[wi].model.tree, p) { sn_hush(mut app.wins[wi].model.tree, parent) }
-        if mine { ca_unhide_selected(mut app.wins[wi].model) }
+        match sn_move_under(mut app.wins[wi].model.tree, id, parent, ca_u64(args, "index")) {
+            .Ok(shown) => {
+                if shown { ca_leave_snoozed(mut app, wi, mux, now_ns) }
+                if mine { ca_unhide_selected(mut app.wins[wi].model) }
+            }
+            .Err(e) => return .Fail(e.clone()),
+        }
         return .Result("{\"id\":\"${id}\",\"parent\":\"${parent}\"}")
     }
     if cmd == "session.companion.promote" {
+        let was: SnBefore = sn_before(app.wins[wi].model.tree)
         if !tr_promote(mut app.wins[wi].model.tree, id) { return .Fail("not a companion") }
+        sn_settle(mut app.wins[wi].model.tree, was, false)
         match ca_place(mut app, wi, id, args) {
             .Ok(true) => {}
             .Ok(false) => return .Fail("a session cannot be placed beside itself"),
@@ -810,8 +818,9 @@ priv fn ca_regroup(
     let made: str = match bt_create_session(mut app, win_id, place, cwd, "", !convert, mux, now_ns) { .Ok(m) => m.clone(), .Err(e) => return .Fail(e.clone()) }
     let _ = tr_move_beside(mut app.wins[wi].model.tree, made, id, !convert)
     if !convert { return .Id(made) }
-    let _ = tr_move_under(mut app.wins[wi].model.tree, id, made, .None)
+    let _ = sn_move_under(mut app.wins[wi].model.tree, id, made, .None)
     if tr_find_session(app.wins[wi].model.tree, id) is .Some(i) {
+        sn_open(mut app.wins[wi].model.tree, i)
         let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
     }
@@ -875,7 +884,7 @@ priv fn ca_input(
     .Done
 }
 
-/// Selects a shown session when a filter just hid the selected one.
+/// Selects a shown session when the view just changed and leaves the selected one out.
 priv fn ca_keep_visible(
     mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64,
 ) needs { BtPaneHost } {
@@ -884,7 +893,15 @@ priv fn ca_keep_visible(
     if tr_visible_instead(app.wins[wi].model.tree, from) is .Some(i) {
         let (win_id, tab): (u64, TabId) = (app.wins[wi].model.win_id, app.wins[wi].model.tree.sessions[i].tab)
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
+        ca_unhide_selected(mut app.wins[wi].model)
     }
+}
+
+/// Moves on from the session on screen when a snooze hides it. One that only the view leaves out stays.
+priv fn ca_leave_snoozed(mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    app.wins[wi].model.dirty = true
+    let .Some(a) = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) else { return }
+    if tr_hidden(app.wins[wi].model.tree, a) { ca_keep_visible(mut app, wi, mux, now_ns) }
 }
 
 /// Flags session `i` or takes the flag off, and goes to a session still listed when the flagged view hides the selected one.
@@ -927,7 +944,6 @@ priv fn ca_go(
     let t: view TrTree = app.wins[wi].model.tree
     let from: Option<u64> = tr_active_session(t, app.wins[wi].model.ws)
     let order: Vec<u64> = tr_order(t)
-    if order.is_empty() { return .Fail("no sessions") }
     let back: bool = to == "back"
     if back || to == "forward" {
         let .Some((at, i)) = xt_step_back(app.wins[wi].model, back) else { return .Fail("no session to go ${to} to") }
@@ -937,6 +953,7 @@ priv fn ca_go(
         bt_show_tab(mut app, win_id, tab, mux, now_ns)
         return .Id(id)
     }
+    if order.is_empty() { return .Fail(if t.sessions.is_empty() { "no sessions" } else { "the sidebar has no session to go to" }) }
     let hit: Option<u64> = match to {
         "next-visible" | "prev-visible" | "previous-visible" => xt_visible(t, from, to == "next-visible"),
         "next" => tr_neighbor(t, from ?? 0u64, 1i64),
@@ -1019,9 +1036,10 @@ priv fn ca_workspace(
             }
             id = app.wins[at.wi].model.tree.workspaces[pick].id.clone()
             app.wins[at.wi].model.tree.active_workspace = id.clone()
-            // Its most recently used session comes forward; an empty workspace only becomes current.
+            // Its most recently used session comes forward; a workspace that is empty or all snoozed only becomes current.
             let best: Option<u64> = .None
             for i in tr_workspace_sessions(app.wins[at.wi].model.tree, id) {
+                if tr_hidden(app.wins[at.wi].model.tree, i) { continue }
                 let newer: bool = match best {
                     .Some(b) => app.wins[at.wi].model.tree.sessions[i].selected_ms > app.wins[at.wi].model.tree.sessions[b].selected_ms,
                     .None => true,
@@ -1079,6 +1097,7 @@ priv fn ca_session(
         "session.page" | "session.companion.page" => pr_open(mut app, cmd, at, args, mux, now_ns),
         "session.companion.new" => ca_session_new(mut app, args, .Some(at), mux, now_ns),
         "session.select" => {
+            sn_open(mut app.wins[wi].model.tree, at.i)
             let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
             bt_show_tab(mut app, win_id, tab, mux, now_ns)
             // Also when it was on screen before.
@@ -1093,7 +1112,7 @@ priv fn ca_session(
         }
         "session.tint" | "session.info" | "session.progress" | "session.snooze" | "session.unsnooze" | "session.swap" => {
             let res: CaRes = nt_command(mut app, cmd, at, args, now_ns)
-            if cmd == "session.snooze" { ca_keep_visible(mut app, wi, mux, now_ns) }
+            if cmd == "session.snooze" && !(res is .Fail(_)) { ca_leave_snoozed(mut app, wi, mux, now_ns) }
             if cmd == "session.swap" { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
             res
         }
@@ -1134,6 +1153,7 @@ priv fn ca_session(
             let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, .Main) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             // Only a session whose shell has not started yet has to be shown for it.
             if ca_bool(args, "select") && (bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .None) {
+                sn_open(mut app.wins[wi].model.tree, at.i)
                 let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
                 bt_show_tab(mut app, win_id, tab, mux, now_ns)
                 bt_realize_active(mut app, win_id, mux, now_ns)
@@ -1160,6 +1180,7 @@ priv fn ca_session(
             let bare: CaBare = if cmd == "session.search" { .OnScreen } else { .Main }
             let pane: PaneId = match ca_pane(app.wins[wi].model, at.i, args, bare) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             if cmd == "session.search" {
+                sn_open(mut app.wins[wi].model.tree, at.i)
                 let tab: TabId = app.wins[wi].model.tree.sessions[at.i].tab
                 bt_show_tab(mut app, win_id, tab, mux, now_ns)
                 return ca_search(mut app, wi, pane, args, mux, now_ns)
@@ -1207,6 +1228,7 @@ priv fn ca_session(
             let pane: PaneId = if other { panes[if app.wins[wi].model.ws.tabs[ti].focused == panes[0u64] { 1u64 } else { 0u64 }] } else {
                 match ca_pane(app.wins[wi].model, at.i, args, .Focused) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             }
+            sn_open(mut app.wins[wi].model.tree, at.i)
             let away: bool = tr_split_hidden(app.wins[wi].model.tree.sessions[at.i], app.wins[wi].model.ws.tabs[ti])
             let _ = ly_focus_pane(mut app.wins[wi].model.ws, pane)
             if away && !tr_split_hidden(app.wins[wi].model.tree.sessions[at.i], app.wins[wi].model.ws.tabs[ti]) {
@@ -1224,7 +1246,7 @@ priv fn ca_session(
 priv fn ca_follow(
     mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) needs { BtPaneHost } {
-    if !ca_bool(args, "follow") { return }
+    if !ca_bool(args, "follow") || !sn_follows(app.wins[at.wi].model.tree, at.i) { return }
     let win_id: u64 = app.wins[at.wi].model.win_id
     let tab: TabId = app.wins[at.wi].model.tree.sessions[at.i].tab
     bt_show_tab(mut app, win_id, tab, mux, now_ns)
