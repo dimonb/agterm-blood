@@ -1,0 +1,180 @@
+/// The snooze of sessions: whose snooze rules a session, what the sidebar leaves out for it, and what brings a session
+/// back. As in agterm only a session's own snooze is kept; a companion without one goes by its parent's.
+///
+/// Two things differ. Held: no sound, no banner, no count and no attention, which ends only while the session itself needs
+/// the user. Hidden: no row, which also ends for the sake of another row, or while the user looks at the session.
+namespace bterm
+
+/// The mode that rules session `i`: that of its own snooze, else of its parent's. Empty when neither is snoozed.
+priv fn sn_mode(t: TrTree, i: u64) -> str {
+    match pl_owner(t, i) { .Some(o) => pl_wake(t.sessions[o].snooze_wake).0.clone(), .None => "" }
+}
+
+/// Whether the session is snoozed and shows because it needs the user.
+priv fn sn_shows(t: TrTree, i: u64) -> bool { t.sessions[i].snooze_shows && sn_mode(t, i) == "while-blocked" }
+
+/// Whether a snoozed session has a row of its own right: it needs the user, or was on screen when something else hid it.
+priv fn sn_stays(t: TrTree, i: u64) -> bool { t.snooze_pin == t.sessions[i].id || sn_shows(t, i) }
+
+/// Whether the session, or the parent it goes with, is snoozed: what opens under it does not come on screen by itself.
+priv fn sn_family_away(t: TrTree, i: u64) -> bool {
+    t.sessions[tr_find_session(t, t.sessions[i].parent) ?? i].snooze_ms > 0u64
+}
+
+/// Whether `--follow` may bring the session on screen.
+priv fn sn_follows(t: TrTree, i: u64) -> bool {
+    !tr_hidden(t, i) && (t.sessions[i].parent.is_empty() || !sn_family_away(t, i))
+}
+
+/// What was held and hidden before a change; `sn_settle` acts on the difference.
+priv struct SnBefore {
+    priv held: Vec<str>,
+    /// The session on screen had no row.
+    priv hidden: bool,
+}
+
+priv fn sn_before(t: TrTree) -> SnBefore {
+    let held: Vec<str> = Vec.new<str>()
+    for i in 0..t.sessions.len() { if tr_snoozed(t, i) { held.push(t.sessions[i].id.clone()) } }
+    SnBefore { held: move held, hidden: match tr_find_session(t, t.seen_active) { .Some(a) => tr_hidden(t, a), .None => false } }
+}
+
+/// After any change to snoozes or to who is under whom. A block that is held from now on was seen, so auto-follow does not
+/// go there. The session on screen keeps its row until the user leaves it, unless `chosen`: the user put it away.
+priv fn sn_settle(mut t: TrTree, was: SnBefore, chosen: bool) {
+    for i in 0..t.sessions.len() {
+        if t.sessions[i].snooze_shows && !sn_shows(t, i) { t.sessions[i].snooze_shows = false }
+        if (t.sessions[i].mark.status is .Blocked) && tr_snoozed(t, i) && !was.held.contains(t.sessions[i].id) { t.sessions[i].followed = true }
+    }
+    if !chosen && !was.hidden && tr_find_session(t, t.seen_active) is .Some(a) && tr_hidden(t, a) { t.snooze_pin = t.seen_active.clone() }
+    tr_touch(mut t)
+}
+
+/// Ends the snooze of the session, and of the parent that hides it.
+priv fn sn_wake(mut t: TrTree, i: u64) {
+    let was: SnBefore = sn_before(t)
+    t.sessions[i].snooze_ms = 0u64
+    if tr_find_session(t, t.sessions[i].parent) is .Some(p) { t.sessions[p].snooze_ms = 0u64 }
+    sn_settle(mut t, was, false)
+}
+
+/// The user opens the session: a snooze that holds it ends. One that shows because it needs the user keeps its snooze.
+priv fn sn_open(mut t: TrTree, i: u64) { if tr_snoozed(t, i) { sn_wake(mut t, i) } }
+
+/// The session began to need the user. Only that wakes it: one put away while it waits stays quiet until the next time.
+priv fn sn_calls(mut t: TrTree, i: u64) {
+    match sn_mode(t, i) {
+        "while-blocked" => {
+            t.sessions[i].snooze_shows = true
+            tr_touch(mut t)
+        }
+        "on-blocked" => sn_wake(mut t, i),
+        _ => {}
+    }
+}
+
+/// The session does not need the user any more.
+priv fn sn_rests(mut t: TrTree, i: u64) {
+    if !t.sessions[i].snooze_shows { return }
+    let was: SnBefore = sn_before(t)
+    t.sessions[i].snooze_shows = false
+    sn_settle(mut t, was, false)
+}
+
+/// After any change of the session's status: a wait for the user begins or ends.
+priv fn sn_note(mut t: TrTree, i: u64) {
+    let waits: bool = t.sessions[i].mark.status is .Blocked
+    if waits == t.sessions[i].snooze_waits { return }
+    t.sessions[i].snooze_waits = waits
+    if waits { sn_calls(mut t, i) } else { sn_rests(mut t, i) }
+}
+
+/// Puts the session away, quiet whatever it waits for now.
+priv fn sn_put(mut t: TrTree, i: u64, until: u64, wake: str) {
+    let was: SnBefore = sn_before(t)
+    t.sessions[i].snooze_ms = until
+    t.sessions[i].snooze_wake = wake.clone()
+    for k in i..tr_family_end(t, i) {
+        if k != i && t.sessions[k].snooze_ms > 0u64 { continue }
+        t.sessions[k].snooze_shows = false
+        if t.snooze_pin == t.sessions[k].id { t.snooze_pin = "" }
+    }
+    sn_settle(mut t, was, true)
+}
+
+/// `session.snooze`: a time puts the session away or gives it another return, a mode alone changes that of its own snooze.
+/// Why not, or nothing.
+priv fn sn_command(mut t: TrTree, i: u64, args: std.json.DocNode, usual: str, wall: u64) -> str {
+    let wake: str = ca_str(args, "wake") ?? ""
+    if !wake.is_empty() && pl_wake(wake).0 != wake { return "invalid wake mode: ${wake} (never, while-blocked or on-blocked)" }
+    let own: bool = t.sessions[i].snooze_ms > wall
+    let hours: u64 = match ca_str(args, "for") ?? "" { "1h" => 1u64, "4h" => 4u64, "8h" => 8u64, "1d" => 24u64, "2d" => 48u64, "1w" => 168u64, _ => 0u64 }
+    let until: u64 = if ca_f64(args, "until") is .Some(at) {
+        if !(at > wall.to_f64() / 1000.0f64 && at < 100_000_000_000.0f64) { return "session.snooze: until must be in the future" }
+        (at * 1000.0f64).to_u64()
+    } else { if hours > 0u64 { wall + hours * 3_600_000u64 } else { 0u64 } }
+    if until > 0u64 {
+        let mode: str = if !wake.is_empty() { wake } else if own { t.sessions[i].snooze_wake.clone() } else { usual.clone() }
+        sn_put(mut t, i, until, mode)
+        return ""
+    }
+    if wake.is_empty() { return "session.snooze requires until or wake" }
+    if !own { return "the session has no snooze of its own; --wake alone changes one" }
+    if t.sessions[i].snooze_wake != wake {
+        let was: SnBefore = sn_before(t)
+        t.sessions[i].snooze_wake = wake
+        sn_settle(mut t, was, false)
+    }
+    ""
+}
+
+/// Ends the snoozes whose time has come.
+priv fn sn_expire(mut t: TrTree, wall: u64) {
+    let due: Vec<u64> = Vec.new<u64>()
+    for i in 0..t.sessions.len() { if t.sessions[i].snooze_ms > 0u64 && wall >= t.sessions[i].snooze_ms { due.push(i) } }
+    if due.is_empty() { return }
+    let was: SnBefore = sn_before(t)
+    for i in due { t.sessions[i].snooze_ms = 0u64 }
+    sn_settle(mut t, was, false)
+}
+
+/// Puts a session, with its companions, under `parent` as `tr_move_under` does. What it showed for its old parent's
+/// snooze ends. `true` when the session on screen is one that moved.
+priv fn sn_move_under(mut t: TrTree, id: str, parent: str, index: Option<u64>) -> Result<bool, str> {
+    let was: SnBefore = sn_before(t)
+    let moved: Vec<str> = Vec.new<str>()
+    if tr_find_session(t, id) is .Some(i) {
+        for k in i..tr_family_end(t, i) { if t.sessions[k].parent != parent { moved.push(t.sessions[k].id.clone()) } }
+    }
+    if tr_move_under(mut t, id, parent, index) is .Err(e) { return .Err(e.clone()) }
+    for name in moved {
+        let .Some(k) = tr_find_session(t, name) else { continue }
+        if t.sessions[k].snooze_ms == 0u64 { t.sessions[k].snooze_shows = false }
+        if t.snooze_pin == name { t.snooze_pin = "" }
+    }
+    let shown: bool = moved.contains(t.seen_active)
+    sn_settle(mut t, was, shown)
+    .Ok(shown)
+}
+
+/// Another session came on screen since the last pass. One without a row was the app's choice, after a close or a restart:
+/// the most recent one that is awake takes its place, from outside the view if need be, which turns the focus filter off.
+/// With none awake it stays on screen and snoozed. The row that was kept for the session on screen goes, and the one that
+/// was there only beside it is kept in turn.
+priv fn sn_arrive(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(a) = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) else { return }
+    if app.wins[wi].model.tree.sessions[a].id == app.wins[wi].model.tree.seen_active { return }
+    let at: u64 = a
+    if tr_hidden(app.wins[wi].model.tree, a) && tr_visible_instead(app.wins[wi].model.tree, a) is .Some(i) {
+        let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
+        bt_show_tab(mut app, win_id, tab, mux, now_ns)
+        ca_unhide_selected(mut app.wins[wi].model)
+        at = i
+    }
+    let id: str = app.wins[wi].model.tree.sessions[at].id.clone()
+    if app.wins[wi].model.tree.snooze_pin.is_empty() || app.wins[wi].model.tree.snooze_pin == id { return }
+    app.wins[wi].model.tree.snooze_pin = ""
+    if tr_hidden(app.wins[wi].model.tree, at) { app.wins[wi].model.tree.snooze_pin = id }
+    tr_touch(mut app.wins[wi].model.tree)
+}
