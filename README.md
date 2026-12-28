@@ -487,6 +487,10 @@ refuses nothing: tabs and line ends in the text of its caller go through, other 
 A right click pastes too, unless the program follows the mouse; Shift makes it paste there as well. "Right-click pastes"
 in Settings, or `right_click_paste = false`, turns that off.
 
+The pointer on a link in the terminal shows where it leads, at the bottom of the pane, and a ⌘-click opens it. A program
+that follows every move of the mouse, as Claude Code does, shows links in its own way: there this comes only with ⌘ or
+Shift held.
+
 A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
 
 ## Programs and the clipboard
