@@ -122,10 +122,10 @@ own link between Macs, which this app replaces: `zmx.present` `catalog.op` `cata
 
 It names the workspace, the session and, when you gave it a name, the window; a session of another Mac has a cloud and
 the name of its host behind it. The context of the session follows; without one the high bar shows what its terminal
-says of itself, else its directory. On the left are the buttons for the sidebar and for the previous and the next
-session, on the right those for the scratch terminal, the split, the overlays, the dashboard and the quick terminal.
-The pictures show what is on screen and what is only hidden. A bar with no room for all of it drops the title first,
-then buttons from the left.
+says of itself, else its directory. On the left are the buttons for the sidebar and for going back and forward through
+the sessions you visited, on the right those for the scratch terminal, the split, the overlays, the dashboard and the
+quick terminal. The pictures show what is on screen and what is only hidden. A bar with no room for all of it drops the
+title first, then buttons from the left.
 
 `toolbar` in `config.toml`, or Settings ▸ Appearance, sets its size on a Mac:
 
