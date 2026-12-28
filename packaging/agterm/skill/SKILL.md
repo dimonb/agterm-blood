@@ -40,8 +40,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   run at once there; tabs go through, and other control characters become spaces.
 > - Outside its shells there is only the name `agbloodctl`, once **Help ▸ Install Command Line Tool…** has linked it into
 >   `~/.local/bin`. The installers of the Help menu are commands too: `agbloodctl install cli|skill|hooks|all`.
-> - `keymap.conf`, `hooks.conf` and `remotes.conf` are in `~/.config/agterm-blood`, beside `config.toml`; it reads no
->   ghostty config.
+> - `keymap.conf`, `hooks.conf` and `remotes.conf` are in `~/.config/agterm-blood`, beside `config.toml`, unless a config
+>   directory is chosen: `keymap list` tells the path in use. It reads no ghostty config.
 > - `config reload` re-reads that `config.toml`. State is in `~/Library/Application Support/agterm-blood`, or where
 >   `AGTERM_STATE_DIR` says; the log query and the `agterm` directories named in troubleshooting.md are agterm's.
 > - The default theme is `Blood Dark`, and `default ghostty` in `theme list` stands for the same colors.

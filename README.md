@@ -706,8 +706,8 @@ session stops them, with a message; `session.split` acts under either. A double 
 would show for the file: an image, markdown, HTML, a PDF or text. A selector is an extension, in any case, or a whole file name,
 which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
 with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane. It runs for
-a path or a `file://` link in the plain text of a session's pane. A link that a program made (OSC 8), one in a HUD, in the scratch or
-the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line, and so does a file on another Mac. Each run is the event
+a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
+overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line, and so does a file on another Mac. Each run is the event
 `opener.run`, also for hooks, and `keymap list` has the lines.
 
 Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
