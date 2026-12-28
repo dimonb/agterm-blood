@@ -9,7 +9,6 @@
 #import <objc/runtime.h>
 #include <stdatomic.h>
 #include <signal.h>
-#include <stdatomic.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
