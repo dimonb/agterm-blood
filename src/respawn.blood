@@ -1,0 +1,81 @@
+/// A session with companions outlives its shell: when the last one exits, a fresh one takes its place.
+namespace bterm
+
+/// A fresh shell that ends sooner than this closes the session with its companions: a broken one would start forever.
+priv const FS_LEAST_NS: u64 = 2_000_000_000u64
+
+/// The session that keeps its row though `pane`, its last one, ended.
+priv fn fs_session(app: BtApp, wi: u64, pane: PaneId) -> Option<u64> {
+    let m: view BtWinModel = app.wins[wi].model
+    if m.is_quick { return .None }
+    let .Some((si, _)) = rp_find(m.tree, pane) else { return .None }
+    let s: view TrSession = m.tree.sessions[si]
+    // Another Mac does it for its own, and a page has no shell.
+    if s.far is .Some(_) || pr_is_page(s) || !s.parent.is_empty() || tr_family_end(m.tree, si) == si + 1u64 { return .None }
+    let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return .None }
+    if ly_pane_count(m.ws.tabs[ti]) == 1u64 { .Some(si) } else { .None }
+}
+
+/// A pane's program ended, and nothing holds its last screen any more.
+priv fn fs_ended(mut app: BtApp, win_id: u64, pane: PaneId, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(si) = fs_session(app, wi, pane) else { bt_close_pane_force(mut app, win_id, pane, mux, now_ns); return }
+    let (id, tab): (str, TabId) = (app.wins[wi].model.tree.sessions[si].id.clone(), app.wins[wi].model.tree.sessions[si].tab)
+    let last: u64 = app.wins[wi].model.tree.sessions[si].fresh_ns
+    let soon: bool = last != 0u64 && dm_elapsed_ns(last, now_ns) < FS_LEAST_NS
+    if !soon && fs_begin(mut app, wi, si, pane, mux, now_ns) { return }
+    if tr_tab_index(app.wins[wi].model.ws, tab) is .Some(ti) { bt_close_tab_force(mut app, win_id, ti, mux, now_ns) }
+    rc_end(mut app.agent, [id], now_ns)
+}
+
+/// Forgets the shell that ended. `keep` is the scratch terminal, which goes on.
+priv fn fs_clear(mut s: TrSession, pane: PaneId, keep: Option<PaneId>, now_ns: u64) {
+    s.fresh_ns = now_ns
+    s.split_hidden = false
+    s.stays = .None
+    rp_unmake(mut s.panes[0u64].again)
+    s.panes[0u64].again.ran = ""
+    s.panes[0u64].again.ran_cwd = ""
+    s.panes[0u64].bare = true
+    s.panes[0u64].overlay_exit = .None
+    let over: bool = match s.hud { .Some(h) => h.pane == .Some(pane), .None => false }
+    if over { s.hud = .None }
+    let k: u64 = 0u64
+    while k < s.working.len() { if keep is .Some(_) && s.working[k].pane == keep { k += 1u64 } else { let _ = s.working.try_remove(k) } }
+}
+
+/// Starts the shell where the last one was, in the same pane, or leaves that until the pane is shown when it had no terminal
+/// yet. What belonged to the last one goes: the command it was made with, its marks, its mail and what lay over the pane.
+/// What is pinned to the pane stays for a restart and, as in agterm, does not run now.
+priv fn fs_begin(mut app: BtApp, wi: u64, si: u64, pane: PaneId, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let win_id: u64 = app.wins[wi].model.win_id
+    let id: str = tr_pane_id(app.wins[wi].model.tree, pane)
+    let over: Option<PaneId> = .None
+    if ly_find_pane(app.wins[wi].model.ws, pane) is .Some(loc) { for o in app.wins[wi].model.ws.tabs[loc.tab_idx].over { if o.base == pane { over = .Some(o.front) } } }
+    if over is .Some(front) { bt_close_pane_force(mut app, win_id, front, mux, now_ns) }
+    let size: Option<vt.GridSize> = .None
+    let cwd: str = app.wins[wi].model.tree.sessions[si].panes[0u64].cwd.clone()
+    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) {
+        size = .Some(app.wins[wi].model.panes[pi].state.term.size())
+        if !app.wins[wi].model.panes[pi].cwd.is_empty() { cwd = app.wins[wi].model.panes[pi].cwd.clone() }
+        bt_clear_win_pointer_state(mut app.wins[wi])
+        rp_drop(mut app, wi, pi, mux)
+    }
+    // Its holder is on its way out, and the new one takes the same name.
+    if !app.agent.holder.is_empty() && !kp_name(id).is_empty() && !zx_end(kp_dir(app.agent.state_dir), kp_name(id), true) { return false }
+    let keep: Option<PaneId> = match tr_cover_of(app.wins[wi].model.tree.sessions[si], .Scratch) { .Some(k) => .Some(app.wins[wi].model.tree.sessions[si].covers[k].pane), .None => .None }
+    fs_clear(mut app.wins[wi].model.tree.sessions[si], pane, keep, now_ns)
+    if keep is .None || app.wins[wi].model.tree.sessions[si].mark.pane != keep {
+        let left: TrMark = tr_remaining(app.wins[wi].model.tree.sessions[si])
+        bt_set_mark(mut app, wi, si, left)
+    }
+    let asks: bool = match app.wins[wi].model.tree.sessions[si].ask { .Some(a) => a.pane == .Some(pane), .None => false }
+    if asks { bt_ask_end(mut app, wi, .Session(si), ak_plain("cancelled")) }
+    let m: u64 = 0u64
+    while m < app.agent.mail.len() { if app.agent.mail[m].pane == id { let _ = app.agent.mail.try_remove(m) } else { m += 1u64 } }
+    if size is .Some(grid) && !bt_spawn_pane(mut app, win_id, pane, grid, cwd, "", true, mux, now_ns) { return false }
+    tr_touch(mut app.wins[wi].model.tree)
+    app.wins[wi].model.dirty = true
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    true
+}
