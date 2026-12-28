@@ -51,6 +51,7 @@ size_t agb_window_frame(uint64_t a0, const void *a1, size_t a2) { (void)a0; (voi
 uint64_t agb_window_reframe(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_window_bar(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_window_blur(uint64_t a0, int64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_browser_clear(void) {  return 0; }
 uint64_t agb_browser_clearing(void) {  return 0; }
 uint64_t agb_window_key(uint64_t a0) { (void)a0; return 0; }
@@ -77,4 +78,5 @@ void agb_function_keys(void) {}
 // Nobody sits at a server, so any sound is fine and none plays.
 uint64_t agb_sound(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 1; }
 uint64_t agb_still(void) { return 0; }
+uint64_t agb_reduced(void) { return 0; }
 uint64_t agb_woken(void) { return 0; }

@@ -2,6 +2,7 @@
 // placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
 #include <sys/stat.h>
 #import <AppKit/AppKit.h>
+#import <dlfcn.h>
 #import <Carbon/Carbon.h>
 #import <Network/Network.h>
 #import <UserNotifications/UserNotifications.h>
@@ -495,6 +496,12 @@ uint64_t agb_rest(uint64_t ms) {
     @autoreleasepool { return CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)ms / 1000.0, true) == kCFRunLoopRunTimedOut; }
 }
 
+static void end_wait(void) {
+    NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                   windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+    [NSApp postEvent:wake atStart:NO];
+}
+
 /// Lets SIGTERM and SIGHUP end the wait for events, `agb_rest` as well as AppKit's own. Their handler, `agb_watch_term`,
 /// may not call AppKit; a dispatch source hears of the signal beside it.
 void agb_term_wakes(void) {
@@ -503,11 +510,7 @@ void agb_term_wakes(void) {
     for (int i = 0; i < 2; i++) {
         if (sources[i]) continue;
         sources[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)signals[i], 0, dispatch_get_main_queue());
-        dispatch_source_set_event_handler(sources[i], ^{
-            NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
-                                           windowNumber:0 context:nil subtype:0 data1:0 data2:0];
-            [NSApp postEvent:wake atStart:NO];
-        });
+        dispatch_source_set_event_handler(sources[i], ^{ end_wait(); });
         dispatch_resume(sources[i]);
     }
 }
@@ -1150,6 +1153,51 @@ uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
     }
     bar.mode = mode;
     [bar apply];
+    return 1;
+}
+
+/// A window that shows the desktop without a material, and how it was before.
+@interface AgbSheer : NSObject
+@property(weak) NSWindow *window;
+@property int64_t blur;
+@property BOOL opaque;
+@property(strong) NSColor *color;
+@end
+
+@implementation AgbSheer
+- (void)again:(NSNotification *)note { [self apply]; }
+
+- (void)apply {
+    NSWindow *w = self.window;
+    if (!w) return;
+    BOOL on = self.blur >= 0 && !(w.styleMask & NSWindowStyleMaskFullScreen);
+    w.opaque = on ? NO : self.opaque;
+    w.backgroundColor = on ? NSColor.clearColor : self.color;
+    // The private call that terminals blur with, Terminal and Ghostty too. Without it the desktop shows sharp.
+    int (*connection)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "CGSDefaultConnectionForThread");
+    int (*radius)(int, NSInteger, int) = (int (*)(int, NSInteger, int))dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius");
+    if (connection && radius) radius(connection(), w.windowNumber, on ? (int)self.blur : 0);
+    [w invalidateShadow];
+}
+@end
+
+/// `blur`: how much the desktop is blurred, below 0 for a window as the library made it. 0 no such window.
+uint64_t agb_window_blur(uint64_t win, int64_t blur) {
+    static const char key;
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w || w.windowNumber <= 0) return 0;
+    AgbSheer *sheer = objc_getAssociatedObject(w, &key);
+    if (!sheer) {
+        sheer = [AgbSheer new];
+        sheer.window = w;
+        sheer.opaque = w.opaque;
+        sheer.color = w.backgroundColor;
+        objc_setAssociatedObject(w, &key, sheer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
+            [NSNotificationCenter.defaultCenter addObserver:sheer selector:@selector(again:) name:name object:w];
+    }
+    sheer.blur = MIN(blur, 100);
+    [sheer apply];
     return 1;
 }
 
@@ -1906,6 +1954,23 @@ uint64_t agb_page_used(uint64_t win) {
     if (!w || g_used != w) return 0;
     g_used = nil;
     return 1;
+}
+
+/// 1 when the user asked macOS for less transparency. The app asks at every turn, so it is read anew only on a change.
+uint64_t agb_reduced(void) {
+    static dispatch_once_t once;
+    static BOOL reduced;
+    dispatch_once(&once, ^{
+        NSWorkspace *space = NSWorkspace.sharedWorkspace;
+        reduced = space.accessibilityDisplayShouldReduceTransparency;
+        [space.notificationCenter addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil
+                                               queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            reduced = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+            end_wait();
+        }];
+    });
+    return reduced;
 }
 
 uint64_t agb_still(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
