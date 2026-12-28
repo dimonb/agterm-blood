@@ -1,0 +1,226 @@
+/// The looks that agterm keeps on Settings ▸ Appearance: the cursor's shape, what shows through the window, the colors and
+/// sizes of the sidebar, and the size of the lists.
+namespace bterm
+
+/// What stands behind the terminal's own background.
+@derive(Copy, Eq, Show)
+priv enum ApBehind {
+    /// The window's own backing.
+    Solid,
+    /// The material of macOS.
+    Glass,
+    /// The desktop itself, blurred this much.
+    Desktop(u64),
+}
+
+/// Whether macOS keeps the window opaque. `reduced`: the user asked it for less transparency.
+priv fn ap_flat(cfg: BtConfig, reduced: bool) -> bool { reduced && !cfg.ignore_reduced }
+
+/// A material has a blur of its own, so an amount of blur takes its place. So does the bare desktop where macOS would draw
+/// the material opaque.
+priv fn ap_behind(cfg: BtConfig, reduced: bool) -> ApBehind {
+    if ap_flat(cfg, reduced) { return .Solid }
+    if cfg.background_blur > 0u64 && ap_thin(cfg) { return .Desktop(cfg.background_blur) }
+    if cfg.glass { if reduced { .Desktop(0u64) } else { .Glass } } else { .Solid }
+}
+
+/// Whether the settings leave the terminal's background any transparency.
+priv fn ap_thin(cfg: BtConfig) -> bool { bt_effective_bg_alpha(cfg, false) < 1.0 }
+
+/// No word on the cursor's shape is longer.
+priv const AP_SHAPE_LEN: u64 = 8u64
+
+/// Tells AppKit whether the desktop shows through the window without a material.
+priv fn ap_sync_native(mut win: BtWin) needs { NvSys, ui.WindowHost } {
+    if !win.sh.has_cap(ui.CAP_GLASS) { return }
+    let want: i64 = match ap_behind(win.model.cfg, win.model.reduced) { .Desktop(blur) => blur.to_i64(), _ => -1i64 }
+    if win.blur == want { return }
+    nv_claim(mut win)
+    if NvSys.window_blur(win.model.win_id, want) == 1u64 { win.blur = want }
+}
+
+/// Follows Reduce Transparency of macOS. Returns whether it changed.
+priv fn ap_follow(mut app: BtApp, mux: view BtMux, now_ns: u64) -> bool needs { BtPaneHost } {
+    let reduced: bool = NvSys.reduced() == 1u64
+    if reduced == app.reduced { return false }
+    app.reduced = reduced
+    for wi in 0..app.wins.len() { app.wins[wi].model.reduced = reduced }
+    bt_apply_config_all(mut app, mux, now_ns, false)
+    true
+}
+
+/// Hears in `bytes`, which the pane was just fed, whether its program picked the cursor's shape. A read may end within a word.
+priv fn ap_hear(mut p: BtPaneEntry, bytes: [u8]) {
+    let whole: std.bytes.Bytes = std.mem.replace(mut p.shape_cut, std.bytes.Bytes.new())
+    whole.push_bytes(bytes)
+    if hd_shapes(whole.view_of()) is .Some(own) { p.shaped = own }
+    for i in whole.len().saturating_sub(AP_SHAPE_LEN)..whole.len() { if whole.byte(i) == 0x1Bu8 { p.shape_cut.push_bytes(whole.view_of()[i..whole.len()]); return } }
+}
+
+/// Shows the configured cursor while the program has not picked one: the library has a block for both.
+priv fn ap_cursor(mut p: BtPaneEntry, want: Option<vt.CursorShape>) {
+    let own: vt.CursorShape = p.state.term.cursor().shape
+    let shape: vt.CursorShape = if p.shaped || own != vt.CursorShape.Block { own } else { want ?? vt.CursorShape.Block }
+    if p.state.snap.cursor is .Visible { row, col, shape: shown, blink } && shown != shape {
+        p.state.snap.cursor = vt.CursorSnapshot.Visible { row, col, shape, blink }
+        p.state.dirty = true
+    }
+}
+
+/// How much of black, or below 0 of white, lies over the sidebar.
+priv fn ap_shift(cfg: BtConfig) -> f32 { (cfg.sidebar_tint.to_f32() - CFG_NO_TINT.to_f32()) * 0.06 }
+
+/// The wash of the tint over `base`.
+priv fn ap_wash(pal: ChPalette, base: ui.Color) -> ui.Color {
+    if pal.shift == 0.0 { base } else { ui.Color.over_srgb(base, if pal.shift > 0.0 { shade(1.0) } else { ch_white(1.0) }, std.f32.abs(pal.shift)) }
+}
+
+/// The sidebar itself. Without a tint it stands out a little from the terminal; a tint counts from the terminal.
+priv fn ap_side(pal: ChPalette) -> ui.Color { if pal.shift == 0.0 { filled(pal, ap_ground(pal), FILL_CARD) } else { ap_ground(pal) } }
+
+/// The ground for the fills of its rows and buttons.
+priv fn ap_ground(pal: ChPalette) -> ui.Color { ap_wash(pal, bar_ground(pal, 0.72)) }
+
+/// A selected row of the sidebar: the theme's own selection, about half of it while another window is in front. The tint goes
+/// over it too, or some tints would make the sidebar the same color.
+priv fn ap_selected(pal: ChPalette) -> ui.Color {
+    let own: ui.Color = ui.terminal.srgb_to_ui(pal.selection, 1.0)
+    ap_wash(pal, if pal.focused { own } else { ui.Color.over_srgb(ch_bg(pal, 1.0), own, 0.55) })
+}
+
+priv fn ap_light(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+priv fn ap_contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y): (f32, f32) = (ap_light(a), ap_light(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+/// What is drawn on a selected row takes its shades from this: the row may be light in a dark theme. The ink is the one with
+/// the higher contrast, and the two are level at this lightness.
+priv fn ap_on_selected(pal: ChPalette) -> ChPalette {
+    let row: ui.Color = ap_selected(pal)
+    ChPalette { is_dark: ap_light(row) < 0.19, under: .Some(row), ..pal }
+}
+
+/// `c` moved toward the ink as far as it takes to stand out from `ground`.
+priv fn ap_apart(pal: ChPalette, c: ui.Color, ground: ui.Color, least: f32) -> ui.Color {
+    for k in 0u64..10u64 {
+        let mixed: ui.Color = ui.Color.over_srgb(c, ch_ink(pal), k.to_f32() * 0.1)
+        if ap_contrast(mixed, ground) >= least { return mixed }
+    }
+    ch_ink(pal)
+}
+
+/// A color with a meaning, as it can be seen on a selected row; elsewhere it stays. Of a mark the color says more than its
+/// shape does, so it moves less than that of a text.
+priv fn ap_seen(pal: ChPalette, c: ui.Color, mark: bool = false) -> ui.Color {
+    if pal.under is .Some(row) { ap_apart(pal, c, row, if mark { 2.0 } else { 3.0 }) } else { c }
+}
+
+/// The size of the texts in palettes, pickers, the switcher and the lists of the title bar, against the usual one.
+priv fn ap_scale(cfg: BtConfig) -> f32 { cfg.interface_font.to_f32() / CFG_FONT_PT.to_f32() }
+
+/// A length or a text size of those lists at that scale.
+priv fn ap_pt(pt: f32, scale: f32) -> f32 { if scale == 1.0 { pt } else { std.f32.round(pt * scale) } }
+priv fn ap_text(pt: f32, scale: f32) -> f32 { std.f32.max(ap_pt(pt, scale), 8.0) }
+
+priv const AP_WEIGHTS: [(str, str); 5] = [("light", "Light"), ("regular", "Regular"), ("medium", "Medium"), ("semibold", "Semibold"), ("bold", "Bold")]
+
+priv fn ap_next_shape(s: Option<vt.CursorShape>) -> Option<vt.CursorShape> {
+    match s { .None => .Some(.Block), .Some(.Block) => .Some(.Bar), .Some(.Bar) => .Some(.Underline), .Some(.Underline) => .None }
+}
+priv fn ap_shape_name(s: Option<vt.CursorShape>) -> str {
+    match s { .None => "Default", .Some(.Block) => "Block", .Some(.Bar) => "Bar", .Some(.Underline) => "Underline" }
+}
+priv fn ap_density_name(compact: bool) -> str { if compact { "Compact" } else { "Default" } }
+priv fn ap_tint_name(tint: u64) -> str {
+    if tint == CFG_NO_TINT { "None" } else if tint > CFG_NO_TINT { "Darker ${tint - CFG_NO_TINT}" } else { "Lighter ${CFG_NO_TINT - tint}" }
+}
+
+/// One step from `at` within the limits, `.None` where there is none.
+priv fn ap_step(at: u64, dir: i32, by: u64, least: u64, most: u64) -> Option<u64> {
+    let next: u64 = std.num.min(std.num.max(if dir > 0i32 { at + by } else { at.saturating_sub(by) }, least), most)
+    if next == at { .None } else { .Some(next) }
+}
+
+/// Carries out a control of these settings.
+priv fn ap_change(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    match msg {
+        .CycleCursorShape => {
+            app.cfg.cursor_shape = ap_next_shape(app.cfg.cursor_shape)
+            bt_keep_setting(mut app, win_id, "cursor_shape", cfg_cursor_str(app.cfg.cursor_shape), true, false, mux, now_ns)
+        }
+        .StepBlur(dir) => if ap_step(app.cfg.background_blur, dir, 5u64, 0u64, CFG_MAX_BLUR) is .Some(next) {
+            app.cfg.background_blur = next
+            bt_keep_setting(mut app, win_id, "background_blur", "${next}", false, false, mux, now_ns)
+        },
+        .ToggleIgnoreReduced => {
+            app.cfg.ignore_reduced = !app.cfg.ignore_reduced
+            bt_keep_setting(mut app, win_id, "ignore_reduce_transparency", "${app.cfg.ignore_reduced}", false, false, mux, now_ns)
+        }
+        .StepSidebarTint(dir) => if ap_step(app.cfg.sidebar_tint, dir, 1u64, 0u64, CFG_MAX_TINT) is .Some(next) {
+            app.cfg.sidebar_tint = next
+            bt_keep_setting(mut app, win_id, "sidebar_tint", "${next}", false, false, mux, now_ns)
+        },
+        .StepSidebarFont(dir) => if ap_step(app.cfg.sidebar_font, dir, 1u64, CFG_LEAST_FONT_PT, CFG_MOST_FONT_PT) is .Some(next) {
+            app.cfg.sidebar_font = next
+            bt_keep_setting(mut app, win_id, "sidebar_font_size", "${next}", false, false, mux, now_ns)
+        },
+        .StepInterfaceFont(dir) => if ap_step(app.cfg.interface_font, dir, 1u64, CFG_LEAST_FONT_PT, CFG_MOST_FONT_PT) is .Some(next) {
+            app.cfg.interface_font = next
+            bt_keep_setting(mut app, win_id, "interface_font_size", "${next}", false, false, mux, now_ns)
+        },
+        .ToggleDensity => bt_run_request(mut app, win_id, mn_request("sidebar.density", "", [("mode", "toggle")]), mux, now_ns),
+        .CycleWorkspaceWeight => {
+            let next: str = bh_step(AP_WEIGHTS, app.agent.look.weight).1.0.clone()
+            bt_run_request(mut app, win_id, mn_request("sidebar.workspace-weight", "", [("mode", next)]), mux, now_ns)
+        }
+        _ => {}
+    }
+}
+
+priv fn ap_draw_cursor(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.col("cursor", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Cursor")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_cycle(mut v, "shape", pal, "Cursor shape", ap_shape_name(m.cfg.cursor_shape), ap_shape_name(ap_next_shape(m.cfg.cursor_shape)), .CycleCursorShape)
+            ch_inset_divider(mut v, "before_blink", pal)
+            ch_settings_toggle(mut v, "blink", pal, "Blinking cursor", m.cfg.cursor_blink, .ToggleCursorBlink)
+        }
+    }
+}
+
+/// Why the amount of blur changes nothing now, "" when it does.
+priv fn ap_blur_hint(cfg: BtConfig, reduced: bool) -> str {
+    if ap_flat(cfg, reduced) { "Reduce Transparency is on in System Settings" } else if ap_thin(cfg) { "" } else { "Needs a background opacity below 100%" }
+}
+
+/// In the order of agterm, with the switch for glass that only this app has.
+priv fn ap_draw_window(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.col("window", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Window")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_cycle(mut v, "toolbar", pal, "Toolbar", tb_mode_name(m.cfg.toolbar), tb_mode_name(tb_next(m.cfg.toolbar)), .CycleToolbar)
+            ch_inset_divider(mut v, "before_opacity", pal)
+            ch_settings_stepper(mut v, "opacity", pal, "Background opacity", ch_fmt_pct(m.cfg.background_opacity), .StepOpacity(-1), .StepOpacity(1))
+            ch_inset_divider(mut v, "before_glass", pal)
+            ch_settings_toggle(mut v, "glass", pal, "Translucent window", m.cfg.glass, .ToggleGlass)
+            ch_inset_divider(mut v, "before_blur", pal)
+            ch_settings_stepper(mut v, "blur", pal, "Background blur", "${m.cfg.background_blur}", .StepBlur(-1), .StepBlur(1), ap_blur_hint(m.cfg, m.reduced))
+            ch_inset_divider(mut v, "before_reduced", pal)
+            ch_settings_toggle(mut v, "ignore_reduced", pal, "Ignore Reduce Transparency", m.cfg.ignore_reduced, .ToggleIgnoreReduced)
+            ch_inset_divider(mut v, "before_tint", pal)
+            ch_settings_stepper(mut v, "side_tint", pal, "Sidebar tint", ap_tint_name(m.cfg.sidebar_tint), .StepSidebarTint(-1), .StepSidebarTint(1))
+            ch_inset_divider(mut v, "before_side_font", pal)
+            ch_settings_stepper(mut v, "side_font", pal, "Sidebar font size", ch_fmt_pt(m.cfg.sidebar_font.to_f32()), .StepSidebarFont(-1), .StepSidebarFont(1))
+            ch_inset_divider(mut v, "before_density", pal)
+            ch_settings_cycle(mut v, "density", pal, "Sidebar density", ap_density_name(m.tree.look.compact), ap_density_name(!m.tree.look.compact), .ToggleDensity)
+            ch_inset_divider(mut v, "before_weight", pal)
+            let (weight, next) = bh_step(AP_WEIGHTS, m.tree.look.weight)
+            ch_settings_cycle(mut v, "weight", pal, "Workspace name weight", weight.1, next.1, .CycleWorkspaceWeight)
+            ch_inset_divider(mut v, "before_lists_font", pal)
+            ch_settings_stepper(mut v, "lists_font", pal, "Palette and switcher font size", ch_fmt_pt(m.cfg.interface_font.to_f32()), .StepInterfaceFont(-1), .StepInterfaceFont(1))
+            ch_inset_divider(mut v, "before_dim", pal)
+            ch_settings_stepper(mut v, "unfocused", pal, "Inactive pane opacity", ch_fmt_pct(m.cfg.unfocused_split_opacity), .StepUnfocusedOpacity(-1), .StepUnfocusedOpacity(1))
+        }
+    }
+}
