@@ -48,10 +48,10 @@ priv fn kpt_screen() -> HdScreen {
 
 test "a new window sees the shell's history under a full-screen program, and gets it back when that ends" {
     let s: HdScreen = kpt_screen()
-    for i in 1u64..=9u64 { let _ = hd_screen_feed(mut s, std.bytes.of_str("line ${i}\r\n")) }
-    let _ = hd_screen_feed(mut s, std.bytes.of_str("$$ vim\x1b[?2004h\x1b[?1049h\x1b[Hfile text\x1b[?1000h"))
+    for i in 1u64..=9u64 { let _ = hd_screen_feed(mut s, std.bytes.of_str("line ${i}\r\n"), false) }
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("$$ vim\x1b[?2004h\x1b[?1049h\x1b[Hfile text\x1b[?1000h"), false)
     let t: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 5u64, cols: 20u64 }, scrollback: .Lines(100u64) })
-    t.feed_str(hd_replay(s))
+    t.feed_str(hd_replay(s, false, false))
     assert t.is_alt_screen()
     assert t.format_plain(100u64).starts_with("file text")
     assert t.modes().bracketed_paste && t.modes().has_mouse_tracking_bit(1000u64)
@@ -62,7 +62,7 @@ test "a new window sees the shell's history under a full-screen program, and get
 
 test "the holder answers a program's queries only from its own terminal" {
     let s: HdScreen = kpt_screen()
-    let r: std.bytes.Bytes = hd_screen_feed(mut s, std.bytes.of_str("\x1b[6n"))
+    let (_, r) = hd_screen_feed(mut s, std.bytes.of_str("\x1b[6n"), false)
     assert std.bytes.eq(r.view_of(), std.bytes.of_str("\x1b[1;1R"))
 }
 
@@ -73,7 +73,7 @@ test "a watching window's own answers never take the lead" {
 
 /// Something a program might print: text, line ends, moves, colors, and a full-screen program coming and going.
 priv fn kpt_token(mut t: std.Tape) -> str {
-    match t.pick(14u64) {
+    match t.pick(21u64) {
         0u64 | 1u64 | 2u64 => "word${t.pick(1000u64)} ",
         3u64 | 4u64 | 5u64 => "\r\n",
         6u64 => "a line longer than the screen is wide\r\n",
@@ -83,6 +83,13 @@ priv fn kpt_token(mut t: std.Tape) -> str {
         10u64 => "\x1b[H\x1b[2J",
         11u64 => ["\x1b[?1049h", "\x1b[?2004;1049h"][t.pick(2u64)].clone(),
         12u64 => "\x1b[?1049l",
+        13u64 => "é漢🙂",
+        14u64 => ["\x1b]2;a title\x07", "\x1b]9;a note\x1b\\"][t.pick(2u64)].clone(),
+        15u64 => "\x1bP+q544e\x1b\\",
+        16u64 => "\x1b(B\x07",
+        17u64 => ["\x1b[2;4r", "\x1b[1;3r", "\x1b[r"][t.pick(3u64)].clone(),
+        18u64 => ["\x1b[?7l", "\x1b[?7h", "\x1b[4h", "\x1b[4l"][t.pick(4u64)].clone(),
+        19u64 => ["\x1b[?6h", "\x1b[?6l", "\x1b(0", "\x1b[?69h\x1b[3;9s"][t.pick(4u64)].clone(),
         _ => "\x1b[?25h",
     }
 }
@@ -99,11 +106,12 @@ test "a new window sees what the holder has, however the output was cut up" (see
         let at: u64 = 0u64
         while at < bytes.len() {
             let end: u64 = std.num.min(at + 1u64 + t.pick(40u64), bytes.len())
-            let _ = hd_screen_feed(mut s, bytes.view_of()[at..end])
+            let _ = hd_screen_feed(mut s, bytes.view_of()[at..end], false)
             at = end
         }
         let fresh: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 5u64, cols: 20u64 }, scrollback: .Lines(100u64) })
-        fresh.feed_str(hd_replay(s))
+        // The end that is cut off comes with the next output.
+        fresh.feed_str(hd_replay(s, false, false))
         let same: bool = fresh.is_alt_screen() == s.term.is_alt_screen() && kpt_plain(fresh) == kpt_plain(s.term)
         t.show("output", std.text.show(all))
         t.show("holder", std.text.show(kpt_plain(s.term)))
@@ -116,12 +124,112 @@ test "a new window sees what the holder has, however the output was cut up" (see
     }
 }
 
+/// What the first window would get, once.
+priv fn kpt_missed(mut s: HdScreen) -> str { hd_missed_text(std.mem.replace(mut s.missed, HdMissed {})) }
+
+/// Output of a program and where the holder's reads cut it.
+priv fn kpt_pieces(mut t: std.Tape, tokens: u64) -> Vec<std.bytes.Bytes> {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..t.pick(tokens) { all.push_str(kpt_token(mut t)) }
+    let out: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+    let at: u64 = 0u64
+    while at < all.len() {
+        let end: u64 = std.num.min(at + 1u64 + t.pick(40u64), all.len())
+        let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+        piece.push_bytes(all.view_of()[at..end])
+        out.push(move piece)
+        at = end
+    }
+    out
+}
+
+test "a window that came for the screen alone loses and doubles nothing when it asks for the history amid output" (seed: u64) {
+    verify.property(name: "history", seed: seed + 1u64, trials: 80u64, shrink_replays: 1024u64) { mut t =>
+        let s: HdScreen = kpt_screen()
+        let window: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 5u64, cols: 20u64 }, scrollback: .Lines(100u64) })
+        // Its two hellos come between any two reads, in the middle of a sequence too.
+        let pieces: Vec<std.bytes.Bytes> = kpt_pieces(mut t, 75u64)
+        let first: u64 = t.pick(pieces.len() + 1u64)
+        let second: u64 = first + t.pick(pieces.len() - first + 1u64)
+        for i in 0u64..=pieces.len() {
+            if i == first {
+                window.feed_str(hd_replay(s, true, false))
+                if window.scrollback_len() > 0u64 { return false }
+            }
+            if i == second { window.feed_str(hd_replay(s, false, true)) }
+            if i == pieces.len() { break }
+            let (out, _) = hd_screen_feed(mut s, pieces[i].view_of(), i < first)
+            if i >= first { window.feed(out.view_of()) }
+        }
+        t.show("holder", std.text.show(kpt_plain(s.term)))
+        t.show("window", std.text.show(kpt_plain(window)))
+        let same: bool = window.is_alt_screen() == s.term.is_alt_screen() && !window.modes().sync_output && kpt_plain(window) == kpt_plain(s.term)
+        s.term.feed_str("\x1b[?1049l")
+        window.feed_str("\x1b[?1049l")
+        same && kpt_plain(window) == kpt_plain(s.term)
+    }
+}
+
+test "the screen alone comes without its history" {
+    let s: HdScreen = kpt_screen()
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("one\r\ntwo"), false)
+    for i in 1u64..=9u64 { let _ = hd_screen_feed(mut s, std.bytes.of_str("\r\nline ${i}"), false) }
+    let brief: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 5u64, cols: 20u64 }, scrollback: .Lines(100u64) })
+    brief.feed_str(hd_replay(s, true, false))
+    assert kpt_plain(brief) == "line 5\nline 6\nline 7\nline 8\nline 9"
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b[?1049h\x1b[Heditor"), false)
+    brief.feed_str(hd_replay(s, true, true))
+    assert kpt_plain(brief) == "editor"
+    brief.feed_str("\x1b[?1049l")
+    assert kpt_plain(brief) == "line 5\nline 6\nline 7\nline 8\nline 9"
+}
+
+test "a holder keeps what is announced while nobody is there: the newest, within bounds, for one window" {
+    let s: HdScreen = kpt_screen()
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b]9;heard\x07\x07\x1b]9;4;1;10\x07"), false)
+    assert kpt_missed(mut s).is_empty()
+    // In two reads, with a name, with characters no OSC can hold, and with a separator in the title.
+    for part in ["\x1b]9;fir", "st\x07\x1b]777;notify;T;a;b\x07", "\x1b]99;i=n1:d=0;Deploy; now\x1b\\", "\x1b]99;i=n1:p=body:e=1;bGluZQp0d28=\x1b\\", "\x07\x1b]9;4;1;40\x07\x1b]9;4;2;70\x07"] {
+        let _ = hd_screen_feed(mut s, std.bytes.of_str(part), true)
+    }
+    let t: vt.Terminal = vt.Terminal.new(2u64, 2u64)
+    let events: Vec<vt.Event> = Vec.new<vt.Event>()
+    t.feed_str(kpt_missed(mut s))
+    t.drain_events(mut events)
+    let pending: Vec<DmNotifPending> = Vec.new<DmNotifPending>()
+    let got: Vec<str> = Vec.new<str>()
+    for ev in events {
+        match ev {
+            .Bell => got.push("bell"),
+            .OscExt(.Progress { state, progress }) => got.push("${state is .Error} ${progress ?? 0u8}"),
+            .OscExt(ext) => if dm_osc_notif(ext, mut pending) is .Post(n) { got.push("${n.title}|${n.body}|${n.identifier ?? ""}") },
+            _ => got.push("?"),
+        }
+    }
+    assert got == ["|first|", "T|a;b|", "Deploy; now|line\ntwo|n1", "true 70", "bell"]
+    assert kpt_missed(mut s).is_empty()
+    // One the program took back is gone, and a finished bar is no news.
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b]99;i=job;Waiting\x1b\\\x1b]9;stays\x07\x1b]99;i=job:p=close;\x1b\\"), true)
+    let left: str = kpt_missed(mut s)
+    assert left.contains("stays") && !left.contains("i=job")
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b]9;4;1;40\x07\x1b]9;4;0\x07"), true)
+    assert kpt_missed(mut s).is_empty()
+
+    for i in 0u64..40u64 { let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b]9;note ${i}.\x07"), true) }
+    let few: str = kpt_missed(mut s)
+    assert few.split("]777;").len() == HD_MISSED_NOTES + 1u64 && few.contains("note 39.") && few.contains("note 24.") && !few.contains("note 23.")
+    let long: str = std.text.repeat("x", 2_000u64)
+    for i in 0u64..40u64 { let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b]99;i=k${i}:d=0;${long}\x1b\\\x1b]99;i=k${i}:p=body;${long}\x1b\\"), true) }
+    let many: str = kpt_missed(mut s)
+    assert many.len() <= HD_MISSED_BYTES && many.contains("i=k39:")
+}
+
 test "frames come out as they went in, however the socket cuts them" (seed: u64) {
     verify.property(name: "frames", seed: seed + 1u64, trials: 60u64) { mut t =>
         let tx: std.bytes.Bytes = std.bytes.Bytes.new()
         let sent: Vec<(u8, Vec<u8>)> = Vec.new<(u8, Vec<u8>)>()
         for _ in 0..1u64 + t.pick(6u64) {
-            let kind: u8 = (1u64 + t.pick(21u64)).to_u8()
+            let kind: u8 = (1u64 + t.pick(24u64)).to_u8()
             let body: Vec<u8> = t.bytes(40u64)
             hd_put(mut tx, kind, body.view_of())
             sent.push((kind, body))
@@ -149,10 +257,70 @@ test "a new window's cursor blinks until the program chooses, and keeps what it 
     for (tells, blinks) in [("", true), ("\x1b[2 q", false), ("\x1b[?12l", false), ("\x1b[5 q", true)] {
         let s: HdScreen = kpt_screen()
         s.term.feed_str(HD_CURSOR_BLINKS)
-        let _ = hd_screen_feed(mut s, std.bytes.of_str(tells))
+        let _ = hd_screen_feed(mut s, std.bytes.of_str(tells), false)
         let t: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 5u64, cols: 20u64 }, scrollback: .Lines(100u64) })
         t.feed_str(HD_CURSOR_BLINKS)
-        t.feed_str(hd_replay(s))
+        t.feed_str(hd_replay(s, false, false))
         assert t.cursor().blink == blinks
+    }
+}
+
+priv fn kpt_peer(move w: HdWire, takes: u8, brief: bool) -> HdPeer {
+    HdPeer { id: 1u64, wire: move w, watch: 0u8, size: .Some((vt.GridSize { rows: 5u64, cols: 20u64 }, .None)), takes, brief }
+}
+
+/// The kinds of the frames that wait to be sent, and the text of the missed ones.
+priv fn kpt_queued(w: HdWire) -> (Vec<u8>, str) {
+    let (kinds, missed, at): (Vec<u8>, str, u64) = (Vec.new<u8>(), "", w.tx_off)
+    while hd_frame(w.tx.view_of(), at) is .Some(f) {
+        kinds.push(f.kind)
+        if f.kind == HD_MISSED { missed.push(std.text.from_utf8_lossy(w.tx.view_of()[f.start..f.end])) }
+        at = f.end
+    }
+    (kinds, missed)
+}
+
+test "a holder greets a window with what was missed, once, then the screen, and does not take its replay for slowness" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
+        let dir: str = mtt_dir("greet")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let h: std.os.Fd = mtt_holder(dir)?
+        let s: HdScreen = kpt_screen()
+        let _ = hd_screen_feed(mut s, std.bytes.of_str("one\r\n\x1b]9;heard\x07"), true)
+        let peers: Vec<HdPeer> = Vec.new<HdPeer>()
+        assert !hd_watched(peers)
+        // A terminal over ssh would take it for live output, so it stays for an app.
+        for (takes, brief) in [(HD_TAKES_OSC, false), (HD_TAKES_ALL, true), (HD_TAKES_ALL, false)] {
+            let .Some(fd) = kp_connect("${kp_dir(dir)}/0123456789abcdef") else { assert false; return }
+            peers.push(kpt_peer(hd_wire(move fd), takes, brief))
+        }
+        assert hd_watched(peers)
+        for i in 0..3u64 { hd_greet(mut peers, i, mut s, false, false, false) }
+        assert kpt_queued(peers[0u64].wire).0 == [HD_OUTPUT]
+        let (kinds, missed) = kpt_queued(peers[1u64].wire)
+        assert kinds == [HD_MISSED, HD_OUTPUT, HD_MORE] && missed.contains("heard")
+        assert kpt_queued(peers[2u64].wire).0 == [HD_OUTPUT]
+        // One that went away without reading it leaves it to the next, before what came since.
+        let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b]9;since\x07"), true)
+        hd_give_back(mut s.missed, std.mem.replace(mut peers[1u64].given, HdMissed {}))
+        hd_pass_missed(mut peers, 0u64, mut s)
+        hd_pass_missed(mut peers, 2u64, mut s)
+        let again: str = kpt_queued(peers[2u64].wire).1
+        assert again.split("heard").len() == 2u64 && again.split("heard")[1u64].contains("since")
+        assert kpt_missed(mut s).is_empty() && kpt_queued(peers[0u64].wire).1.is_empty()
+
+        let long: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0u64..HD_BACKLOG * 9u64 { long.push_byte(120u8) }
+        // The same amount as live output and as part of a greeting.
+        hd_send_output(mut peers[2u64].wire, long.view_of())
+        hd_greet(mut peers, 2u64, mut s, false, true, false)
+        hd_send_output(mut peers[1u64].wire, long.view_of())
+        hd_cast(mut peers, 0u64, std.bytes.of_str("x"))
+        assert peers[1u64].wire.gone && !peers[2u64].wire.gone
+        peers[0u64].wire.gone = true
+        peers[2u64].wire.gone = true
+        assert !hd_watched(peers)
+        for p in move peers { let HdPeer { wire, .. } = move p; mtt_drop(move wire) }
+        std.os.close_quiet(move h)
     }
 }
