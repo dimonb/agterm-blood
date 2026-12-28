@@ -1,0 +1,350 @@
+namespace bterm
+
+/// The sessions of the workspace `id` in their order.
+priv fn bht_order(app: BtApp, id: str) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for i in tr_workspace_sessions(app.wins[0u64].model.tree, id) { out.push(app.wins[0u64].model.tree.sessions[i].id.clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn bht_msg(mut app: BtApp, msg: BtMsg, mux: view BtMux) needs { BtHost } {
+    app.wins[0u64].model.pending_msgs.push(msg)
+    bt_drain_win_msgs(mut app, 1u64, mux, 0u64)
+}
+
+priv fn bht_focus(mut app: BtApp, mux: view BtMux, win_id: u64, now_ns: u64) needs { BtHost } {
+    let _ = bt_handle_host_event(mut app, win_id, dmtm_host_event(ui.engine.EV_FOCUS, 0u32, 0i32, 0i32), "", mux, now_ns)
+}
+
+/// Where the session on screen started.
+priv fn bht_cwd(app: BtApp) -> str {
+    let .Some(p) = ly_active_pane(app.wins[0u64].model.ws) else { return "" }
+    let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), p) else { return "" }
+    app.wins[0u64].model.panes[pi].cwd.clone()
+}
+
+test "the behaviour settings are read from the file, written back the same, and refuse what they do not know" {
+    let src: str = "new_session_directory = \"custom\"\nnew_session_custom_directory = \" ~/work \"\nnew_session_placement = \"After-Current\"\nconfirm_quit = false\nclose_undo = false\nscroll_speed = 10\nworkspace_click_folds = false\nsession_info = \"flagged\"\nsidebar_active_window_only = true\nquick_terminal_size = 70\n"
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    let c: view BtConfig = load.config
+    assert load.warnings.is_empty() && c.new_dir is .Custom && c.new_custom_dir == "~/work" && c.new_after_current && c.confirm_quit == .Some(false)
+    assert !c.close_undo && c.scroll_speed == 10u64 && !c.click_folds && c.session_info is .Flagged && c.sidebar_active_only && c.quick_size == 70u64
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(c)) else { assert false; return }
+    assert again.config == c && again.warnings.is_empty()
+    let .Ok(bad) = cfg_parse_toml("new_session_directory = \"there\"\nnew_session_custom_directory = 1\nnew_session_placement = true\nconfirm_quit = 1\nclose_undo = 1\nscroll_speed = 11\nworkspace_click_folds = 1\nsession_info = 1\nsidebar_active_window_only = 1\nquick_terminal_size = 45\n") else { assert false; return }
+    assert bad.warnings.len() == 10u64 && bad.config == cfg_default()
+    let .Ok(zero) = cfg_parse_toml("scroll_speed = 0\n") else { assert false; return }
+    assert zero.warnings.len() == 1u64 && zero.config.scroll_speed == 1u64
+}
+
+test "quitting asks as closing does until the file says otherwise" {
+    let .Ok(old) = cfg_parse_toml("confirm_close = false\n") else { assert false; return }
+    assert !cfg_asks_quit(old.config) && cfg_asks_quit(cfg_default())
+    let .Ok(both) = cfg_parse_toml("confirm_close = false\nconfirm_quit = true\n") else { assert false; return }
+    assert cfg_asks_quit(both.config) && !both.config.confirm_close
+    // A file written whole keeps it unsaid.
+    assert !cfg_render_toml(old.config).contains("confirm_quit")
+}
+
+test "a path may begin with the home" {
+    assert bh_expand("~", "/Users/me") == "/Users/me" && bh_expand("~/a b", "/Users/me") == "/Users/me/a b"
+    assert bh_expand("~other", "/Users/me") == "~other" && bh_expand("/x/~", "/Users/me") == "/x/~" && bh_expand("", "/Users/me") == ""
+}
+
+test "a scroll goes further by the setting, for the history and for programs alike, and loses nothing on the way" {
+    provide { ui.WindowHost, NvSys, pty.PtySys, std.os.Libc, std.sys.Random.Live, std.Log.Null } {
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0u64].model.panes[0u64].state.metrics.cell_h = 18.0
+        // A slow swipe on a trackpad: 45 reports of 2 points, 90 points or 5 lines.
+        for (speed, want) in [(1u64, 5i64), (3u64, 15i64), (10u64, 50i64)] {
+            let (lines, most): (i64, i64) = (0i64, 0i64)
+            for _ in 0u64..45u64 {
+                let ev: ui.engine.HostEvent = bh_scroll(dmtm_host_event(ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0i32, 32i32), speed)
+                if bt_translate_pane_ev(mut app.wins[0u64], 0u64, ev, 5.0, 5.0, .MacOs, "") is .Some(.Scroll { delta_lines, .. }) { lines += delta_lines; most = std.num.max(most, delta_lines) }
+            }
+            assert lines == want
+            // Far from the 16 reports a program gets of one event at the most.
+            assert most <= 2i64
+        }
+        // A notch of a wheel is 40 points, and 3 lines.
+        for (speed, want) in [(1u64, -3i64), (3u64, -9i64)] {
+            let ev: ui.engine.HostEvent = bh_scroll(dmtm_host_event(ui.engine.EV_SCROLL, 0u32, 0i32, -640i32), speed)
+            assert bt_translate_pane_ev(mut app.wins[0u64], 0u64, ev, 5.0, 5.0, .MacOs, "") is .Some(.Scroll { delta_lines, .. }) && delta_lines == want
+        }
+        // No number is too large, and other events stay as they are.
+        assert bh_scroll(dmtm_host_event(ui.engine.EV_SCROLL, 0u32, 0i32, 2147483647i32), 10u64).b == 1000000i32
+        assert bh_scroll(dmtm_host_event(ui.engine.EV_SCROLL, 0u32, 0i32, -2147483647i32), 10u64).b == -1000000i32
+        assert bh_scroll(dmtm_host_event(ui.engine.EV_MOVE, 0u32, 5i32, 7i32), 10u64).b == 7i32
+    }
+}
+
+test "a new session starts where the setting says, and a directory given to it wins" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.home = "/Users/me"
+        app.wins[0u64].model.panes[0u64].cwd = "/srv"
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        assert bht_cwd(app) == "/srv"
+        app.cfg.new_dir = .Home
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        assert bht_cwd(app) == "/Users/me"
+        app.cfg.new_dir = .Custom
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        assert bht_cwd(app) == "/Users/me"
+        app.cfg.new_custom_dir = "~/work"
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        assert bht_cwd(app) == "/Users/me/work"
+        // The "+" of a workspace goes the same way.
+        app.cfg.new_custom_dir = "/opt"
+        bt_new_session_in(mut app, 0u64, 1u64, "", mux, 0u64)
+        assert bht_cwd(app) == "/opt" && tr_workspace_sessions(app.wins[0u64].model.tree, "two").len() == 1u64
+        bt_new_session_in(mut app, 0u64, 1u64, "/usr", mux, 0u64)
+        assert bht_cwd(app) == "/usr"
+        // A request that names none starts where the terminal in focus is, whatever the setting.
+        let _ = agt_run(mut app, "{\"cmd\":\"session.new\"}", mux)
+        assert bht_cwd(app) == "/usr"
+        let _ = agt_run(mut app, "{\"cmd\":\"session.new\",\"args\":{\"cwd\":\"~/x\"}}", mux)
+        assert bht_cwd(app) == "/Users/me/x" && ctt_broken(app) == ""
+    }
+}
+
+test "a new session goes after the selected one and its companions, or to the end" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "a1", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0u64].model.tree.sessions[1u64].parent = "a"
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        let last: str = app.wins[0u64].model.tree.sessions[3u64].id.clone()
+        assert bht_order(app, "one") == "a a1 b ${last}"
+        app.cfg.new_after_current = true
+        let _ = ly_select_tab(mut app.wins[0u64].model.ws, 1u64)
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        let made: str = app.wins[0u64].model.tree.sessions[tr_active_session(app.wins[0u64].model.tree, app.wins[0u64].model.ws) ?? 0u64].id.clone()
+        assert bht_order(app, "one") == "a a1 ${made} b ${last}"
+        // A directory opened as a session goes to the end all the same, as in agterm.
+        bt_new_session_in(mut app, 0u64, 0u64, "/usr", mux, 0u64)
+        assert bht_order(app, "one").starts_with("a a1 ${made} b ${last} ")
+        let _ = ly_select_tab(mut app.wins[0u64].model.ws, 0u64)
+        bt_new_session_in(mut app, 0u64, 0u64, "", mux, 0u64)
+        assert !bht_order(app, "one").starts_with("a a1 ${made}") && bht_order(app, "one").starts_with("a a1 ")
+        // In a workspace without the selected session there is nothing to go after.
+        let _ = ly_select_tab(mut app.wins[0u64].model.ws, 0u64)
+        bt_new_session_in(mut app, 0u64, 1u64, "", mux, 0u64)
+        bt_new_session_in(mut app, 0u64, 1u64, "", mux, 0u64)
+        assert tr_workspace_sessions(app.wins[0u64].model.tree, "two").len() == 2u64 && ctt_broken(app) == ""
+    }
+}
+
+test "a remote window tells its host where a new session starts and goes" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0u64].model.tree.mirror = .Some(TrMirror { host: "mac", window: "w", state: "connected" })
+        app.cfg.new_dir = .Home
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        assert app.agent.todo.len() == 1u64 && app.agent.todo[0u64].1.contains("\"cwd\":\"~\"") && !app.agent.todo[0u64].1.contains("after")
+        app.cfg.new_after_current = true
+        bt_exec_action(mut app, 1u64, .NewTab, mux, 0u64)
+        assert app.agent.todo[1u64].1.contains("\"after\":\"a\"")
+    }
+}
+
+test "without undo a closed session is gone at once, and still among the closed ones" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b", "c"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/state"
+        app.cfg.confirm_close = false
+        let kept: str = agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"a\"}", mux)
+        assert kept.contains("undoID") && rc_undoable(app, 0u64, 0u64) == .Some("a")
+        app.cfg.close_undo = false
+        let gone: str = agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\"}", mux)
+        assert !gone.contains("undoID") && gone.contains("\"recentID\":\"b\"")
+        assert app.agent.recent.len() == 2u64 && app.agent.recent[1u64].live_until_ns == 0u64 && rc_undoable(app, 0u64, 0u64) == .Some("a")
+        assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"b\"}", mux).contains("no longer undoable")
+    }
+}
+
+test "quitting has a question of its own, and Do not ask again counts only when it quits" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.cfg.confirm_close = true
+        bh_change(mut app, 1u64, .ToggleConfirmClose, mux, 0u64)
+        // Closing no longer asks. Quitting still does, though the file had one setting for both.
+        assert !app.cfg.confirm_close && app.cfg.confirm_quit == .Some(true)
+        bt_request_quit(mut app, mux, 0u64)
+        assert app.wins[0u64].model.overlay is .Confirm { kind: .QuitApp, .. } && !app.quitting
+        bht_msg(mut app, .ConfirmAlways, mux)
+        assert app.wins[0u64].model.confirm_always
+        bt_confirm_cancel(mut app, 1u64, mux, 0u64)
+        assert app.cfg.confirm_quit == .Some(true) && !app.quitting
+        // The next question starts without the mark.
+        bt_request_quit(mut app, mux, 0u64)
+        assert !app.wins[0u64].model.confirm_always
+        let (_, spoken) = cht_render_a11y(app.wins[0u64].model)
+        assert spoken.contains("Don’t ask again") && !spoken.contains("until I quit")
+        bht_msg(mut app, .ConfirmAlways, mux)
+        bt_confirm_accept(mut app, 1u64, mux, 0u64)
+        assert app.quitting && app.cfg.confirm_quit == .Some(false)
+        app.quitting = false
+        bt_request_quit(mut app, mux, 0u64)
+        assert app.quitting && app.wins[0u64].model.overlay is .None
+    }
+}
+
+test "a click beside a workspace's icon folds it only when the setting says so" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.cfg.click_folds = false
+        rnt_click(mut app, mux, 0u64, "label", FWT_S)
+        rn_step(mut app.wins[0u64].model, FWT_S * 9u64)
+        assert !app.wins[0u64].model.tree.workspaces[0u64].collapsed
+        // The icon and the mark always do, and a double click still opens the name.
+        rnt_click(mut app, mux, 0u64, "icon", FWT_S * 10u64)
+        assert app.wins[0u64].model.tree.workspaces[0u64].collapsed
+        rnt_click(mut app, mux, 0u64, "fold", FWT_S * 20u64)
+        assert !app.wins[0u64].model.tree.workspaces[0u64].collapsed
+        rnt_click(mut app, mux, 0u64, "label", FWT_S * 30u64)
+        rnt_click(mut app, mux, 0u64, "label", FWT_S * 30u64 + 1u64)
+        assert rnt_edit(app).starts_with("one: ")
+        rn_end_all(mut app, mux, FWT_S * 31u64)
+        app.cfg.click_folds = true
+        rnt_click(mut app, mux, 0u64, "label", FWT_S * 40u64)
+        // Turned off while the click waits for a second one, it does not fold.
+        app.wins[0u64].model.cfg.click_folds = false
+        rn_step(mut app.wins[0u64].model, FWT_S * 50u64)
+        assert !app.wins[0u64].model.tree.workspaces[0u64].collapsed && app.wins[0u64].model.side_folds.is_empty()
+    }
+}
+
+test "only the window in front has a sidebar, and the click that brought it there does nothing else" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let .Some(second) = dmtm_bt_multi_win() else { assert false; return }
+        second.model.win_id = 2u64
+        second.model.uuid = "second"
+        second.model.tree.sidebar_visible = true
+        app.wins.push(move second)
+        bht_focus(mut app, mux, 2u64, 1u64)
+        assert app.wins[0u64].model.tree.sidebar_visible && app.wins[1u64].model.tree.sidebar_visible
+        // Turned on, it settles at once.
+        bh_change(mut app, 1u64, .ToggleSidebarActive, mux, 1u64)
+        assert app.wins[0u64].model.tree.sidebar_visible && !app.wins[1u64].model.tree.sidebar_visible
+        bht_focus(mut app, mux, 2u64, FWT_S)
+        assert !app.wins[0u64].model.tree.sidebar_visible && app.wins[1u64].model.tree.sidebar_visible
+        assert app.wins[1u64].raised_ns == FWT_S
+        // The press that raised the window is swallowed to its end, the next one is not.
+        assert bh_raised(mut app.wins[1u64], dmtm_host_event(ui.engine.EV_DOWN, 0u32, 0i32, 0i32), FWT_S + 1u64)
+        assert bh_raised(mut app.wins[1u64], dmtm_host_event(ui.engine.EV_MOVE, 0u32, 0i32, 0i32), FWT_S + 2u64)
+        assert bh_raised(mut app.wins[1u64], dmtm_host_event(ui.engine.EV_UP, 0u32, 0i32, 0i32), FWT_S + 3u64)
+        assert !bh_raised(mut app.wins[1u64], dmtm_host_event(ui.engine.EV_DOWN, 0u32, 0i32, 0i32), FWT_S + 4u64)
+        // Raised by the keyboard, it takes the first click made in it.
+        bht_focus(mut app, mux, 1u64, FWT_S)
+        assert !bh_raised(mut app.wins[0u64], dmtm_host_event(ui.engine.EV_DOWN, 0u32, 0i32, 0i32), FWT_S + BH_RAISE_NS)
+        // A sidebar hidden by hand comes back with the window, as in agterm.
+        app.wins[0u64].model.tree.sidebar_visible = false
+        bht_focus(mut app, mux, 1u64, FWT_S * 2u64)
+        assert app.wins[0u64].model.tree.sidebar_visible
+        // The quick terminal in front changes nothing.
+        app.wins[1u64].model.is_quick = true
+        bht_focus(mut app, mux, 2u64, FWT_S * 3u64)
+        assert app.wins[0u64].model.tree.sidebar_visible
+        app.wins[1u64].model.is_quick = false
+        // Nor does a request need the focus of a real window.
+        let _ = agt_run(mut app, "{\"cmd\":\"window.select\",\"target\":\"second\"}", mux)
+        assert !app.wins[0u64].model.tree.sidebar_visible && app.wins[1u64].model.tree.sidebar_visible
+    }
+}
+
+test "the info line shows always, in the flagged view, or never, and trouble with a connection always" {
+    let m = sbt_model()
+    m.tree.sessions[0u64].info = "building"
+    let row: TrRow = .Session { idx: 0u64, companion: false, has_companions: false }
+    let bare: f32 = { m.tree.look.info = .Off; sb_row_h(m.tree, row) }
+    assert sb_row(m, ch_palette(m), row).1.info.is_empty()
+    m.tree.look.info = .Flagged
+    assert sb_row_h(m.tree, row) == bare
+    m.tree.flagged_only = true
+    assert sb_row_h(m.tree, row) > bare && in_text(sb_row(m, ch_palette(m), row).1.info.view_of()) == "building"
+    m.tree.look.info = .Off
+    m.tree.sessions[0u64].far = .Some(TrFar { host: "box", session: "s", link: .Failed })
+    assert sb_row_h(m.tree, row) > bare
+    // The line itself stays, for whoever reads it back.
+    assert tr_info(m.tree.sessions[0u64]).0 == "building"
+}
+
+test "Settings step through the choices that live outside the file" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        for (mode, name) in [("rerun", "Re-run commands"), ("none", "Fresh shells"), ("live", "Live sessions")] {
+            bh_change(mut app, 1u64, .CycleRestore, mux, 0u64)
+            lk_share(mut app)
+            assert app.agent.restore_mode == mode
+            app.wins[0u64].model.overlay = BtOverlay.Settings { tab: .Behavior }
+            let (_, spoken) = cht_render_a11y(app.wins[0u64].model)
+            assert spoken.contains("Restore sessions: ${name}")
+        }
+        for layout in ["plain", "tree", "flat"] {
+            bh_change(mut app, 1u64, .CycleFlaggedLayout, mux, 0u64)
+            assert app.agent.look.layout == layout && app.wins[0u64].model.tree.look.layout == layout
+        }
+        for size in [40u64, 50u64, 60u64, 70u64, 80u64, 90u64, 90u64] { bh_change(mut app, 1u64, .StepQuickSize(1), mux, 0u64); assert app.cfg.quick_size == size }
+        for _ in 0u64..9u64 { bh_change(mut app, 1u64, .StepQuickSize(-1), mux, 0u64); bh_change(mut app, 1u64, .StepScrollSpeed(-1), mux, 0u64) }
+        assert app.cfg.quick_size == 0u64 && app.cfg.scroll_speed == 1u64
+        for _ in 0u64..12u64 { bh_change(mut app, 1u64, .StepScrollSpeed(1), mux, 0u64) }
+        assert app.cfg.scroll_speed == CFG_MAX_SCROLL_SPEED
+        // The dialog for the directory of new sessions sets the setting and opens nothing.
+        app.agent.hidden = true
+        let n: u64 = app.wins[0u64].model.tree.sessions.len()
+        bh_change(mut app, 1u64, .ChooseNewDir, mux, 0u64)
+        let .Some((win, place, _)) = app.menus.folder.clone() else { assert false; return }
+        fo_chosen(mut app, win, place, "/usr", mux, 0u64)
+        assert app.cfg.new_custom_dir == "/usr" && app.wins[0u64].model.tree.sessions.len() == n
+    }
+}

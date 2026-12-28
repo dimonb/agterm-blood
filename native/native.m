@@ -1558,7 +1558,7 @@ void agb_open_test(const uint8_t *paths, size_t paths_len) {
     [(id<NSApplicationDelegate>)NSApp.delegate application:NSApp openURLs:urls];
 }
 
-void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_t *place, size_t place_len) {
+void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_t *place, size_t place_len, const uint8_t *message, size_t message_len) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w || w.attachedSheet) return;
     NSString *to = str(place, place_len);
@@ -1568,7 +1568,7 @@ void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_
     panel.allowsMultipleSelection = NO;
     panel.directoryURL = [NSURL fileURLWithPath:str(from, from_len) isDirectory:YES];
     panel.prompt = @"Open";
-    panel.message = @"Choose a directory for the new session";
+    panel.message = str(message, message_len);
     [panel beginSheetModalForWindow:w completionHandler:^(NSModalResponse pressed) {
         NSString *path = panel.URL.path;
         if (pressed == NSModalResponseOK && path) post(g_menu_host, g_menu_wake, @{ @"kind" : @"folder", @"win" : @(win), @"place" : to, @"path" : path });
