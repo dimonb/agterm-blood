@@ -114,9 +114,16 @@ static const char *base_of(const char *s) {
 
 /// The length of a program's name without its version: `python3.12` is the program `Python`.
 static size_t bare(const char *name) {
-    size_t n = strlen(name), most = 8;
-    while (n && most-- && strchr("0123456789.", name[n - 1])) n--;
-    return n ? n : strlen(name);
+    const size_t all = strlen(name);
+    size_t n = all;
+    for (;;) {
+        size_t digits = 0;
+        while (n && name[n - 1] >= '0' && name[n - 1] <= '9') n--, digits++;
+        // A version has short numbers.
+        if (!n || !digits || digits > 2) return all;
+        if (name[n - 1] != '.') return n;
+        n--;
+    }
 }
 
 /// Whether `arg` is how the program at `path` is called, and no title that it gave itself.
@@ -140,7 +147,7 @@ static bool names(const char *arg, const char *path) {
 /// right after them the environment, where tokens are, with nothing to tell the two apart. A program that writes a title
 /// over its arguments leaves fewer of them than it had. So where the first one is no name of the program, or spaces follow
 /// it, and it is a title (it has a space) or something like `NAME=value` follows, the first is all that is told. A program that
-/// keeps its name and joins the arguments after it cannot be told from others. `out` gets where they start, and whether some
+/// keeps its name and joins the arguments after it, or writes just its name over all of them, cannot be told from others. `out` gets where they start, and whether some
 /// were left out so. Returns their length, each with its NUL, and 0 when there are none.
 uint64_t agb_args_in(const uint8_t *raw, size_t size, uint64_t *out, size_t n) {
     int32_t argc = 0;
@@ -162,8 +169,8 @@ uint64_t agb_args_in(const uint8_t *raw, size_t size, uint64_t *out, size_t n) {
             known = names(p, path);
             doubtful = strchr(p, ' ') != NULL;
         } else {
-            // Perl fills up with spaces.
-            if (length > 1 && strspn(p, " ") == length) known = false;
+            // Perl fills up with spaces behind its title.
+            if (i == 1 && length > 1 && strspn(p, " ") == length) known = false;
             size_t name = strcspn(p, "= ");
             if (name && *p != '-' && p[name] == '=') doubtful = true;
         }
