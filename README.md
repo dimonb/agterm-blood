@@ -366,8 +366,9 @@ default key.
 ## Menus and folders
 
 The menus **File**, **View** and **Navigate** hold the commands of the palette with the keys they have now. A key that
-follows another one, or the leader, is not shown. A row is off where its command would do nothing, and under a dialog, the
-dashboard or a zoomed terminal. **File ▸ Open Recent** reopens closed sessions, in a remote window those of its host.
+follows another one, or the leader, is not shown. A row is off where its command would do nothing. Under a dialog, the
+dashboard or a zoomed terminal most are off; font sizes, the reloads, the zoom and Help stay on. **File ▸ Open Recent**
+reopens closed sessions in the window that has their workspace, in a remote window those of its host.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
 The Dock icon's menu acts on the window that had the focus last: a new session or window, the quick terminal, the
