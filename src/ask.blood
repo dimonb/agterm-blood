@@ -28,9 +28,9 @@ priv struct AkAsk {
     priv buttons: Vec<AkButton>,
     /// The highlighted button, which Return presses.
     priv focus: Option<u64>,
-    priv destructive: str,
+    priv destructive: Option<str>,
     /// The button that ends the dialog like Esc.
-    priv cancel: str,
+    priv cancel: Option<str>,
     /// 0 left, 1 center, 2 right.
     priv align: u64,
     /// Percent of the width of what it lies over; 0 sizes it by content.
@@ -198,10 +198,13 @@ priv fn ak_key(mut a: AkAsk, key: i32, shift: bool) -> AkDid {
     .Changed
 }
 
+/// Whether the button `id` is the one that `role` names.
+priv fn ak_is(role: Option<str>, id: str) -> bool { match role { .Some(want) => want == id, .None => false } }
+
 /// The `result` object of `ask.result` for a pressed button; `.None` presses Esc.
 priv fn ak_answer(a: AkAsk, button: Option<u64>) -> str {
     let .Some(i) = button else { return ak_plain("escaped") }
-    if a.buttons[i].id == a.cancel { return ak_plain("escaped") }
+    if ak_is(a.cancel, a.buttons[i].id) { return ak_plain("escaped") }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("ask")
@@ -366,15 +369,16 @@ priv fn ak_context(cmd: str, args: std.json.DocNode) -> str {
     ""
 }
 
-/// Reads and checks a caller's dialog, with agterm's limits and error texts. `placed`: it names a session.
+/// Reads and checks a caller's dialog, with agterm's limits, error texts and order: each check goes over all buttons or
+/// choices before the next one. `placed`: it names a session.
 priv fn ak_parse(cmd: str, args: std.json.DocNode, id: str, now_ns: u64, placed: bool) -> Result<AkAsk, str> {
     let title: str = ca_str(args, "title") ?? ""
     if title.trim().is_empty() { return .Err("${cmd} requires a title") }
     let kind: Option<str> = ca_str(args, "input")
-    let list: Option<std.json.DocNode> = args.get("choices")
-    if kind is .Some(_) && list is .Some(_) { return .Err("input and choices are exclusive") }
-    if kind is .None { for k in ["value", "placeholder"] { if args.get(k) is .Some(_) { return .Err("${k} requires input") } } }
-    if list is .None { for k in ["checked", "multiple", "other"] { if args.get(k) is .Some(_) { return .Err("${k} requires choices") } } }
+    let listed: bool = rf_has(args, "choices")
+    if kind is .Some(_) && listed { return .Err("input and choices are exclusive") }
+    if kind is .None { for k in ["value", "placeholder"] { if rf_has(args, k) { return .Err("${k} requires input") } } }
+    if !listed { for k in ["checked", "multiple", "other"] { if rf_has(args, k) { return .Err("${k} requires choices") } } }
     let input: AkInput = match kind { .None => .None, .Some("line") => .Line, .Some("multiline") => .Multiline, .Some(_) => return .Err("unknown input") }
     let text: str = ca_str(args, "value") ?? ""
     if text.len() > AK_MAX_TEXT { return .Err("ask text too long (max ${AK_MAX_TEXT} bytes)") }
@@ -383,92 +387,80 @@ priv fn ak_parse(cmd: str, args: std.json.DocNode, id: str, now_ns: u64, placed:
     let checked: Vec<str> = ca_strings(args, "checked")
     let choices: Vec<AkChoice> = Vec.new<AkChoice>()
     let cursor: Option<u64> = .None
-    if list is .Some(items) {
+    if listed && args.get("choices") is .Some(items) {
         if items.len() == 0u64 || items.len() > 50u64 { return .Err("ask choices must be 1 to 50") }
         for i in 0..items.len() {
             let .Some(c) = items.at(i) else { continue }
-            let (cid, label, sub) = (ca_str(c, "id") ?? "", ca_str(c, "label") ?? "", ca_str(c, "subtitle") ?? "")
-            if label.is_empty() { return .Err("ask choice label must not be empty") }
-            for o in choices { if o.id == cid { return .Err("ask choice ids must be unique") } }
-            if ak_controls(label, false) || ak_controls(sub, true) { return .Err("ask text must not contain control characters") }
+            let cid: str = ca_str(c, "id") ?? ""
             let on: bool = checked.contains(cid)
             if on && cursor is .None { cursor = .Some(i) }
-            choices.push(AkChoice { id: cid, label, subtitle: sub, checked: on })
+            choices.push(AkChoice { id: cid, label: ca_str(c, "label") ?? "", subtitle: ca_str(c, "subtitle") ?? "", checked: on })
         }
+        if choices.any(|c| c.label.is_empty()) { return .Err("ask choice label must not be empty") }
+        for i in 0..choices.len() { for k in 0..i { if choices[k].id == choices[i].id { return .Err("ask choice ids must be unique") } } }
+        if choices.any(|c| ak_controls(c.label, false) || ak_controls(c.subtitle, true)) { return .Err("ask text must not contain control characters") }
         for i in 0..checked.len() { for k in 0..i { if checked[k] == checked[i] { return .Err("ask checked ids must be unique") } } }
-        for want in checked {
-            let known: bool = false
-            for c in choices { if c.id == want { known = true } }
-            if !known { return .Err("unknown checked choice: ${want}") }
-        }
+        for want in checked { if !choices.any(|c| c.id == want) { return .Err("unknown checked choice: ${want}") } }
         if !multiple && checked.len() > 1u64 { return .Err("radio choices accept one checked id") }
         if !multiple && checked.is_empty() { choices[0u64].checked = true }
     }
     let other: Option<str> = ca_str(args, "other")
     if other is .Some(o) && o.trim().is_empty() { return .Err("ask other placeholder must not be blank") }
     if ak_controls(other ?? "", false) { return .Err("ask text must not contain control characters") }
-    let form: bool = kind is .Some(_) || choices.len() > 0u64
     let buttons: Vec<AkButton> = Vec.new<AkButton>()
-    let (default_id, cancel) = (ca_str(args, "defaultButton") ?? "", ca_str(args, "cancelButton") ?? "")
-    match args.get("buttons") {
-        .None => {
-            if !form { return .Err("${cmd} requires buttons") }
-            buttons.push(AkButton { id: "ok", label: "OK", hotkey: "" })
-            buttons.push(AkButton { id: "cancel", label: "Cancel", hotkey: "" })
-            if default_id.is_empty() { default_id = "ok" }
-            if cancel.is_empty() { cancel = "cancel" }
-        }
-        .Some(items) => {
-            if items.len() == 0u64 { return .Err("${cmd} requires at least one button") }
-            if items.len() > 6u64 { return .Err("too many buttons (max 6)") }
-            for i in 0..items.len() {
-                let .Some(b) = items.at(i) else { continue }
-                let (bid, label, key) = (ca_str(b, "id") ?? "", ca_str(b, "label") ?? "", tr_lower(ca_str(b, "hotkey") ?? ""))
-                if label.is_empty() { return .Err("ask button label must not be empty") }
-                if ak_controls(label, false) { return .Err("ask text must not contain control characters") }
-                if !key.is_empty() && (key.len() != 1u64 || key.byte(0u64) < 97u8 || key.byte(0u64) > 122u8) { return .Err("ask button hotkey must be one ASCII letter") }
-                if !key.is_empty() && !(input is .None) { return .Err("ask input does not take hotkeys") }
-                for o in buttons {
-                    if o.id == bid { return .Err("ask button ids must be unique") }
-                    if !key.is_empty() && o.hotkey == key { return .Err("ask button hotkeys must be unique") }
-                }
-                buttons.push(AkButton { id: bid, label, hotkey: key })
-            }
+    // The hotkeys as they came, which are checked late.
+    let hotkeys: Vec<Option<str>> = Vec.new<Option<str>>()
+    let (chosen, destructive, cancel): (Option<str>, Option<str>, Option<str>) = (ca_str(args, "defaultButton"), ca_str(args, "destructiveButton"), ca_str(args, "cancelButton"))
+    if !rf_has(args, "buttons") {
+        if kind is .None && !listed { return .Err("${cmd} requires buttons") }
+        buttons.push(AkButton { id: "ok", label: "OK", hotkey: "" })
+        buttons.push(AkButton { id: "cancel", label: "Cancel", hotkey: "" })
+        if chosen is .None { chosen = .Some("ok") }
+        if cancel is .None { cancel = .Some("cancel") }
+    } else if args.get("buttons") is .Some(items) {
+        if items.len() == 0u64 { return .Err("${cmd} requires at least one button") }
+        if items.len() > 6u64 { return .Err("too many buttons (max 6)") }
+        for i in 0..items.len() {
+            let .Some(b) = items.at(i) else { continue }
+            let key: Option<str> = ca_str(b, "hotkey")
+            buttons.push(AkButton { id: ca_str(b, "id") ?? "", label: ca_str(b, "label") ?? "", hotkey: tr_lower(key ?? "") })
+            hotkeys.push(move key)
         }
     }
+    if buttons.any(|b| b.label.is_empty()) { return .Err("ask button label must not be empty") }
+    for i in 0..buttons.len() { for k in 0..i { if buttons[k].id == buttons[i].id { return .Err("ask button ids must be unique") } } }
     let message: str = ca_str(args, "message") ?? ""
-    if ak_controls(title, false) || ak_controls(message, true) { return .Err("ask text must not contain control characters") }
+    if ak_controls(title, false) || ak_controls(message, true) || buttons.any(|b| ak_controls(b.label, false)) { return .Err("ask text must not contain control characters") }
     if message.split("\n").len() > 8u64 { return .Err("ask message must be at most 8 lines") }
     let odd: str = ak_context(cmd, args)
     if !odd.is_empty() { return .Err(odd) }
-    let destructive: str = ca_str(args, "destructiveButton") ?? ""
-    let focus: Option<u64> = .None
-    for (role, want) in [("default", default_id.clone()), ("destructive", destructive.clone()), ("cancel", cancel.clone())] {
-        if want.is_empty() { continue }
-        let known: bool = false
-        for i in 0..buttons.len() {
-            if buttons[i].id == want {
-                known = true
-                if role == "default" { focus = .Some(i) }
-            }
-        }
-        if !known { return .Err("unknown ${role} button: ${want}") }
+    for (role, want) in [("default", chosen.clone()), ("destructive", destructive.clone()), ("cancel", cancel.clone())] {
+        if want is .Some(id) && !buttons.any(|b| b.id == id) { return .Err("unknown ${role} button: ${id}") }
     }
-    // As agterm: without a default the first button that destroys nothing.
-    for i in 0..buttons.len() { if focus is .None && buttons[i].id != destructive { focus = .Some(i) } }
-    if focus is .None { focus = .Some(0u64) }
-    if !destructive.is_empty() && destructive == default_id { return .Err("default button must not be destructive") }
-    let align: u64 = match ca_str(args, "align") ?? "right" { "left" => 0u64, "center" => 1u64, "right" => 2u64, _ => return .Err("unknown align") }
+    if destructive is .Some(_) && destructive == chosen { return .Err("default button must not be destructive") }
+    if !(input is .None) && hotkeys.any(|k| k is .Some(_)) { return .Err("ask input does not take hotkeys") }
     match ca_str(args, "style") ?? "terminal" { "terminal" | "gui" => {}, _ => return .Err("unknown style") }
+    let align: u64 = match ca_str(args, "align") ?? "right" { "left" => 0u64, "center" => 1u64, "right" => 2u64, _ => return .Err("unknown align") }
     let width: u64 = ca_u64(args, "width") ?? 0u64
-    if args.get("width") is .Some(_) && (width < 10u64 || width > 100u64) { return .Err("width must be 10 to 100") }
+    if rf_has(args, "width") && (width < 10u64 || width > 100u64) { return .Err("width must be 10 to 100") }
+    for i in 0..hotkeys.len() {
+        if hotkeys[i] is .None { continue }
+        let key: str = buttons[i].hotkey.clone()
+        if key.len() != 1u64 || key.byte(0u64) < 97u8 || key.byte(0u64) > 122u8 { return .Err("ask button hotkey must be one ASCII letter") }
+        for k in 0..i { if buttons[k].hotkey == key { return .Err("ask button hotkeys must be unique") } }
+    }
     if !placed && ca_str(args, "style") == .Some("gui") && (rf_has(args, "pane") || rf_has(args, "paneID")) { return .Err("--pane requires a session") }
     if ca_str(args, "pane") is .Some(name) && ca_pane_index(name) is .None { return .Err("--pane must be left or right") }
     let until_ns: u64 = match ak_until(args, now_ns) { .Ok(at) => at, .Err(e) => return .Err(e.clone()) }
+    // As agterm: without a default the first button that destroys nothing.
+    let focus: u64 = match chosen {
+        .Some(id) => buttons.find_index({ b => b.id == id }) ?? 0u64,
+        .None => buttons.find_index({ b => !ak_is(destructive, b.id) }) ?? 0u64,
+    }
     let field: ui.TextField = ui.TextField {}
     field.set(if input is .Multiline { ln_pack(text) } else { text })
     .Ok(AkAsk {
-        id: id.clone(), title, message, buttons: move buttons, focus, destructive, cancel, align, width, input,
+        id: id.clone(), title, message, buttons: move buttons, focus: .Some(focus), destructive, cancel, align, width, input,
         placeholder: ca_str(args, "placeholder") ?? "", field: move field, choices: move choices, multiple, other, other_on: false,
         before: .None, cursor: cursor ?? 0u64, until_ns,
     })
