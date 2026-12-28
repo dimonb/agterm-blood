@@ -110,7 +110,8 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the command line, which in agterm goes
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`; and `window.input`, which feeds mouse and key events to a window started with
-`AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it, chooses from the menu bar and reads the dialog of an install.
+`AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it, reads and chooses from the menu bar and the Dock's menu, gives
+the app folders, answers its folder dialog and reads the dialog of an install.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -416,6 +417,24 @@ In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two 
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
 default key.
 
+## Menus and folders
+
+The menus **File**, **View** and **Navigate** hold the commands of the palette with the keys they have now. A key that
+follows another one, or the leader, or that a row of macOS has too, is not shown. A row is off where its command would do
+nothing. Under a dialog, the dashboard or a zoomed terminal most are off, but not font sizes, the reloads, the zoom, Help
+and what closes the dashboard. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions in the window that has their
+workspace, but not in another window that has a dialog, the dashboard or a zoomed terminal open. In a remote window both
+are about the sessions of its host.
+**Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
+
+The Dock icon's menu acts on the window that had the focus last: a new session or window, the quick terminal, the
+dashboard, up to ten recent sessions, and the sessions that need attention.
+
+⌘O, or **Open Directory…** in the File menu, in the palette, in a workspace's menu and under the sidebar's **+**, picks a
+directory for a new session. A folder dropped on the Dock icon, or given with `open -a AgtermBlood <path>`, becomes a
+session in the window that had the focus last, or in a new one when none is left; a file opens the folder it lies in. A
+remote window takes no folders, as its sessions run on the other Mac.
+
 ## Not there yet
 
 - The iPhone app. A host running the original agterm can't be attached.
@@ -431,8 +450,8 @@ default key.
   `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
   `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
   `--op-id` and `--attach-pending`.
-- `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress` and `opener.run`.
+- `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`
+  and `delete_window`. The hook kinds `pane.focused`, `progress` and `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
   `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
