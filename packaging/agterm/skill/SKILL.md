@@ -51,7 +51,6 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Accepted but not acted on yet: `font` with a target, window or pane. Refused: `session lead`, `root` as a workspace,
 >   `--op-id` and `--attach-pending`.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
->   An accent sent as a character of its own counts towards the length limits there.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 
