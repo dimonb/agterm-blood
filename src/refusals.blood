@@ -1,0 +1,190 @@
+/// What a control request is refused for before any window is looked at: arguments that contradict each other or that the
+/// command does not know. The checks, their order and their words are agterm's.
+namespace bterm
+
+priv const RF_KINDS: str = " status notify session.created session.closed session.selected tree.changed pane.split pane.scratch pane.focused remote.opened remote.closed app.launched message opener.run progress "
+priv const RF_CONTEXT_MAX: u64 = 256u64
+
+/// Whether the request has the argument. `null` counts as none.
+priv fn rf_has(args: std.json.DocNode, key: str) -> bool { match args.get(key) { .Some(n) => !n.is_null(), .None => false } }
+
+priv fn rf_any(args: std.json.DocNode, keys: [str]) -> bool {
+    for k in keys { if rf_has(args, k) { return true } }
+    false
+}
+
+/// Why the request is refused, "" when its arguments are in order.
+priv fn rf_refusal(cmd: str, args: std.json.DocNode) -> str {
+    // A place that is no text would else be passed over, and the request answered as if it had none.
+    if cmd != "events.read" {
+        for key in ["workspace", "workspaceName", "parent", "after", "before"] { if rf_has(args, key) && ca_str(args, key) is .None { return "${cmd}: ${key} must be a string" } }
+    }
+    match cmd {
+        "events.read" => rf_events(args),
+        "session.text" | "session.overlay.text" | "quick.text" => rf_extent(args),
+        "zmx.screen" => if (ca_str(args, "name") ?? "").trim().is_empty() { "zmx.screen requires a daemon name" } else { rf_extent(args) },
+        "session.type" | "session.paste.text" | "quick.type" => if (ca_str(args, "text") ?? "").contains("\u{0}") { "text must not contain a NUL byte" } else { "" },
+        "session.split" => match rf_unknown(args, "axis", " vertical horizontal ") { .Some(axis) => "invalid split axis: ${axis} (vertical|horizontal)", .None => "" },
+        "session.resize" => match (rf_has(args, "ratio"), rf_has(args, "ratioDelta")) {
+            (false, false) => "session.resize requires --split-ratio, --grow-left, or --grow-right",
+            (true, true) => "session.resize: --split-ratio is mutually exclusive with --grow-left/--grow-right",
+            _ => "",
+        },
+        "session.new" => rf_session_new(args),
+        "session.move" => rf_move(args),
+        "session.companion.new" => {
+            if rf_any(args, ["workspace", "workspaceName", "after", "before"]) || ca_bool(args, "createWorkspace") {
+                return "a companion takes no workspace or placement: it lands under its parent"
+            }
+            rf_started(args)
+        }
+        "session.companion.move" => {
+            if (ca_str(args, "parent") ?? "").trim().is_empty() { return "session.companion.move needs a parent" }
+            if rf_any(args, ["workspace", "to", "after", "before"]) { return "session.companion.move takes no workspace, --to, --after or --before" }
+            if rf_has(args, "targets") { return "session.companion.move moves one session, named by target" }
+            if rf_has(args, "index") && ca_u64(args, "index") is .None { "index must be 0 or more" } else { "" }
+        }
+        "session.companion.promote" => {
+            if rf_any(args, ["parent", "index", "to"]) { return "session.companion.promote takes no --parent, --index or --to" }
+            if rf_has(args, "targets") { return "session.companion.promote moves one session, named by target" }
+            if rf_count(args, ["workspace", "after", "before"]) > 1u64 { "session.companion.promote takes one of a workspace, --after or --before" } else { "" }
+        }
+        "session.flag" => {
+            let anchors: u64 = rf_count(args, ["before", "after"])
+            if ca_str(args, "mode") == .Some("move") {
+                if anchors == 1u64 { "" } else { "session.flag move requires exactly one of --before or --after" }
+            } else if anchors > 0u64 { "--before and --after apply only to session.flag move" }
+            // An unknown word is refused once the session is found.
+            else if rf_has(args, "mode") && ca_str(args, "mode") is .None { "invalid flag mode: " } else { "" }
+        }
+        "workspace.flag" => match rf_unknown(args, "mode", " on off toggle ") { .Some(mode) => "invalid workspace flag mode: ${mode}", .None => "" },
+        "session.context" => match ca_str(args, "mode") ?? "" {
+            "set" => match ca_str(args, "text") { .Some(text) => rf_context(text), .None => "session.context set requires text" },
+            "clear" => if rf_has(args, "text") { "session.context clear takes no text" } else { "" },
+            other => "invalid context mode: ${other} (set|clear)",
+        },
+        "session.info" => rf_info(args),
+        "session.progress" => rf_progress(args),
+        "session.tint" | "workspace.tint" => match nt_parse_tint(cmd, args, 1u8, "") { .Ok(_) => "", .Err(e) => e.clone() },
+        "workspace.new" => {
+            if rf_has(args, "after") && rf_has(args, "before") { return "use either --after or --before, not both" }
+            match nt_new_tint(args) { .Ok(_) => "", .Err(e) => e.clone() }
+        }
+        _ => "",
+    }
+}
+
+priv fn rf_count(args: std.json.DocNode, keys: [str]) -> u64 {
+    let n: u64 = 0u64
+    for k in keys { if rf_has(args, k) { n += 1u64 } }
+    n
+}
+
+/// The word the request has for `key`, when that is none of `known`.
+priv fn rf_unknown(args: std.json.DocNode, key: str, known: str) -> Option<str> {
+    if !rf_has(args, key) { return .None }
+    let word: str = ca_str(args, key) ?? ""
+    if !word.is_empty() && !word.contains(" ") && known.contains(" ${word} ") { .None } else { .Some(word) }
+}
+
+/// The kinds a request asks for, each of its words split at commas.
+priv fn rf_kinds(args: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for field in ca_strings(args, "kinds") { for k in field.split(",") { out.push(k.trim()) } }
+    out
+}
+
+/// Where an events request goes on from. `.None` for a place that is no number.
+priv fn rf_cursor(args: std.json.DocNode) -> Option<u64> {
+    match ca_str(args, "after") {
+        .Some(text) => try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
+        .None => ca_u64(args, "after"),
+    }
+}
+
+priv fn rf_events(args: std.json.DocNode) -> str {
+    if rf_has(args, "run") != rf_has(args, "after") { return "events.read requires --run and --after together" }
+    if rf_has(args, "run") {
+        if !ms_is_uuid(ca_str(args, "run") ?? "") { return "invalid event run id" }
+        if rf_cursor(args) is .None { return "invalid event cursor" }
+    }
+    let limit: u64 = if rf_has(args, "limit") { ca_u64(args, "limit") ?? 0u64 } else { 1u64 }
+    if limit == 0u64 || limit > 1_000u64 { return "event limit must be between 1 and 1000" }
+    for k in rf_kinds(args) { if k.is_empty() || k.contains(" ") || !RF_KINDS.contains(" ${k} ") { return "invalid event kind: ${k}" } }
+    ""
+}
+
+priv fn rf_extent(args: std.json.DocNode) -> str {
+    if !rf_has(args, "lines") { return "" }
+    if ca_bool(args, "all") { return "use either --all or --lines, not both" }
+    if (ca_u64(args, "lines") ?? 0u64) == 0u64 { "--lines must be greater than 0" } else { "" }
+}
+
+/// What a new session and a new companion have in common.
+priv fn rf_started(args: std.json.DocNode) -> str {
+    if ca_bool(args, "wait") && !rf_has(args, "command") { return "--wait requires --command" }
+    match nt_new_tint(args) { .Ok(_) => "", .Err(e) => e.clone() }
+}
+
+priv fn rf_session_new(args: std.json.DocNode) -> str {
+    let placed: bool = rf_any(args, ["workspace", "workspaceName"])
+    if rf_has(args, "after") && rf_has(args, "before") { return "use either --after or --before, not both" }
+    if rf_any(args, ["after", "before"]) && placed { return "session.new takes --after/--before or a workspace, not both" }
+    if rf_has(args, "workspace") && rf_has(args, "workspaceName") { return "use either --workspace or --workspace-name, not both" }
+    if ca_bool(args, "createWorkspace") && !rf_has(args, "workspaceName") { return "--create-workspace requires --workspace-name" }
+    rf_started(args)
+}
+
+priv fn rf_move(args: std.json.DocNode) -> str {
+    let (to, workspace): (bool, bool) = (rf_has(args, "to"), rf_has(args, "workspace"))
+    if rf_has(args, "after") && rf_has(args, "before") { return "use either --after or --before, not both" }
+    if rf_any(args, ["after", "before"]) {
+        if to { return "session.move takes --after/--before or --to, not both" }
+        if workspace { return "session.move takes --after/--before or a workspace, not both" }
+    } else if to && workspace {
+        return "session.move takes either --to or a workspace, not both"
+    } else if to {
+        if rf_unknown(args, "to", " up down top bottom ") is .Some(_) { return "session.move --to must be up|down|top|bottom" }
+        if rf_has(args, "targets") { return "session.move --target can be repeated only with a workspace or --after/--before" }
+    } else if !workspace {
+        return "session.move requires --to or a workspace"
+    }
+    if rf_has(args, "targets") && ca_strings(args, "targets").is_empty() { "session.move requires at least one --target" } else { "" }
+}
+
+priv fn rf_context(text: str) -> str {
+    if text.trim().is_empty() { return "context must not be empty (use --clear to remove it)" }
+    if text.trim().len() > RF_CONTEXT_MAX { return "context must be at most ${RF_CONTEXT_MAX} UTF-8 bytes" }
+    for c in text.chars() { if dm_is_line_control(c) { return "context must not contain control characters or line breaks" } }
+    ""
+}
+
+priv fn rf_info(args: std.json.DocNode) -> str {
+    match ca_str(args, "mode") ?? "" {
+        "set" => {
+            let .Some(text) = ca_str(args, "text") else { return "session.info set requires text" }
+            if text.len() > IN_MAX { return "session.info: info text is over ${IN_MAX} bytes" }
+            let after: f64 = if rf_has(args, "hideAfter") { ca_f64(args, "hideAfter") ?? -1.0f64 } else { 0.0f64 }
+            if !(after >= 0.0f64 && after <= 86_400.0f64) { return "session.info: --hide-after must be 0...86400 seconds" }
+            match in_spans(text, ca_bool(args, "markdown")) { .Ok(_) => "", .Err(e) => "session.info: ${e}" }
+        }
+        "clear" => if rf_any(args, ["text", "markdown", "hideAfter"]) { "session.info clear takes no text, markdown or hide-after" } else { "" },
+        other => "invalid info mode: ${other} (set|clear)",
+    }
+}
+
+priv fn rf_progress(args: std.json.DocNode) -> str {
+    let mode: str = ca_str(args, "mode") ?? ""
+    let given: bool = rf_has(args, "percent")
+    let why: str = if given && (ca_u64(args, "percent") ?? 101u64) > 100u64 { "percent must be 0...100" } else {
+        match mode {
+            "set" => if given { "" } else { "set requires a percent" },
+            "pause" | "error" => "",
+            "indeterminate" | "clear" => if given { "${mode} takes no percent" } else { "" },
+            _ => "invalid mode: ${mode} (set|pause|error|indeterminate|clear)",
+        }
+    }
+    let pane: str = ca_str(args, "pane") ?? "left"
+    if why.is_empty() && zm_kind(pane).is_empty() { why = "invalid pane: ${pane} (left|right|scratch|overlay|overlay-left|overlay-right)" }
+    if why.is_empty() { "" } else { "session.progress: ${why}" }
+}

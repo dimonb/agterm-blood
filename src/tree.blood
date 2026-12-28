@@ -186,8 +186,9 @@ priv struct TrFar {
     priv tell_again: bool = false,
     priv cut_told: bool = false,
     priv seen_told: u64 = 0u64,
-    /// The host's info line and how long it stays.
+    /// The host's info line, whether it is markdown, and how long it stays.
     priv info: str = "",
+    priv info_md: bool = false,
     priv info_after: f64 = 0.0f64,
     /// The host's HUD and the arrangement of its split, as reported last.
     priv hud: str = "",
@@ -369,6 +370,7 @@ priv struct TrSession {
     priv tint_on: u8 = 1u8,
     /// One line under the row saying what the session is doing. Never saved.
     priv info: str = "",
+    priv info_md: bool = false,
     priv info_after: f64 = 0.0f64,
     priv info_until_ns: u64 = 0u64,
     /// Out of the sidebar until this wall-clock time; 0 when it is not snoozed.
@@ -407,6 +409,9 @@ priv struct TrTree {
     priv sidebar_w: f32,
     /// Show only flagged sessions.
     priv flagged_only: bool,
+    /// The flagged sessions by id, in the user's order. `tr_flagged` reads it: until the next `tr_settle_flags` it may
+    /// lack a session or name one that is gone.
+    priv flagged_order: Vec<str> = Vec.new<str>(),
     /// Show only workspaces in the focus set. Never on while the set is empty.
     priv focus_filter: bool,
     /// The window's own name, "" for one named after its session.
@@ -485,6 +490,13 @@ priv fn tr_cover_of(s: TrSession, kind: TrCoverKind) -> Option<u64> {
     .None
 }
 
+/// What agterm calls the terminal of cover `k`.
+priv fn tr_cover_name(s: TrSession, k: u64) -> str {
+    if s.covers[k].kind == .Scratch { return "scratch" }
+    let .Some(base) = s.covers[k].base else { return "overlay" }
+    if s.panes.len() > 0u64 && s.panes[0u64].pane == base { "overlay-left" } else { "overlay-right" }
+}
+
 /// Whether the session has overlays to hide or show, over it or over one of its panes.
 priv fn tr_has_overlay(s: TrSession) -> bool { (tr_cover_of(s, .Overlay) is .Some(_)) || (tr_cover_of(s, .Pane) is .Some(_)) }
 
@@ -499,10 +511,10 @@ priv fn tr_cover_in(s: TrSession, slot: TrSlot) -> Option<u64> {
     }
 }
 
-/// The line under the session's row and after how long it goes: one set here, else its host's.
-priv fn tr_info(s: TrSession) -> (str, f64) {
-    if s.info.is_empty() && s.far is .Some(f) { return (f.info.clone(), f.info_after) }
-    (s.info.clone(), s.info_after)
+/// The line under the session's row, after how long it goes and whether it is markdown: one set here, else its host's.
+priv fn tr_info(s: TrSession) -> (str, f64, bool) {
+    if s.info.is_empty() && s.far is .Some(f) { return (f.info.clone(), f.info_after, f.info_md) }
+    (s.info.clone(), s.info_after, s.info_md)
 }
 
 /// The holder on another Mac that `pane` of the session shows, "" for a shell of this Mac.
@@ -798,9 +810,14 @@ priv fn tr_reorder_workspace(mut t: TrTree, at: u64, to: str) -> bool {
         "bottom" => last,
         _ => return false,
     }
-    if t.workspaces.try_remove(at) is .Some(w) { try { t.workspaces.insert(std.num.min(want, t.workspaces.len()), move w)? } catch { std.NotFound { .. } => {} } }
-    tr_touch(mut t)
+    tr_seat_workspace(mut t, at, want)
     true
+}
+
+/// Moves the workspace at `from` to place number `to`, the last one at most.
+priv fn tr_seat_workspace(mut t: TrTree, from: u64, to: u64) {
+    if t.workspaces.try_remove(from) is .Some(w) { try { t.workspaces.insert(std.num.min(to, t.workspaces.len()), move w)? } catch { std.NotFound { .. } => {} } }
+    tr_touch(mut t)
 }
 
 /// Whether the session's split exists but is out of sight.
@@ -869,12 +886,68 @@ priv fn tr_remove_workspace(mut t: TrTree, id: str) {
 
 /// The sessions of the view on show, those a snooze takes out of it too, in the order of the sidebar.
 priv fn tr_view(t: TrTree) -> Vec<u64> {
+    if tr_flat(t) && t.projection.is_empty() { return tr_flagged(t) }
     let out: Vec<u64> = Vec.new<u64>()
     for w in t.workspaces {
         if tr_filtered(t, w) { continue }
         for i in tr_workspace_sessions(t, w.id) { if tr_listed(t, i) { out.push(i) } }
     }
     out
+}
+
+/// Whether the flagged view lists its sessions one after the other, in their own order and not in the tree's.
+priv fn tr_flat(t: TrTree) -> bool { t.flagged_only && t.look.layout != "tree" }
+
+/// How many flags "Clear Flagged" takes away. A remote window's host has them all, also those of sessions hidden here.
+priv fn tr_clearable(t: TrTree) -> u64 {
+    if t.mirror is .Some(m) && m.flags is .Some(all) { return all.len() }
+    tr_flagged(t).len()
+}
+
+/// The flagged sessions in the user's order, those without a place in it last, as in the tree.
+priv fn tr_flagged(t: TrTree) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for id in t.flagged_order { if tr_find_session(t, id) is .Some(i) && t.sessions[i].flagged && !out.contains(i) { out.push(i) } }
+    for w in t.workspaces { for i in tr_workspace_sessions(t, w.id) { if t.sessions[i].flagged && !out.contains(i) { out.push(i) } } }
+    out
+}
+
+/// Brings the order of the flagged sessions in step with their flags. A session that is gone keeps its place while its id
+/// is one of `keep`: it may come back.
+priv fn tr_settle_flags(mut t: TrTree, keep: [str]) {
+    let out: Vec<str> = Vec.new<str>()
+    for id in t.flagged_order {
+        let stays: bool = match tr_find_session(t, id) { .Some(i) => t.sessions[i].flagged, .None => bk_known(keep, id) }
+        if stays && !out.contains(id) { out.push(id.clone()) }
+    }
+    for i in tr_flagged(t) { if !out.contains(t.sessions[i].id) { out.push(t.sessions[i].id.clone()) } }
+    t.flagged_order = move out
+}
+
+/// Puts flagged session `i` next to flagged session `near` in their order.
+priv fn tr_move_flag(mut t: TrTree, i: u64, near: u64, after: bool) {
+    let known: Vec<str> = t.flagged_order.clone()
+    tr_settle_flags(mut t, known.view_of())
+    let (id, anchor): (str, str) = (t.sessions[i].id.clone(), t.sessions[near].id.clone())
+    let here: Vec<str> = Vec.new<str>()
+    for k in tr_flagged(t) {
+        let x: str = t.sessions[k].id.clone()
+        if x == id { continue }
+        if x == anchor && !after { here.push(id.clone()) }
+        here.push(x.clone())
+        if x == anchor && after { here.push(id.clone()) }
+    }
+    // Those that are not in the tree now keep their places among the rest.
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = 0u64
+    for x in t.flagged_order {
+        if tr_find_session(t, x) is .None { out.push(x.clone()); continue }
+        out.push(here[n].clone())
+        n += 1u64
+    }
+    if out == t.flagged_order { return }
+    t.flagged_order = move out
+    tr_touch(mut t)
 }
 
 /// Every session the sidebar has when nothing is folded, in its order: none that the filters or a snooze leave out.
@@ -940,17 +1013,20 @@ priv enum TrRow {
 /// The sidebar rows from top to bottom, folded groups left out.
 priv fn tr_rows(t: TrTree) -> Vec<TrRow> {
     let rows: Vec<TrRow> = Vec.new<TrRow>()
+    if tr_flat(t) {
+        for i in tr_flagged(t) { if !tr_hidden(t, i) { rows.push(TrRow.Session { idx: i, companion: false, has_companions: false }) } }
+        return rows
+    }
     for w in 0..t.workspaces.len() {
         if tr_filtered(t, t.workspaces[w]) { continue }
         let members: Vec<u64> = tr_workspace_sessions(t, t.workspaces[w].id)
-        let flat: bool = t.flagged_only && t.look.layout != "tree"
         if t.flagged_only || !t.projection.is_empty() {
             let any: bool = false
             for i in members { if tr_listed(t, i) { any = true } }
             if !any { continue }
         }
-        if !flat { rows.push(TrRow.Workspace(w)) }
-        if t.workspaces[w].collapsed && !flat { continue }
+        rows.push(TrRow.Workspace(w))
+        if t.workspaces[w].collapsed { continue }
         let folded: bool = false
         for i in members {
             if tr_hidden(t, i) { continue }
