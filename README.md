@@ -153,6 +153,19 @@ true)` for the twelve colors of a tint.
 The last two buttons of the footer turn the filter of focused workspaces and the flagged view on and off. Each is dimmed
 while there is nothing it could show.
 
+A double click on a session, or on the name of a workspace, or **Rename** in its menu, opens the name for typing in its
+place. Return, Tab, a click elsewhere or any other command keeps what was typed; Escape drops it. An empty name brings
+the automatic one of a session back. When the sidebar is hidden or has no such row, a dialog asks instead. A click on a
+workspace's icon or arrow folds it at once, one on its name half a second later, when no second click came.
+
+A session dragged over a folded workspace unfolds it after 0.65 s. Moved off or cancelled, it folds again; a session dropped
+into it leaves it open.
+
+A right click on a row opens its menu, whose items stay as they were when it opened. For a session: move it to a
+workspace, a companion under another session, snooze it, or choose the color it is tinted and whether its icon, its name or
+both take it. For a workspace: flag or unflag all its sessions, and tint it. The arrow keys go in and out of the submenus.
+**Reveal in Finder** opens the directory of the focused pane, and is dimmed when that is gone or on another Mac.
+
 ## Notifications
 
 A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. Without a title it has the session's
@@ -465,6 +478,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
   `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
   `--op-id` and `--attach-pending`.
+- Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`
   and `delete_window`. The hook kinds `pane.focused`, `progress` and `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does

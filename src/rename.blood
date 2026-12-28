@@ -1,0 +1,285 @@
+/// Renaming a workspace or a session in its row of the sidebar, and the clicks that begin it.
+namespace bterm
+
+/// How soon the second click of a double click comes, as macOS has it.
+priv const RN_DOUBLE_NS: u64 = 500_000_000u64
+
+/// The row whose name is being typed, in `BtWinModel.rename_field`.
+@derive(Eq, Show)
+priv struct RnEdit {
+    priv workspace: bool,
+    priv id: str,
+    /// What the field began with. The same text again changes nothing, so an automatic name stays one.
+    priv was: str,
+}
+
+/// A workspace that folds or unfolds when no second click comes.
+@derive(Eq, Show)
+priv struct RnFold {
+    priv id: str,
+    priv fold: bool,
+    priv due_ns: u64,
+}
+
+/// The name a row shows by itself, without the parent or the workspace that a flat view adds. `.None` when it is gone.
+priv fn rn_name(m: BtWinModel, workspace: bool, id: str) -> Option<str> {
+    if workspace { return match tr_find_workspace(m.tree, id) { .Some(w) => .Some(m.tree.workspaces[w].name.clone()), .None => .None } }
+    match tr_find_session(m.tree, id) { .Some(i) => .Some(sb_session_label(m, m.tree.sessions[i])), .None => .None }
+}
+
+/// The place of a workspace's or session's row in the sidebar, if it has one there.
+priv fn rn_row(m: BtWinModel, workspace: bool, id: str) -> Option<u64> { if bt_sidebar_w(m) <= 0.0 { .None } else { tr_row_of(m.tree, tr_rows(m.tree).view_of(), workspace, id) } }
+
+/// The field in the row, `ui.Id.none()` while no row is renamed.
+priv fn rn_field_id(m: BtWinModel) -> ui.Id {
+    let .Some(e) = m.rename else { return ui.Id.none() }
+    match rn_row(m, e.workspace, e.id) { .Some(r) => sb_list_id().index(r).child("cells").child("edit").child("field"), .None => ui.Id.none() }
+}
+
+/// Whether the row `workspace`, `id` is the one being renamed.
+priv fn rn_edits(m: BtWinModel, workspace: bool, id: str) -> bool { match m.rename { .Some(e) => e.workspace == workspace && e.id == id, .None => false } }
+
+/// Opens the name of a workspace or session for typing: in its row, or in a dialog when the sidebar does not show it.
+/// The row that is open already stays as it is, and another one is done with first.
+priv fn rn_begin(mut app: BtApp, win_id: u64, workspace: bool, id: str, now_ns: u64) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if rn_edits(app.wins[wi].model, workspace, id) { return }
+    rn_end(mut app, win_id, true)
+    if mi_of(app, wi) is .Some(far) && far.state != "connected" { bt_set_toast(mut app, win_id, "${far.host} is not connected", now_ns); return }
+    let .Some(name) = rn_name(app.wins[wi].model, workspace, id) else { return }
+    let was: str = rn_clean(name)
+    app.wins[wi].model.dirty = true
+    app.wins[wi].model.side_click = .None
+    if rn_row(app.wins[wi].model, workspace, id) is .None { bt_ask_name(mut app.wins[wi].model, workspace, id, was); return }
+    app.wins[wi].model.rename_field = ui.TextField {}
+    app.wins[wi].model.rename_field.set(was)
+    app.wins[wi].model.rename_field.select_all()
+    app.wins[wi].model.rename = .Some(RnEdit { workspace, id: id.clone(), was })
+    app.wins[wi].model.side_reveal = true
+}
+
+/// Closes the field in the row and keeps what was typed, or with `keep` false drops it.
+priv fn rn_end(mut app: BtApp, win_id: u64, keep: bool) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(e) = std.mem.replace(mut app.wins[wi].model.rename, .None) else { return }
+    app.wins[wi].model.dirty = true
+    if keep { rn_take(mut app, wi, e.workspace, e.id, e.was, app.wins[wi].model.rename_field.value.clone()) }
+}
+
+/// A name is one line without spaces around it.
+priv fn rn_clean(text: str) -> str { ch_sanitize_title(text).trim().clone() }
+
+/// Gives the name that was typed over `was`. An empty one brings the automatic name of a session back; a workspace has none
+/// and keeps its name.
+priv fn rn_take(mut app: BtApp, wi: u64, workspace: bool, id: str, was: str, text: str) {
+    let name: str = rn_clean(text)
+    if name == was || (workspace && name.is_empty()) { return }
+    bt_rename(mut app, wi, workspace, id, name)
+}
+
+/// Ends a rename that something else took the place of, or whose row went away.
+priv fn rn_settle(mut app: BtApp, win_id: u64) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(e) = app.wins[wi].model.rename.clone() else { return }
+    let m: view BtWinModel = app.wins[wi].model
+    let gone: bool = rn_name(m, e.workspace, e.id) is .None
+    if gone || fw_covered(m) || m.switcher is .Some(_) || rn_row(m, e.workspace, e.id) is .None { rn_end(mut app, win_id, !gone) }
+}
+
+/// Places the caret or selects in the row's field. `false` for an event that is not the field's.
+priv fn rn_mouse(mut win: BtWin, ev: ui.engine.HostEvent, now_ns: u64) -> bool {
+    let (x, y): (f32, f32) = bt_track_pointer(mut win, ev)
+    let .Some(r) = win.scene.rect_of(rn_field_id(win.model)) else { return false }
+    // Beside the letters the box around them is the field too. Scrolled, the row may lie under what is around the list.
+    if ev.kind == ui.engine.EV_DOWN {
+        let seen: bool = win.scene.rect_of(sb_list_id()) is .Some(list) && list.contains(x, y)
+        if !seen || !bt_is_left_button(ev.mods) || !(ui.Rect { x: r.x - 5.0, y: r.y - 2.0, w: r.w + 10.0, h: r.h + 4.0 }).contains(x, y) { return false }
+    }
+    if !win.model.rename_field.pointer_event(ui.Rect { x: r.x - win.field_scroll, ..r }, ui.engine.HostEvent { t_ns: now_ns, ..ev }) { return ev.kind == ui.engine.EV_DOWN }
+    win.model.dirty = true
+    true
+}
+
+/// Typed or pasted text, in place of the selection.
+priv fn rn_insert(mut win: BtWin, text: str, now_ns: u64) {
+    let kept: u64 = win.model.rename_field.value.len() - win.model.rename_field.selected().len()
+    let clean: str = bt_sanitize_single_line(text, bt_PALETTE_MAX_QUERY_BYTES.saturating_sub(kept))
+    if !clean.is_empty() { let _ = win.model.rename_field.commit(clean, now_ns) }
+    win.model.dirty = true
+}
+
+/// Copies what is selected in the row's field, or pastes over it.
+priv fn rn_clipboard(mut win: BtWin, paste: bool, now_ns: u64) needs { ui.WindowHost } {
+    if paste { if win.sh.clipboard_read() is .Some(clip) { rn_insert(mut win, clip, now_ns) } }
+    else if !win.model.rename_field.selected().is_empty() { let _ = win.sh.clipboard_write(win.model.rename_field.selected()) }
+}
+
+/// An editing key of the row's field. `false` for one it has no use for.
+priv fn rn_key(mut win: BtWin, ev: ui.engine.HostEvent, now_ns: u64) -> bool needs { ui.WindowHost } {
+    match win.model.rename_field.key(ui.engine.HostEvent { t_ns: now_ns, ..ev }) {
+        .Changed | .Handled => {}
+        .Copy => rn_clipboard(mut win, false, now_ns),
+        .Cut => if win.sh.clipboard_write(win.model.rename_field.selected()) { let _ = win.model.rename_field.cut() },
+        .Paste => rn_clipboard(mut win, true, now_ns),
+        .Pass => return false,
+    }
+    win.model.dirty = true
+    true
+}
+
+/// An event while a row is renamed. The keys are the field's: Return and Tab keep the name, Escape drops it, and a
+/// shortcut of the app keeps it and then does its own. So does a click anywhere else. `false` leaves the event to the
+/// window.
+priv fn rn_event(
+    mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, ime_text: str, mux: view BtMux, now_ns: u64,
+) -> bool needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if app.wins[wi].model.rename is .None { return rn_held(mut app.wins[wi].model, ev) }
+    if fw_covered(app.wins[wi].model) { rn_end(mut app, win_id, true); return false }
+    match ev.kind {
+        ui.engine.EV_DOWN | ui.engine.EV_MOVE | ui.engine.EV_UP => {
+            if rn_mouse(mut app.wins[wi], ev, now_ns) { return true }
+            if ev.kind == ui.engine.EV_DOWN { rn_end(mut app, win_id, true) }
+            return false
+        }
+        ui.engine.EV_MODS => { bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform); return true }
+        ui.engine.EV_COMMIT => { rn_insert(mut app.wins[wi], ime_text, now_ns); return true }
+        ui.engine.EV_PREEDIT | ui.engine.EV_KEY_UP => return true,
+        ui.engine.EV_KEY | ui.engine.EV_TEXT => {}
+        _ => return false,
+    }
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+    let (plain, repeat): (bool, bool) = (!mods.ctrl && !mods.super_key, ev.mods & ui.engine.MOD_REPEAT != 0u32)
+    if ev.kind == ui.engine.EV_KEY {
+        let ends: bool = ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_TAB
+        if plain && !mods.alt && (ends || ev.a == ui.engine.HOST_KEY_ESCAPE) {
+            if !repeat {
+                rn_end(mut app, win_id, ends)
+                app.wins[wi].model.rename_held = ev.a
+            }
+            return true
+        }
+        if (ev.a != ui.engine.HOST_KEY_SPACE || (plain && !mods.alt)) && rn_key(mut app.wins[wi], ev, now_ns) { return true }
+    } else if plain && !mods.alt {
+        if bt_is_typed(ev.b) { rn_insert(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()), now_ns) }
+        return true
+    }
+    match bt_match_key(app, wi, ev, now_ns) {
+        .Matched(.SendText(_)) | .Consumed => {}
+        .Matched(action) => bt_exec_action(mut app, win_id, action, mux, now_ns),
+        .Unmatched => if ev.kind == ui.engine.EV_TEXT && plain && bt_is_typed(ev.b) { rn_insert(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()), now_ns) },
+    }
+    true
+}
+
+/// The key that closed the field, while it is still down: its repeats and its release are not for the terminal.
+priv fn rn_held(mut m: BtWinModel, ev: ui.engine.HostEvent) -> bool {
+    if m.rename_held == 0i32 { return false }
+    if ev.kind == ui.engine.EV_KEY_UP && ev.a == m.rename_held { m.rename_held = 0i32; return true }
+    if ev.kind != ui.engine.EV_KEY { return false }
+    if ev.a == m.rename_held && ev.mods & ui.engine.MOD_REPEAT != 0u32 { return true }
+    m.rename_held = 0i32
+    false
+}
+
+/// Before the user closes a window or the app ends: keeps every name that is being typed, and tells another Mac of its own at once, as
+/// the next turn of the loop would come too late.
+priv fn rn_end_all(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    for w in 0..app.wins.len() { rn_end(mut app, app.wins[w].model.win_id, true) }
+    rm_todo(mut app, mux, now_ns)
+}
+
+/// What an action of the app does to the row's field. `true` when the action was the field's own.
+priv fn rn_action(mut app: BtApp, win_id: u64, action: BtAction, now_ns: u64) -> bool needs { ui.WindowHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if app.wins[wi].model.rename is .None { return false }
+    match action {
+        .Copy => { rn_clipboard(mut app.wins[wi], false, now_ns); return true }
+        .Paste => { rn_clipboard(mut app.wins[wi], true, now_ns); return true }
+        // The same row again keeps what is typed.
+        .RenameSession | .RenameWorkspace => {}
+        _ => rn_end(mut app, win_id, true),
+    }
+    false
+}
+
+/// Whether the pointer is where a double click opens the name: anywhere on a session's row, and on a workspace's from the
+/// name on, as its icon folds it.
+priv fn rn_on_name(win: BtWin, workspace: bool, id: str) -> bool {
+    let .Some(r) = rn_row(win.model, workspace, id) else { return false }
+    let row: ui.Id = sb_list_id().index(r)
+    let .Some(at) = win.scene.rect_of(row) else { return false }
+    let .Some(name) = win.scene.rect_of(row.child("cells").child("label")) else { return false }
+    win.has_ptr && (!workspace || win.pointer_x >= name.x) && at.contains(win.pointer_x, win.pointer_y)
+}
+
+/// Takes a click on a row. Whether it is the second of a double click on its name.
+priv fn rn_clicked(mut win: BtWin, workspace: bool, id: str, now_ns: u64) -> bool {
+    let row: str = "${if workspace { "w" } else { "s" }}${id}"
+    let on_name: bool = rn_on_name(win, workspace, id)
+    let again: bool = on_name && win.model.side_click is .Some(c) && c.0 == row && dm_elapsed_ns(c.1, now_ns) < RN_DOUBLE_NS
+    win.model.side_click = if on_name && !again { .Some((row, now_ns)) } else { .None }
+    again
+}
+
+/// Forgets the fold a click on the workspace's row left to come.
+priv fn rn_forget_fold(mut m: BtWinModel, id: str) {
+    let k: u64 = 0u64
+    while k < m.side_folds.len() { if m.side_folds[k].id == id { let _ = m.side_folds.try_remove(k) } else { k += 1u64 } }
+}
+
+/// A click on a workspace's row. On the icon it folds or unfolds at once; on the name only when no second click comes,
+/// which would open the name for typing.
+priv fn rn_workspace_clicked(mut app: BtApp, win_id: u64, w: u64, now_ns: u64) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if w >= app.wins[wi].model.tree.workspaces.len() { return }
+    let id: str = app.wins[wi].model.tree.workspaces[w].id.clone()
+    let again: bool = rn_clicked(mut app.wins[wi], true, id, now_ns)
+    rn_forget_fold(mut app.wins[wi].model, id)
+    if again { rn_begin(mut app, win_id, true, id, now_ns); return }
+    if !tr_has_rows(app.wins[wi].model.tree, w) { return }
+    let fold: bool = !app.wins[wi].model.tree.workspaces[w].collapsed
+    if app.wins[wi].model.side_click is .None { rn_fold(mut app.wins[wi].model, id, fold); return }
+    app.wins[wi].model.side_folds.push(RnFold { id, fold, due_ns: now_ns.saturating_add(RN_DOUBLE_NS) })
+}
+
+priv fn rn_fold(mut m: BtWinModel, id: str, fold: bool) {
+    let .Some(w) = tr_find_workspace(m.tree, id) else { return }
+    if m.tree.workspaces[w].collapsed == fold { return }
+    m.tree.workspaces[w].collapsed = fold
+    tr_touch(mut m.tree)
+    m.dirty = true
+}
+
+/// Does the folds whose second click did not come.
+priv fn rn_step(mut m: BtWinModel, now_ns: u64) {
+    let k: u64 = 0u64
+    while k < m.side_folds.len() {
+        if now_ns < m.side_folds[k].due_ns { k += 1u64; continue }
+        if m.side_folds.try_remove(k) is .Some(f) { rn_fold(mut m, f.id, f.fold) }
+    }
+}
+
+/// When the next of them is due.
+priv fn rn_due(m: BtWinModel) -> Option<u64> {
+    let due: Option<u64> = .None
+    for f in m.side_folds { due = .Some(match due { .Some(d) => std.num.min(d, f.due_ns), .None => f.due_ns }) }
+    due
+}
+
+/// The name of the row while it is typed: the terminal's colors, whatever the row has.
+priv fn rn_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.row("edit", ui.Box {
+        w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0),
+        style: v.style(ui.Style { radius: 4.0, bg: .Some(ch_bg(pal, 1.0)), border: .Some(ch_accent(pal, 1.0)), border_w: 1.0, clip_children: true }),
+    }) { mut v =>
+        let style = v.style(ui.Style {
+            // Without a color of its own the scene paints a field as a button.
+            bg: .Some(ch_bg(pal, 0.0)), pad: ui.Insets.all(0.0), color: .Some(ch_ink(pal)), caret_ink: .Some(ch_accent(pal, 1.0)),
+            font: ui.Font.sized(SB_NAME_PT, ui.FACE_REGULAR),
+        })
+        v.text_field("field", "Name", m.rename_field, ui.FieldSpec { h: .Fixed { pt: 18.0 }, style }) { move change =>
+            BtMsg.RenameSelect(change.selection.anchor, change.selection.caret)
+        }
+    }
+}
