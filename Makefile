@@ -59,6 +59,7 @@ app:
 	mkdir -p $(APP)/Contents/Resources
 	rm -rf $(APP)/Contents/Resources/agterm
 	cp -R packaging/agterm $(APP)/Contents/Resources/agterm
+	cp LICENSE-themes $(APP)/Contents/Resources/LICENSE-themes
 	cp packaging/Info.plist build/Info.plist.new
 	plutil -insert GitCommit -string "$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" build/Info.plist.new
 	mv build/Info.plist.new $(APP)/Contents/Info.plist
