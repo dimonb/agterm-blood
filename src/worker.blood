@@ -235,7 +235,14 @@ priv fn dm_try_send_tx_slice(
 
 priv const bt_MUX_WAKER_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
 priv const bt_MUX_PANE_TOKEN_BASE: u64 = 100u64
-priv const bt_MUX_MAX_RX_PER_PANE: u64 = 2_097_152u64
+/// Output read but not parsed yet; past this a pane is not read. The main thread parses between two frames, about 4.5 MB
+/// a frame at full speed, so less than that makes reading wait for the screen. This leaves room for one late frame.
+priv const bt_MUX_MAX_RX_PER_PANE: u64 = 8_388_608u64
+/// Waking the app costs far more than parsing a line, and nobody sees the output of these panes.
+priv const bt_MUX_QUIET_NS: u64 = 100_000_000u64
+priv const bt_MUX_QUIET_MAX: u64 = 1_048_576u64
+/// How often such a pane is asked whether its program reads a password.
+priv const bt_MUX_QUIET_PW_NS: u64 = 1_000_000_000u64
 priv const bt_MUX_MAX_TX_PER_PANE: u64 = 16_777_216u64
 priv const bt_MUX_READ_CAP: u64 = 65_536u64
 priv const bt_MUX_COALESCE_MAX_BYTES: u64 = 262_144u64
@@ -264,6 +271,11 @@ priv struct BtMuxShared {
     queued_rx_bytes: Vec<(u64, u64)>,
     host_handles: Vec<u64>,
     wake_posted: bool,
+    /// Panes that are not on the screen: their output may wait for `bt_MUX_QUIET_NS` before it wakes the app.
+    quiet: Vec<u64>,
+    quiet_new: bool,
+    /// Since when output waits like that, `0` when none does.
+    waiting_ns: u64,
     shutdown: bool,
     inline_fallback: bool,
 }
@@ -275,6 +287,9 @@ priv struct BtMuxSlot {
     tx_off: u64,
     fd: i32,
     reg_state: u8,
+    /// There may be something to read. Set by the poller, and unset only by a read that found nothing.
+    ready: bool,
+    quiet: bool,
     draining: bool,
     closed_sent: bool,
     last_pw: bool,
@@ -299,6 +314,9 @@ priv fn bt_mux_new_shared(
         queued_rx_bytes: Vec.new<(u64, u64)>(),
         host_handles: move hosts,
         wake_posted: false,
+        quiet: Vec.new<u64>(),
+        quiet_new: false,
+        waiting_ns: 0u64,
         shutdown: false,
         inline_fallback: false,
     })
@@ -366,6 +384,7 @@ priv fn bt_mux_drain_events(
     let events: Vec<BtMuxEvent> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Vec<BtMuxEvent>>(shared, |mut stb: Vec<BtMuxShared>| -> Vec<BtMuxEvent> {
         let drained: Vec<BtMuxEvent> = std.mem.replace(mut stb[0u64].events, Vec.new<BtMuxEvent>())
         stb[0u64].wake_posted = false
+        stb[0u64].waiting_ns = 0u64
         for pair in stb[0u64].queued_rx_bytes {
             if pair.1 >= bt_MUX_MAX_RX_PER_PANE {
                 was_paused = true
@@ -378,6 +397,57 @@ priv fn bt_mux_drain_events(
         std.sys.Waker.wake(waker)
     }
     events
+}
+
+/// Names the panes that are not on the screen.
+priv fn bt_mux_set_quiet(shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>, quiet: [u64]) {
+    std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+        stb[0u64].quiet.clear()
+        for id in quiet { stb[0u64].quiet.push(id) }
+        stb[0u64].quiet_new = true
+    })
+}
+
+/// Whether the output asks the terminal something. The program waits for the answer, and only the app gives it.
+/// A sequence cut in two is missed, and its answer comes `bt_MUX_QUIET_NS` later.
+/// These are `ESC P` and `ESC _`; `ESC [` up to `n`, `c`, `t`, `> q`, `? u` or `$ p`; and `ESC ]` with a value of `?`.
+priv fn bt_mux_asks(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if data[i] != 0x1Bu8 { i += 1u64; continue }
+        let kind: u8 = data[i + 1u64]
+        let from: u64 = i + 2u64
+        let end: u64 = from
+        i += 2u64
+        if kind == 'P' || kind == '_' { return true }
+        if kind == '[' {
+            while end < n && data[end] >= 0x20u8 && data[end] < 0x40u8 { end += 1u64 }
+            if end >= n { return false }
+            let f: u8 = data[end]
+            if f == 'n' || f == 'c' || f == 't' { return true }
+            if (f == 'q' && data[from] == '>') || (f == 'u' && data[from] == '?') || (f == 'p' && data[end - 1u64] == '$') { return true }
+        } else if kind == ']' {
+            while end < n && data[end] != 0x07u8 && data[end] != 0x1Bu8 {
+                if data[end] == '?' && data[end - 1u64] == ';' { return true }
+                end += 1u64
+            }
+        }
+        i = end
+    }
+    false
+}
+
+/// Whether all of this can wait: a little output of panes nobody sees, with no question in it.
+priv fn bt_mux_can_wait(events: [BtMuxEvent], quiet: [u64], queued: [(u64, u64)]) -> bool {
+    for q in queued { if q.1 >= bt_MUX_QUIET_MAX { return false } }
+    for ev in events {
+        let .Output { mux_id, bytes } = ev else { return false }
+        let known: bool = false
+        for id in quiet { if id == mux_id { known = true } }
+        if !known || bt_mux_asks(bytes.view_of()) { return false }
+    }
+    true
 }
 
 /// Requests that the multiplexed PTY worker exit and wakes it after releasing the mutex.
@@ -686,7 +756,12 @@ priv fn bt_mux_worker_main(
     let batch_rx_bytes: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
     let hosts_to_wake: Vec<u64> = Vec.new<u64>()
     let reported_poll_err: bool = false
+    let waiting_ns: u64 = 0u64
+    let quiet: Vec<u64> = Vec.new<u64>()
     loop {
+        for e in poll_events { for k in 0..slots.len() { if bt_MUX_PANE_TOKEN_BASE + slots[k].mux_id == e.token.raw { slots[k].ready = true } } }
+        poll_events.clear()
+        let quiet_new: bool = false
         let step_opt: Option<Vec<BtMuxCmd>> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Option<Vec<BtMuxCmd>>>(shared, |mut stb: Vec<BtMuxShared>| -> Option<Vec<BtMuxCmd>> {
             if stb[0u64].shutdown {
                 .None
@@ -695,6 +770,11 @@ priv fn bt_mux_worker_main(
                 queued_snap.clear()
                 for pair in stb[0u64].queued_rx_bytes {
                     queued_snap.push(pair)
+                }
+                if stb[0u64].quiet_new {
+                    stb[0u64].quiet_new = false
+                    quiet_new = true
+                    quiet = stb[0u64].quiet.clone()
                 }
                 .Some(move taken)
             }
@@ -716,6 +796,8 @@ priv fn bt_mux_worker_main(
                         tx_off: 0u64,
                         fd: pty_fd,
                         reg_state: 0u8,
+                        ready: true,
+                        quiet: false,
                         draining: false,
                         closed_sent: false,
                         last_pw: false,
@@ -739,6 +821,7 @@ priv fn bt_mux_worker_main(
                 }
             }
         }
+        if quiet_new { for k in 0..slots.len() { slots[k].quiet = quiet.contains(slots[k].mux_id) } }
         let hit_read_cap: bool = false
         let need_reap_poll: bool = false
         let now_ns: u64 = if slots.len() > 0u64 { std.sys.Clock.now() } else { 0u64 }
@@ -750,9 +833,11 @@ priv fn bt_mux_worker_main(
             if !slots[i].draining {
                 if slots[i].tx_off < slots[i].tx_buf.len() || io_has_pending_tx(slots[i].local) {
                     bt_mux_flush_tx_slot(mut slots[i])
+                    // A write tells that the other end is gone, a read ends the pane.
+                    slots[i].ready = true
                 }
-                let cur_queued: u64 = bt_mux_get_queued(queued_snap, slot_id)
-                if cur_queued < bt_MUX_MAX_RX_PER_PANE {
+                let cur_queued: u64 = if slots[i].ready { bt_mux_get_queued(queued_snap, slot_id) } else { 0u64 }
+                if slots[i].ready && cur_queued < bt_MUX_MAX_RX_PER_PANE {
                     rx_buf.clear()
                     let reads: u64 = 0u64
                     let saw_more: bool = false
@@ -774,6 +859,7 @@ priv fn bt_mux_worker_main(
                                 }
                             }
                             .Pending => {
+                                slots[i].ready = false
                                 break
                             }
                             .Eof => {
@@ -808,7 +894,8 @@ priv fn bt_mux_worker_main(
                 if io_take_copied(mut slots[i].local) is .Some(text) { out_events.push(BtMuxEvent.Copied { mux_id: slot_id, text }) }
                 if !slots[i].draining {
                     let last_pw_ns: u64 = slots[i].last_pw_check_ns
-                    if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= dm_LINE_MODE_CHECK_INTERVAL_NS {
+                    let every_ns: u64 = if slots[i].quiet { bt_MUX_QUIET_PW_NS } else { dm_LINE_MODE_CHECK_INTERVAL_NS }
+                    if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= every_ns {
                         slots[i].last_pw_check_ns = now_ns
                         let pw: bool = io_asks_password(slots[i].local)
                         if pw != slots[i].last_pw {
@@ -848,10 +935,12 @@ priv fn bt_mux_worker_main(
                 i += 1u64
             }
         }
-        if out_events.len() > 0u64 {
+        if out_events.len() > 0u64 || waiting_ns != 0u64 {
             hosts_to_wake.clear()
             let should_wake: bool = false
             std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+                let calm: bool = bt_mux_can_wait(out_events.view_of(), stb[0u64].quiet.view_of(), stb[0u64].queued_rx_bytes.view_of())
+                let some: bool = out_events.len() > 0u64
                 let pending: Vec<BtMuxEvent> = std.mem.replace(mut out_events, Vec.new<BtMuxEvent>())
                 for ev in move pending {
                     bt_mux_push_event(mut stb[0u64].events, move ev)
@@ -863,7 +952,12 @@ priv fn bt_mux_worker_main(
                 for pair in stb[0u64].queued_rx_bytes {
                     queued_snap.push(pair)
                 }
-                if !stb[0u64].wake_posted && stb[0u64].host_handles.len() > 0u64 {
+                if some && stb[0u64].waiting_ns == 0u64 && !stb[0u64].wake_posted { stb[0u64].waiting_ns = now_ns }
+                waiting_ns = stb[0u64].waiting_ns
+                let due: bool = waiting_ns != 0u64 && (!calm || dm_elapsed_ns(waiting_ns, now_ns) >= bt_MUX_QUIET_NS)
+                if due && !stb[0u64].wake_posted && stb[0u64].host_handles.len() > 0u64 {
+                    waiting_ns = 0u64
+                    stb[0u64].waiting_ns = 0u64
                     stb[0u64].wake_posted = true
                     should_wake = true
                     for h in stb[0u64].host_handles {
@@ -887,6 +981,8 @@ priv fn bt_mux_worker_main(
         }
         let need_short_poll: bool = false
         let watch_has_unwanted: bool = false
+        let any_full: bool = false
+        for q in queued_snap { if q.1 >= bt_MUX_MAX_RX_PER_PANE { any_full = true } }
         let wi: u64 = 0u64
         while wi < slots.len() {
             let slot_id: u64 = slots[wi].mux_id
@@ -895,7 +991,7 @@ priv fn bt_mux_worker_main(
             let want: u8 = if is_draining {
                 0u8
             } else {
-                let read_paused: bool = bt_mux_get_queued(queued_snap, slot_id) >= bt_MUX_MAX_RX_PER_PANE
+                let read_paused: bool = any_full && bt_mux_get_queued(queued_snap, slot_id) >= bt_MUX_MAX_RX_PER_PANE
                 let has_tx: bool = io_has_pending_tx(slots[wi].local) || slots[wi].tx_off < slots[wi].tx_buf.len()
                 if read_paused {
                     if has_tx { 3u8 } else { 0u8 }
@@ -906,6 +1002,7 @@ priv fn bt_mux_worker_main(
                 }
             }
             if slot_fd < 0i32 {
+                slots[wi].ready = true
                 if !is_draining {
                     need_short_poll = true
                 }
@@ -915,6 +1012,7 @@ priv fn bt_mux_worker_main(
                 let ok: bool = dm_sync_pty_watch_token(mut poller, slot_fd, tok, want, mut reg)
                 slots[wi].reg_state = reg
                 if !ok {
+                    slots[wi].ready = true
                     need_short_poll = true
                     if dm_watch_has_unwanted(reg, want) {
                         watch_has_unwanted = true
@@ -934,6 +1032,10 @@ priv fn bt_mux_worker_main(
             .Some(dm_LINE_MODE_CHECK_INTERVAL_NS)
         } else {
             .None
+        }
+        if waiting_ns != 0u64 {
+            let left: u64 = bt_MUX_QUIET_NS.saturating_sub(dm_elapsed_ns(waiting_ns, now_ns))
+            timeout_ns = .Some(std.num.min(timeout_ns ?? left, left))
         }
         if watch_has_unwanted {
             dm_sleep_backoff_ms((bt_MUX_SHORT_POLL_NS + 999_999u64) / 1_000_000u64)

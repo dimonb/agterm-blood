@@ -52,6 +52,12 @@ uint64_t agb_proc_alive(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void
 uint64_t agb_front(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
 void agb_banners(void) {}
+uint64_t agb_notes_allowed(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_note(const void *a0, size_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
+void agb_note_drop(const void *a0, size_t a1) { (void)a0; (void)a1; }
+void agb_badge(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; }
+void agb_bounce(uint64_t a0) { (void)a0; }
+void agb_notes_settings(void) {}
 void agb_menu_keys(void) {}
 // Nobody sits at a server, so any sound is fine and none plays.
 uint64_t agb_sound(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 1; }
