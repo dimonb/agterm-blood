@@ -270,10 +270,10 @@ session of a workspace.
 Sessions need no workspace. **New Top-Level Session** in the File menu and the palette, `new_root_session` in
 `keymap.conf`, starts one outside of all: these stand above the workspaces, without a heading. **Move to ▸ Top-Level
 Sessions** in a session's menu, or a drop on the upper edge of the first workspace, takes a session there. For commands
-they are the workspace `root`: `session new --workspace root`, `session move --workspace root`, `workspace focus root`;
-selecting, renaming, moving, folding, tinting or deleting it is refused. `tree` lists it last, with `root` set and an empty name. `workspace go`
-passes it by. A window opened from one whose selected session is a top-level one starts with such a session, else in
-`workspace 1`.
+they are the workspace `root`: `session new --workspace root`, `session move root`, `workspace focus --target
+root`; selecting, renaming, moving, folding, tinting or deleting it is refused. `tree` lists it last, with `root` set and
+an empty name. `workspace go` passes it by. A window opened from one whose selected session is a top-level one starts with
+such a session, else in `workspace 1`.
 
 Any workspace can be deleted. A window never stays without a session, so with the workspace that holds all of them a new
 session starts first, in the workspace used last of those that stay, else outside of any. In agterm the window stays
@@ -499,7 +499,7 @@ palette, or use the CLI:
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
   here, nor of a split hidden or shown, until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, at once or when its undo time is
-  over.
+  over. A window that is closed there leaves the row and its shell.
   `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
   only there, with `--undoable` and within its undo time.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
@@ -731,12 +731,14 @@ terminal. A window without a name goes by what it shows. An empty name leaves th
 
 A window that you close, or `window close`, is kept with its sessions, whose shells run on. **File ▸ Open Window** lists all
 windows, with a mark at the open ones, and the palette has a row **Open Window: …** for each closed one. `window select`
-opens it too, connects it to its shells, and where one has ended starts a new one; what ran in that is not started
-again. `window list` has closed windows with `open: false`, `window rename` and `window delete` take them, and any other
-command about one says to select it first. Overlays and closed sessions that could still be undone end
-with the close. After a start the windows that were open open again; when all were closed, the one closed last.
-**Delete Window** ends a window for good, with its shells. The last one, open or closed, cannot be deleted. A window whose
-last session ends is gone as well: here none is ever empty, unlike in agterm.
+opens it too, connects it to its shells, and where one has ended starts a new one, with its pinned command or the one the
+session was made with, but not with what else ran in it. With `AGTERM_BLOOD_HOLD=0` the shells end with the window. A click
+on a notification of a closed window opens it again. `window list` has closed windows with `open: false`, `window rename`,
+`window delete` and `zmx kill` take them, and any other command about one says to select it first. Overlays and closed
+sessions that could still be undone end with the close. After a start the windows that were open open again; when all were
+closed, the one closed last. **Delete Window** ends a window for good, with its shells. The last one, open or closed,
+cannot be deleted. A window whose last session ends is gone as well, as here none is ever empty, unlike in agterm; but when
+it was the only one open, the next start opens it and not a closed one.
 
 `window new --minimized` opens a window in the Dock. After that, and after `window minimize`, commands without a target go
 to a window that is not in the Dock, if there is one.

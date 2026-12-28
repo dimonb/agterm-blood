@@ -72,7 +72,11 @@ test "commands take root for the top-level sessions, and refuse what only a work
         assert app.wins[0u64].model.tree.sessions[snt_i(app, made)].workspace == app.wins[0u64].model.tree.workspaces[0u64].id
         // It is listed last, marked and without a name, and it is no step of the workspaces.
         let tree: str = agt_run(mut app, "{\"cmd\":\"tree\"}", mux)
-        assert tree.contains("\"name\":\"\",\"root\":true") && !tree.contains("\"root\":true,\"active\":false,\"collapsed\":false,\"focused\":false,\"sessions\":[]")
+        let .Ok(doc) = (try std.json.Doc.parse(tree)) else { assert false; return }
+        let .Some(result) = doc.root().get("result") else { assert false; return }
+        let .Some(shown) = result.get("tree") else { assert false; return }
+        let .Some(places) = shown.get("workspaces") else { assert false; return }
+        for i in 0..places.len() { assert places.at(i) is .Some(w) && ca_bool(w, "root") == (i + 1u64 == places.len()) && (ca_str(w, "name") == .Some("")) == ca_bool(w, "root") }
         for _ in 0u64..6u64 {
             let _ = pst_run(mut app, "workspace.go", "", "\"to\":\"next\"", mux)
             assert !tr_in_root(app.wins[0u64].model.tree)
@@ -101,5 +105,94 @@ test "New Top-Level Session starts one outside the workspaces, and a closed one 
         assert pst_run(mut app, "session.undo", id, "", mux).contains("\"ok\":true")
         assert app.wins[0u64].model.tree.sessions[snt_i(app, id)].workspace == app.wins[0u64].model.tree.workspaces[tr_root(app.wins[0u64].model.tree) ?? 9u64].id
         assert ctt_broken(app) == ""
+    }
+}
+
+test "a host tells of its top-level sessions and of those in closed windows, and a remote window shows them so" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(host) = plt_app() else { assert false; return }
+        defer bt_consume_app(move host)
+        tr_ensure_root(mut host.wins[0u64].model.tree, "r")
+        assert tr_move_to_workspace(mut host.wins[0u64].model.tree, "web", "r")
+        bt_sync_tree(mut host, mux, 0u64)
+        for wi in 0..2u64 { for i in 0..host.wins[wi].model.tree.sessions.len() { for k in 0..host.wins[wi].model.tree.sessions[i].panes.len() {
+            let id: str = "${wi}123456789abcde${i}-${k}"
+            host.wins[wi].model.tree.sessions[i].panes[k].id = id.clone()
+            host.agent.kept.push(kp_name(id))
+        } } }
+        lb_close(mut host, 2u64, mux, 0u64)
+        let told: str = rm_own_tree(host)
+        assert told.contains("\"held\":[\"docs\",\"logs\"]") && !told.contains("\"id\":\"docs\"") && !told.contains("\"id\":\"far\"")
+        assert told.contains("\"id\":\"r\",\"name\":\"\",\"root\":true") && told.contains("\"workspaceRoot\":true")
+        let .Ok(doc) = (try std.json.Doc.parse(told)) else { assert false; return }
+        let .Some(remote) = doc.root().get("remote") else { assert false; return }
+
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.next_win_id = 3u64
+        app.serving = ui.host_capabilities().is_empty()
+        let job: RmJob = RmJob { id: 9u64, conn: 5u64, win_id: 1u64, kind: .Attach, host: "studio", session: "main", workspace: "", select: true, group: false, cmd: "window.remote.new" }
+        let id: str = match mi_open(mut app, job, remote, mux, 0u64) { .Id(id) => id.clone(), _ => { assert false; return } }
+        let wi: u64 = app.wins.len() - 1u64
+        let root: fn(BtApp, u64) -> bool = |a, wi| tr_root(a.wins[wi].model.tree) is .Some(r) && a.wins[wi].model.tree.workspaces[r].id == "r" && a.wins[wi].model.tree.sessions.filter(|s| s.workspace == "r").len() == 1u64
+        assert app.wins[wi].model.uuid == id && app.wins[wi].model.tree.workspaces.len() == 2u64 && root(app, wi)
+        mi_sync(mut app, wi, .Some(remote), "", mux, 0u64)
+        assert app.wins[wi].model.tree.workspaces.len() == 2u64 && root(app, wi)
+        assert agt_run(mut app, "{\"cmd\":\"workspace.rename\",\"target\":\"root\",\"args\":{\"window\":\"${id}\",\"name\":\"x\"}}", mux).contains(CA_ROOT)
+        // Something has to stay: the workspace can be detached for the top-level session's sake only.
+        let w: str = app.wins[wi].model.tree.workspaces[1u64].id.clone()
+        let detach: fn(BtWinModel, str) -> bool = |m, w| mn_items(m, true, w).any(|i| i.label == "Detach Workspace" && !(i.act is .Nothing))
+        assert detach(app.wins[wi].model, w)
+        for i in 0..app.wins[wi].model.tree.sessions.len() { app.wins[wi].model.tree.sessions[i].workspace = w.clone() }
+        assert !detach(app.wins[wi].model, w)
+        // Closed here, it opens again and is not there twice.
+        lb_close(mut app, app.wins[wi].model.win_id, mux, 0u64)
+        assert mi_open(mut app, job, remote, mux, 0u64) is .Id(again) && again == id && app.agent.closed.is_empty() && app.wins.len() == 3u64
+    }
+}
+
+test "a drop finds the empty root, for several sessions and folders too, but not while the filter hides it" {
+    let (t, _) = trt_make(["a", "b"])
+    tr_ensure_root(mut t, "r")
+    let rows: Vec<TrRow> = tr_rows(t)
+    assert rows.len() == 3u64 && rows[0u64] is .Workspace(1u64)
+    let one: Vec<str> = mn_drop_requests(t, rows.view_of(), 2u64, mn_drop(t, rows.view_of(), 2u64, 1.0), "win")
+    assert one.len() == 1u64 && one[0u64].contains("session.move") && one[0u64].contains("\"b\"") && one[0u64].contains("\"workspace\":\"r\"")
+    let two: Vec<str> = ["a", "b"]
+    let up: Vec<str> = sl_drop_requests(t, rows.view_of(), two.view_of(), sl_drop(t, rows.view_of(), two.view_of(), 1.0), "win")
+    assert up.len() > 0u64 && up.all(|r| r.contains("\"r\""))
+    t.workspaces[1u64].focused = true
+    tr_set_filter(mut t, true)
+    assert !mn_drop_requests(t, tr_rows(t).view_of(), 2u64, mn_drop(t, tr_rows(t).view_of(), 2u64, 1.0), "win").any(|r| r.contains("\"r\""))
+}
+
+test "a top-level session closed in one window comes back at the top level of another, after a start too" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/state"
+        tr_ensure_root(mut app.wins[0u64].model.tree, "r1")
+        tr_ensure_root(mut app.wins[1u64].model.tree, "r2")
+        assert tr_move_to_workspace(mut app.wins[0u64].model.tree, "web", "r1")
+        assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"web\"}", mux).contains("\"ok\":true")
+        let text: str = std.json.encode<SsFile>(SsFile { version: SS_VERSION, windows: Vec.new<SsWindow>(), recent: rc_saved(app.agent, []) })
+        let back: SsFile = try { std.json.decode<SsFile>(text)? } catch { _ => { assert false; return } }
+        assert back.recent.len() == 1u64 && back.recent[0u64].root
+        lb_close(mut app, 1u64, mux, 0u64)
+        assert agt_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"web\"}", mux).contains("\"ok\":true")
+        let t: view TrTree = app.wins[0u64].model.tree
+        assert tr_find_session(t, "web") is .Some(i) && tr_is_top(t, i) && t.workspaces.filter(|w| w.root).len() == 1u64
+        // A blank name is none of a workspace, though the root has none.
+        assert agt_run(mut app, "{\"cmd\":\"zmx.attach\",\"target\":\"S\",\"args\":{\"host\":\"studio\",\"workspaceName\":\" \"}}", mux).contains("workspace name must not be blank")
     }
 }
