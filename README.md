@@ -89,7 +89,7 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 
 | Area | Commands |
 |---|---|
-| Read | `version` `tree` `window.list` `events.read` |
+| Read | `version`, with the `commit` of the build and what is `installed` by now; `tree`, see below; `window.list` `events.read` |
 | Sessions | `session.new` `.duplicate` `.close` `.select` `.go` `.rename` `.move` `.flag` `.context` `.seen` `.collapse` `.expand` `.status` `.reveal` `.tint` `.info` `.progress` `.snooze` `.unsnooze` `.undo` `.restart` `.restore` `.terminate` `.close.checked` |
 | Closed sessions | `recent.list` `.open` `.clear` |
 | Companions | `session.companion.new` `.duplicate` `.move` `.promote` `.convert` |
@@ -106,6 +106,21 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 | Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
 | Clipboard | `clipboard.set` with `text`; there is no command that reads the clipboard |
 | App | `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
+
+`tree` names its fields as agterm does. What is worth knowing about them here:
+
+| Field | |
+|---|---|
+| `foreground` `foregroundShell`, and with `split` in front | The arguments of the program in front of a pane, or the name of the shell when that is a shell. Neither when macOS does not let them be read, as with `top` and `sudo`, or for a few seconds after a start, before the app is connected to the shell. An attached session shows its `ssh` |
+| `backedByZmx` | Whether a holder keeps the shell, so that it [outlives the app](#shells-outlive-the-app): for a session, all its panes |
+| `commandWait` `splitCommandWait` | The pane runs a command and stays when it ends |
+| `pendingMessages`, `scratchPendingMessages` | Messages not acknowledged yet. For a pane of another Mac, those waiting there at its last report |
+| `scratchCwd` `progress` | Also of a scratch terminal out of sight; `progress` has overlays too |
+| `quickVisible` | The same in every window |
+| `canGoBack` `canGoForward` `idleMs` | Of the window; `idleMs` only once there was a key or a click |
+
+`version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
+A binary from `make build` has no bundle and tells only its version.
 
 Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the command line, which in agterm goes
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the

@@ -48,27 +48,98 @@ uint64_t agb_proc_alive(uint64_t pid, uint64_t start, uint64_t end) {
     return 1;
 }
 
-static NSArray<NSString *> *argv_of(pid_t pid) {
+/// The arguments of `pid`, each ended by a NUL, nil when they are not ours to read.
+static NSData *args_of(pid_t pid) {
+    // As large as arguments get, since asking for their size first takes longer than reading them. A smaller one would
+    // get their end, without the count. Only the pages in use take memory.
+    enum { ROOM = 1 << 20 };
+    static _Thread_local char *room;
+    if (!room && !(room = malloc(ROOM))) return nil;
     int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
-    size_t size = 0;
-    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size < 5) return nil;
-    NSMutableData *data = [NSMutableData dataWithLength:size];
-    if (sysctl(mib, 3, data.mutableBytes, &size, NULL, 0) != 0 || size < 5) return nil;
-    const char *p = data.bytes, *end = p + size;
+    size_t size = ROOM;
+    if (sysctl(mib, 3, room, &size, NULL, 0) != 0 || size < 5) return nil;
+    const char *p = room, *end = p + size;
     int argc = 0;
     memcpy(&argc, p, sizeof argc);
     if (argc < 1 || argc > 4096) return nil;
     p += sizeof argc;
     while (p < end && *p) p++;
     while (p < end && !*p) p++;
+    const char *from = p;
+    for (int i = 0; i < argc; i++) {
+        p += strnlen(p, (size_t)(end - p));
+        if (p == end) return nil;
+        p++;
+    }
+    return [NSData dataWithBytes:from length:(size_t)(p - from)];
+}
+
+static NSArray<NSString *> *argv_of(pid_t pid) {
+    NSData *args = args_of(pid);
+    if (!args) return nil;
     NSMutableArray *out = [NSMutableArray array];
-    while (p < end && (int)out.count < argc) {
-        size_t n = strnlen(p, (size_t)(end - p));
+    for (const char *p = args.bytes, *end = p + args.length; p < end;) {
+        size_t n = strlen(p);
         // An argument that is not UTF-8 cannot be typed back, and U+FFFD says so.
         [out addObject:[[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"\uFFFD"];
         p += n + 1;
     }
-    return (int)out.count == argc ? out : nil;
+    return out;
+}
+
+/// Of a process group whose leader's arguments cannot be read: those of the leader's own child, since the others of a
+/// pipeline are not what it runs. Once the leader is gone any of the group will do. The lowest pid first.
+static NSData *args_of_group(pid_t leader) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, leader};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0) return nil;
+    NSMutableData *room = [NSMutableData dataWithLength:size + 32 * sizeof(struct kinfo_proc)];
+    size = room.length;
+    if (sysctl(mib, 4, room.mutableBytes, &size, NULL, 0) != 0) return nil;
+    const struct kinfo_proc *all = room.bytes;
+    size_t n = size / sizeof *all;
+    bool led = false;
+    for (size_t i = 0; i < n; i++) led |= all[i].kp_proc.p_pid == leader;
+    for (pid_t last = 0;;) {
+        pid_t next = 0;
+        for (size_t i = 0; i < n; i++) {
+            pid_t pid = all[i].kp_proc.p_pid;
+            if (pid > last && pid != leader && (!led || all[i].kp_eproc.e_ppid == leader) && (!next || pid < next)) next = pid;
+        }
+        if (!next) return nil;
+        NSData *args = args_of(next);
+        if (args) return args;
+        last = next;
+    }
+}
+
+/// The arguments of the program in the foreground of `shell`'s terminal, each ended by a NUL. `parent`, 0 for this
+/// process, is whose child the shell must be, so a pid used again names nothing. Returns their length, also when they
+/// do not fit and nothing is written; 0 when they cannot be read.
+uint64_t agb_running(uint64_t parent, uint64_t shell, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        struct proc_bsdinfo b;
+        if (shell < 2 || !info_of((pid_t)shell, &b) || b.pbi_ppid != (parent ? parent : (uint64_t)getpid()) || b.e_tpgid < 2) return 0;
+        NSData *args = args_of((pid_t)b.e_tpgid) ?: args_of_group((pid_t)b.e_tpgid);
+        if (args.length <= cap) memcpy(out, args.bytes, args.length);
+        return args.length;
+    }
+}
+
+/// The version and the commit in the bundle this program runs from, with a line break between them, as its file has them
+/// now: an update may have put another build there. Returns the length, 0 without a bundle.
+uint64_t agb_build(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSURL *at = [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:@"Contents/Info.plist"];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:at error:nil];
+        NSString *version = info[@"CFBundleShortVersionString"], *commit = info[@"GitCommit"];
+        if (![version isKindOfClass:NSString.class] || !version.length) return 0;
+        if (![commit isKindOfClass:NSString.class]) commit = @"";
+        NSData *said = [[NSString stringWithFormat:@"%@\n%@", version, commit] dataUsingEncoding:NSUTF8StringEncoding];
+        if (said.length > cap) return 0;
+        memcpy(out, said.bytes, said.length);
+        return said.length;
+    }
 }
 
 /// The program in the foreground of `shell`'s terminal, as JSON: pid, start, argv, exe, cwd.

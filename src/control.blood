@@ -195,7 +195,47 @@ priv fn ca_role(m: BtWinModel, si: u64, pane: PaneId) -> str {
     match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)), .None => "left" }
 }
 
-priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
+/// What `tree` needs from outside the window's tree, gathered once for all its sessions.
+priv struct CaAround {
+    /// Unread messages by pane id.
+    priv mail: Map<str, u64>,
+    /// `BtAgent.kept`.
+    priv kept: Set<str>,
+    /// The name of the user's own shell.
+    priv login: str,
+}
+
+priv fn ca_around(agent: BtAgent) -> CaAround needs { std.sys.Env } {
+    let mail: Map<str, u64> = Map.new<str, u64>()
+    for m in agent.mail { mail.insert(m.pane.clone(), (mail.get_cloned(m.pane) ?? 0u64) + 1u64) }
+    let kept: Set<str> = Set.new<str>()
+    for k in agent.kept { let _ = kept.insert(k.clone()) }
+    CaAround { mail: move mail, kept: move kept, login: rp_base(std.sys.Env.var("SHELL") ?? "") }
+}
+
+/// A count of unread messages under `key`, left out at none.
+priv fn ca_mail(mut w: std.json.Writer, key: str, around: CaAround, pane: str) {
+    if around.mail.get_cloned(pane) is .Some(n) { w.field_u64(key, n) }
+}
+
+/// Whether a holder keeps the shell of a pane, so that it outlives the app.
+priv fn ca_held(m: BtWinModel, pane: PaneId, id: str, around: CaAround) -> bool {
+    match bt_find_pane_idx(m.panes.view_of(), pane) {
+        .Some(pi) => m.panes[pi].running && m.panes[pi].holder != 0u64,
+        .None => around.kept.contains(kp_name(id)),
+    }
+}
+
+priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, around: CaAround) needs { NvSys } {
+    // First, since it may note a pane's shell, and what follows only looks at the window.
+    let fronts: Vec<(Vec<str>, str)> = Vec.new<(Vec<str>, str)>()
+    for k in 0..m.tree.sessions[i].panes.len() {
+        let pane: PaneId = m.tree.sessions[i].panes[k].pane
+        fronts.push(match bt_find_pane_idx(m.panes.view_of(), pane) {
+            .Some(pi) if !pr_is_page(m.tree.sessions[i]) => rp_running(mut m.panes[pi], around.login),
+            _ => (Vec.new<str>(), ""),
+        })
+    }
     let t: view TrTree = m.tree
     let s: view TrSession = t.sessions[i]
     let active: bool = tr_active_session(t, m.ws) == .Some(i)
@@ -218,6 +258,12 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
             if k == 0u64 { w.field_str("cwd", cwd) }
             if k == 1u64 { w.field_str("splitCwd", cwd) }
         }
+        for k in 0..std.num.min(fronts.len(), 2u64) {
+            if !fronts[k].0.is_empty() { ms_write_strings(mut w, if k == 0u64 { "foreground" } else { "splitForeground" }, fronts[k].0.view_of()) }
+            if !fronts[k].1.is_empty() { w.field_str(if k == 0u64 { "foregroundShell" } else { "splitForegroundShell" }, fronts[k].1) }
+            if k < s.panes.len() && s.panes[k].again.wait && !s.panes[k].again.made.is_empty() { w.field_bool(if k == 0u64 { "commandWait" } else { "splitCommandWait" }, true) }
+        }
+        w.field_bool("backedByZmx", !panes.any(|p| !ca_held(m, p, tr_pane_id(t, p), around)))
         w.field_bool("split", panes.len() > 1u64 && !tr_split_hidden(s, tab))
         w.field_bool("realized", live == panes.len() && !pr_is_page(s))
         if pr_is_page(s) { w.field_str("content", "page") }
@@ -240,6 +286,10 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
             w.field_bool("visible", bare)
             let pid: str = tr_pane_id(t, panes[k])
             if !pid.is_empty() { w.field_str("paneID", pid) }
+            w.field_bool("backedByZmx", ca_held(m, panes[k], pid, around))
+            // Those of a pane from another Mac wait there.
+            if s.far is .None { ca_mail(mut w, "pendingMessages", around, pid) }
+            for p in s.panes { if p.pane == panes[k] && p.mail > 0u64 { w.field_u64("pendingMessages", p.mail) } }
             w.end_object()
         }
         for k in 0..s.covers.len() {
@@ -253,11 +303,13 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
             w.field_bool("active", seen && (c.base is .None || c.base == .Some(tab.focused)))
             w.field_bool("visible", seen)
             w.field_str("paneID", c.id)
+            ca_mail(mut w, "pendingMessages", around, c.id)
             w.end_object()
         }
         w.end_array()
     } else {
         w.field_str("cwd", "")
+        w.field_bool("backedByZmx", false)
         w.field_bool("split", false)
         w.field_bool("realized", false)
     }
@@ -265,7 +317,11 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
     pg_overlays_node(mut w, s, m.cfg.page_zoom)
     let scratch: Option<u64> = tr_cover_of(s, .Scratch)
     w.field_bool("scratch", if scratch is .Some(k) { !s.covers[k].hidden } else { false })
-    if scratch is .Some(k) { w.field_str("scratchPaneID", s.covers[k].id) }
+    if scratch is .Some(k) {
+        w.field_str("scratchPaneID", s.covers[k].id)
+        ca_mail(mut w, "scratchPendingMessages", around, s.covers[k].id)
+        if bt_find_pane_idx(m.panes.view_of(), s.covers[k].pane) is .Some(pi) && !m.panes[pi].cwd.is_empty() { w.field_str("scratchCwd", m.panes[pi].cwd) }
+    }
     if s.hud is .Some(h) {
         w.key("hud")
         w.begin_object()
@@ -311,32 +367,84 @@ priv fn ca_write_session(mut w: std.json.Writer, m: BtWinModel, i: u64) {
     w.end_object()
 }
 
-priv fn ca_tree(m: BtWinModel, now_ns: u64) -> str {
-    let t: view TrTree = m.tree
+/// A build of the app, as the bundle this program runs from names it.
+@derive(Eq, Show)
+priv struct CaBuild {
+    /// Empty without a bundle.
+    priv version: str = "",
+    /// Empty also when the build did not note it.
+    priv commit: str = "",
+}
+
+priv fn ca_build() -> CaBuild needs { NvSys } {
+    let room: buf<u8> = std.buf.filled<u8>(512u64, 0u8)
+    let size: u64 = {
+        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
+        NvSys.build(mut into)
+    }
+    ca_build_of(pg_str(room, size))
+}
+
+/// Reads what `agb_build` writes.
+priv fn ca_build_of(said: str) -> CaBuild {
+    let cut: u64 = said.find("\n") ?? said.len()
+    if cut == 0u64 { return CaBuild {} }
+    let commit: str = if cut < said.len() { said[cut + 1u64..said.len()].trim().clone() } else { "" }
+    CaBuild { version: "${said[0u64..cut]}-blood", commit: if commit == "unknown" { "" } else { commit } }
+}
+
+priv fn ca_identity(mut w: std.json.Writer, key: str, build: CaBuild) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("version", if build.version.is_empty() { CA_VERSION } else { build.version })
+    if !build.commit.is_empty() { w.field_str("commit", build.commit) }
+    w.end_object()
+}
+
+/// The build that runs, and the one its bundle has by now.
+priv fn ca_version(agent: BtAgent) -> str needs { NvSys } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    ca_identity(mut w, "app", agent.build)
+    let there: CaBuild = ca_build()
+    if !there.version.is_empty() { ca_identity(mut w, "installed", there) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.sys.Env } {
+    let around: CaAround = ca_around(app.agent)
+    let quick: bool = match bt_find_quick_win_id(app.wins.view_of()) { .Some(id) => app.wins.any(|x| x.model.win_id == id && x.visible), .None => false }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("tree")
     w.begin_object()
     w.key("workspaces")
     w.begin_array()
-    for wk in t.workspaces {
+    for k in 0..app.wins[wi].model.tree.workspaces.len() {
+        let wk: TrWorkspace = app.wins[wi].model.tree.workspaces[k].clone()
         w.begin_object()
         w.field_str("id", wk.id)
         w.field_str("name", wk.name)
-        w.field_bool("active", wk.id == t.active_workspace)
+        w.field_bool("active", wk.id == app.wins[wi].model.tree.active_workspace)
         w.field_bool("collapsed", wk.collapsed)
         w.field_bool("focused", wk.focused)
         nt_tint(mut w, wk.tint, wk.tint_on)
         w.key("sessions")
         w.begin_array()
-        for i in tr_workspace_sessions(t, wk.id) { ca_write_session(mut w, m, i) }
+        for i in tr_workspace_sessions(app.wins[wi].model.tree, wk.id) { ca_write_session(mut w, mut app.wins[wi].model, i, around) }
         w.end_array()
         w.end_object()
     }
     w.end_array()
+    let m: view BtWinModel = app.wins[wi].model
+    let t: view TrTree = m.tree
     w.field_bool("sidebarVisible", t.sidebar_visible)
     w.field_f64("sidebarWidth", t.sidebar_w.to_f64())
     w.field_bool("workspaceFilter", t.focus_filter)
+    w.field_bool("quickVisible", quick)
+    w.field_bool("canGoBack", xt_step_back(m, true) is .Some(_))
+    w.field_bool("canGoForward", xt_step_back(m, false) is .Some(_))
     if m.zoom is .Some(z) { w.field_str("zoomedSurface", z.id) }
     lk_node(mut w, t)
     fw_node(mut w, m, now_ns)
@@ -348,10 +456,7 @@ priv fn ca_tree(m: BtWinModel, now_ns: u64) -> str {
     pn_node(mut w, t)
     mi_node(mut w, t)
     ds_node(mut w, m)
-    w.key("app")
-    w.begin_object()
-    w.field_str("version", CA_VERSION)
-    w.end_object()
+    ca_identity(mut w, "app", app.agent.build)
     w.end_object()
     w.end_object()
     std.json.Writer.finish(move w)
@@ -604,7 +709,7 @@ priv fn ca_session_new(
         mut app, win_id, place, cwd, ca_str(args, "command") ?? "", !ca_bool(args, "noSelect") && !away, mux, now_ns)
     let id: str = match made { .Ok(id) => id, .Err(e) => return .Fail(e) }
     if tr_find_session(app.wins[wi].model.tree, id) is .Some(si) {
-        app.wins[wi].model.tree.sessions[si].hold = ca_bool(args, "wait")
+        app.wins[wi].model.tree.sessions[si].panes[0u64].again.wait = ca_bool(args, "wait")
         app.wins[wi].model.tree.sessions[si].tint = tint
         app.wins[wi].model.tree.sessions[si].tint_on = tint_on
     }
@@ -1810,9 +1915,12 @@ priv fn ca_run(
     if !barred.is_empty() { return .Fail(barred) }
     if mi_forward(mut app, cmd, target, args, now_ns) is .Some(sent) { return sent.clone() }
     match cmd {
-        "version" => .Result("{\"app\":{\"version\":\"${CA_VERSION}\"}}"),
+        "version" => .Result(ca_version(app.agent)),
         "tree" => match ca_window(app, ca_str(args, "window")) {
-            .Ok(id) => .Result(ca_tree(app.wins[bt_find_win_idx(app.wins.view_of(), id) ?? 0u64].model, now_ns)),
+            .Ok(id) => {
+                let wi: u64 = bt_find_win_idx(app.wins.view_of(), id) ?? 0u64
+                .Result(ca_tree(mut app, wi, now_ns))
+            }
             .Err(e) => .Fail(e),
         },
         "dashboard" => ds_command(mut app, args, mux, now_ns),
