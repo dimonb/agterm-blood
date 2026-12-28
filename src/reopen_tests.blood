@@ -172,28 +172,26 @@ test "a close can be undone when it says so, when it is one of several sessions,
     }
 }
 
-/// Waits for the next caller at a holder, and says whether it told the holder to end.
-priv fn rot_told(old: std.os.Fd) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+/// Waits for the next caller at a holder that tells it to end, and gives the word that goes along: 1 when another holder
+/// takes its place.
+priv fn rot_told(old: std.os.Fd) -> Option<u8> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     let since: u64 = std.sys.Clock.now()
     while dm_elapsed_ns(since, std.sys.Clock.now()) < 2_000_000_000u64 {
         let .Some(w) = mtt_accept(old) else { dm_sleep_backoff_ms(1u64); continue }
         while !w.gone { if !hd_recv(mut w) && !w.gone { dm_sleep_backoff_ms(1u64) } }
-        let told: bool = hd_frame(w.rx.view_of(), 0u64) is .Some(f) && f.kind == HD_KILL
+        let told: Option<u8> = if hd_frame(w.rx.view_of(), 0u64) is .Some(f) && f.kind == HD_KILL && f.end > f.start { .Some(w.rx.view_of()[f.start]) } else { .None }
         let HdWire { fd, .. } = move w
         std.os.close_quiet(move fd)
         return told
     }
-    false
+    .None
 }
 
 /// A holder that takes a while to end once it is told to, and removes its socket last.
-priv fn rot_ends(old: std.os.Fd, path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log } {
-    let told: bool = rot_told(old)
-    if told {
-        dm_sleep_backoff_ms(200u64)
-        dm_unlink(path)
-    }
-    told
+priv fn rot_ends(old: std.os.Fd, path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log } {
+    if rot_told(old) is .None { return }
+    dm_sleep_backoff_ms(200u64)
+    dm_unlink(path)
 }
 
 /// One that dies instead.
@@ -231,7 +229,7 @@ test "a session reopened after a final close starts a new shell once the old one
             assert said.contains(if undoable { "\"ok\":true" } else { "the closed session's shell did not end" }) && fo_kind(path) is .Some(_)
             assert (tr_find_session(app.wins[0u64].model.tree, "b") is .Some(_)) == undoable && app.agent.recent.is_empty() == undoable
         }
-        assert rot_told(old)
+        assert rot_told(old) == .Some(1u8)
         while mtt_accept(old) is .Some(w) { let HdWire { fd, .. } = move w; std.os.close_quiet(move fd) }
         scope {
             let worker = fork { rot_ends(old, path) }
@@ -262,6 +260,31 @@ test "a holder that died without a word leaves only its socket behind" {
             assert zx_end(kp_dir(dir), name, false) && fo_kind("${kp_dir(dir)}/${name}") is .None
             std.tasks.Task.join_ok(move worker)
         }
+    }
+}
+
+test "the shell of a scratch terminal ends with a close that can be undone, that of its session after the time for it" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.agent.state_dir = "/state"
+        assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"b\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
+        let b: u64 = snt_i(app, "b")
+        app.wins[0u64].model.tree.sessions[b].panes[0u64].id = "0123456789abcdef-b"
+        app.agent.kept = ["0123456789abcdef", kp_name(app.wins[0u64].model.tree.sessions[b].covers[0u64].id)]
+        app.agent.holder = "/bin/false"
+        bt_reap_kept(mut app, 0u64)
+        assert app.agent.kept.len() == 2u64
+        assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":true}}", mux).contains("\"undoable\":true")
+        bt_reap_kept(mut app, 0u64)
+        assert app.agent.kept == ["0123456789abcdef"]
+        bt_reap_kept(mut app, RC_GRACE_NS)
+        assert app.agent.kept.is_empty()
     }
 }
 
