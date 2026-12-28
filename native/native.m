@@ -334,6 +334,8 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
     for (NSWindow *w in NSApp.windows) {
         if (![w.title isEqualToString:want]) continue;
         [g_windows setObject:w forKey:@(win)];
+        // The app keeps its own state; AppKit would encode the window over and over for nothing.
+        w.restorable = NO;
         return 1;
     }
     return 0;
