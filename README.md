@@ -159,6 +159,9 @@ A click on a row goes to the session or runs the command. The arrow keys, Return
 toolbar = "compact"   # one line; "normal" is higher and has the context on a line of its own; "hidden" has no bar
 ```
 
+A double click on the bar beside its buttons does what System Settings ▸ Desktop & Dock has for one: by default the window
+takes all the room there is, and the next one gives it its size back.
+
 A hidden bar takes the window's own three buttons with it, and they come back in full screen. The three points at the
 top edge still move the window.
 
@@ -236,6 +239,29 @@ workspace, a companion under another session, snooze it, or choose the color it 
 both take it. For a workspace: flag or unflag all its sessions, and tint it. The arrow keys go in and out of the submenus.
 **Reveal in Finder** opens the directory of the focused pane, and is dimmed when that is gone or on another Mac.
 
+## Behavior
+
+Settings ▸ Behavior, for the scroll speed Settings ▸ Terminal, for `session_info` and
+`sidebar_active_window_only` Settings ▸ Interface, or `config.toml`:
+
+| Key | Values | |
+|---|---|---|
+| `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window the directory is one over there, and the one in focus is that of the host when this Mac does not know it. A shell that cannot start in its directory starts at home instead, with a message, and runs nothing there. A new window starts in the directory of the terminal in focus whatever is set here, and a companion in that of its session |
+| `new_session_placement` | `end`, `after-current` | At the end of its workspace, or after the selected session and its companions when that is in the workspace |
+| `confirm_close` | `true`, `false` | Whether closing a session, a window or a workspace asks while a shell in it runs, idle or not |
+| `confirm_quit` | `true`, `false` | The same for quitting. Without this line quitting goes by `confirm_close`; changing that in Settings first writes this line, so that quitting stays as it is. "Don't ask again" in the question turns it off |
+| `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions. In a remote window the host's setting says whether the shells wait, and the one here whether Undo Close is offered |
+| `scroll_speed` | `1` to `10` | How many times further a wheel or a trackpad scrolls, in the history and in programs that follow the mouse. Those get at most 16 lines at once, which a notch of a wheel reaches at `6` |
+| `workspace_click_folds` | `true`, `false` | Off, only the mark, the icon and the menu of a workspace fold it |
+| `session_info` | `always`, `flagged`, `off` | Where the line of `session info` shows: in every view, or in the flagged view only. The line stays set, and trouble with a connection always shows |
+| `sidebar_active_window_only` | `false`, `true` | The window that comes to the front shows its sidebar and the others hide theirs. A click that brings a sidebar back with its window does nothing else |
+| `quick_terminal_size` | `0`, `40`, `50`, `60`, `70`, `80`, `90` | Percent of the screen's width and height; `0` is a size of its own. It counts from the next time the quick terminal shows |
+
+The page has two more, which their commands set too: what a start restores (`restore mode`) and how the flagged view
+lists sessions (`sidebar flagged-layout`). A request to the control socket keeps to what it says: without a directory
+`session new` starts in that of the terminal in focus, and it goes to the end. Its `--cwd` may begin with `~`,
+and `agbloodctl` takes a relative one from the directory it is called in, save with `--remote`.
+
 ## Notifications
 
 A program asks for one with OSC 9, 777 or 99, a script with `agtermctl notify`. Without a title it has the session's
@@ -254,7 +280,8 @@ clears the count and takes its notifications out of Notification Center. A key c
 `session type` leaves it.
 
 A custom command or a hook that fails while the app is in the background posts a notification, a hook once until it
-succeeds or the hooks are reloaded.
+succeeds or the hooks are reloaded. Lines of `keymap.conf` or `hooks.conf` that were not taken post one at the start and at
+each reload, in front too.
 
 macOS asks once whether AgtermBlood may notify, and notifications wait for the answer. If it is no, `notify` says so in
 `result.text`, and so does Settings ▸ Notifications, which leads to the place in System Settings. That page, or
@@ -327,10 +354,17 @@ A `completed` status comes back too, if the shell it was reported from still run
 Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app.
 `AGTERM_BLOOD_HOLD=0` turns this off.
 
-A closed session stays in `recent.list` (the last 20, and any whose shells still run). For 15 seconds its shells keep
-running, and `session.undo` or `recent.open` brings them back; after that a reopened session starts new ones. When
-one `session.close` or `session.terminate` named several of a window, `session.undo` takes the id of any and brings all
-back; `recent.open` opens one. A companion that closed with its parent comes back by the parent's id.
+A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, the
+shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
+after that a reopened session starts new ones. As in agterm, a script has to ask for this: `session close` and `session
+terminate` end the shells at once, with `--undoable` they wait and the answer has an `undoID`. Several sessions that one
+command closes always wait and come back together: `session.undo` takes the id of any of a window, `recent.open` opens
+one. `workspace.delete` from a script is final too; a workspace deleted in the app comes back with one undo. A companion
+that closed with its parent comes back by the parent's id.
+
+A session comes back in the window that has its parent or its workspace, else in the one it was closed in, else in the one
+in front or named by `--window`; never in a remote window. After a close the last used session of the same workspace comes
+on screen, if the sidebar shows one there, else the last used one that it shows anywhere.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
 ones no pane belongs to. There is no server to restart, so `zmx.reset` is refused.
@@ -358,7 +392,7 @@ palette, or use the CLI:
   badge as far as it rose while connected. An info line or a HUD of this Mac goes before the host's, and a HUD leaves
   when its time is over there. The terminal takes the size of whoever typed last.
 - A split opened, closed, hidden, shown, turned or swapped there changes here as well; the divider and the focus stay
-  yours. Hiding and showing it here does the same there and needs the connection. A pane closed here stays away until you
+  yours. Hiding, showing and turning it here does the same there and needs the connection. A pane closed here stays away until you
   split again.
 - A companion made there later comes under the row by itself, without being selected. One you close here does not come
   back, nor does one that was there when you attached the row without it, nor one that is a page without a terminal.
@@ -375,7 +409,7 @@ palette, or use the CLI:
   here, nor of a split hidden or shown, until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, once its undo time is over.
   `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
-  only there, within its undo time.
+  only there, with `--undoable` and within its undo time.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
   `--name`, `--wait`, a tint and a place.
 - A new companion or scratch of such a row is a local shell.
@@ -502,7 +536,8 @@ workspaces to put in focus and take out. Return toggles a row and leaves the lis
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
-screen. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
+screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close or another
+view brought on screen is not noted, and one that the sidebar does not show now is passed by. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a
 close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
 leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
 row does nothing.
@@ -512,11 +547,34 @@ do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.
 
 `keymap.conf` and `hooks.conf` in `~/.config/agterm-blood` (`config/` inside `AGTERM_BLOOD_STATE_DIR` when that is
 set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
-`--error-hud`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. `agtermctl keymap reload` and `hooks reload` apply an edit;
-`keymap list` and `hooks list` show what was understood, with a diagnostic for every line that was not.
+`--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. The first launch writes
+a `keymap.conf` of comments, with every action and its key; a file that is there is never touched. `agtermctl keymap reload`
+and `hooks reload` apply an edit. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
+was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
-default key.
+default key. A key is a name, `f1` to `f20`, or any one character that a keyboard types, such as `cmd+é`. Unlike in agterm, a
+character needs a modifier in every `map` line: alone it would no longer reach the shell.
+
+A sequence waits a second and a half for its next key, then ends, as it does when the app loses the keyboard. Esc ends it
+and goes nowhere; another key ends it and goes to the shell. After a `--repeat` line its last key fires again alone while it is
+held, and until half a second after it is let go. Held down, the keys that go to another session, workspace, window or pane
+repeat, and so do those for the font size, the size of a split, scrolling and text; those that open, close or switch something
+do not.
+
+⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
+
+⌘W closes one thing at a time, whatever lies on top: a palette, dialog or question, the zoom, the quick terminal (which it
+hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the
+session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
+
+A command starts in the directory of its pane. When that is on another Mac, or gone, it starts in the home folder, and
+`AGT_SESSION_PWD` still has the path. `AGT_SESSION_HOST` is the host of a session from another Mac, and empty for one of this
+Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
+
+The event `pane.focused` tells of a session whose focus went to its other pane and stayed there for a tenth of a second.
+`progress` tells when the bar of a terminal starts, pauses, fails, resumes or goes away, and why it went; not of each
+percentage. A bar goes away by itself 15 seconds after the last report.
 
 ## Menus and folders
 
@@ -545,14 +603,14 @@ remote window takes no folders, as its sessions run on the other Mac.
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
-  --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set
+  --no-reveal`, `font` with a target, window or pane when no page is there, `theme set
   NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with
   `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
-  `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
+  `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
   `--op-id` and `--attach-pending`.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
-- `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`
-  and `delete_window`. The hook kinds `pane.focused`, `progress` and `opener.run`.
+- `open` lines in `keymap.conf`; zooming the quick terminal. The actions `rename_window` and `delete_window`. The hook
+  kind `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
   `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.

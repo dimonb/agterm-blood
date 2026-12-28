@@ -158,6 +158,8 @@ priv enum BtMsg {
     OpenPalette,
     CloseOverlay,
     SettingsTab(BtSettingsTab),
+    ReloadKeymap,
+    ReloadHooks,
     PickTheme(u64),
     StepFontSize(i32),
     StepLineHeight(i32),
@@ -182,6 +184,18 @@ priv enum BtMsg {
     ToggleRightClickPaste,
     CycleClipboardWrite,
     ToggleConfirmClose,
+    CycleNewDir,
+    ChooseNewDir,
+    ToggleNewAfter,
+    CycleRestore,
+    ToggleConfirmQuit,
+    ToggleCloseUndo,
+    StepScrollSpeed(i32),
+    ToggleClickFolds,
+    CycleFlaggedLayout,
+    CycleSessionInfo,
+    ToggleSidebarActive,
+    StepQuickSize(i32),
     ToggleBellVisual,
     ToggleBellHaptic,
     PickFontPreset(u64),
@@ -273,7 +287,7 @@ priv struct BtPaneEntry {
     notif_buf: Vec<DmNotifPending>,
     a11y_tracker: DmA11yTracker,
     priv progress: Option<PaneProgress> = .None,
-    /// When a bar set by `session.progress` clears itself; 0 for a program's own.
+    /// When the bar clears itself unless another report comes; 0 without one.
     priv progress_until_ns: u64 = 0u64,
     priv pointer_cursor: Option<ui.PointerCursor> = .None,
     /// The holder's process, and the shell's, which with a holder is 0 until `tree` first asks.
@@ -317,6 +331,8 @@ priv struct BtZoom {
 priv struct BtWinModel {
     win_id: u64,
     is_quick: bool,
+    /// What Settings ▸ Key Mapping lists while it is open.
+    priv problems: PbNotes = PbNotes {},
     is_focused: bool,
     win_w: f32,
     win_h: f32,
@@ -400,9 +416,14 @@ priv struct BtWinModel {
     side_at: f32 = 0.0,
     /// macOS refuses the app's notifications. Kept while the settings show it.
     notes_refused: bool = false,
-    /// The session of the program the clipboard question is about, and its "Don't ask again" box.
+    /// The session of the program the clipboard question is about.
     clip_who: str = "",
-    clip_always: bool = false,
+    /// The "Don't ask again" box of the clipboard question or the one before quitting.
+    confirm_always: bool = false,
+    /// The mode of `restore.mode`.
+    priv restore_mode: str = "live",
+    /// Why the shells of this run are not kept, "" when they are.
+    priv restore_why: str = "",
     follow: FwState = FwState {},
     tip: Option<TpTip> = .None,
     tip_state: ui.kit.TooltipState = ui.kit.TooltipState.Hidden,
@@ -468,10 +489,9 @@ priv fn ch_sanitize_title(raw: str) -> str {
     ch_sanitize_title_bounded(raw, dm_TITLE_MAX_BYTES)
 }
 
-/// Applies one `OSC 9;4` progress update; `.Hidden` clears it, `.Indeterminate` clears any
-/// percentage, and omitted percentages preserve the prior value for `.Normal`, `.Error`, and `.Paused`.
+/// The bar one `OSC 9;4` update leaves; `.Hidden` clears it. As in agterm `.Normal` without a percentage is at 0, and
+/// `.Error` and `.Paused` have one only when the update does.
 priv fn apply_progress(
-    current: Option<PaneProgress>,
     state: vt.ProgressState,
     progress: Option<u8>,
 ) -> Option<PaneProgress> {
@@ -481,7 +501,7 @@ priv fn apply_progress(
         .Normal | .Error | .Paused => {
             let percent: Option<u8> = match progress {
                 .Some(p) => .Some(if p > 100 { 100 } else { p }),
-                .None => if current is .Some(prev) { prev.progress } else { .None },
+                .None => if state is .Normal { .Some(0) } else { .None },
             }
             .Some(PaneProgress { state, progress: percent })
         }
@@ -667,7 +687,7 @@ priv fn ch_settings_tab_label(tab: BtSettingsTab) -> str {
         .Behavior => "Behavior",
         .Status => "Status",
         .Notifications => "Notifications",
-        .Keybindings => "Shortcuts",
+        .Keybindings => "Key Mapping",
     }
 }
 
@@ -2779,6 +2799,8 @@ priv fn bt_settings_terminal(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg
             }
             ch_settings_cycle(mut v, "opt_alt", pal, "Option as Alt",
                 ch_option_as_alt_label(m.cfg.option_as_alt), ch_option_as_alt_label(next_alt), .CycleOptionAsAlt)
+            ch_inset_divider(mut v, "before_scroll", pal)
+            ch_settings_stepper(mut v, "scroll_speed", pal, "Scroll speed", "${m.cfg.scroll_speed}×", .StepScrollSpeed(-1), .StepScrollSpeed(1))
             ch_inset_divider(mut v, "before_copy", pal)
             ch_settings_toggle(mut v, "copy_sel", pal, "Copy on selection", m.cfg.copy_on_select, .ToggleCopyOnSelect)
             ch_inset_divider(mut v, "before_right", pal)
@@ -2795,13 +2817,8 @@ priv fn bt_settings_terminal(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg
 }
 
 priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
-    v.col("session", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Sessions")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_settings_toggle(mut v, "confirm_close", pal, "Confirm before closing active sessions",
-                m.cfg.confirm_close, .ToggleConfirmClose)
-        }
-    }
+    bh_draw_sessions(m, pal, mut v)
+    bh_draw_sidebar(m, pal, mut v)
     v.col("bell", ui.Box.col(8.0)) { mut v =>
         ch_section_label(mut v, pal, "Bell")
         v.col("rows", ch_group_box(mut v, pal)) { mut v =>
@@ -2810,6 +2827,7 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
             ch_settings_toggle(mut v, "bell_haptic", pal, "Haptic feedback", m.cfg.bell_haptic, .ToggleBellHaptic)
         }
     }
+    bh_draw_quick_size(m, pal, mut v)
     v.col("hotkey", ui.Box.col(8.0)) { mut v =>
         ch_section_label(mut v, pal, "Quick Terminal shortcut")
         draw_preset_rows(m, pal, .Hotkey, mut v)
@@ -2849,6 +2867,7 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
 /// Palette entries already follow the command groups and reflect any
 /// user overrides. Skip unbound entries without leaving empty headings.
 priv fn bt_settings_keybindings(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    pb_draw(m, pal, mut v)
     let entries: [BtPaletteEntry] = m.palette_entries.view_of()
     let start: u64 = 0
     let has_bindings = false
@@ -3168,17 +3187,17 @@ priv fn bt_draw_confirm(
                         v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style {
                             color: .Some(ch_quiet(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
                         }))
-                        if clip {
+                        if clip || kind is .QuitApp {
                             v.stack("always", ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
-                                v.button_box("action", "Don’t ask again, in any session, until I quit", .Fill, .Fill, v.style(ui.Style {
+                                v.button_box("action", if clip { "Don’t ask again, in any session, until I quit" } else { "Don’t ask again" }, .Fill, .Fill, v.style(ui.Style {
                                     color: .Some(ch_ink(pal)), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), text_trim: .Cap,
                                     pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 0.0 },
                                     ..press_fills(pal, card_fill(pal), .Idle)
                                 }), .ConfirmAlways)
-                                v.describe_switch(m.clip_always)
+                                v.describe_switch(m.confirm_always)
                                 v.row("mark", ui.Box { h: .Fill, align: .Center }) { mut v =>
                                     v.decorative()
-                                    v.text_box("box", ch_ask_mark(true, m.clip_always), .Hug, .Hug, v.style(ui.Style {
+                                    v.text_box("box", ch_ask_mark(true, m.confirm_always), .Hug, .Hug, v.style(ui.Style {
                                         color: .Some(ch_ink(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
                                     }))
                                 }
@@ -3237,14 +3256,31 @@ priv fn ch_wrap(text: str, width: u64) -> Vec<str> {
     out
 }
 
-priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+/// Where a pane of session `si` stands in its split, whatever lies over it. `.None` when it has no place there now.
+priv fn ch_pane_place(m: BtWinModel, si: u64, pane: PaneId, avail_w: f32, avail_h: f32) -> Option<LyRect> {
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return .None }
+    for p in ly_tab_rects(m.ws, ti, LyRect { x: 0.0, y: 0.0, w: avail_w, h: avail_h }, BT_DIVIDER_PT).panes {
+        if ly_base(m.ws.tabs[ti], p.pane) == pane { return .Some(p.rect) }
+    }
+    .None
+}
+
+priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, avail_w: f32, avail_h: f32, mut v: ui.View<BtMsg>) {
     let .Some(si) = tr_active_session(m.tree, m.ws) else { return }
     let .Some(hud) = m.tree.sessions[si].hud else { return }
+    // Over its pane, also when something covers that, and out of sight while the pane is put away. Long lines are cut to
+    // what a pane of its width holds.
+    let (pad, columns): (ui.Insets, u64) = (ui.Insets.all(28.0), 72u64)
+    if hud.pane is .Some(pane) {
+        let .Some(r) = ch_pane_place(m, si, pane, avail_w, avail_h) else { return }
+        pad = ui.Insets { left: r.x + 28.0, top: r.y + 28.0, right: std.f32.max(avail_w - r.x - r.w, 0.0) + 28.0, bottom: std.f32.max(avail_h - r.y - r.h, 0.0) + 28.0 }
+        columns = std.num.min(72u64, (std.f32.max(r.w - 92.0, 80.0) / 8.0).to_u64())
+    }
     let ends: [ui.Align; 3] = [.Start, .Center, .End]
     let rows: [ui.Justify; 3] = [.Start, .Center, .End]
     let ink: ui.Color = ch_hex(hud.ink, ch_tone(pal, 0xF2F2F5, 0x1C1D22))
     let quiet: ui.Color = if hud.ink.is_empty() { ch_quiet(pal) } else { ink }
-    v.col("bt_hud", ui.Box { h: .Fill, align: ends[hud.position % 3u64], justify: rows[hud.position / 3u64], pad: ui.Insets.all(28.0) }) { mut v =>
+    v.col("bt_hud", ui.Box { h: .Fill, align: ends[hud.position % 3u64], justify: rows[hud.position / 3u64], pad }) { mut v =>
         v.decorative()
         let chip: ui.Style = chip_style(pal)
         v.col("panel", ui.Box {
@@ -3254,12 +3290,12 @@ priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
             v.decorative()
             let lead: str = if hud.spinner.is_empty() || hud.spinner == "none" { "" } else { "● " }
             let i: u64 = 0u64
-            for line in ch_wrap(std.text.concat(lead, hud.message), 72u64) {
+            for line in ch_wrap(std.text.concat(lead, hud.message), columns) {
                 v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", line, ch_text_style(mut v, ink, 14.0, ui.FACE_MEDIUM)) }
                 i += 1u64
             }
             if !hud.detail.is_empty() {
-                for line in ch_wrap(hud.detail, 80u64) {
+                for line in ch_wrap(hud.detail, columns + 8u64) {
                     v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", line, ch_text_style(mut v, quiet, 12.0, ui.FACE_REGULAR)) }
                     i += 1u64
                 }
@@ -3370,7 +3406,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
                 }
                 v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
                     bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
-                    bt_draw_hud(m, pal, mut v)
+                    bt_draw_hud(m, pal, avail_w, avail_h, mut v)
                     bt_draw_ask(m, pal, avail_w, avail_h, mut v)
                     if bar_h <= 0.0 && m.ws.tabs.len() == 1 {
                         if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {

@@ -14,18 +14,23 @@ priv fn ec_text(raw: str) -> str {
     std.text.join(lines, "\n")
 }
 
-priv fn ec_hud_node(mut w: std.json.Writer, h: TrHud) {
+priv fn ec_hud_node(mut w: std.json.Writer, s: TrSession, h: TrHud) {
     w.field_str("message", h.message)
     if !h.detail.is_empty() { w.field_str("detail", h.detail) }
     w.field_str("spinner", if h.spinner.is_empty() { "none" } else { h.spinner.clone() })
     if !h.background.is_empty() { w.field_str("backgroundColor", h.background) }
     if !h.ink.is_empty() { w.field_str("textColor", h.ink) }
     w.field_str("position", TR_HUD_POSITIONS[h.position])
+    if !tr_hud_side(s, h).is_empty() { w.field_str("pane", tr_hud_side(s, h)) }
     w.field_f64("hideAfter", h.hide_after)
 }
 
+priv fn ec_bar_word(state: vt.ProgressState) -> str {
+    match state { .Error => "error", .Paused => "pause", .Indeterminate => "indeterminate", _ => "set" }
+}
+
 priv fn ec_bar_node(mut w: std.json.Writer, p: PaneProgress) {
-    w.field_str("state", match p.state { .Error => "error", .Paused => "pause", .Indeterminate => "indeterminate", _ => "set" })
+    w.field_str("state", ec_bar_word(p.state))
     if p.progress is .Some(n) { w.field_u64("percent", n.to_u64()) }
 }
 
@@ -44,7 +49,7 @@ priv fn ec_entry(mut w: std.json.Writer, s: TrSession) {
     if s.hud is .Some(h) {
         w.key("hud")
         w.begin_object()
-        ec_hud_node(mut w, h)
+        ec_hud_node(mut w, s, h)
         // By the clock of this Mac, which goes along as `now`. It also tells a HUD from the same one put up again.
         if h.until_ns > 0u64 { w.field_u64("until", h.until_ns) }
         w.end_object()
@@ -85,15 +90,24 @@ priv fn ec_parse_hud(h: std.json.DocNode, clock: u64, now_ns: u64) -> Option<TrH
 }
 
 /// Shows the host's HUD on its row, or takes it down. One of this Mac, and an overlay, are left alone.
-priv fn ec_hud(mut s: TrSession, mut far: TrFar, e: std.json.DocNode, clock: u64, now_ns: u64) -> bool {
+priv fn ec_hud(mut m: BtWinModel, si: u64, mut far: TrFar, e: std.json.DocNode, clock: u64, now_ns: u64) -> bool {
     let said: str = match e.get("hud") { .Some(h) => h.encode(), .None => "" }
     if said == far.hud { return false }
     far.hud = said
-    let (own, mine): (bool, bool) = match s.hud { .Some(h) => (!h.far, h.far), .None => (false, false) }
+    let (own, mine): (bool, bool) = match m.tree.sessions[si].hud { .Some(h) => (!h.far, h.far), .None => (false, false) }
     if own { return false }
-    let next: Option<TrHud> = if e.get("hud") is .Some(h) && tr_cover_of(s, .Overlay) is .None { ec_parse_hud(h, clock, now_ns) } else { .None }
+    let next: Option<TrHud> = if e.get("hud") is .Some(h) && tr_cover_of(m.tree.sessions[si], .Overlay) is .None { ec_parse_hud(h, clock, now_ns) } else { .None }
     let changed: bool = mine || next is .Some(_)
-    s.hud = move next
+    if next is .Some(n) {
+        // Over the whole session when that pane is not on screen here.
+        let put: TrHud = n.clone()
+        let side: str = match e.get("hud") { .Some(h) => ca_str(h, "pane") ?? "", .None => "" }
+        let s: view TrSession = m.tree.sessions[si]
+        let k: u64 = match side { "left" => 0u64, "right" => 1u64, _ => s.panes.len() }
+        if k < s.panes.len() && tr_pane_shown(m.ws, s, s.panes[k].pane) { put.pane = .Some(s.panes[k].pane) }
+        next = .Some(put)
+    }
+    m.tree.sessions[si].hud = move next
     changed
 }
 
@@ -120,7 +134,7 @@ priv fn ec_info(mut far: TrFar, e: std.json.DocNode) -> bool {
 priv fn ec_parse_bar(p: std.json.DocNode) -> Option<PaneProgress> {
     let .Some(bar) = p.get("progress") else { return .None }
     let state: vt.ProgressState = match ca_str(bar, "state") ?? "" { "set" => .Normal, "pause" => .Paused, "error" => .Error, "indeterminate" => .Indeterminate, _ => return .None }
-    apply_progress(.None, state, match ca_u64(bar, "percent") { .Some(n) => .Some(std.num.min(n, 100u64).to_u8()), .None => .None })
+    apply_progress(state, match ca_u64(bar, "percent") { .Some(n) => .Some(std.num.min(n, 100u64).to_u8()), .None => .None })
 }
 
 /// Shows the progress bars of the host's panes. The last word counts, the host's or one set on the pane here.
@@ -274,6 +288,12 @@ priv fn ec_split_state(m: BtWinModel, si: u64) -> str {
     if rm_stacked(m.ws.tabs[ti]) { "horizontal" } else { "vertical" }
 }
 
+priv fn ec_split_line(session: str, state: str) -> str {
+    let args: Vec<(str, str)> = [("mode", if state == "off" { "off" } else { "on" }), ("focus", "keep")]
+    if state != "off" { args.push(("axis", state.clone())) }
+    mn_request("session.split", session, args.view_of())
+}
+
 /// The user hid, showed or turned a row's split here, and the host follows. One word at a time, so that they arrive in order.
 /// Without a link the split goes back to what the host has at its next report.
 priv fn ec_tell_split(mut app: BtApp, wi: u64, si: u64) needs { std.sys.Env, std.sys.Process } {
@@ -300,9 +320,7 @@ priv fn ec_tell_split(mut app: BtApp, wi: u64, si: u64) needs { std.sys.Env, std
     job.row = "split"
     job.daemon = state.clone()
     job.split_row = id
-    let args: Vec<(str, str)> = [("mode", if state == "off" { "off" } else { "on" }), ("focus", "keep")]
-    if state != "off" { args.push(("axis", state)) }
-    if rm_send(mut app.agent, move job, mn_request("session.split", far.session, args.view_of())) is .Fail(_) { ec_split_lost(mut app, far.host, far.session) }
+    if rm_send(mut app.agent, move job, ec_split_line(far.session, state)) is .Fail(_) { ec_split_lost(mut app, far.host, far.session) }
 }
 
 /// A split of a row came back to the screen by itself, as when the user goes to its hidden pane.

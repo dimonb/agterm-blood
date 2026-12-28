@@ -1,0 +1,267 @@
+/// The settings of how sessions, windows and the sidebar behave: what each does, and its rows in Settings.
+namespace bterm
+
+/// Where a session the user adds in a window starts. A path may begin with `~`, the home of the Mac that starts it. Empty
+/// in a remote window that does not know the directory of the pane in focus: its host then takes that of its own.
+priv fn bh_cwd(app: BtApp, win_id: u64) -> str {
+    let far: bool = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { mi_of(app, wi) is .Some(_) } else { false }
+    match app.cfg.new_dir {
+        .Current => if far { bt_pane_cwd(app, win_id) } else { bt_focused_cwd(app, win_id) },
+        .Custom if !app.cfg.new_custom_dir.is_empty() => app.cfg.new_custom_dir.clone(),
+        .Home | .Custom => "~",
+    }
+}
+
+/// `path` with the home of this Mac in place of a `~` at its start.
+priv fn bh_expand(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { "${home}${path[1u64..path.len()]}" } else { path.clone() }
+}
+
+/// The directory a shell starts in when `cwd` is asked for, and whether that one cannot be used and the home stands in for
+/// it. A shell cannot start in such a directory, and its session would close before anyone sees why.
+priv fn bh_start(cwd: str, home: str) -> (str, bool) needs { std.sys.Fs } {
+    if cwd.is_empty() { return ("", false) }
+    // A relative one would be looked for in the directory of the app, which nobody means.
+    if !cwd.starts_with("/") { return (home.clone(), true) }
+    let gone: bool = try {
+        let dir: bool = cio_stat_follow(cwd)?.kind is .Dir
+        // Only who may enter a directory can look at its ".".
+        if dir { let _ = cio_stat_follow("${cwd}/.")? }
+        !dir
+    } catch { std.sys.IoError { .. } => true }
+    if gone { (home.clone(), true) } else { (cwd.clone(), false) }
+}
+
+/// Whether both are the same directory. A shell may give its home another name than `$$HOME` has, where that is a link.
+priv fn bh_same(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    try { std.sys.Fs.resolve(a)? == std.sys.Fs.resolve(b)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The directory a command line of the app names, seen from the one it was typed in.
+priv fn bh_typed(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() || dir.starts_with("/") { return dir.clone() }
+    try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
+}
+
+/// Says that a shell started at home for want of the directory `gone`, if there is one.
+priv fn bh_say_gone(mut app: BtApp, win_id: u64, gone: str, now_ns: u64) {
+    if !gone.is_empty() { bt_set_toast(mut app, win_id, "Cannot start in ${ch_sanitize_long_middle(gone, 96u64)}, started at home", now_ns) }
+}
+
+/// The size of the quick terminal on a screen of `w` by `h` points, `percent` of it or, with 0, its own.
+priv fn bh_quick_size(w: f32, h: f32, percent: u64) -> (f32, f32) {
+    // A share the user set has no limits in points, which would undo it on another screen.
+    if percent > 0u64 { return (w * percent.to_f32() / 100.0, h * percent.to_f32() / 100.0) }
+    (std.f32.min(ch_clamp_f32(w * 0.68, 480.0, 1200.0), w), std.f32.min(ch_clamp_f32(h * 0.45, 240.0, 620.0), h))
+}
+
+/// The session after which a new one in `workspace` goes, "" when it goes to the end.
+priv fn bh_beside(app: BtApp, wi: u64, workspace: str) -> str {
+    let m: view BtWinModel = app.wins[wi].model
+    if !app.cfg.new_after_current || m.is_quick { return "" }
+    let .Some(i) = tr_active_session(m.tree, m.ws) else { return "" }
+    if m.tree.sessions[i].workspace == workspace { m.tree.sessions[i].id.clone() } else { "" }
+}
+
+/// How long the shells of a session closed now wait for its close to be undone.
+priv fn bh_grace(cfg: BtConfig) -> u64 { if cfg.close_undo { RC_GRACE_NS } else { 0u64 } }
+
+/// A scroll as far as the setting makes it. Trackpad and wheel report sixteenths of a point.
+priv fn bh_scroll(ev: ui.engine.HostEvent, speed: u64) -> ui.engine.HostEvent {
+    if ev.kind != ui.engine.EV_SCROLL || speed <= 1u64 { return ev }
+    let far: i64 = ev.b.to_i64() * speed.to_i64()
+    let b: i32 = if far > 1_000_000i64 { 1_000_000i32 } else if far < -1_000_000i64 { -1_000_000i32 } else { far.to_i32() }
+    ui.engine.HostEvent { b, ..ev }
+}
+
+/// With "Active window only" on, shows the sidebar of window `win_id`, now in front, and hides it in the others. Whether
+/// that window's own came on screen, which moves everything in it.
+priv fn bh_front(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) -> bool needs { BtPaneHost } {
+    let .Some(front) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if !app.cfg.sidebar_active_only || app.wins[front].model.is_quick { return false }
+    let before: f32 = bt_sidebar_w(app.wins[front].model)
+    let changed: Vec<u64> = Vec.new<u64>()
+    for i in 0..app.wins.len() {
+        if app.wins[i].model.is_quick || app.wins[i].model.tree.sidebar_visible == (i == front) { continue }
+        app.wins[i].model.tree.sidebar_visible = i == front
+        app.wins[i].model.dirty = true
+        tr_touch(mut app.wins[i].model.tree)
+        changed.push(app.wins[i].model.win_id)
+    }
+    for id in changed { bt_sync_window_layout(mut app, id, mux, now_ns, false) }
+    bt_sidebar_w(app.wins[front].model) != before
+}
+
+/// Hides the sidebars of the windows behind the one in front, once "Active window only" is on in the file.
+priv fn bh_settle(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let front: u64 = app.focused_win_id
+    let _ = bh_front(mut app, front, mux, now_ns)
+}
+
+/// How soon after a window came to the front a press still belongs to the click that brought it there.
+priv const BH_RAISE_NS: u64 = 300_000_000u64
+
+/// Whether the mouse event is of the click that raised a window whose sidebar came with it. What was under the pointer
+/// has moved away, so that click does nothing else.
+priv fn bh_raised(mut win: BtWin, ev: ui.engine.HostEvent, now_ns: u64) -> bool {
+    if ev.kind == ui.engine.EV_DOWN {
+        win.raise_click = win.raised_ns != 0u64 && dm_elapsed_ns(win.raised_ns, now_ns) < BH_RAISE_NS
+        win.raised_ns = 0u64
+    }
+    if !win.raise_click { return false }
+    if ev.kind == ui.engine.EV_UP { win.raise_click = false; return true }
+    ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_MOVE
+}
+
+/// The modes of `restore.mode` in the order Settings steps through them, with their names there.
+priv const BH_RESTORE: [(str, str); 3] = [("live", "Live sessions"), ("rerun", "Re-run commands"), ("none", "Fresh shells")]
+priv const BH_LAYOUTS: [(str, str); 3] = [("flat", "Flat list"), ("plain", "Flat list, names only"), ("tree", "Workspace tree")]
+
+/// The entry of `value`, and the one after it.
+priv fn bh_step(all: [(str, str)], value: str) -> ((str, str), (str, str)) {
+    for i in 0..all.len() { if all[i].0 == value { return (all[i].clone(), all[(i + 1u64) % all.len()].clone()) } }
+    (all[0u64].clone(), all[1u64 % all.len()].clone())
+}
+
+priv fn bh_next_dir(d: BtNewDir) -> BtNewDir { match d { .Home => .Current, .Current => .Custom, .Custom => .Home } }
+priv fn bh_dir_name(d: BtNewDir) -> str { match d { .Home => "Home directory", .Current => "Current directory", .Custom => "Custom directory" } }
+priv fn bh_next_info(i: BtInfoShown) -> BtInfoShown { match i { .Always => .Flagged, .Flagged => .Off, .Off => .Always } }
+priv fn bh_info_name(i: BtInfoShown) -> str { match i { .Always => "Always", .Flagged => "In the flagged view", .Off => "Off" } }
+priv fn bh_place_name(after: bool) -> str { if after { "After the current one" } else { "At the end" } }
+
+/// Carries out a control of these settings.
+priv fn bh_change(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    match msg {
+        .CycleNewDir => {
+            app.cfg.new_dir = bh_next_dir(app.cfg.new_dir)
+            bt_keep_setting(mut app, win_id, "new_session_directory", cfg_new_dir_str(app.cfg.new_dir), true, false, mux, now_ns)
+        }
+        .ChooseNewDir => fo_ask_new_dir(mut app, win_id),
+        .ToggleNewAfter => {
+            app.cfg.new_after_current = !app.cfg.new_after_current
+            bt_keep_setting(mut app, win_id, "new_session_placement", cfg_placement_str(app.cfg.new_after_current), true, false, mux, now_ns)
+        }
+        .CycleRestore => {
+            let next: str = bh_step(BH_RESTORE, app.agent.restore_mode).1.0.clone()
+            bt_run_request(mut app, win_id, mn_request("restore.mode", "", [("mode", next)]), mux, now_ns)
+        }
+        .ToggleConfirmClose => {
+            // Until the file says how quitting goes, it goes as closing did.
+            if app.cfg.confirm_quit is .None { bh_keep_quit(mut app, win_id, app.cfg.confirm_close, now_ns) }
+            app.cfg.confirm_close = !app.cfg.confirm_close
+            bt_keep_setting(mut app, win_id, "confirm_close", "${app.cfg.confirm_close}", false, false, mux, now_ns)
+        }
+        .ToggleConfirmQuit => {
+            bh_keep_quit(mut app, win_id, !cfg_asks_quit(app.cfg), now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleCloseUndo => {
+            app.cfg.close_undo = !app.cfg.close_undo
+            bt_keep_setting(mut app, win_id, "close_undo", "${app.cfg.close_undo}", false, false, mux, now_ns)
+        }
+        .StepScrollSpeed(dir) => {
+            let next: u64 = if dir > 0i32 { std.num.min(app.cfg.scroll_speed + 1u64, CFG_MAX_SCROLL_SPEED) } else { std.num.max(app.cfg.scroll_speed.saturating_sub(1u64), 1u64) }
+            if next == app.cfg.scroll_speed { return }
+            app.cfg.scroll_speed = next
+            bt_keep_setting(mut app, win_id, "scroll_speed", "${next}", false, false, mux, now_ns)
+        }
+        .ToggleClickFolds => {
+            app.cfg.click_folds = !app.cfg.click_folds
+            bt_keep_setting(mut app, win_id, "workspace_click_folds", "${app.cfg.click_folds}", false, false, mux, now_ns)
+        }
+        .CycleFlaggedLayout => {
+            let next: str = bh_step(BH_LAYOUTS, app.agent.look.layout).1.0.clone()
+            bt_run_request(mut app, win_id, mn_request("sidebar.flagged-layout", "", [("mode", next)]), mux, now_ns)
+        }
+        .CycleSessionInfo => {
+            app.cfg.session_info = bh_next_info(app.cfg.session_info)
+            bt_keep_setting(mut app, win_id, "session_info", cfg_info_shown_str(app.cfg.session_info), true, false, mux, now_ns)
+        }
+        .ToggleSidebarActive => {
+            app.cfg.sidebar_active_only = !app.cfg.sidebar_active_only
+            bt_keep_setting(mut app, win_id, "sidebar_active_window_only", "${app.cfg.sidebar_active_only}", false, false, mux, now_ns)
+            let _ = bh_front(mut app, win_id, mux, now_ns)
+        }
+        .StepQuickSize(dir) => {
+            let at: u64 = 0u64
+            for i in 0..CFG_QUICK_SIZES.len() { if CFG_QUICK_SIZES[i] == app.cfg.quick_size { at = i } }
+            let next: u64 = CFG_QUICK_SIZES[if dir > 0i32 { std.num.min(at + 1u64, CFG_QUICK_SIZES.len() - 1u64) } else { at.saturating_sub(1u64) }]
+            if next == app.cfg.quick_size { return }
+            app.cfg.quick_size = next
+            bt_keep_setting(mut app, win_id, "quick_terminal_size", "${next}", false, false, mux, now_ns)
+        }
+        _ => {}
+    }
+}
+
+priv fn bh_keep_quit(mut app: BtApp, win_id: u64, asks: bool, now_ns: u64) needs { std.sys.Fs, std.Log } {
+    app.cfg.confirm_quit = .Some(asks)
+    bt_persist_field(mut app, win_id, "confirm_quit", "${asks}", false, now_ns)
+}
+
+/// The directory chosen for new sessions.
+priv fn bh_dir_chosen(mut app: BtApp, win_id: u64, path: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    app.cfg.new_custom_dir = path.clone()
+    bt_keep_setting(mut app, win_id, "new_session_custom_directory", path, true, false, mux, now_ns)
+}
+
+priv fn bh_draw_sessions(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.col("session", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Sessions")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_cycle(mut v, "new_dir", pal, "New sessions open in", bh_dir_name(m.cfg.new_dir), bh_dir_name(bh_next_dir(m.cfg.new_dir)), .CycleNewDir)
+            if m.cfg.new_dir is .Custom {
+                ch_inset_divider(mut v, "before_custom", pal)
+                v.row("custom_dir", ch_row_box()) { mut v =>
+                    let path: str = ch_sanitize_long_middle(m.cfg.new_custom_dir, 96u64)
+                    ch_row_labels(mut v, pal, if path.is_empty() { "Not set" } else { path }, "")
+                    draw_small_button(mut v, pal, "Choose…", "Choose the directory for new sessions", .ChooseNewDir)
+                }
+            }
+            ch_inset_divider(mut v, "before_place", pal)
+            ch_settings_cycle(mut v, "new_place", pal, "New sessions are added", bh_place_name(m.cfg.new_after_current), bh_place_name(!m.cfg.new_after_current), .ToggleNewAfter)
+            ch_inset_divider(mut v, "before_restore", pal)
+            let (mode, next) = bh_step(BH_RESTORE, m.restore_mode)
+            ch_settings_cycle(mut v, "restore", pal, "Restore sessions", mode.1, next.1, .CycleRestore,
+                if m.restore_mode == "live" && !m.restore_why.is_empty() { "Not now: ${m.restore_why}" } else { "Applies when the app starts again" })
+            ch_inset_divider(mut v, "before_close", pal)
+            ch_settings_toggle(mut v, "confirm_close", pal, "Confirm before closing a session", m.cfg.confirm_close, .ToggleConfirmClose)
+            ch_inset_divider(mut v, "before_quit", pal)
+            ch_settings_toggle(mut v, "confirm_quit", pal, "Confirm before quitting", cfg_asks_quit(m.cfg), .ToggleConfirmQuit)
+            ch_inset_divider(mut v, "before_undo", pal)
+            ch_settings_toggle(mut v, "close_undo", pal, "Allow undo after closing", m.cfg.close_undo, .ToggleCloseUndo)
+        }
+    }
+}
+
+priv fn bh_draw_sidebar(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.col("sidebar", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Sidebar")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_toggle(mut v, "click_folds", pal, "Click a workspace to fold it", m.cfg.click_folds, .ToggleClickFolds)
+            ch_inset_divider(mut v, "before_layout", pal)
+            let (layout, next) = bh_step(BH_LAYOUTS, m.tree.look.layout)
+            ch_settings_cycle(mut v, "flagged_layout", pal, "Flagged view", layout.1, next.1, .CycleFlaggedLayout)
+        }
+    }
+}
+
+/// The two rows that agterm has among the parts of the sidebar, on the page of those.
+priv fn bh_draw_active_only(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    ch_settings_toggle(mut v, "active_only", pal, "Active window only", m.cfg.sidebar_active_only, .ToggleSidebarActive)
+}
+
+priv fn bh_draw_info(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    ch_settings_cycle(mut v, "session_info", pal, "Session info", bh_info_name(m.cfg.session_info), bh_info_name(bh_next_info(m.cfg.session_info)), .CycleSessionInfo)
+}
+
+priv fn bh_draw_quick_size(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.col("quick", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Quick Terminal")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_stepper(mut v, "quick_size", pal, "Size", if m.cfg.quick_size == 0u64 { "Default" } else { "${m.cfg.quick_size}% of the screen" }, .StepQuickSize(-1), .StepQuickSize(1))
+        }
+    }
+}
