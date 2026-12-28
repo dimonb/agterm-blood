@@ -128,13 +128,16 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 /// Called when the page gets the keyboard other than from the app.
 @property(nonatomic, copy) void (^onFocus)(void);
 @property(nonatomic) BOOL placing;
+/// The user said no to opening a link; the page may ask again once they press something in it.
+@property(nonatomic) BOOL refused;
 @end
 
 /// The window of the page the user pressed a key or the mouse in last, until `agb_page_used` is asked about it.
 static __weak NSWindow *g_used;
 
 @implementation AgbWebView
-- (void)mouseDown:(NSEvent *)event { g_used = self.window; [super mouseDown:event]; }
+- (void)otherMouseDown:(NSEvent *)event { self.refused = NO; [super otherMouseDown:event]; }
+- (void)mouseDown:(NSEvent *)event { g_used = self.window; self.refused = NO; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
 - (BOOL)canBecomeKeyView { return !self.quiet && super.canBecomeKeyView; }
 - (BOOL)becomeFirstResponder {
@@ -177,6 +180,7 @@ static __weak NSWindow *g_used;
 }
 - (void)keyDown:(NSEvent *)event {
     g_used = self.window;
+    self.refused = NO;
     if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
     [super keyDown:event];
 }
@@ -195,7 +199,8 @@ static __weak NSWindow *g_used;
 @property(strong) AgbWebView *web;
 // `file` is the one the page was opened with, none for a web address.
 @property(strong) NSURL *home, *grant, *file;
-// The address of the document on screen. `web.URL` is that of a load still to come, and a page can start one that never does.
+// The address of the document on screen. `web.URL` is that of a load still to come, and a page can start one that
+// never does. Within the site shown it is taken at once, since a document can change its own address too.
 @property(strong) NSURL *shown;
 @property(copy) NSString *session, *window;
 @end
@@ -251,7 +256,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 }
 
 /// Whether a page goes on over plain http to a site that is not on this Mac or its network: `pg_exposed`, for where a
-/// redirect, a script or a link leads: change both together. The transport security of the bundle lets addresses by number through.
+/// redirect, a script or a link leads: change both together. The transport security of the bundle lets addresses by
+/// number through.
 - (BOOL)exposed:(NSURL *)url {
     if (![url.scheme.lowercaseString isEqual:@"http"]) return NO;
     NSString *host = url.host.lowercaseString ?: @"";
@@ -267,7 +273,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 }
 
 /// Asks whether to open the link in the browser, and returns whether it does. The question takes the keyboard, and a
-/// script can press a link too, so only the user's own press in a page on screen gets it, and Return does not open the link.
+/// script can press a link too, so only the user's own press in a page on screen gets it, and Return does not open
+/// the link.
 - (BOOL)offer:(WKNavigationAction *)a {
     NSURL *url = a.request.URL;
     NSString *scheme = url.scheme.lowercaseString;
@@ -275,7 +282,7 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     if (a.navigationType != WKNavigationTypeLinkActivated) return NO;
     if ([a respondsToSelector:@selector(_isUserInitiated)] && !a._isUserInitiated) return NO;
     if (!([scheme isEqual:@"http"] || [scheme isEqual:@"https"])) return NO;
-    if (!window.isVisible || window.attachedSheet || self.web.isHiddenOrHasHiddenAncestor) return NO;
+    if (self.web.refused || !window.isVisible || window.attachedSheet || self.web.isHiddenOrHasHiddenAncestor) return NO;
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Open this link in the browser?";
     alert.informativeText = [NSString stringWithFormat:@"%@://%@", scheme, url.host ?: @""];
@@ -283,6 +290,7 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     [alert addButtonWithTitle:@"Open"];
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse r) {
         if (r == NSAlertSecondButtonReturn) [NSWorkspace.sharedWorkspace openURL:url];
+        else self.web.refused = YES;
     }];
     return YES;
 }
