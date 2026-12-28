@@ -30,6 +30,8 @@ priv struct MnItem {
 priv enum MnAct {
     /// A whole control request.
     Run(str),
+    /// Several, one for each session.
+    RunAll(Vec<str>),
     /// The submenu beside the row.
     Open,
     Rename,
@@ -51,6 +53,8 @@ priv struct MnOpen {
     /// The workspace or session `id` is what the menu is about.
     priv workspace: bool,
     priv id: str,
+    /// All sessions it is about, when the row was one of several selected ones.
+    priv ids: Vec<str> = Vec.new<str>(),
     priv x: f32,
     priv y: f32,
     priv items: Vec<MnItem>,
@@ -379,9 +383,10 @@ priv fn mn_draw_rows(pal: ChPalette, under: bool, items: [MnItem], picked: Optio
 /// Opens the menu of a workspace, a session, the panel or the footer's "+".
 priv fn mn_show(mut app: BtApp, wi: u64, workspace: bool, id: str, x: f32, y: f32) needs { std.sys.Fs } {
     let reveal: bool = if workspace { false } else { sb_reveals(app.wins[wi].model, id) }
-    let items: Vec<MnItem> = mn_items(app.wins[wi].model, workspace, id, reveal, app.tint_on)
+    let ids: Vec<str> = if workspace { Vec.new<str>() } else { sl_with(app.wins[wi].model, id) }
+    let items: Vec<MnItem> = if ids.is_empty() { mn_items(app.wins[wi].model, workspace, id, reveal, app.tint_on) } else { sl_items(app.wins[wi].model, ids.view_of(), app.tint_on) }
     if items.is_empty() { return }
-    app.wins[wi].model.overlay = BtOverlay.Menu(MnOpen { workspace, id: id.clone(), x, y, items: move items })
+    app.wins[wi].model.overlay = BtOverlay.Menu(MnOpen { workspace, id: id.clone(), ids: move ids, x, y, items: move items })
     app.wins[wi].model.dirty = true
 }
 
@@ -514,6 +519,18 @@ priv fn bt_menu_pick(
     app.wins[wi].model.dirty = true
     let id: str = open.id.clone()
     if act is .Run(line) { bt_run_request(mut app, win_id, line, mux, now_ns); return }
+    if act is .RunAll(lines) { bt_run_requests(mut app, win_id, lines.view_of(), true, mux, now_ns); return }
+    if !open.ids.is_empty() {
+        match act {
+            .Close => sl_close(mut app, win_id, open.ids.view_of(), mux, now_ns),
+            .TintOn(on) => {
+                app.tint_on = on
+                sl_tint_on(mut app, win_id, open.ids.view_of(), on, mux, now_ns)
+            }
+            _ => {}
+        }
+        return
+    }
     if id == MN_ADD {
         match act {
             .NewSession => bt_exec_action(mut app, win_id, .NewTab, mux, now_ns),
@@ -538,7 +555,7 @@ priv fn bt_menu_pick(
             let window: str = app.wins[wi].model.uuid.clone()
             bt_run_request(mut app, win_id, mn_tint_request(open.workspace, id, window, tint, on), mux, now_ns)
         }
-        .Run(_) | .Open | .Nothing => {}
+        .Run(_) | .RunAll(_) | .Open | .Nothing => {}
     }
 }
 
@@ -574,11 +591,35 @@ priv fn bt_run_request(
     }
 }
 
+/// Runs the requests of one action in order. In a remote window each but the first waits for the host's answer to the one
+/// before, and the first that is refused is the last, unless `each` is about a row of its own.
+priv fn bt_run_requests(
+    mut app: BtApp, win_id: u64, lines: [str], each: bool, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    for k in 0..lines.len() {
+        let first: u64 = app.agent.remote.next
+        bt_run_request(mut app, win_id, lines[k], mux, now_ns)
+        for j in 0..app.agent.remote.jobs.len() {
+            if app.agent.remote.jobs[j].id < first || !(app.agent.remote.jobs[j].kind is .Forward) { continue }
+            app.agent.remote.jobs[j].each = each
+            for rest in k + 1u64..lines.len() {
+                // Put into the host's words now, since this window may be gone by the time they are sent.
+                match mi_said(app, lines[rest]) { .Some(line) => app.agent.remote.jobs[j].then.push(line), .None => bt_run_request(mut app, win_id, lines[rest], mux, now_ns) }
+            }
+            return
+        }
+    }
+}
+
 /// A row of the sidebar while it is dragged. Workspaces unfold and fold under the drag, so it goes by its id.
 @derive(Eq, Show)
 priv struct MnDrag {
     priv workspace: bool,
     priv id: str,
+    /// All sessions that are dragged, when the row is one of several selected ones.
+    priv ids: Vec<str> = Vec.new<str>(),
+    /// Folders from outside are held over the list, and there is no row.
+    priv folders: bool = false,
     /// Where the row was in the window when the drag began, from the list's top.
     priv top: f32,
     /// Where in the list the pointer is.
@@ -613,6 +654,8 @@ priv fn mn_drop(t: TrTree, rows: [TrRow], row: u64, y: f32) -> MnDrop {
         let after: bool = part > 0i64
         return if (after && to + 1u64 == row) || (!after && to == row + 1u64) { .Nowhere } else { .Beside { row: to, after } }
     }
+    // Shown with its workspaces, that view has the rules of a drag of several for one as well.
+    if t.flagged_only && rows[row] is .Session { idx, .. } { return sl_drop(t, rows, [t.sessions[idx].id.clone()], y) }
     match rows[row] {
         .Workspace(_) => match rows[to] { .Workspace(_) => .Beside { row: to, after: to > row }, _ => .Nowhere },
         .Session { idx, .. } => match rows[to] {
@@ -626,6 +669,16 @@ priv fn mn_drop(t: TrTree, rows: [TrRow], row: u64, y: f32) -> MnDrop {
             }
         },
     }
+}
+
+/// Where the line of such a drop is drawn. What goes below a session goes below the companions it has there too.
+priv fn mn_mark(t: TrTree, rows: [TrRow], drop: MnDrop) -> MnDrop {
+    let .Beside { row, after: true } = drop else { return drop }
+    if row >= rows.len() || tr_flat(t) { return drop }
+    let .Session { idx, .. } = rows[row] else { return drop }
+    let end: u64 = row
+    while end + 1u64 < rows.len() && rows[end + 1u64] is .Session { idx: k, .. } && t.sessions[k].parent == t.sessions[idx].id { end += 1u64 }
+    .Beside { row: end, after: true }
 }
 
 /// The row at `y` of the list, and how far below its top that is.
@@ -648,7 +701,7 @@ priv fn mn_drag(mut m: BtWinModel, row: u64, dy: i64, now_ns: u64) {
         let top: f32 = 0.0 - m.side_at
         for r in 0u64..row { top += sb_row_h(m.tree, rows[r]) }
         let (workspace, id): (bool, str) = match rows[row] { .Workspace(w) => (true, m.tree.workspaces[w].id.clone()), .Session { idx, .. } => (false, m.tree.sessions[idx].id.clone()) }
-        m.side_drag = .Some(MnDrag { workspace, id, top, y: 0.0, from: top + dy.to_f32() + m.side_at })
+        m.side_drag = .Some(MnDrag { workspace, id, ids: if workspace { Vec.new<str>() } else { sl_with(m, id) }, top, y: 0.0, from: top + dy.to_f32() + m.side_at })
     }
     if m.side_drag.clone() is .Some(d) {
         let y: f32 = d.top + dy.to_f32() + m.side_at
@@ -662,14 +715,16 @@ priv fn mn_hang(mut m: BtWinModel, now_ns: u64) {
     let .Some(d) = m.side_drag.clone() else { return }
     if !m.tree.peek.is_empty() {
         let rows: Vec<TrRow> = tr_rows(m.tree)
-        let inside: bool = match mn_row_under(m.tree, rows.view_of(), d.y) {
+        let inside: bool = if d.folders { fo_under(m.tree, d.y) is .Some(w) && m.tree.workspaces[w].id == m.tree.peek } else { match mn_row_under(m.tree, rows.view_of(), d.y) {
             .Some((r, _)) => match rows[r] { .Workspace(w) => m.tree.workspaces[w].id == m.tree.peek, .Session { idx, .. } => m.tree.sessions[idx].workspace == m.tree.peek },
             .None => false,
-        }
+        } }
         if !inside { m.tree.peek = "" }
     }
     let rows: Vec<TrRow> = tr_rows(m.tree)
-    m.side_drop = match tr_row_of(m.tree, rows.view_of(), d.workspace, d.id) { .Some(row) => mn_drop(m.tree, rows.view_of(), row, d.y), .None => .Nowhere }
+    m.side_drop = if d.folders { fo_hover(m.tree, rows.view_of(), d.y) }
+        else if !d.ids.is_empty() { sl_drop(m.tree, rows.view_of(), d.ids.view_of(), d.y) }
+        else { match tr_row_of(m.tree, rows.view_of(), d.workspace, d.id) { .Some(row) => mn_drop(m.tree, rows.view_of(), row, d.y), .None => .Nowhere } }
     let over: str = if m.side_drop is .Into(to) && rows[to] is .Workspace(w) && tr_folded(m.tree, w) && tr_has_rows(m.tree, w) { m.tree.workspaces[w].id.clone() } else { "" }
     let since_ns: u64 = if over == d.over { d.since_ns } else { now_ns }
     m.side_drag = .Some(MnDrag { over, since_ns, ..d })
@@ -702,11 +757,13 @@ priv fn mn_drop_here(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) 
     let rows: Vec<TrRow> = tr_rows(app.wins[wi].model.tree)
     let lines: Vec<str> = Vec.new<str>()
     let (id, peek): (str, str) = (if app.wins[wi].model.side_drag is .Some(d) { d.id.clone() } else { "" }, app.wins[wi].model.tree.peek.clone())
-    if app.wins[wi].model.side_drag is .Some(d) && tr_row_of(app.wins[wi].model.tree, rows.view_of(), d.workspace, d.id) is .Some(row) {
+    if app.wins[wi].model.side_drag is .Some(d) && !d.ids.is_empty() {
+        lines = sl_drop_requests(app.wins[wi].model.tree, rows.view_of(), d.ids.view_of(), app.wins[wi].model.side_drop, app.wins[wi].model.uuid)
+    } else if app.wins[wi].model.side_drag is .Some(d) && tr_row_of(app.wins[wi].model.tree, rows.view_of(), d.workspace, d.id) is .Some(row) {
         lines = mn_drop_requests(app.wins[wi].model.tree, rows.view_of(), row, app.wins[wi].model.side_drop, app.wins[wi].model.uuid)
     }
     mn_drag_end(mut app.wins[wi].model)
-    for line in lines { bt_run_request(mut app, win_id, line, mux, now_ns) }
+    bt_run_requests(mut app, win_id, lines.view_of(), false, mux, now_ns)
     if peek.is_empty() || lines.is_empty() { return }
     let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(w) = tr_find_workspace(app.wins[at].model.tree, peek) else { return }
@@ -736,12 +793,13 @@ priv fn mn_drop_requests(t: TrTree, rows: [TrRow], row: u64, drop: MnDrop, windo
                 }
                 return out
             }
+            if t.flagged_only { return sl_drop_requests(t, rows, [s.id.clone()], drop, window) }
             let cmd: str = if s.parent.is_empty() { "session.move" } else { "session.companion.promote" }
             match drop {
                 .Nowhere => {}
                 .Into(to) => match rows[to] {
                     .Workspace(w) => out.push(mn_request(cmd, s.id, [here.clone(), ("workspace", t.workspaces[w].id.clone())])),
-                    .Session { idx: up, .. } => out.push(mn_request("session.companion.move", s.id, [here.clone(), ("parent", t.sessions[up].id.clone())])),
+                    .Session { idx: up, .. } => out.push(sl_nest_request(s.id, t.sessions[up].id, 0u64, window)),
                 },
                 .Beside { row: to, after } => if rows[to] is .Session { idx: near, .. } {
                     let n: view TrSession = t.sessions[near]
