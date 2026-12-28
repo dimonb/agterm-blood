@@ -1,0 +1,220 @@
+/// Several lines of text in a `ui.TextField`, which knows only one. The field keeps the text, the selection, the history and
+/// the clipboard; here are the rows it is shown in, and the keys and clicks that go by rows. A line end and a tab, which the
+/// field would turn into spaces, are in it as characters that no text has.
+namespace bterm
+
+/// No character has this code, and it is no part of a word.
+priv const LN_END: str = "\u{2065}"
+/// Unicode has a second code for this space, which a text that has it gets instead.
+priv const LN_TAB: str = "\u{2001}"
+priv const LN_ROW_PT: f32 = 18.0
+
+/// What the field holds for `text`.
+priv fn ln_pack(text: str) -> str {
+    let clean: str = std.text.replace(std.text.replace(text, LN_END, ""), LN_TAB, "\u{2003}")
+    for end in ["\r\n", "\r", "\u{2028}", "\u{2029}"] { clean = std.text.replace(clean, end, "\n") }
+    std.text.replace(std.text.replace(clean, "\n", LN_END), "\t", LN_TAB)
+}
+
+/// The text that a field holds so.
+priv fn ln_text(held: str) -> str { std.text.replace(std.text.replace(held, LN_END, "\n"), LN_TAB, "\t") }
+
+/// A row on screen: bytes of the field, and where the caret stands at each of them.
+priv struct LnRow {
+    priv from: u64,
+    /// The line end after it, the end of the text, or where the next row of a long line begins.
+    priv to: u64,
+    /// The line goes on in the next row.
+    priv wraps: bool,
+    priv stops: Vec<ui.authority.GlyphStop>,
+}
+
+priv struct LnRows {
+    priv rows: Vec<LnRow> = Vec.new<LnRow>(),
+    /// The first one shown, and how many are.
+    priv top: u64 = 0u64,
+    priv shown: u64 = 1u64,
+    /// What they were made for.
+    priv rev: Option<u64> = .None,
+    priv width: f32 = 0.0,
+    priv face: u8 = 0u8,
+    /// The caret that was brought into sight. The wheel may take it out again.
+    priv seen: Option<u64> = .None,
+    /// Where Up and Down began, so that a short row between long ones does not move the caret aside.
+    priv goal: Option<f32> = .None,
+}
+
+/// Breaks the text into rows of `width`, after a space where there is one, and keeps the caret in sight.
+/// It shows five rows to fifteen, but not more than `most`.
+priv fn ln_fit(mut g: LnRows, f: ui.TextField, host: u64, face: u8, width: f32, most: u64) needs { ui.WindowHost } {
+    if g.rev != .Some(f.rev) || g.width != width || g.face != face {
+        g.rows = Vec.new<LnRow>()
+        let from: u64 = 0u64
+        for line in f.value.split(LN_END) {
+            ln_break(mut g.rows, line, from, host, face, width)
+            from += line.len() + LN_END.len()
+        }
+        g.rev = .Some(f.rev)
+        g.width = width
+        g.face = face
+        g.seen = .None
+    }
+    let shown: u64 = std.num.max(std.num.min(std.num.min(std.num.max(g.rows.len(), 5u64), 15u64), most), 1u64)
+    let taller: bool = g.shown != shown
+    g.shown = shown
+    if taller || g.seen != .Some(f.selection.caret) {
+        g.seen = .Some(f.selection.caret)
+        let at: u64 = ln_row(g, f.selection.caret)
+        if at < g.top { g.top = at }
+        if at >= g.top + g.shown { g.top = at + 1u64 - g.shown }
+    }
+    g.top = std.num.min(g.top, g.rows.len().saturating_sub(g.shown))
+}
+
+priv fn ln_break(mut rows: Vec<LnRow>, line: str, from: u64, host: u64, face: u8, width: f32) needs { ui.WindowHost } {
+    let probe: ui.TextField = ui.TextField {}
+    probe.set(line)
+    // On an endless line, or the field would scroll to its caret.
+    probe.layout(host, ui.FieldFont { size: AK_FONT_PT, face }, 1.0e9)
+    let all: Vec<ui.authority.GlyphStop> = Vec.new<ui.authority.GlyphStop>()
+    let _ = probe.append_stops(mut all)
+    let (first, space): (u64, u64) = (0u64, 0u64)
+    let k: u64 = 1u64
+    while k < all.len() {
+        if all[k].x - all[first].x > width && k > first + 1u64 {
+            let cut: u64 = if space > first { space } else { k - 1u64 }
+            rows.push(ln_slice(all, first, cut, from, true))
+            first = cut
+            k = cut + 1u64
+            continue
+        }
+        if line.byte(all[k].byte - 1u64) == 32u8 { space = k }
+        k += 1u64
+    }
+    rows.push(ln_slice(all, first, all.len().saturating_sub(1u64), from, false))
+}
+
+priv fn ln_slice(all: Vec<ui.authority.GlyphStop>, first: u64, last: u64, from: u64, wraps: bool) -> LnRow {
+    let stops: Vec<ui.authority.GlyphStop> = Vec.new<ui.authority.GlyphStop>()
+    if all.is_empty() { return LnRow { from, to: from, wraps, stops: [ui.authority.GlyphStop { byte: from, x: 0.0 }] } }
+    for k in first..last + 1u64 { stops.push(ui.authority.GlyphStop { byte: from + all[k].byte, x: all[k].x - all[first].x }) }
+    LnRow { from: from + all[first].byte, to: from + all[last].byte, wraps, stops: move stops }
+}
+
+/// The row that the caret at a byte is in. Between two rows of one line it is in the second.
+priv fn ln_row(g: LnRows, byte: u64) -> u64 {
+    let at: u64 = 0u64
+    for i in 0..g.rows.len() { if g.rows[i].from <= byte { at = i } }
+    at
+}
+
+priv fn ln_x(row: LnRow, byte: u64) -> f32 {
+    let x: f32 = 0.0
+    for s in row.stops { if s.byte <= byte { x = s.x } }
+    x
+}
+
+/// The byte of the row nearest to `x`, or with `under` that of the character there.
+priv fn ln_near(row: LnRow, x: f32, under: bool = false) -> u64 {
+    let best: u64 = 0u64
+    // The place after the last character of a row whose line goes on is the start of the next.
+    let count: u64 = if row.wraps && row.stops.len() > 1u64 { row.stops.len() - 1u64 } else { row.stops.len() }
+    for k in 1..count {
+        let edge: f32 = if under { row.stops[k].x } else { (row.stops[k - 1u64].x + row.stops[k].x) * 0.5 }
+        if x >= edge { best = k }
+    }
+    row.stops[best].byte
+}
+
+/// Where Left and Right with Command go: the start or the end of the row.
+priv fn ln_edge(g: LnRows, byte: u64, right: bool) -> u64 {
+    let row: view LnRow = g.rows[ln_row(g, byte)]
+    if right { ln_near(row, 1.0e9) } else { row.from }
+}
+
+priv fn ln_place(mut f: ui.TextField, to: u64, extend: bool) { f.select(if extend { f.selection.anchor } else { to }, to) }
+
+/// A key of the field. Return is a line end here, and the arrows go by rows. The rows have to be those of its text.
+priv fn ln_key(mut f: ui.TextField, mut g: LnRows, ev: ui.engine.HostEvent) -> ui.FieldAction {
+    let mods: ui.Mods = ui.engine.mac_mods(ev.mods)
+    let caret: u64 = f.selection.caret
+    if (ev.a == ui.engine.HOST_KEY_UP || ev.a == ui.engine.HOST_KEY_DOWN) && !mods.ctrl {
+        let (at, down): (u64, bool) = (ln_row(g, caret), ev.a == ui.engine.HOST_KEY_DOWN)
+        let x: f32 = g.goal ?? ln_x(g.rows[at], caret)
+        let edge: bool = mods.cmd || (if down { at + 1u64 >= g.rows.len() } else { at == 0u64 })
+        let to: u64 = if edge { if down { f.value.len() } else { 0u64 } } else { ln_near(g.rows[if down { at + 1u64 } else { at - 1u64 }], x) }
+        ln_place(mut f, to, mods.shift)
+        g.goal = .Some(x)
+        return .Handled
+    }
+    g.goal = .None
+    match ui.edit_key(ui.engine.mac_key(ev.a), mods) {
+        .Move { unit: .Line, right, extend } => {
+            ln_place(mut f, ln_edge(g, caret, right), extend)
+            .Handled
+        }
+        .Delete { unit: .Line, right } if f.selection.empty() => {
+            let to: u64 = ln_edge(g, caret, right)
+            if to == caret { return .Handled }
+            f.select(caret, to)
+            f.cut()
+        }
+        _ => f.key(ev),
+    }
+}
+
+/// A press, a drag or a release at a point of the rows. `false` for one that is not the field's. A second click takes a
+/// word, a third the whole line.
+priv fn ln_mouse(mut f: ui.TextField, mut g: LnRows, ev: ui.engine.HostEvent, x: f32, y: f32) -> bool {
+    if g.rows.is_empty() { return false }
+    let row: i64 = g.top.to_i64() + std.f32.floor(y / LN_ROW_PT).to_i64()
+    let at: u64 = if row < 0i64 { 0u64 } else { std.num.min(row.to_u64(), g.rows.len() - 1u64) }
+    g.goal = .None
+    if ev.kind == ui.engine.EV_DOWN {
+        let extend: bool = ui.engine.mac_mods(ev.mods).shift
+        let again: bool = !extend && f.pointer.clicks > 0u32 && ev.t_ns > f.pointer.time && ev.t_ns - f.pointer.time <= RN_DOUBLE_NS
+        f.press(ln_near(g.rows[at], x, again), x, extend, ev.t_ns)
+        if f.pointer.clicks == 3u32 {
+            let (first, last): (u64, u64) = (at, at)
+            while first > 0u64 && g.rows[first - 1u64].wraps { first -= 1u64 }
+            while g.rows[last].wraps && last + 1u64 < g.rows.len() { last += 1u64 }
+            f.select(g.rows[first].from, g.rows[last].to)
+        }
+        return true
+    }
+    if !f.pointer.down { return false }
+    if ev.kind == ui.engine.EV_UP { f.release() } else { f.drag(ln_near(g.rows[at], x)) }
+    true
+}
+
+/// Scrolls by whole rows. `false` when all of them are in sight.
+priv fn ln_wheel(mut g: LnRows, dy: f32) -> bool {
+    let most: u64 = g.rows.len().saturating_sub(g.shown)
+    if most == 0u64 { return false }
+    let by: u64 = std.f32.max(1.0, std.f32.abs(dy) / LN_ROW_PT).to_u64()
+    g.top = if dy < 0.0 { g.top.saturating_sub(by) } else { std.num.min(g.top + by, most) }
+    true
+}
+
+/// The rows in sight, with the selection behind them, or the caret.
+priv fn ln_draw(mut v: ui.View<BtMsg>, f: ui.TextField, g: LnRows, ink: ui.StyleId, marked: ui.Color, caret: ui.Color) {
+    v.col("lines", ui.Box { h: .Fixed { pt: g.shown.to_f32() * LN_ROW_PT }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let (from, to): (u64, u64) = (f.selection.start(), f.selection.end())
+        let end: u64 = std.num.min(g.top + g.shown, g.rows.len())
+        for i in g.top..end {
+            let row: view LnRow = g.rows[i]
+            let y: f32 = (i - g.top).to_f32() * LN_ROW_PT
+            if from == to {
+                if ln_row(g, to) == i { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: ln_x(row, to), y: y + 1.0, w: 1.5, h: LN_ROW_PT - 2.0 }, fill: caret }) }
+            } else if from <= row.to && to > row.from {
+                // A selected line end shows as a little more than the text.
+                let past: f32 = if to > row.to && !row.wraps { 5.0 } else { 0.0 }
+                let (a, b): (f32, f32) = (ln_x(row, std.num.max(from, row.from)), ln_x(row, std.num.min(to, row.to)) + past)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: a, y, w: b - a, h: LN_ROW_PT }, fill: marked })
+            }
+        }
+        for i in g.top..end {
+            v.row_ix(i - g.top, ui.Box { h: .Fixed { pt: LN_ROW_PT }, align: .Center }) { mut v => v.text("t", f.value[g.rows[i].from..g.rows[i].to], ink) }
+        }
+    }
+}
