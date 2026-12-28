@@ -35,7 +35,8 @@ pull request. The macOS parts, `native/*.m` and `make app`, are not built there.
 
 State and the socket live in `~/Library/Application Support/agterm-blood`; settings in
 `~/.config/agterm-blood/config.toml`. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
-socket paths stop at 104 bytes). A second instance on the same directory refuses to start.
+socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
+another file. A second instance on the same directory refuses to start.
 
 ## Linux x86-64 (experimental)
 

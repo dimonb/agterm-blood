@@ -18,7 +18,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - Render tests: `cht_model()` + `cht_render_a11y(m)` in `src/chrome_tests.blood`; key and mouse tests: `bt_handle_overlay_event` in `src/main_tests.blood`
 
 ## See a change without touching the running app
-- `AGTERM_BLOOD_STATE_DIR=<short dir> AGTERM_BLOOD_HIDDEN=1 AGTERM_BLOOD_HOLD=0 ./build/agterm-blood` - own state and socket, no visible window
+- `AGTERM_BLOOD_STATE_DIR=<short dir> AGTERM_BLOOD_HIDDEN=1 AGTERM_BLOOD_HOLD=0 ./build/agterm-blood` - own state, settings and socket, no visible window
 - Send one JSON line per connection to `<dir>/agterm.sock`: `{"cmd":"window.screenshot","args":{"path":"/abs.png"}}`; also `window.resize`, `window.input` (`kind`: key/mods/down/move/up, scroll by `x` and `y` over the last move, drop with `things`: `f`, `u`, `t` or `i` before a file, link, text or picture file, or hang to hold them there without a drop; `clip` sets or reads its own clipboard, menu with `menu` and `item`, or without `item` to read the menus, folder with `path` for the folder dialog, open with paths in `things`, dialog with an optional `button`, appearance with `to`: `light`, `dark` or nothing for the system's), `palette.open` (`list`: `themes` for the theme list), `pick.open`
 - Screenshots are 2x: halve pixels to get `window.input` coordinates
 - It cannot check a real keyboard, IME or window focus: ask the user to try those
