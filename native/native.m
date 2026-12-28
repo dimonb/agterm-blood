@@ -11,6 +11,9 @@
 #include <arpa/inet.h>
 #include <stdatomic.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <sys/resource.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
@@ -677,13 +680,71 @@ uint64_t agb_file_check(const uint8_t *file, size_t file_len, const uint8_t *dir
     return [f hasPrefix:[d stringByAppendingString:@"/"]] ? 0 : 4;
 }
 
-/// `kind`: 0 the text itself, 1 a file read from inside `grant`, 2 a web address.
+static NSData *g_read;
+
+/// The kind of picture that the first bytes of a file say it is, nil for any that pages do not show.
+static NSString *picture_kind(NSData *d) {
+    const uint8_t *b = d.bytes;
+    if (d.length >= 8 && !memcmp(b, "\x89PNG\r\n\x1a\n", 8)) return @"png";
+    if (d.length >= 3 && !memcmp(b, "\xff\xd8\xff", 3)) return @"jpeg";
+    if (d.length >= 6 && (!memcmp(b, "GIF87a", 6) || !memcmp(b, "GIF89a", 6))) return @"gif";
+    if (d.length >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) return @"webp";
+    return nil;
+}
+
+static BOOL is_pdf(NSData *d) { return d.length >= 5 && !memcmp(d.bytes, "%PDF-", 5); }
+
+/// Lets a page reach no server. Its own policy, in the text, cannot stop the hints to connect to a site early or to look up its
+/// name, which WebKit holds only against such a list. Without the list the page is not shown.
+static void load_sealed(AgbPage *p, void (^load)(WKWebView *)) {
+    static WKContentRuleList *list;
+    __weak AgbPage *page = p;
+    void (^show)(void) = ^{
+        AgbPage *open = page;
+        if (!open || !g_pages[@(open.ident)]) return;
+        if (!list) {
+            emit(open, @"failed", @{ @"error" : @"the network filter of this page could not be made" });
+            return;
+        }
+        [open.web.configuration.userContentController removeAllContentRuleLists];
+        [open.web.configuration.userContentController addContentRuleList:list];
+        load(open.web);
+    };
+    if (list) return show();
+    NSMutableArray *rules = [NSMutableArray new];
+    for (NSString *scheme in @[ @"^https?://", @"^wss?://", @"^ftps?://" ])
+        [rules addObject:@{ @"trigger" : @{ @"url-filter" : scheme }, @"action" : @{ @"type" : @"block" } }];
+    NSString *source = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:rules options:0 error:nil] encoding:NSUTF8StringEncoding];
+    [WKContentRuleListStore.defaultStore compileContentRuleListForIdentifier:@"agterm-blood.sealed" encodedContentRuleList:source
+        completionHandler:^(WKContentRuleList *made, NSError *e) {
+            if (made) list = made;
+            show();
+        }];
+}
+
+/// `kind`: 0 the text itself, 1 a file read from inside `grant`, 2 a web address, 3 a text that reaches no server,
+/// 4 the picture or PDF that `agb_path_open` read, which reaches none either.
 uint64_t agb_page_load(uint64_t ident, uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *grant, size_t grant_len) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     NSString *text = str(source, source_len);
     if (kind == 0) {
         [p.web loadHTMLString:text baseURL:nil];
+    } else if (kind == 3) {
+        load_sealed(p, ^(WKWebView *web) { [web loadHTMLString:text baseURL:nil]; });
+    } else if (kind == 4) {
+        NSData *d = g_read;
+        g_read = nil;
+        NSString *kind = picture_kind(d);
+        if (is_pdf(d)) {
+            load_sealed(p, ^(WKWebView *web) { [web loadData:d MIMEType:@"application/pdf" characterEncodingName:@"utf-8" baseURL:[NSURL URLWithString:@"about:blank"]]; });
+        } else if (kind) {
+            // WebKit shows nothing of a picture loaded as a page of its own from memory.
+            NSString *html = [NSString stringWithFormat:@"<!doctype html><style>:root{color-scheme:light dark}body{margin:0;display:grid;place-items:center;height:100vh}"
+                                                        @"img{max-width:100%%;max-height:100vh}</style><img src=\"data:image/%@;base64,%@\">",
+                                                        kind, [d base64EncodedStringWithOptions:0]];
+            load_sealed(p, ^(WKWebView *web) { [web loadHTMLString:html baseURL:nil]; });
+        } else return 0;
     } else if (kind == 1) {
         p.home = [NSURL fileURLWithPath:text];
         p.grant = [NSURL fileURLWithPath:str(grant, grant_len) isDirectory:![str(grant, grant_len) isEqual:text]];
@@ -791,8 +852,6 @@ static BOOL spin(BOOL *done, NSTimeInterval seconds) {
     return *done;
 }
 
-static NSData *g_read;
-
 // 0 idle, 1 removing, 2 removed and not yet told.
 static uint64_t g_clear;
 
@@ -845,12 +904,312 @@ void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
     [p.web callAsyncJavaScript:str(js, js_len) arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"] completionHandler:nil];
 }
 
+// MARK: - files that a program named
+
+/// What `path_look` finds, and why `path_open` does not read: change with `LI_*` in links.blood.
+enum { kNothing = 0, kFile = 1, kFolder = 2, kOther = 3, kBarred = 4, kAway = 5, kLarge = 6, kFalse = 7 };
+
+/// A program in a terminal names the paths below, so finding out about one must not mount a disk, wait for a server or
+/// fetch a file. Every step of a path is compared with the mounted disks before anything asks it, and links are followed
+/// here, one at a time: the system would follow one into an auto-mounted folder without a word.
+typedef struct {
+    /// May be read.
+    BOOL ok;
+    /// Not `ok`, and nobody knows in which folder.
+    BOOL lost;
+    /// The folder it is mounted in, if it is not `ok`: by its path and by the other path it may have; `st_ino` 0 for none.
+    struct stat in[2];
+} Mount;
+
+typedef struct {
+    struct statfs *all;
+    Mount *each;
+    int count;
+} Mounts;
+
+static BOOL mount_own(const struct statfs *f) { return (f->f_flags & MNT_LOCAL) && strcmp(f->f_fstypename, "autofs") != 0; }
+
+/// The disk of the user's files is part of / under a second path: /Volumes and /System/Volumes/Data/Volumes are one folder.
+static const char *kData = "/System/Volumes/Data";
+static const char *short_path(const char *p) {
+    size_t n = strlen(kData);
+    return !strncmp(p, kData, n) && p[n] == '/' ? p + n : p;
+}
+
+/// Whether `path` is the folder `top` or in it.
+static BOOL is_under(const char *path, const char *top) {
+    path = short_path(path);
+    top = short_path(top);
+    size_t n = strlen(top);
+    return !strncmp(path, top, n) && (!path[n] || path[n] == '/');
+}
+
+/// `agb_mount_test`.
+static NSString *g_pretend;
+
+/// `trusted`: a real path that somebody else than a program in a terminal chose, or nil. The disks it leads over may be read,
+/// also those of another machine.
+static Mounts mounts_now(NSString *trusted) {
+    Mounts m = {0};
+    int n = getfsstat(NULL, 0, MNT_NOWAIT);
+    if (n <= 0) return m;
+    // Another disk may come between the two calls.
+    size_t room = (size_t)n + 16;
+    m.all = calloc(room + 1, sizeof *m.all);
+    m.each = calloc(room + 1, sizeof *m.each);
+    if (!m.all || !m.each) return m;
+    m.count = MAX(0, getfsstat(m.all, (int)(room * sizeof *m.all), MNT_NOWAIT));
+    if (g_pretend) strlcpy(m.all[m.count++].f_mntonname, g_pretend.fileSystemRepresentation, sizeof m.all->f_mntonname);
+    for (int i = 0; i < m.count; i++) m.each[i].ok = mount_own(&m.all[i]) || (trusted && is_under(trusted.fileSystemRepresentation, m.all[i].f_mntonname));
+    for (int i = 0; i < m.count; i++) {
+        if (m.each[i].ok) continue;
+        // One inside another such disk is never reached, and asking for its folder would ask that disk.
+        const char *on = m.all[i].f_mntonname;
+        BOOL within = NO;
+        for (int k = 0; k < m.count; k++) if (k != i && !m.each[k].ok && strcmp(short_path(on), short_path(m.all[k].f_mntonname)) != 0 && is_under(on, m.all[k].f_mntonname)) within = YES;
+        if (within) continue;
+        NSString *folder = str((const uint8_t *)on, strlen(on)).stringByDeletingLastPathComponent;
+        if (!folder.length || lstat(folder.fileSystemRepresentation, &m.each[i].in[0]) != 0) {
+            m.each[i].in[0].st_ino = 0;
+            m.each[i].lost = YES;
+        }
+        // A disk on /opt is in / by one path and in /System/Volumes/Data by the other, and these are two folders.
+        NSString *other = short_path(on) != on ? str((const uint8_t *)short_path(on), strlen(short_path(on))).stringByDeletingLastPathComponent
+                                               : [@(kData) stringByAppendingString:folder];
+        if (lstat(other.fileSystemRepresentation, &m.each[i].in[1]) != 0) m.each[i].in[1].st_ino = 0;
+    }
+    return m;
+}
+
+static void mounts_free(Mounts *m) { free(m->all); free(m->each); }
+
+/// Whether a device is a disk that may be read. One that is not in the list is not.
+static BOOL own_device(const Mounts *m, dev_t dev) {
+    for (int i = 0; i < m->count; i++) if (m->all[i].f_fsid.val[0] == dev) return m->each[i].ok;
+    return NO;
+}
+
+/// Whether two names are one to a disk that does not tell upper from lower case, nor the ways to write an accent. More names are
+/// one here than on some disks, which only refuses more.
+static BOOL same_name(NSString *a, NSString *b) {
+    NSString *(^plain)(NSString *) = ^(NSString *s) {
+        return [s.decomposedStringWithCanonicalMapping stringByFoldingWithOptions:NSCaseInsensitiveSearch locale:nil];
+    };
+    return [plain(a) isEqualToString:plain(b)];
+}
+
+/// Whether another machine's disk is mounted as `name` in the folder `in`: even asking what it is would ask the server. By the
+/// folder itself and not by its path, since one folder has several.
+static BOOL foreign_mount(const Mounts *m, const struct stat *in, NSString *name) {
+    for (int i = 0; i < m->count; i++) {
+        if (m->each[i].ok) continue;
+        BOOL here = m->each[i].lost;
+        for (int k = 0; k < 2; k++) {
+            const struct stat *at = &m->each[i].in[k];
+            if (at->st_ino && at->st_ino == in->st_ino && at->st_dev == in->st_dev) here = YES;
+        }
+        const char *on = m->all[i].f_mntonname;
+        if (here && same_name(str((const uint8_t *)on, strlen(on)).lastPathComponent, name)) return YES;
+    }
+    return NO;
+}
+
+/// Has the app believe that a disk of another machine is mounted at a folder. Tests only.
+void agb_mount_test(const uint8_t *path, size_t path_len) { g_pretend = path_len ? str(path, path_len) : nil; }
+
+/// Names in / that stand for something else than a folder: a file by its number on any disk, or another way to look up a path.
+static BOOL magic_root(NSString *name) {
+    for (NSString *m in @[ @".vol", @".file", @".nofollow", @".resolve" ]) if (same_name(name, m)) return YES;
+    return NO;
+}
+
+static void fetch_again(int *was) { setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, *was); }
+
+static int fetch_nothing(void) {
+    int was = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+    setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF);
+    return was;
+}
+
+/// To the end of the block this thread fetches no file and no folder that is not on this Mac: such a call fails instead.
+#define OFFLINE __attribute__((cleanup(fetch_again), unused)) int fetches = fetch_nothing()
+
+/// What is at `path`, behind its links. `real` is where that is, with no link left in it. Under `OFFLINE` only.
+static int walk(NSString *path, const Mounts *m, NSString **real, struct stat *st) {
+    if (![path hasPrefix:@"/"] || path.length > PATH_MAX) return kNothing;
+    NSMutableArray<NSString *> *rest = [[path componentsSeparatedByString:@"/"].reverseObjectEnumerator.allObjects mutableCopy];
+    NSString *at = @"";
+    int links = 0;
+    // The folder `at` is, for `foreign_mount`.
+    struct stat here;
+    BOOL known = NO;
+    while (rest.count) {
+        NSString *name = rest.lastObject;
+        [rest removeLastObject];
+        if (!name.length || [name isEqualToString:@"."]) continue;
+        if ([name isEqualToString:@".."]) {
+            at = at.length ? [at substringToIndex:[at rangeOfString:@"/" options:NSBackwardsSearch].location] : @"";
+            known = NO;
+            continue;
+        }
+        if (!at.length && magic_root(name)) return kBarred;
+        NSString *next = [NSString stringWithFormat:@"%@/%@", at, name];
+        const char *file = next.UTF8String;
+        if (!file || strlen(file) >= PATH_MAX) return kNothing;
+        if (!known && lstat(at.length ? at.fileSystemRepresentation : "/", &here) != 0) return kNothing;
+        known = YES;
+        if (foreign_mount(m, &here, name)) return kBarred;
+        if (lstat(file, st) != 0) return errno == EDEADLK ? kAway : kNothing;
+        if (!own_device(m, st->st_dev)) return kBarred;
+        if (S_ISLNK(st->st_mode)) {
+            char to[PATH_MAX];
+            ssize_t n = readlink(file, to, sizeof to - 1);
+            if (n <= 0 || ++links > 32) return kNothing;
+            to[n] = 0;
+            NSString *target = [NSString stringWithUTF8String:to];
+            if (!target) return kNothing;
+            [rest addObjectsFromArray:[target componentsSeparatedByString:@"/"].reverseObjectEnumerator.allObjects];
+            if ([target hasPrefix:@"/"]) { at = @""; known = NO; }
+            continue;
+        }
+        // The system would refuse the next step, but `..` is taken here.
+        if (!S_ISDIR(st->st_mode) && rest.count) return kNothing;
+        // Looking into a folder of iCloud that is not on this Mac yet would fetch its list.
+        if ((st->st_flags & SF_DATALESS) && rest.count) return kAway;
+        at = next;
+        here = *st;
+    }
+    if (!at.length) at = @"/";
+    if (lstat(at.UTF8String, st) != 0) return kNothing;
+    if (real) *real = at;
+    if (st->st_flags & SF_DATALESS) return kAway;
+    if (S_ISDIR(st->st_mode)) return kFolder;
+    return S_ISREG(st->st_mode) ? kFile : kOther;
+}
+
+uint64_t agb_path_look(const uint8_t *path, size_t path_len) {
+    @autoreleasepool {
+        OFFLINE;
+        Mounts m = mounts_now(nil);
+        struct stat st;
+        int is = walk(str(path, path_len), &m, NULL, &st);
+        mounts_free(&m);
+        return (uint64_t)is;
+    }
+}
+
+/// Opens the regular file at `path` for reading, on a disk that may be read, `trusted` as in `mounts_now`, and with its contents
+/// there. `why` says why not. Under `OFFLINE` only.
+static int open_own(NSString *path, uint64_t most, NSString *trusted, struct stat *st, int *why) {
+    Mounts m = mounts_now(trusted);
+    NSString *real = nil;
+    *why = walk(path, &m, &real, st);
+    int fd = -1;
+    if (*why == kFile) {
+        // Between the look and now a link may have taken the place of a folder or of the file.
+        fd = open(real.UTF8String, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY);
+        if (fd < 0) *why = errno == EDEADLK ? kAway : kOther;
+        else if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode)) *why = kOther;
+        else if (!own_device(&m, st->st_dev)) *why = kBarred;
+        else if (st->st_flags & SF_DATALESS) *why = kAway;
+        else if ((uint64_t)st->st_size > most) *why = kLarge;
+        if (fd >= 0 && *why != kFile) { close(fd); fd = -1; }
+    }
+    mounts_free(&m);
+    return fd;
+}
+
+static NSData *read_from(int fd, off_t start, size_t size) {
+    NSMutableData *d = [NSMutableData dataWithLength:size];
+    size_t have = 0;
+    while (have < size) {
+        ssize_t n = pread(fd, (uint8_t *)d.mutableBytes + have, size - have, start + (off_t)have);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        have += (size_t)n;
+    }
+    d.length = have;
+    return d;
+}
+
+static BOOL good_text(const uint8_t *b, size_t n) {
+    return !n || (!memchr(b, 0, n) && [[NSString alloc] initWithBytesNoCopy:(void *)b length:n encoding:NSUTF8StringEncoding freeWhenDone:NO]);
+}
+
+/// The end of a log as a page shows it, nil when that is no text. agterm's rules (`LogTail`): the line that the start cuts goes,
+/// a letter that is still being written at the end does not count, nor do the zeros a log starts with after it was emptied under
+/// its writer.
+static NSData *log_end(int fd, off_t size, uint64_t most) {
+    BOOL cut = size > (off_t)most;
+    NSData *d = read_from(fd, cut ? size - (off_t)most : 0, (size_t)MIN((uint64_t)size, most));
+    const uint8_t *b = d.bytes;
+    size_t from = 0, to = d.length;
+    const uint8_t *nl = cut && to ? memchr(b, '\n', to) : NULL;
+    if (nl && nl + 1 < b + to) from = (size_t)(nl - b) + 1;
+    else if (cut) while (from < to && from < 3 && (b[from] & 0xC0) == 0x80) from++;
+    size_t zeros = from;
+    while (zeros < to && !b[zeros]) zeros++;
+    if (zeros < to) from = zeros;
+    // Only what the page shows has to be text: its last 5000 lines, `VW_TAIL` in viewer.blood.
+    size_t shown = to;
+    for (int lines = 0; shown > from; shown--) if (b[shown - 1] == '\n' && shown < to && ++lines == 5000) break;
+    size_t end = to;
+    for (int back = 1; back <= 3 && end - shown >= (size_t)back; back++) {
+        uint8_t c = b[to - (size_t)back];
+        if ((c & 0xC0) == 0x80) continue;
+        if ((c >= 0xF0 && back < 4) || (c >= 0xE0 && c < 0xF0 && back < 3) || (c >= 0xC0 && c < 0xE0 && back < 2)) end = to - (size_t)back;
+        break;
+    }
+    return good_text(b + shown, end - shown) ? [d subdataWithRange:NSMakeRange(from, end - from)] : nil;
+}
+
+/// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it
+/// read: text for `agb_page_take`, the others for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
+/// of which the last `most` bytes are read. Returns 1 for a good one, else why not. The length of a text or a log is in the
+/// bits from the eighth on.
+uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint64_t most) {
+    g_read = nil;
+    @autoreleasepool {
+        OFFLINE;
+        struct stat st;
+        int why = kNothing;
+        int fd = open_own(str(path, path_len), form == 3 ? UINT64_MAX : most, nil, &st, &why);
+        if (fd < 0) return (uint64_t)why;
+        NSData *d = form == 3 ? log_end(fd, st.st_size, most) : read_from(fd, 0, (size_t)st.st_size);
+        close(fd);
+        if (form != 3 && d.length != (size_t)st.st_size) return kOther;
+        BOOL good = d != nil;
+        if (form == 0) good = good_text(d.bytes, d.length);
+        if (form == 1) good = picture_kind(d) != nil;
+        if (form == 2) good = is_pdf(d);
+        if (!good) return kFalse;
+        g_read = d;
+        return kFile | (form == 1 || form == 2 ? 0 : (uint64_t)d.length << 8);
+    }
+}
+
+static uint64_t mark_of(const struct stat *st) {
+    uint64_t t = (uint64_t)st->st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st->st_mtimespec.tv_nsec;
+    return ((t * 31 + (uint64_t)st->st_size) * 31 + st->st_ino) | 1;
+}
+
+uint64_t agb_path_mark(const uint8_t *path, size_t path_len) {
+    @autoreleasepool {
+        OFFLINE;
+        struct stat st;
+        int why = kNothing;
+        int fd = open_own(str(path, path_len), UINT64_MAX, nil, &st, &why);
+        if (fd < 0) return 0;
+        close(fd);
+        return mark_of(&st);
+    }
+}
+
 /// Changes whenever the file does; 0 while there is no such file.
 uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
     struct stat st;
     if (stat(str(path, path_len).fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
-    uint64_t t = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec;
-    return ((t * 31 + (uint64_t)st.st_size) * 31 + st.st_ino) | 1;
+    return mark_of(&st);
 }
 
 /// The end of a file, from the start of a line where it holds one.
@@ -869,19 +1228,32 @@ size_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most) {
     return d.length;
 }
 
-/// A picture inside `folder` as a `data:` address.
-size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path, size_t path_len, uint64_t most) {
+/// A picture inside `folder` as a `data:` address. Whoever wrote the page chose `path`, so it is looked up as a clicked
+/// one is. `clicked`: a program in a terminal chose the folder too.
+size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path, size_t path_len, uint64_t clicked, uint64_t most) {
     g_read = nil;
-    NSString *dir = [NSURL fileURLWithPath:str(folder, folder_len)].URLByResolvingSymlinksInPath.path;
-    NSURL *file = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:str(path, path_len)]].URLByStandardizingPath.URLByResolvingSymlinksInPath;
-    NSString *type = @{ @"png" : @"png", @"jpg" : @"jpeg", @"jpeg" : @"jpeg", @"gif" : @"gif", @"webp" : @"webp" }[file.pathExtension.lowercaseString];
-    NSDictionary *about = [NSFileManager.defaultManager attributesOfItemAtPath:file.path error:nil];
-    if (!type || ![file.path hasPrefix:[dir stringByAppendingString:@"/"]] || ![about.fileType isEqual:NSFileTypeRegular]) return 0;
-    if (about.fileSize * 4 / 3 + 64 > most) return 0;
-    NSString *data = [[NSData dataWithContentsOfURL:file] base64EncodedStringWithOptions:0];
-    if (!data.length) return 0;
-    g_read = [[NSString stringWithFormat:@"data:image/%@;base64,%@", type, data] dataUsingEncoding:NSUTF8StringEncoding];
-    return g_read.length;
+    @autoreleasepool {
+        NSString *from = str(folder, folder_len), *dir = nil, *file = nil;
+        NSString *want = [NSString stringWithFormat:@"%@/%@", from, str(path, path_len)];
+        struct stat st;
+        OFFLINE;
+        char real[PATH_MAX];
+        NSString *trusted = !clicked && realpath(from.fileSystemRepresentation, real) ? str((const uint8_t *)real, strlen(real)) : nil;
+        Mounts m = mounts_now(trusted);
+        BOOL inside = walk(from, &m, &dir, &st) == kFolder && walk(want, &m, &file, &st) == kFile &&
+            [file hasPrefix:[dir isEqualToString:@"/"] ? dir : [dir stringByAppendingString:@"/"]];
+        mounts_free(&m);
+        if (!inside || ![@[ @"png", @"jpg", @"jpeg", @"gif", @"webp" ] containsObject:file.pathExtension.lowercaseString]) return 0;
+        int why = kNothing;
+        int fd = open_own(file, most > 64 ? (most - 64) / 4 * 3 : 0, trusted, &st, &why);
+        if (fd < 0) return 0;
+        NSData *d = read_from(fd, 0, (size_t)st.st_size);
+        close(fd);
+        NSString *kind = picture_kind(d);
+        if (!kind) return 0;
+        g_read = [[NSString stringWithFormat:@"data:image/%@;base64,%@", kind, [d base64EncodedStringWithOptions:0]] dataUsingEncoding:NSUTF8StringEncoding];
+        return g_read.length;
+    }
 }
 
 size_t agb_page_take(uint8_t *out, size_t cap) {
@@ -1715,7 +2087,8 @@ void agb_activate(void) {
     [NSApp activateIgnoringOtherApps:YES];
 }
 
-/// What the window library's delegate leaves out: the Dock's menu, and files given by Finder, the Dock or `open -a`.
+/// What the window library's delegate leaves out: the Dock's menu, files given by Finder, the Dock or `open -a`, and links to
+/// a session from other apps.
 @interface UiAppDelegate : NSObject
 @end
 
@@ -1734,12 +2107,19 @@ void agb_activate(void) {
     for (NSURL *url in urls) if (url.fileURL && url.path) [paths addObject:url.path];
     // At launch they come before the app has a window, and wait in the queue for it.
     if (paths.count) post(g_menu_host, g_menu_wake, @{ @"kind" : @"open", @"paths" : paths });
+    // Of several only the last could stay on screen.
+    NSString *link = nil;
+    for (NSURL *url in urls) if ([url.scheme.lowercaseString isEqual:@"agterm"]) link = url.absoluteString;
+    if (link) post(g_menu_host, g_menu_wake, @{ @"kind" : @"link", @"link" : link });
 }
 @end
 
 void agb_open_test(const uint8_t *paths, size_t paths_len) {
     NSMutableArray<NSURL *> *urls = [NSMutableArray new];
-    for (NSString *path in [str(paths, paths_len) componentsSeparatedByString:@"\n"]) if (path.length) [urls addObject:[NSURL fileURLWithPath:path]];
+    for (NSString *path in [str(paths, paths_len) componentsSeparatedByString:@"\n"]) {
+        NSURL *url = [path hasPrefix:@"/"] ? [NSURL fileURLWithPath:path] : [NSURL URLWithString:path];
+        if (path.length && url) [urls addObject:url];
+    }
     [(id<NSApplicationDelegate>)NSApp.delegate application:NSApp openURLs:urls];
 }
 
