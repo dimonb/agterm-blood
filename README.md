@@ -748,7 +748,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
   there. It refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only.
-- On Linux an é typed as one character does not find one written as e and an accent.
+- On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
+  length of the text of a HUD.
 - `open` lines in `keymap.conf`; zooming the quick terminal. The action `attach_remote_attention`. The hook
   kind `opener.run`.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
