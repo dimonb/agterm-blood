@@ -117,7 +117,12 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 | `pendingMessages`, `scratchPendingMessages` | Messages not acknowledged yet. For a pane of another Mac, those waiting there at its last report |
 | `scratchCwd` `progress` | Also of a scratch terminal out of sight; `progress` has overlays too |
 | `quickVisible` | The same in every window |
+| `pickPending`, `askPending` | The picker open in the window, and its question of the `gui` style. A session has `pick` and `ask` for what is bound to it |
 | `canGoBack` `canGoForward` `idleMs` | Of the window; `idleMs` only once there was a key or a click |
+
+`pick.open` takes rows as agterm does: `search` is text a query finds and nobody sees, and `status`, `statusColor` and
+`statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever
+session is selected there, and ends with it. `follow` raises the window and selects nothing.
 
 `version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
 A binary from `make build` has no bundle and tells only its version.
@@ -382,7 +387,7 @@ command closes always wait and come back together: `session.undo` takes the id o
 one. `workspace.delete` from a script is final too; a workspace deleted in the app comes back with one undo. A companion
 that closed with its parent comes back by the parent's id.
 
-A session comes back in the window that has its parent or its workspace, else in the one that `recent.open` names, else in
+A session comes back in the window that has its parent or its workspace, else in the one named by `--window`, else in
 the one it was closed in, else in the one in front; never in a remote window. Its scratch terminal and its overlay end with
 the close and do not come back, unlike in agterm. After a close the last used session of the same workspace comes on
 screen, if the sidebar shows one there, else the last used one that it shows anywhere.
@@ -625,11 +630,12 @@ remote window takes no folders, as its sessions run on the other Mac.
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
-  --no-reveal`, `font` with a target, window or pane when no page is there, `theme set
-  NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with
-  `--pane`, `--pane-id` or `--style gui`, `session hud` with `--font-size`, `--size-percent`, `--sticky`,
-  `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace,
-  `--op-id` and `--attach-pending`.
+  --no-reveal`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick result` and
+  `pick cancel` with `--window`, `ask open` with `--pane`, `--pane-id` or `--style gui` (only `askPending` in `tree`
+  tells of that one), `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme
+  set` without a name, `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+- A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
+  written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
 - `open` lines in `keymap.conf`; zooming the quick terminal. The actions `rename_window` and `delete_window`. The hook
   kind `opener.run`.
