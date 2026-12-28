@@ -273,7 +273,7 @@ Settings ▸ Behavior, for the scroll speed Settings ▸ Terminal, for `session_
 |---|---|---|
 | `new_session_directory` | `current`, `home`, `custom` | Where a session from ⌘T, a menu or a "+" starts: in the directory of the terminal in focus, at home, or in `new_session_custom_directory`, which may begin with `~`. In a remote window the directory is one over there, and the one in focus is that of the host when this Mac does not know it. A shell that cannot start in its directory starts at home instead, with a message, and runs nothing there. A new window starts in the directory of the terminal in focus whatever is set here, and a companion in that of its session |
 | `new_session_placement` | `end`, `after-current` | At the end of its workspace, or after the selected session and its companions when that is in the workspace |
-| `confirm_close` | `true`, `false` | Whether closing a session, a window or a workspace asks while a shell in it runs, idle or not |
+| `confirm_close` | `true`, `false` | Whether closing a session or a workspace asks while a shell in it runs, idle or not, and closing or deleting a window whenever it has sessions, also one of another Mac |
 | `confirm_quit` | `true`, `false` | The same for quitting. Without this line quitting goes by `confirm_close`; changing that in Settings first writes this line, so that quitting stays as it is. "Don't ask again" in the question turns it off |
 | `close_undo` | `true`, `false` | Without undo a closed session's shells end at once. It is still among the closed sessions. In a remote window the host's setting says whether the shells wait, and the one here whether Undo Close is offered |
 | `scroll_speed` | `1` to `10` | How many times further a wheel or a trackpad scrolls, in the history and in programs that follow the mouse. Those get at most 16 lines at once, which a notch of a wheel reaches at `6` |
@@ -603,6 +603,15 @@ workspace, but not in another window that has a dialog, the dashboard or a zoome
 are about the sessions of its host.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
+**File ▸ Rename Window…** and **Delete Window**, the same rows of the palette and the actions `rename_window` and
+`delete_window` in `keymap.conf`, which have no key at first, are about the window in front, and do nothing from the quick
+terminal. A window without a name goes by what it shows. An empty name leaves the one it has, and `window rename` and
+`workspace rename` refuse one, while an empty `session rename` brings the session's automatic name back. Deleting a window
+closes it for good, as closing it does, except that the last window cannot be deleted.
+
+`window new --minimized` opens a window in the Dock. After that, and after `window minimize`, commands without a target go
+to a window that is not in the Dock, if there is one.
+
 The Dock icon's menu acts on the window that had the focus last: a new session or window, the quick terminal, the
 dashboard, up to ten recent sessions, and the sessions that need attention.
 
@@ -619,17 +628,15 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
-- Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
-  --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME
-  --dark`, `pick result` and `pick cancel` with `--window`, `ask open` with `--pane`, `--pane-id` or `--style gui` (only
-  `askPending` in `tree` tells of that one), `session hud` with `--font-size`, `--size-percent`, `--sticky`,
-  `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and
+- Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `session close
+  --undoable`, `font` with a target, window or pane when no page is there, `theme set NAME --dark`, `pick result` and
+  `pick cancel` with `--window`, `ask open` with `--pane`, `--pane-id` or `--style gui` (only `askPending` in `tree`
+  tells of that one), `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `theme set` without a name, `session lead`, `root` as a workspace, `--op-id` and
   `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
-- `open` lines in `keymap.conf`; zooming the quick terminal. The actions `rename_window` and `delete_window`. The hook
-  kind `opener.run`.
+- `open` lines in `keymap.conf`; zooming the quick terminal. The hook kind `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
   `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
