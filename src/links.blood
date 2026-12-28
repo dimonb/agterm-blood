@@ -30,8 +30,8 @@ priv enum LiHow { Plain, Browser, Reveal }
 @derive(Eq, Show)
 priv enum LiRoute {
     Nothing,
-    /// A path that is not looked at: it could mount a disk of another machine.
-    Barred,
+    /// A path that is not looked at, and why.
+    Barred(str),
     Web(str),
     /// The id of a session.
     Session(str),
@@ -51,10 +51,19 @@ priv struct LiFound {
     priv line: u64,
 }
 
-/// What `NvSys.path_look` and `path_open` answer.
+/// What `NvSys.path_look` and `path_open` answer: change with the `enum` in native.m.
 priv const LI_MISSING: u64 = 0u64
 priv const LI_FILE: u64 = 1u64
+priv const LI_FOLDER: u64 = 2u64
+priv const LI_OTHER: u64 = 3u64
 priv const LI_BARRED: u64 = 4u64
+priv const LI_AWAY: u64 = 5u64
+priv const LI_LARGE: u64 = 6u64
+priv const LI_FALSE: u64 = 7u64
+
+/// The cell of a pane where the pointer rests, and whether the hint there is from `li_hint`.
+@derive(Copy)
+priv struct LiPointed { priv win: u64, priv pane: PaneId, priv row: u64, priv col: u64, priv ours: bool = false }
 
 /// The largest files that a click opens as a page, agterm's limits: text, markdown and HTML, and pictures and PDFs.
 priv const LI_MAX_TEXT: u64 = 4_194_304u64
@@ -204,7 +213,8 @@ priv fn li_route(c: LiClick, home: str, own: str) -> LiRoute {
     if li_session(c.text) is .Some(id) { return .Session(id) }
     if li_path(c, home, own) is .Some(path) {
         // A guard that refuses the path itself refuses all its shorter forms too.
-        if li_guard(path) is .None { return .Barred }
+        if li_masked(path) || path.len() > LI_MAX_LINK { return .Barred("the path is too long or has characters that do not show") }
+        if li_guard(path) is .None { return .Barred("the path can lead to another machine") }
         return .Files(li_places(path, c.line))
     }
     if !ui.terminal.is_safe_uri_scheme(c.text) || li_file(c.text) { return .Nothing }
@@ -241,9 +251,9 @@ priv fn li_kind(path: str) -> Option<PgKind> {
     if !name.contains(" ") && LI_NAMES.contains(" ${name} ") { .Some(.Text) } else { .None }
 }
 
-/// How `path_open` looks at the file of a page, and how large it may be.
+/// How `path_open` looks at the file of a page, and how large it may be; for a log, how much of its end is read.
 priv fn li_form(p: PgPage) -> (u64, u64) {
-    if p.log { return (3u64, LI_MAX_TEXT) }
+    if p.log { return (3u64, VW_LOG_BYTES) }
     match p.kind { .Image => (1u64, LI_MAX_MEDIA), .Pdf => (2u64, LI_MAX_MEDIA), _ => (0u64, LI_MAX_TEXT) }
 }
 
@@ -252,9 +262,9 @@ priv fn li_refused(code: u64, p: PgPage) -> str {
     match code & 255u64 {
         LI_FILE => "",
         LI_BARRED => "not opened: ${p.source} is on a disk of another machine",
-        5u64 => "not opened: ${p.source} is not on this Mac yet",
-        6u64 => "${p.source} is too large to show",
-        7u64 => "${p.source} is not what its name says",
+        LI_AWAY => "not opened: ${p.source} is not on this Mac yet",
+        LI_LARGE => "${p.source} is too large to show",
+        LI_FALSE => "${p.source} is not what its name says",
         _ => "cannot read ${p.source}",
     }
 }
@@ -267,10 +277,11 @@ priv fn li_load(p: PgPage) -> str needs { NvSys } {
     let why: str = li_refused(code, p)
     if !why.is_empty() { return why }
     if p.kind == .Image || p.kind == .Pdf {
-        let _ = NvSys.page_load(p.view, 1u64, nv(p.source).view_of(), nv(p.source).view_of())
+        // From the bytes that were just judged, so that no other file can take the place of this one.
+        let _ = NvSys.page_load(p.view, 4u64, [], [])
         return ""
     }
-    let text: str = vw_take(if p.log { NvSys.file_tail(nv(p.source).view_of(), VW_LOG_BYTES) } else { code >> 8u64 })
+    let text: str = vw_take(code >> 8u64)
     let _ = NvSys.page_load(p.view, 3u64, nv(li_sealed(if p.kind == .Html { text } else { pg_html(p, text) })).view_of(), [])
     ""
 }
@@ -303,10 +314,10 @@ priv fn li_page(kind: PgKind, place: LiPlace) -> PgPage {
     PgPage { look: VwState { following: log, expand: !log && (form == .Csv || form == .Tsv) }, ..page }
 }
 
-/// How much of the session a page of a clicked file takes, 0 for all. A picture leaves some of the session in sight.
-priv fn li_percent(kind: PgKind, links: str) -> u64 {
+/// How much of the session a clicked page takes, 0 for all. A picture leaves some of the session in sight.
+priv fn li_percent(kind: PgKind, links: str, how: LiHow) -> u64 {
     if kind == .Image { return 80u64 }
-    if links == "browser" { return 95u64 }
+    if links == "browser" || how == .Browser { return 95u64 }
     for l in LK_LINKS { if l.0 == links { return l.1 } }
     0u64
 }
@@ -321,9 +332,13 @@ priv fn li_under_pane(t: TrTree, pane: PaneId) -> Option<u64> {
 priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), c.win) else { return }
     let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, c.pane)
+    if far is .Some(f) && li_names_file(c.text, c.line) { bt_set_toast(mut app, c.win, "The file is on ${f.0}", now_ns); return }
     let route: LiRoute = li_route(if far is .Some(_) { LiClick { cwd: "/", ..c.clone() } } else { c.clone() }, app.home, app.local_host)
     match route {
-        .Nothing => {}
+        // A path in a session of ssh, say. One from a HUD has no folder and is no link.
+        .Nothing => if !c.hud && c.cwd.is_empty() && li_names_file(c.text, c.line) {
+            bt_set_toast(mut app, c.win, "Not opened: this terminal is not in a folder of this Mac", now_ns)
+        },
         .Session(id) => {
             if c.how == .Reveal || c.hud || app.wins[wi].model.is_quick || li_under_pane(app.wins[wi].model.tree, c.pane) is .None { return }
             let why: str = li_go(mut app, id, if far is .Some(f) { f.0.clone() } else { "" }, mux, now_ns)
@@ -332,20 +347,26 @@ priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) need
         .Web(url) => {
             if c.how == .Browser || c.hud || app.agent.look.links == "browser" || !lk_open(mut app, c.win, c.pane, url, mux, now_ns) { li_out(mut app, .Url(url.clone())) }
         }
-        .Barred => bt_set_toast(mut app, c.win, "Not opened: the path can lead to another machine", now_ns),
+        .Barred(why) => bt_set_toast(mut app, c.win, "Not opened: ${why}", now_ns),
         .Files(places) => {
-            if far is .Some(f) { bt_set_toast(mut app, c.win, "The file is on ${f.0}", now_ns); return }
             for place in places {
                 let is: u64 = NvSys.path_look(nv(place.path).view_of())
                 if is == LI_MISSING { continue }
                 if is == LI_BARRED { bt_set_toast(mut app, c.win, "Not opened: the file is on a disk of another machine", now_ns); return }
-                if is == LI_FILE && c.how != .Reveal && !c.hud && li_open(mut app, wi, c.pane, place, mux, now_ns) { return }
+                // Finder would fetch it.
+                if is == LI_AWAY { bt_set_toast(mut app, c.win, "Not opened: it is not on this Mac yet", now_ns); return }
+                if is == LI_FILE && c.how != .Reveal && !c.hud && li_open(mut app, wi, c.pane, place, c.how, mux, now_ns) { return }
                 li_out(mut app, .File { path: place.path.clone(), line: .None, col: .None })
                 return
             }
             if places.len() > 0u64 { bt_set_toast(mut app, c.win, "No such file: ${ch_sanitize_long_middle(places[places.len() - 1u64].path, 80u64)}", now_ns) }
         }
     }
+}
+
+/// Whether a link clicked in a session of another Mac is for a file, which only that Mac can judge.
+priv fn li_names_file(text: str, line: u64) -> bool {
+    li_file(text) || li_path(LiClick { win: 0u64, pane: PaneId { raw: 0u64 }, text: text.clone(), line, cwd: "/" }, "/", "") is .Some(_)
 }
 
 /// Gives an address to the browser or shows a file in Finder. A hidden test run only notes what it would do.
@@ -355,13 +376,13 @@ priv fn li_out(mut app: BtApp, target: ui.terminal.LinkTarget) needs { ui.deskto
 }
 
 /// Shows a file over the session of `pane`. `false` when no page shows such a file, or there is no room for one.
-priv fn li_open(mut app: BtApp, wi: u64, pane: PaneId, place: LiPlace, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+priv fn li_open(mut app: BtApp, wi: u64, pane: PaneId, place: LiPlace, how: LiHow, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
     let .Some(kind) = li_kind(place.path) else { return false }
     let page: PgPage = li_page(kind, place)
     let (form, most): (u64, u64) = li_form(page)
     // Before a page that was left hidden gives way for it.
     if NvSys.path_open(nv(page.source).view_of(), form, most) & 255u64 != LI_FILE { return false }
-    lk_show(mut app, wi, pane, page, li_percent(kind, app.agent.look.links), mux, now_ns)
+    lk_show(mut app, wi, pane, page, li_percent(kind, app.agent.look.links, how), mux, now_ns)
 }
 
 /// Goes to the session that a link names, and returns why not. In a pane of another Mac the id is one of that Mac's, `host`, and
@@ -566,9 +587,23 @@ priv fn li_click(mut app: BtApp, wi: u64, from: LiFrom, text: str, line: u64, mo
         c.cwd = li_cwd(app, wi, pi)
     }
     c.how = li_how(mods, app.agent.look.links, captured)
-    if li_route(LiClick { cwd: if hud { "" } else { "/" }, ..c.clone() }, app.home, app.local_host) is .Nothing { return false }
+    let away: bool = rm_pane(app.wins[wi].model.tree, pane) is .Some(_) && li_names_file(text, line)
+    if !away && li_route(LiClick { cwd: if hud { "" } else { "/" }, ..c.clone() }, app.home, app.local_host) is .Nothing { return false }
     app.agent.clicked.push(c)
     true
+}
+
+/// Follows a link that the terminal itself found under a press at a cell, as it does while its find bar is open, with the keys
+/// held. The text comes from the cell: the terminal has made a full path of its own, also in a folder of another machine.
+priv fn li_found(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64, mods: vt.KeyMods, mut actions: Vec<ui.terminal.PaneAction>) {
+    let rest: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    for a in std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>()) {
+        if a is .OpenLink(_) {
+            let pane: PaneId = app.wins[wi].model.panes[pi].id
+            if li_at(app.wins[wi].model.panes[pi].state, row, col) is .Some(l) { let _ = li_click(mut app, wi, .Pane(pane), l.text, l.line, mods) }
+        } else { rest.push(a.clone()) }
+    }
+    actions = rest
 }
 
 /// Where the shell of a pane is, by its own word. One that is on another machine now, over ssh, is nowhere here.
@@ -598,4 +633,19 @@ priv fn li_hint(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64) {
         row: found.row, start_col: found.from, end_col: found.to, target: .File { path: shown, line: .None, col: .None },
     })
     app.wins[wi].model.panes[pi].state.dirty = true
+    app.agent.pointed = .Some(LiPointed { win: app.wins[wi].model.win_id, pane: c.pane, row, col, ours: true })
+}
+
+/// ⌘ went down or up while the pointer rests on a cell of a pane: the hint comes and goes with it. What the terminal shows by
+/// itself stays.
+priv fn li_keys(mut app: BtApp, win_id: u64, held: bool) {
+    let .Some(p) = app.agent.pointed.clone() else { return }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if p.win != win_id { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p.pane) else { return }
+    if held { li_hint(mut app, wi, pi, p.row, p.col) } else if p.ours {
+        app.wins[wi].model.panes[pi].state.hover = .None
+        app.wins[wi].model.panes[pi].state.dirty = true
+        app.agent.pointed = .Some(LiPointed { ours: false, ..p })
+    }
 }

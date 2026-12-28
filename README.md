@@ -414,21 +414,32 @@ when the app quits, crashes or is replaced, and the next start finds it again wi
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
 A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
-Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app; a scratch runs
-under such a process all the same, so that another Mac can show it.
-`AGTERM_BLOOD_HOLD=0` turns this off.
+Closing a session ends its shell. A scratch terminal outlives the app too: after a start it is hidden, and shown again it
+has its history. Overlays and the quick terminal end with the app. `AGTERM_BLOOD_HOLD=0` turns this off, for scratch
+terminals as well: then a start brings none back.
+
+When the shell of a session with companions exits, a fresh one starts in the same pane and directory, and the companions
+stay. Another Mac that shows the session connects to the new shell. A fresh one that ends within two seconds closes the
+session with its companions; Open Recent has them. Without companions the session closes, and of a split the other pane
+stays.
 
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, the
 shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
 after that a reopened session starts new ones. As in agterm, a script has to ask for this: `session close` and `session
 terminate` end the shells at once, with `--undoable` they wait and the answer has an `undoID`. Several sessions that one
-command closes always wait and come back together: `session.undo` takes the id of any of a window, `recent.open` opens
-one. `workspace.delete` from a script is final too; a workspace deleted in the app comes back with one undo. A companion
-that closed with its parent comes back by the parent's id.
+command closes always wait and come back together: `session.undo` takes the id of any of a window and shows the one that
+was on screen, `recent.open` opens one. A companion that closed with its parent comes back by the parent's id. A final close of the last session ends its
+shell although the app quits with it, and the next start does not open that session.
+
+A deleted workspace, an empty one too, is one entry of kind `workspace` with all its sessions; rows of other Macs keep
+entries of their own. Reopened it brings back its name, tint and place in the focus filter, stands last, and shows the
+session that was selected in it. If it is there again, it takes in the sessions it misses. `workspace.delete` from a script
+is final too; a workspace deleted in the app comes back with one undo, and until the time for that is over it goes where it
+was, also from the list.
 
 A session comes back in the window that has its parent or its workspace, else in the one named by `--window`, else in
-the one it was closed in, else in the one in front; never in a remote window. Its scratch terminal and its overlay end with
-the close and do not come back, unlike in agterm. After a close the last used session of the same workspace comes on
+the one it was closed in, else in the one in front; never in a remote window. Its scratch terminal comes back only while
+its shells still run, and its overlay never does. After a close the last used session of the same workspace comes on
 screen, if the sidebar shows one there, else the last used one that it shows anywhere.
 
 `zmx.list` shows these processes, `zmx.screen` prints one's screen without joining it, and `zmx.prune` ends the
@@ -536,6 +547,8 @@ The pointer on a link in the terminal shows where it leads, at the bottom of the
 that follows every move of the mouse, as Claude Code does, shows links in its own way: there this comes only with ⌘ or
 Shift held. A path without a line number and a link to a session are links too, and show it only with ⌘.
 
+A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
+
 ## Links
 
 - A web address opens in the browser, or over the session: "Open links in" in Settings or `browser links` says where, and
@@ -550,16 +563,16 @@ Shift held. A path without a line number and a link to a session are links too, 
   `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
 
 A program in the terminal picks the text of a link, so the app does not trust it (`src/links.blood`). A path that could
-mount a disk of another machine, as in `/net` or `/home`, is not looked at, not even behind a symbolic link; neither is a
-file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture or a
-PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF. A clicked HTML file shows
-only what is in it: no scripts, no other files, no network.
+mount a disk of another machine, as in `/net` or `/home`, is not looked at, not even behind a symbolic link; neither is
+a file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture
+or a PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF; of a log clicked
+without a line only the end is read, so it may have any length. Any other file is only selected in Finder. A clicked
+HTML file shows only what is in it: no scripts, no other files, no network.
 
-A path in plain text ends at a space; one with spaces can be linked with OSC 8. A file link in a session of another Mac
+A path in plain text ends at a space; one with spaces can be linked with OSC 8. While the find bar is open, only web
+addresses, `path:line` and OSC 8 links to the web or to a `file:` can be clicked. A file link in a session of another Mac
 opens nothing yet: the file is there. Links in an overlay's program or in the quick terminal only select a file in Finder
 or go to the browser.
-
-A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
 
 ## Programs and the clipboard
 
@@ -676,6 +689,11 @@ held, and until half a second after it is let go. Held down, the keys that go to
 repeat, and so do those for the font size, the size of a split, scrolling and text; those that open, close or switch something
 do not.
 
+⌘D splits a session side by side and ⌘⇧D one above the other. In a split session the key of the way it stands hides or shows
+the second pane, and the other one turns it. Over the scratch terminal both only hide that, and an overlay over the whole
+session stops them, with a message; `session.split` acts under either. A double click on the divider makes both panes the same size. `session.swap` and
+**Swap Panes** leave the divider where it is and, while one pane is hidden, the other one on screen.
+
 ⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
 
 ⌘W closes one thing at a time, whatever lies on top: a palette, dialog or question, the zoom, the quick terminal (which it
@@ -695,9 +713,9 @@ percentage. A bar goes away by itself 15 seconds after the last report.
 The menus **File**, **View** and **Navigate** hold the commands of the palette with the keys they have now. A key that
 follows another one, or the leader, or that a row of macOS has too, is not shown. A row is off where its command would do
 nothing. Under a dialog, the dashboard or a zoomed terminal most are off, but not font sizes, the reloads, the zoom, Help
-and what closes the dashboard. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions in the window that has their
-workspace, else in the one they were closed in, but not in another window that has a dialog, the dashboard or a zoomed
-terminal open. In a remote window both are about the sessions of its host.
+and what closes the dashboard. **File ▸ Open Recent** and ⇧⌘T reopen closed sessions and deleted workspaces in the window
+that has their workspace, else in the one they were closed in, but not in another window that has a dialog, the dashboard
+or a zoomed terminal open. In a remote window both are about what its host closed.
 **Navigate ▸ Snoozed** has a submenu for each snoozed session of all windows: wake it, or change its time and what wakes it.
 
 **File ▸ Rename Window…** and **Delete Window**, the same rows of the palette and the actions `rename_window` and
@@ -736,6 +754,6 @@ remote window takes no folders, as its sessions run on the other Mac.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
-- `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
+- A closed window is not kept in `recent.list`.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
