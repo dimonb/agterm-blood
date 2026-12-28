@@ -11,6 +11,8 @@ priv enum RmKind {
     Choose,
     Attach,
     New,
+    /// A new shell in the pane `daemon`.
+    Restart,
     Split,
     /// Only mirror the listing.
     Refresh,
@@ -43,10 +45,15 @@ priv struct RmJob {
     priv group: bool,
     /// With `Shown`, the answer already in hand.
     priv reply: str = "",
-    /// With `Rename` the row's id here, with `Terminate` the number of the `RmEnding`, with `Told` the reason, which is
+    /// The command about the row `row` that this does, see `origin.blood`; "" for any other request.
+    priv cmd: str = "",
+    /// The tint its new row gets here, and on what.
+    priv tint: str = "",
+    priv tint_on: u8 = 1u8,
+    /// With `Rename` and `cmd` the row's id here, with `Terminate` the number of the `RmEnding`, with `Told` the reason, which is
     /// `split` for a split.
     priv row: str = "",
-    /// With `Told` the pane it is about, by the name of its holder there; for a split `on` or `off`.
+    /// With `Told` and `Restart` the pane it is about, by the name of its holder there; for a split `on` or `off`.
     priv daemon: str = "",
     /// The id here of the row whose split the host follows.
     priv split_row: str = "",
@@ -200,6 +207,7 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 if s.status_since_ms > 0u64 { w.field_f64("statusSince", s.status_since_ms.to_f64() / 1000.0f64) }
             }
             ec_entry(mut w, s)
+            og_scratch_node(mut w, app.agent, s)
             if s.unseen > 0u64 { w.field_u64("unseen", s.unseen) }
             w.field_u64("notices", s.notices)
             if s.flagged { w.field_bool("flagged", true) }
@@ -524,7 +532,7 @@ priv fn rm_report(
     let conn: u64 = job.conn
     let win_id: u64 = job.win_id
     // What the request did stands, even if the listing after it did not come.
-    let res: CaRes = if !why.is_empty() && !job.reply.is_empty() { .Result(job.reply.clone()) } else if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else { .Fail("${job.host}: ${why}") }
+    let res: CaRes = if !why.is_empty() && !job.reply.is_empty() { .Result(job.reply.clone()) } else if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else { .Fail(og_why(job, why, ok)) }
     match res {
         .Later => {}
         _ if conn != 0u64 => app.agent.remote.replies.push((conn, ca_line(res))),
@@ -541,12 +549,24 @@ priv fn rm_relist(mut agent: BtAgent, job: RmJob, move kind: RmKind, session: st
     next.workspace = job.workspace.clone()
     next.select = job.select
     next.reply = reply.clone()
-    match rm_send(mut agent, move next, RM_LIST) { .Fail(e) => .Fail(e.clone()), _ => .Later }
+    next.cmd = job.cmd.clone()
+    next.row = job.row.clone()
+    next.tint = job.tint.clone()
+    next.tint_on = job.tint_on
+    match rm_send(mut agent, move next, RM_LIST) {
+        .Fail(_) if !job.cmd.is_empty() && !reply.is_empty() => .Result(reply.clone()),
+        .Fail(e) => .Fail(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, session, e) }),
+        _ => .Later,
+    }
 }
 
 priv fn rm_finish(
     mut app: BtApp, move job: RmJob, root: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
+    if (job.kind is .Forward) && job.cmd == "session.scratch" {
+        og_forget_scratch(mut app, job.row)
+        return rm_relist(mut app.agent, job, .Shown, job.row, "{\"id\":\"${job.row}\"}")
+    }
     if job.kind is .Rename {
         rh_renamed(mut app, job)
         return rm_relist(mut app.agent, job, .Shown, "", "{\"id\":\"${job.row}\"}")
@@ -557,6 +577,7 @@ priv fn rm_finish(
         return rm_relist(mut app.agent, job, .Shown, made, if said is .Some(r) { r.encode() } else { "{}" })
     }
     let .Some(result) = root.get("result") else { return .Fail("${job.host} gave no result") }
+    if job.kind is .Restart { return rm_relist(mut app.agent, job, .Shown, "", og_restarted(mut app, job, result)) }
     if job.kind is .New || job.kind is .Split {
         // The other side did it; its listing says what to show.
         let made: str = ca_str(result, "id") ?? job.session
@@ -578,6 +599,7 @@ priv fn rm_finish(
         .Open => mi_open(mut app, job, remote, mux, now_ns),
         .Shown => {
             rm_mirror(mut app, job.host, root, true, mux, now_ns)
+            if job.cmd == "session.restart" { rm_revive(mut app, job.host, false, mux, now_ns) }
             if bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_session(app.wins[wi].model.tree, job.session) is .Some(si) && job.select {
                 sn_open(mut app.wins[wi].model.tree, si)
                 let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
@@ -630,7 +652,9 @@ priv fn rm_attach(
     mut app: BtApp, job: RmJob, list: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return .Fail("no such window") }
-    let .Some(entry) = rm_entry(list, job.session) else { return .Fail("${job.host} has no session ${job.session} to attach") }
+    let .Some(entry) = rm_entry(list, job.session) else {
+        return .Fail(if job.cmd.is_empty() { "${job.host} has no session ${job.session} to attach" } else { og_unshown(job, job.session, "the host does not list it") })
+    }
     if job.group && ca_str(entry, "parent") is .Some(_) { return .Fail("${job.session} is a companion") }
     let up: str = ""
     if ca_str(entry, "parent") is .Some(p) {
@@ -643,7 +667,9 @@ priv fn rm_attach(
         }
         if hits != 1u64 { up = "" }
     }
-    let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(e) }
+    if !job.cmd.is_empty() { up = match og_parent(app.wins[wi].model.tree, job) { .Ok(p) => p.clone(), .Err(e) => return .Fail(og_unshown(job, job.session, e)) } }
+    let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, job.session, e) }) }
+    if !job.cmd.is_empty() { og_settle(mut app.wins[wi].model.tree, job, id) }
     let members: std.json.Writer = std.json.Writer.new()
     members.begin_array()
     if job.group && entry.get("companions") is .Some(all) {
@@ -671,6 +697,7 @@ priv fn rm_attach(
             bt_realize_active(mut app, job.win_id, mux, now_ns)
         }
     }
+    if !job.cmd.is_empty() { return og_made(app.wins[wi].model.tree, job, id) }
     if !job.group { return .Id(id) }
     .Result("{\"id\":\"${id}\",\"remoteGroup\":{\"membershipKnown\":true,\"companions\":${std.json.Writer.finish(move members)}}}")
 }
@@ -944,7 +971,11 @@ priv fn rm_mirror(
                 ec_bars(mut app.wins[wi].model, si, panes)
                 ec_mail(mut app.wins[wi].model.tree.sessions[si], panes)
             }
+            let scratch: str = og_scratch_said(e)
+            let turned: bool = scratch != far.scratch
+            far.scratch = scratch.clone()
             app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+            if turned { og_scratch_apply(mut app, wi, si, scratch, mux, now_ns) }
         }
         if grew {
             let win_id: u64 = app.wins[wi].model.win_id
@@ -987,8 +1018,17 @@ priv fn rm_pane(t: TrTree, pane: PaneId) -> Option<(str, str)> {
     for s in t.sessions {
         let .Some(f) = s.far else { continue }
         for p in s.panes { if p.pane == pane && !p.far.is_empty() { return .Some((f.host.clone(), p.far.clone())) } }
+        for c in s.covers { if c.pane == pane && !c.far.is_empty() { return .Some((f.host.clone(), c.far.clone())) } }
     }
     .None
+}
+
+/// The panes of a row that show a holder of another Mac, its scratch terminal included.
+priv fn rm_far_panes(s: TrSession) -> Vec<PaneId> {
+    let out: Vec<PaneId> = Vec.new<PaneId>()
+    for p in s.panes { if !p.far.is_empty() { out.push(p.pane) } }
+    for c in s.covers { if !c.far.is_empty() { out.push(c.pane) } }
+    out
 }
 
 /// What the end of its ssh means for an attached pane. `.None` for any other pane.

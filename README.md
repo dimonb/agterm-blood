@@ -284,6 +284,9 @@ brings the parent back. `tree` reports `snoozeWake`, `snoozeShowing` and `snooze
 for a snooze of its own, and the setting as `snoozeWakeMode`. What is created or moved under a snoozed parent is away
 with it.
 
+A snooze is this Mac's own. In a remote window, and on a row from another Mac, it puts the session away here only: that Mac
+goes on showing it and alerting there, and needs no connection for it.
+
 ## Shells outlive the app
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
@@ -291,7 +294,8 @@ when the app quits, crashes or is replaced, and the next start finds it again wi
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
 A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
-Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app.
+Closing a session ends its shell. Scratch terminals, overlays and the quick terminal end with the app; a scratch runs under such a process all the
+same, so that another Mac can show it.
 `AGTERM_BLOOD_HOLD=0` turns this off.
 
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). For 15 seconds its shells keep
@@ -345,7 +349,11 @@ palette, or use the CLI:
   only there, within its undo time.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
   `--name`, `--wait`, a tint and a place.
-- A new companion or scratch of such a row is a local shell.
+- What is made from such a row is made on its Mac: a duplicate, which comes right after it here, a new companion, a
+  companion's copy and the scratch terminal, which shows and hides in both places. A tint given with it is this Mac's own.
+  `session restart` ends and starts the shell there and wants the pane named, with `--pane left|right` or `--pane-id`; the
+  pane here connects again at once and takes the lead. All of this needs the connection: nothing starts here instead, and
+  when that Mac gave no answer a message says that nobody knows whether it was done. Nothing is asked twice.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
@@ -353,9 +361,9 @@ palette, or use the CLI:
 - `AGTERM_BLOOD_SSH` names another program to run in place of `ssh`.
 
 A remote window shows a whole window of another Mac: `agtermctl window remote open studio.local`, right-click a
-workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, renaming, moving, flagging and closing
-sessions and workspaces there act on that Mac, and its own changes show up here. ⌘W and Detach only hide a session
-here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
+workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, copying, renaming, moving, flagging and closing
+sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show up here.
+⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it back, and Terminate ends it. While the
 Mac can't be reached the last sidebar stays, with the reason on top.
 
 ## Paste and drop
@@ -506,7 +514,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 ## Not there yet
 
 - The iPhone app. A host running the original agterm can't be attached.
-- In a remote window: pages as sessions, `session.swap`, dragging a session in from another window.
+- In a remote window: pages as sessions, dragging a session in from another window.
 - Files and pictures pasted into or dropped on a session of another Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
@@ -520,14 +528,10 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`
   and `delete_window`. The hook kinds `pane.focused`, `progress` and `opener.run`.
-- A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
-  `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - `recent.list` keeps sessions only, not deleted workspaces. A closed window is not kept.
-- `session.companion.duplicate` and `session.restart` refuse a session attached from another Mac, and
-  `session.duplicate` opens a shell of this Mac beside it.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
