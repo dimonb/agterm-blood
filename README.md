@@ -35,7 +35,8 @@ pull request. The macOS parts, `native/*.m` and `make app`, are not built there.
 
 State and the socket live in `~/Library/Application Support/agterm-blood`; settings in
 `~/.config/agterm-blood/config.toml`. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
-socket paths stop at 104 bytes). A second instance on the same directory refuses to start.
+socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
+another file. A second instance on the same directory refuses to start.
 
 ## Linux x86-64 (experimental)
 
@@ -123,6 +124,19 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 `pick.open` takes rows as agterm does: `search` is text a query finds and nobody sees, and `status`, `statusColor` and
 `statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever
 session is selected there, and ends with it. `follow` raises the window and selects nothing.
+
+`ask.open` places its question as agterm does. It lies over its session, or with `pane` or `paneID` over that pane
+alone: the other pane stays usable, and the question takes the keys while its pane has the focus, which a click on it
+gives. One over a pane is out of sight under the scratch terminal, a zoom or the dashboard, and ends with its pane. One
+over the session shows in a zoom too, unlike in agterm. With `style: gui` it is the window's: it takes every key, and
+shares its place with `pick.open`, so while one is open the other is refused. With a `target` that has to be the session
+on screen, and the question ends when another one comes there. `follow` raises the window and selects nothing. The text
+of a question is a field with a caret, a selection, undo and the clipboard; one of several lines grows from 5 rows to
+15, and ⌘Return answers there. Without a default button Return presses the first one that is not the destructive one. A
+question takes no answer for half a second after it comes into sight, and none from the keyboard for half a second after
+it gets the keys other than by a click on it: the key may have been meant for the shell. What is typed goes into its
+field at once. `ask.result`, `ask.cancel`, `pick.result` and `pick.cancel` with a `window` know only what was open in
+that one.
 
 `version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
 A binary from `make build` has no bundle and tells only its version.
@@ -687,10 +701,8 @@ remote window takes no folders, as its sessions run on the other Mac.
   `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `session select --no-reveal`, `font` with a target,
-  window or pane when no page is there, `pick result` and `pick cancel` with `--window`, `ask open` with `--pane`,
-  `--pane-id` or `--style gui` (only `askPending` in `tree` tells of that one), `session hud` with
-  `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It refuses `session lead`, `root`
-  as a workspace, `--op-id` and `--attach-pending`.
+  window or pane when no page is there, `session hud` with `--font-size`, `--size-percent`, `--sticky`, `--no-frame`. It
+  refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only. An é typed as one character does not find one
   written as e and an accent in the `search` text of a row.
 - Input methods and dead keys in the app's own fields: palettes, dialogs, the name in a row.
