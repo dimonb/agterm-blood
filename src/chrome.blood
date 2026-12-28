@@ -46,6 +46,7 @@ priv const PALETTE_SEARCH_HEIGHT_PT: f32 = 56.0
 priv const PALETTE_EMPTY_HEIGHT_PT: f32 = 72.0
 priv const PALETTE_PROMPT_HEIGHT_PT: f32 = 40.0
 priv const PALETTE_HINT_HEIGHT_PT: f32 = 30.0
+priv const PALETTE_HINT_LINE_PT: f32 = 16.0
 /// Palette height outside its list: the search field, its hairline and the sheet contour.
 priv const PALETTE_CHROME_HEIGHT_PT: f32 = PALETTE_SEARCH_HEIGHT_PT + HAIRLINE_PT + 2.0 * SHEET_CONTOUR_PT
 priv const CH_TAB_MAX_W_PT: f32 = 200.0
@@ -140,7 +141,7 @@ priv enum BtOverlay {
 
 /// What the palette lists while no caller's `pick` is open.
 @derive(Copy, Eq, Show)
-priv enum BtPaletteList { Commands, Sessions, Custom, Attention, Snoozed }
+priv enum BtPaletteList { Commands, Sessions, Custom, Attention, Snoozed, Flagged, Focused }
 
 @derive(Copy, Eq, Show)
 priv enum BtMsg {
@@ -319,6 +320,12 @@ priv struct BtWinModel {
     priv palette_typed: bool = false,
     /// The actions open under a row of the snoozed sessions.
     priv palette_menu: Option<PlMenu> = .None,
+    /// The switcher of recent sessions, open while Control is held.
+    priv switcher: Option<SwList> = .None,
+    /// Whether the switcher took the press of Tab, and of Esc, that is still down: its repeats and release are no keys
+    /// for the shell.
+    priv switcher_tab: bool = false,
+    priv switcher_esc: bool = false,
     /// The last key press undid a close, so its repeats are no keys for the shell.
     undid: bool = false,
     /// The caller's `pick.open` list, while the palette shows it instead of the app's own rows.
@@ -1698,6 +1705,8 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .OpenSessions => "rectangle.stack",
         .OpenAttention => "bell",
         .OpenSnoozed => "moon.zzz",
+        .EditFlagged => "flag",
+        .EditFocused => "scope",
         .OpenDocs => "questionmark.circle",
         .Install(_) => "arrow.down.circle",
         .Request(_) => ch_request_symbol(kf_request_name(action)),
@@ -1898,7 +1907,10 @@ priv fn ch_palette_row(
             draw_theme_inks(mut v, theme)
         } else {
             let session = !entry.session.is_empty()
-            if session {
+            let toggles = entry.asks is .Flag | .Focus(_)
+            if pl_ask_symbol(entry) is .Some(symbol) {
+                ch_symbol(mut v, symbol, 20.0, 14.0, if toggles && entry.on && !entry.off { ch_accent(pal, 1.0) } else { icon_ink })
+            } else if session {
                 let weight: u8 = match sb_row_here(m, entry) { .Some(at) => sb_icon_weight(m, m.tree.sessions[at]), .None => entry.weight }
                 ch_symbol(mut v, sb_row_icon(m, entry), 20.0, 14.0, icon_ink, true, .None, weight)
             } else if m.pick is .None {
@@ -1908,6 +1920,7 @@ priv fn ch_palette_row(
                 v.text_box("title", entry.title, .Fill, .Hug, title_style)
                 if !entry.sub.is_empty() { v.text_box("sub", entry.sub, .Fill, .Hug, ch_text_style(mut v, quiet_ink, 11.0, ui.FACE_REGULAR)) }
             }
+            if toggles { return }
             if session { sb_draw_marks(mut v, pal, TrBadge { mark: sb_look(m.cfg, sb_row_mark(m, entry)), unseen: 0u64 }, m.mark_dim) }
             if session || m.pick is .Some(_) { return }
             if names_category {
@@ -1940,6 +1953,8 @@ priv fn palette_names(m: BtWinModel) -> (str, str, str, str) {
         .Custom => ("Run a custom command…", "Custom Commands", "command", "No commands in keymap.conf"),
         .Attention => ("Go to a session that needs attention…", "Show Attention", "session", "No sessions need attention"),
         .Snoozed => ("Go to a snoozed session…", "Go to Snoozed", "session", "No snoozed sessions"),
+        .Flagged => ("Flag or unflag sessions…", "Edit Flagged Sessions", "session", "No matching sessions"),
+        .Focused => ("Add or remove focused workspaces…", "Edit Focused Workspaces", "workspace", "No matching workspaces"),
     }
 }
 
@@ -1997,6 +2012,20 @@ priv fn palette_empty_label(query: str, none: str) -> str {
     if clean.is_empty() { none.clone() } else { "No matches for “${clean}”" }
 }
 
+/// The lines under the rows: their keys, and for the focused workspaces whether the sidebar goes by them.
+priv fn palette_hints(m: BtWinModel) -> Vec<str> {
+    let toggles: str = "Return toggles · Esc closes · Changes apply immediately"
+    match bt_list_shown(m) {
+        .Some(.Snoozed) => ["Return opens · ⌥Return actions · Esc closes"],
+        .Some(.Flagged) => [toggles],
+        .Some(.Focused) => {
+            let tree: bool = !m.tree.flagged_only && m.tree.projection.is_empty()
+            [toggles, "Filter ${if m.tree.focus_filter { "on" } else { "off" }}${if tree { "" } else { ", applies in tree view" }}"]
+        }
+        _ => Vec.new<str>(),
+    }
+}
+
 priv fn bt_draw_palette(
     m: BtWinModel,
     pal: ChPalette,
@@ -2016,8 +2045,10 @@ priv fn bt_draw_palette(
     let list: Option<BtPaletteList> = bt_list_shown(m)
     let space: f32 = card_max_h - PALETTE_CHROME_HEIGHT_PT - 2.0 * PALETTE_LIST_PADDING_PT
     // The keys of its rows, unless the window is too low for them.
-    let hint: bool = list == .Some(.Snoozed) && total > 0u64 && space >= row_h + PALETTE_HINT_HEIGHT_PT
-    let room = std.f32.max(row_h, if hint { space - PALETTE_HINT_HEIGHT_PT } else { space })
+    let hints: Vec<str> = palette_hints(m)
+    let hint_h: f32 = PALETTE_HINT_HEIGHT_PT + hints.len().saturating_sub(1u64).to_f32() * PALETTE_HINT_LINE_PT
+    let hint: bool = !hints.is_empty() && total > 0u64 && space >= row_h + hint_h
+    let room = std.f32.max(row_h, if hint { space - hint_h } else { space })
     let (prompt, name, noun, none): (str, str, str, str) = palette_names(m)
     let grouping: PaletteGrouping = if query.is_empty() && list == .Some(.Commands) { .Grouped } else { .Flat }
     let rows = palette_window(entries, filtered, total, selected, grouping, room, row_h)
@@ -2052,8 +2083,12 @@ priv fn bt_draw_palette(
             }
         }
         if hint {
-            v.row("hint", ui.Box { h: .Fixed { pt: PALETTE_HINT_HEIGHT_PT }, pad: ui.Insets { left: 22.0, top: 2.0, right: 22.0, bottom: 0.0 } }) { mut v =>
-                v.text("keys", "Return opens · ⌥Return actions · Esc closes", ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
+            v.col("hint", ui.Box { h: .Fixed { pt: hint_h }, pad: ui.Insets { left: 22.0, top: 2.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+                for i in 0..hints.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: PALETTE_HINT_LINE_PT } }) { mut v =>
+                        v.text("keys", hints[i], ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
+                    }
+                }
             }
         }
     }
@@ -3285,6 +3320,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
         }
         ds_draw(m, pal, bar_h, mut v)
         bt_draw_toasts(m, pal, bar_h, mut v)
+        sw_draw(m, pal, mut v)
         match m.overlay {
             .None => {}
             .Palette { selected } => bt_draw_palette(m, pal, selected, mut v),

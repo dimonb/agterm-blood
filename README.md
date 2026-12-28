@@ -184,17 +184,17 @@ Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 | `auto_follow_seconds` | `0`, `5`, `10`, `30`, `60`, `300` | After so long without a key or a click the window goes to the session `blocked` longest, once per wait |
 | `auto_follow_from_active` | `true`, `false` | Whether it also leaves a session whose agent is at work |
 
-Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the dashboard or a zoomed
-pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is not followed. From the
-quick terminal the attention keys step in the window behind it.
+Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the switcher, the
+dashboard or a zoomed pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is
+not followed. From the quick terminal the attention keys step in the window behind it.
 
 ## Snoozed sessions
 
 `agtermctl session snooze --for 4h` puts a session and its companions away until then: no row, no sound, no banner, no
 count. Next, previous, back, ⌘1-9, the attention keys, auto-follow, a workspace that is selected and a session that
 closes pass by the snoozed ones. Snoozing the session on screen goes to the most recent one that is left; when there is
-none, it stays there. To open a snoozed session from a palette, a notification, the dashboard, a recent list or with
-`session select` ends its snooze, and its parent's; one that shows while it is blocked keeps it.
+none, it stays there. To open a snoozed session from a palette, a notification, the dashboard, the switcher, a recent
+list or with `session select` ends its snooze, and its parent's; one that shows while it is blocked keeps it.
 
 `--wake`, or `snooze_wake` in the settings, says what happens when the session becomes `blocked`:
 
@@ -203,10 +203,10 @@ none, it stays there. To open a snoozed session from a palette, a notification, 
 - `on-blocked`: the snooze ends.
 
 A session that is blocked when it is snoozed waits for the next time, also when it is on another Mac and the link to it
-is lost meanwhile. A companion without a snooze of its own goes by
-its parent's: it shows with the parent beside it, or brings the parent back. `tree` reports `snoozeWake`,
-`snoozeShowing` and `snoozeEffectiveUntil` for both, `snoozedUntil` for a snooze of its own, and the setting as
-`snoozeWakeMode`. What is created or moved under a snoozed parent is away with it.
+is lost meanwhile. A companion without a snooze of its own goes by its parent's: it shows with the parent beside it, or
+brings the parent back. `tree` reports `snoozeWake`, `snoozeShowing` and `snoozeEffectiveUntil` for both, `snoozedUntil`
+for a snooze of its own, and the setting as `snoozeWakeMode`. What is created or moved under a snoozed parent is away
+with it.
 
 ## Shells outlive the app
 
@@ -355,6 +355,15 @@ no key of its own, lists the snoozed sessions of every window by their return. R
 window and ends the snooze that hides it; ⌥Return opens what else can be done: unsnooze, another time, or another way
 to wake.
 
+⌃⇥ opens the switcher: up to ten sessions of the window, the last used first, already on the one before the current.
+While Control is held ⇥ steps on and ⇧⇥ back; letting Control go goes there, Esc stays. It lists what the sidebar
+does, and knows the order from before a restart. The chord is its own: no program gets it, and
+neither `map` and `command` lines nor `[keys]` can bind Control with Tab. Only `global-hotkey` can take it.
+
+`edit_flagged_sessions` lists every session of the window to flag and unflag, and `edit_focused_workspaces` the
+workspaces to put in focus and take out. Return toggles a row and leaves the list open; neither has a key of its own.
+⇧⌘P also has a row for each workspace the selected session can move to, and one for each color it can be tinted.
+
 The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
 still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
 step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
@@ -389,8 +398,7 @@ default key.
   `--size-percent`, `--sticky`, `--no-frame`, `--pane` or `--pane-id`. It refuses `theme set` without a name, `session
   lead`, `session flag move`, `root` as a workspace, `--op-id` and `--attach-pending`.
 - `open` lines in `keymap.conf`; `--error-pane`; zooming the quick terminal. The actions `rename_window`,
-  `delete_window`, `open_directory`, `edit_flagged_sessions` and `edit_focused_workspaces`. The hook kinds
-  `pane.focused`, `progress`, `remote.*` and `opener.run`.
+  `delete_window` and `open_directory`. The hook kinds `pane.focused`, `progress`, `remote.*` and `opener.run`.
 - A session snoozed from a remote window is snoozed on its host only: the window still shows it, and so does
   `show_attention`, while `go_to_snoozed` leaves it out.
 - No question is ever held for a phone: `ask.agent` answers `not presented`, and the agent asks in its terminal.
