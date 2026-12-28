@@ -7,14 +7,8 @@ priv const BT_TABBAR_H_PT: f32 = 52.0
 priv const BT_DIVIDER_PT: f32 = 1.0
 priv const BT_DIVIDER_HIT_SLOP_PT: f32 = 3.0
 
-priv const BT_FONT_PRESETS: [str; 6] = [
-    "",
-    "SF Mono",
-    "JetBrains Mono",
-    "Berkeley Mono",
-    "Fira Code",
-    "Menlo",
-]
+/// So many fonts are shown at once.
+priv const FONT_ROWS: u64 = 12u64
 
 priv const BT_HOTKEY_PRESETS: [str; 4] = [
     "",
@@ -144,7 +138,7 @@ priv enum BtOverlay {
 
 /// What the palette lists while no caller's `pick` is open.
 @derive(Copy, Eq, Show)
-priv enum BtPaletteList { Commands, Sessions, Custom, Attention, Snoozed, Flagged, Focused }
+priv enum BtPaletteList { Commands, Sessions, Custom, Attention, Snoozed, Flagged, Focused, Themes }
 
 @derive(Copy, Eq, Show)
 priv enum BtMsg {
@@ -204,6 +198,9 @@ priv enum BtMsg {
     ToggleBellVisual,
     ToggleBellHaptic,
     PickFontPreset(u64),
+    ToggleFollowSystem,
+    /// The list in Settings picks the theme for the dark appearance, or for the light one.
+    EditThemeSide(bool),
     PickHotkeyPreset(u64),
     /// `pick` 0 is the app's own color, the rest are those of `SB_TINTS`.
     PickStatusColor { status: TrStatus, pick: u64 },
@@ -351,6 +348,15 @@ priv struct BtWinModel {
     cfg: BtConfig,
     /// macOS was asked for less transparency.
     priv reduced: bool = false,
+    /// The system's appearance.
+    priv system_dark: bool = true,
+    /// The appearance whose theme Settings changes, when it was picked there: dark or light.
+    priv theme_side: Option<bool> = .None,
+    /// How far the themes in Settings are scrolled, and whether the selected one is to be in sight.
+    priv theme_at: f32 = 0.0,
+    priv theme_reveal: bool = false,
+    /// The fonts to pick from while the settings are open.
+    priv fonts: Vec<str> = Vec.new<str>(),
     theme: ui.terminal.Theme,
     is_dark: bool,
     home: str,
@@ -1994,18 +2000,14 @@ priv fn ch_palette_row(
         let quiet_ink = if selected && !entry.off { ch_quiet(pal) } else { ch_muted(pal) }
         let icon_ink = if entry.off { ch_muted(pal) } else if selected { ch_ink(pal) } else { ch_quiet(pal) }
         let names_category = rows.grouping == .Flat && width >= 436.0 * pal.scale && !entry.category.is_empty()
-        if entry.theme_idx is .Some(theme_index) && theme_index < BT_THEME_NAMES.len() {
-            let theme = bt_theme_or_default(BT_THEME_NAMES[theme_index], .Dark)
-            if theme == m.theme {
+        if entry.theme_idx is .Some(theme_index) {
+            if entry.on {
                 ch_symbol(mut v, "checkmark", 20.0, 12.0, ch_ink(pal))
             } else {
                 v.spacer("no_check", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 })
             }
-            v.text_box("title", BT_THEME_NAMES[theme_index], .Fill, .Hug, title_style)
-            if names_category {
-                v.text("cat", entry.category, ch_text_style(mut v, quiet_ink, ap_text(12.0, pal.scale), ui.FACE_REGULAR))
-            }
-            draw_theme_inks(mut v, theme)
+            v.text_box("title", entry.title, .Fill, .Hug, title_style)
+            draw_theme_inks(mut v, th_look(theme_index))
         } else {
             let session = !entry.session.is_empty()
             let toggles = entry.asks is .Flag | .Focus(_)
@@ -2049,12 +2051,13 @@ priv fn bt_list_shown(m: BtWinModel) -> Option<BtPaletteList> {
 priv fn palette_names(m: BtWinModel) -> (str, str, str, str) {
     if m.pick is .Some(p) { return (if p.prompt.is_empty() { "Search" } else { p.prompt.clone() }, "Command Palette", "command", "No matching commands") }
     match m.palette_list {
-        .Commands => ("Search commands and themes", "Command Palette", "command", "No matching commands"),
+        .Commands => ("Search commands", "Command Palette", "command", "No matching commands"),
         .Sessions => ("Go to session…", "Go to Session", "session", "No matching sessions"),
         .Custom => ("Run a custom command…", "Custom Commands", "command", "No commands in keymap.conf"),
         .Attention => ("Go to a session that needs attention…", "Show Attention", "session", "No sessions need attention"),
         .Snoozed => ("Go to a snoozed session…", "Go to Snoozed", "session", "No snoozed sessions"),
         .Flagged => ("Flag or unflag sessions…", "Edit Flagged Sessions", "session", "No matching sessions"),
+        .Themes => ("Select a theme…", "Select Theme", "theme", "No matching themes"),
         .Focused => ("Add or remove focused workspaces…", "Edit Focused Workspaces", "workspace", "No matching workspaces"),
     }
 }
@@ -2119,6 +2122,7 @@ priv fn palette_hints(m: BtWinModel) -> Vec<str> {
     match bt_list_shown(m) {
         .Some(.Snoozed) => ["Return opens · ⌥Return actions · Esc closes"],
         .Some(.Flagged) => [toggles],
+        .Some(.Themes) => ["The terminals show the selected theme · Return keeps it · Esc brings the old one back"],
         .Some(.Focused) => {
             let tree: bool = !m.tree.flagged_only && m.tree.projection.is_empty()
             [toggles, "Filter ${if m.tree.focus_filter { "on" } else { "off" }}${if tree { "" } else { ", applies in tree view" }}"]
@@ -2428,9 +2432,18 @@ priv fn draw_pick_row(
     selection: RowSelection,
     msg: BtMsg,
     theme: Option<ui.terminal.Theme> = .None,
+    far: bool = false,
 ) {
+    if far {
+        // Out of sight in a long list, it only keeps its place, its name and its click.
+        v.row_ix(index, ui.Box { h: .Fixed { pt: TH_ROW_PT } }) { mut v =>
+            v.on_click(msg)
+            v.describe(ch_selection(selection == .Selected), label)
+        }
+        return
+    }
     v.row_ix(index, ui.Box {
-        h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center,
+        h: .Fixed { pt: TH_ROW_PT }, gap: 4.0, align: .Center,
         pad: ui.Insets { left: 8.0, top: 0.0, right: 6.0, bottom: 0.0 },
         style: v.style(ui.Style { corners: .Squircle, radius: 10.0, ..press_fills(pal, card_fill(pal), selection) }),
     }) { mut v =>
@@ -2451,7 +2464,7 @@ priv enum ChPreset { Font, Hotkey }
 
 priv fn ch_preset_label(kind: ChPreset, raw: str, platform: ui.terminal.HostPlatform) -> str {
     match kind {
-        .Font => if raw.is_empty() { "System Mono" } else { raw.clone() },
+        .Font => if raw.is_empty() { "System Mono" } else { ch_sanitize_title(raw) },
         .Hotkey => {
             if raw.is_empty() { return "Off" }
             if km_parse_chord(raw, platform) is .Some(chord) {
@@ -2463,23 +2476,26 @@ priv fn ch_preset_label(kind: ChPreset, raw: str, platform: ui.terminal.HostPlat
 }
 
 priv fn draw_preset_rows(m: BtWinModel, pal: ChPalette, kind: ChPreset, mut v: ui.View<BtMsg>) {
-    let total = match kind { .Font => BT_FONT_PRESETS.len(), .Hotkey => BT_HOTKEY_PRESETS.len() }
+    let rows: Vec<str> = Vec.new<str>()
+    match kind { .Font => rows = th_font_rows(m), .Hotkey => for h in BT_HOTKEY_PRESETS { rows.push(h.clone()) } }
     let active = match kind { .Font => m.cfg.font_family.trim(), .Hotkey => m.cfg.quick_terminal_hotkey.trim() }
-    // Unclipped (rows are inset 4 pt): a clipping card scrolled out of view drops from the spoken tree.
-    v.col("presets", ui.Box { pad: ui.Insets.all(4.0), style: v.style(card_style(pal)) }) { mut v =>
-        for index in 0..total {
-            let raw: str = match kind {
-                .Font => BT_FONT_PRESETS[index],
-                .Hotkey => BT_HOTKEY_PRESETS[index],
-            }
-            let pick = match kind {
-                .Font => BtMsg.PickFontPreset(index),
-                .Hotkey => BtMsg.PickHotkeyPreset(index),
-            }
-            let selection: RowSelection = if active.eq_ignore_ascii_case(raw) { .Selected } else { .Idle }
-            draw_pick_row(mut v, pal, index, ch_preset_label(kind, raw, m.platform), selection, pick)
-        }
+    // Unclipped (rows are inset 4 pt): a clipping card scrolled out of view drops from the spoken tree. A long list scrolls.
+    let long: bool = rows.len() > FONT_ROWS
+    let area = ui.Box {
+        h: if long { .Fixed { pt: FONT_ROWS.to_f32() * TH_ROW_PT + 8.0 } } else { .Hug },
+        pad: ui.Insets.all(4.0), style: v.style(card_style(pal)),
     }
+    let g: ui.Group = if long { v.open_scroll("presets", area) } else { v.open_col("presets", area) }
+    for index in 0..rows.len() {
+        let raw: str = rows[index].clone()
+        let pick = match kind {
+            .Font => BtMsg.PickFontPreset(index),
+            .Hotkey => BtMsg.PickHotkeyPreset(index),
+        }
+        let selection: RowSelection = if active.eq_ignore_ascii_case(raw) { .Selected } else { .Idle }
+        draw_pick_row(mut v, pal, index, ch_preset_label(kind, raw, m.platform), selection, pick)
+    }
+    v.end(move g)
 }
 
 priv const SPECIMEN_PADDING_PT: f32 = 16.0
@@ -2584,18 +2600,20 @@ priv fn draw_theme_specimen(mut v: ui.View<BtMsg>, theme: ui.terminal.Theme, fac
     }
 }
 
-/// Built-in theme the terminal is painting. Comparing resolved colors also covers a light and dark
-/// pair or a command-line override.
+/// The theme that the list in Settings has selected. What `--theme` put on the terminals comes before the config.
 priv fn current_theme_index(m: BtWinModel) -> Option<u64> {
-    for index in 0..BT_THEME_NAMES.len() {
-        if bt_theme_or_default(BT_THEME_NAMES[index], .Dark) == m.theme { return .Some(index) }
-    }
+    let own: Option<u64> = th_index(m.cfg.theme, th_side(m))
+    let on_screen: bool = !th_choice(m.cfg.theme).follows || th_side(m) == m.system_dark
+    if !on_screen || (own is .Some(i) && th_look(i) == m.theme) { return own }
+    for i in 0u64..2u64 { if th_theme(i) == m.theme { return .Some(i) } }
     .None
 }
 
 /// Theme row under the pointer in the list `list_id`.
 priv fn hovered_theme_index(mut v: ui.View<BtMsg>, list_id: ui.Id) -> Option<u64> {
-    for index in 0..BT_THEME_NAMES.len() {
+    if !v.hover_within(list_id) { return .None }
+    if v.hover_within(list_id.index(TH_DEFAULT)) { return .Some(TH_DEFAULT) }
+    for index in 0..th_count() {
         if v.hover_within(list_id.index(index)) { return .Some(index) }
     }
     .None
@@ -2614,14 +2632,14 @@ priv fn draw_theme_preview(
     let face = specimen_face(m)
     v.col("preview", ui.Box.col(8.0)) { mut v =>
         if shown is .Some(index) {
-            draw_theme_specimen(mut v, bt_theme_or_default(BT_THEME_NAMES[index], .Dark), face, height)
+            draw_theme_specimen(mut v, th_look(index), face, height)
         } else {
             draw_theme_specimen(mut v, m.theme, face, height)
         }
         v.row("caption", ui.Box {
             h: .Fixed { pt: 16.0 }, align: .Center, pad: ui.Insets.xy(SETTINGS_ROW_PADDING_PT, 0.0),
         }) { mut v =>
-            let name: str = if shown is .Some(index) { BT_THEME_NAMES[index] } else { "Custom" }
+            let name: str = if shown is .Some(index) { th_label(index) } else { "Custom" }
             v.text_box("name", name, .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_MEDIUM))
             v.text("status", if shown == current { "Current" } else { "Preview" },
                 ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
@@ -2629,27 +2647,34 @@ priv fn draw_theme_preview(
     }
 }
 
+/// The themes of one appearance under their title, which is at `y` in the list. Returns where they end.
 priv fn draw_theme_section(
+    m: BtWinModel,
     mut v: ui.View<BtMsg>,
     pal: ChPalette,
     appearance: ui.terminal.ThemeKind,
     current: Option<u64>,
-) {
+    y: f32,
+) -> f32 {
     let title = match appearance { .Dark => "Dark", .Light => "Light" }
     let wants_dark = appearance is .Dark
     v.row(title, ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
         v.text("label", title, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_SEMIBOLD))
         v.describe_heading()
     }
-    for index in THEME_DISPLAY_ORDER {
-        if BT_THEME_IS_DARK[index] != wants_dark { continue }
+    let at: f32 = y + 24.0
+    for index in th_order() {
+        if th_dark(index) != wants_dark { continue }
+        let far: bool = at + TH_ROW_PT < m.theme_at - m.win_h * 0.5 || at > m.theme_at + m.win_h * 1.5
         let selection: RowSelection = if current == .Some(index) { .Selected } else { .Idle }
-        draw_pick_row(mut v, pal, index, BT_THEME_NAMES[index], selection, .PickTheme(index),
-            .Some(bt_theme_or_default(BT_THEME_NAMES[index], .Dark)))
+        draw_pick_row(mut v, pal, index, th_name(index), selection, .PickTheme(index), if far { .None } else { .Some(th_theme(index)) }, far)
+        at += TH_ROW_PT
     }
+    at
 }
 
 priv fn draw_theme_list(
+    m: BtWinModel,
     mut v: ui.View<BtMsg>,
     pal: ChPalette,
     current: Option<u64>,
@@ -2660,9 +2685,15 @@ priv fn draw_theme_list(
         v.scroll("list", ui.Box {
             h: .Fill, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 20.0 },
         }) { mut v =>
-            draw_theme_section(mut v, pal, .Dark, current)
+            let y: f32 = 4.0
+            if !th_choice(m.cfg.theme).follows {
+                draw_pick_row(mut v, pal, TH_DEFAULT, th_label(TH_DEFAULT), if current == .Some(TH_DEFAULT) { .Selected } else { .Idle },
+                    .PickTheme(TH_DEFAULT), .Some(th_look(TH_DEFAULT)))
+                y += TH_ROW_PT
+            }
+            y = draw_theme_section(m, mut v, pal, .Dark, current, y)
             v.spacer("section_gap", .Fill, .Fixed { pt: 8.0 })
-            draw_theme_section(mut v, pal, .Light, current)
+            let _ = draw_theme_section(m, mut v, pal, .Light, current, y + 8.0)
         }
         draw_scroll_fade(mut v, card_fill(pal))
     }
@@ -2682,17 +2713,19 @@ priv fn bt_settings_appearance(
     if width < SETTINGS_COLUMNS_WIDTH_PT {
         v.col("appearance", ui.Box.col(20.0)) { mut v =>
             draw_theme_preview(m, pal, current, hovered, 132.0, mut v)
-            draw_theme_list(mut v, pal, current, .Fill, .Fixed { pt: 214.0 })
+            draw_theme_list(m, mut v, pal, current, .Fill, .Fixed { pt: 214.0 })
+            th_draw_follow(m, pal, mut v)
             ap_draw_cursor(m, pal, mut v)
             ap_draw_window(m, pal, mut v)
         }
         return
     }
     v.row("appearance", ui.Box { h: .Fixed { pt: height }, gap: 16.0 }) { mut v =>
-        draw_theme_list(mut v, pal, current, .Fixed { pt: SETTINGS_LIST_WIDTH_PT }, .Fill)
+        draw_theme_list(m, mut v, pal, current, .Fixed { pt: SETTINGS_LIST_WIDTH_PT }, .Fill)
         v.stack("detail", ui.Box.fill()) { mut v =>
             v.scroll("page", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) { mut v =>
                 draw_theme_preview(m, pal, current, hovered, 132.0, mut v)
+                th_draw_follow(m, pal, mut v)
                 ap_draw_cursor(m, pal, mut v)
                 ap_draw_window(m, pal, mut v)
             }

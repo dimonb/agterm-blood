@@ -1956,4 +1956,62 @@ uint64_t agb_reduced(void) {
     return reduced;
 }
 
+static BOOL g_dark = YES;
+
+@interface AgbLook : NSObject
+@end
+@implementation AgbLook
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)app change:(NSDictionary *)change context:(void *)ctx {
+    (void)path; (void)app; (void)change; (void)ctx;
+    [self read];
+    end_wait();
+}
+- (void)read {
+    NSString *best = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    g_dark = [best isEqualToString:NSAppearanceNameDarkAqua];
+}
+@end
+
+/// 1 while the system's appearance is dark: only the windows have an appearance of their own here, never the app. Asked at
+/// every turn, read anew on a change.
+uint64_t agb_dark(void) {
+    static dispatch_once_t once;
+    static AgbLook *look;
+    dispatch_once(&once, ^{
+        look = [AgbLook new];
+        [NSApplication.sharedApplication addObserver:look forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+        [look read];
+    });
+    return g_dark;
+}
+
+void agb_dark_test(uint64_t want) {
+    NSApp.appearance = want ? [NSAppearance appearanceNamed:want == 1 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua] : nil;
+}
+
+/// The installed font families whose regular face has letters of one width, by name, one to a line. Reading the traits of
+/// a descriptor loads no font.
+uint64_t agb_fonts(uint8_t *out, size_t cap) {
+    static NSData *list;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSFontSetChangedNotification object:nil queue:nil
+                                                    usingBlock:^(NSNotification *n) { (void)n; list = nil; }];
+    });
+    if (!list) {
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (NSString *family in NSFontManager.sharedFontManager.availableFontFamilies) {
+            CTFontDescriptorRef d = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)@{(id)kCTFontFamilyNameAttribute : family});
+            NSDictionary *traits = CFBridgingRelease(CTFontDescriptorCopyAttribute(d, kCTFontTraitsAttribute));
+            CFRelease(d);
+            BOOL odd = [family rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound;
+            if (!odd && ([traits[(id)kCTFontSymbolicTrait] unsignedIntValue] & kCTFontTraitMonoSpace)) [names addObject:family];
+        }
+        [names sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+        list = [[names componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    if (list.length <= cap) memcpy(out, list.bytes, list.length);
+    return list.length;
+}
+
 uint64_t agb_still(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
