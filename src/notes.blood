@@ -1,4 +1,4 @@
-/// What a caller writes on a session: a tint, an info line, a progress bar, a snooze. Also the quick
+/// What a caller writes on a session: a tint, an info line, a progress bar. Also the quick
 /// terminal's commands.
 namespace bterm
 
@@ -39,13 +39,13 @@ priv fn nt_node(mut w: std.json.Writer, m: BtWinModel, i: u64) {
         w.field_str("info", s.info)
         if s.info_after > 0.0f64 { w.field_f64("infoHideAfter", s.info_after) }
     }
-    if s.snooze_ms > 0u64 {
-        w.field_f64("snoozedUntil", s.snooze_ms.to_f64() / 1000.0f64)
-        w.field_str("snoozeWake", s.snooze_wake)
-        if !tr_snoozed(m.tree, i) { w.field_bool("snoozeShowing", true) }
-    }
+    if s.snooze_ms > 0u64 { w.field_f64("snoozedUntil", s.snooze_ms.to_f64() / 1000.0f64) }
     let until: u64 = pl_until(m.tree, i)
-    if until > 0u64 { w.field_f64("snoozeEffectiveUntil", until.to_f64() / 1000.0f64) }
+    if until > 0u64 {
+        w.field_f64("snoozeEffectiveUntil", until.to_f64() / 1000.0f64)
+        w.field_str("snoozeWake", sn_mode(m.tree, i))
+        w.field_bool("snoozeShowing", sn_shows(m.tree, i))
+    }
     let any: bool = false
     for k in 0..s.panes.len() {
         let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), s.panes[k].pane) else { continue }
@@ -64,25 +64,9 @@ priv fn nt_node(mut w: std.json.Writer, m: BtWinModel, i: u64) {
     if any { w.end_array() }
 }
 
-/// Ends the snooze of the session, and of the parent that hides it.
-priv fn sn_wake(mut t: TrTree, i: u64) {
-    t.sessions[i].snooze_ms = 0u64
-    if tr_find_session(t, t.sessions[i].parent) is .Some(p) { t.sessions[p].snooze_ms = 0u64 }
-    tr_touch(mut t)
-}
-
-/// The user put `id` away and has seen what it and its companions wait for, so auto-follow does not go there again.
-priv fn sn_hush(mut t: TrTree, id: str) {
-    for k in 0..t.sessions.len() {
-        let with: bool = t.sessions[k].id == id || (t.sessions[k].parent == id && t.sessions[k].snooze_ms == 0u64)
-        if with && t.sessions[k].mark.status is .Blocked { t.sessions[k].followed = true }
-    }
-}
-
 /// Clears what has run out: info lines, progress bars, snoozes. Also stamps fresh `recent` entries.
 priv fn bt_notes_expire(mut app: BtApp, now_ns: u64) needs { std.sys.Clock } {
     for k in 0..app.agent.recent.len() { if app.agent.recent[k].saved.closed_ms == 0u64 { app.agent.recent[k].saved.closed_ms = bt_wall_ms() } }
-    let wall: u64 = 0u64
     for wi in 0..app.wins.len() {
         for i in 0..app.wins[wi].model.tree.sessions.len() {
             let info_ns: u64 = app.wins[wi].model.tree.sessions[i].info_until_ns
@@ -91,15 +75,8 @@ priv fn bt_notes_expire(mut app: BtApp, now_ns: u64) needs { std.sys.Clock } {
                 app.wins[wi].model.tree.sessions[i].info_until_ns = 0u64
                 tr_touch(mut app.wins[wi].model.tree)
             }
-            let until: u64 = app.wins[wi].model.tree.sessions[i].snooze_ms
-            if until == 0u64 { continue }
-            if wall == 0u64 { wall = bt_wall_ms() }
-            let called: bool = app.wins[wi].model.tree.sessions[i].snooze_wake == "on-blocked" && app.wins[wi].model.tree.sessions[i].mark.status is .Blocked
-            if wall >= until || called {
-                app.wins[wi].model.tree.sessions[i].snooze_ms = 0u64
-                tr_touch(mut app.wins[wi].model.tree)
-            }
         }
+        sn_expire(mut app.wins[wi].model.tree)
         for p in 0..app.wins[wi].model.panes.len() {
             let bar_ns: u64 = app.wins[wi].model.panes[p].progress_until_ns
             if bar_ns > 0u64 && now_ns >= bar_ns {
@@ -136,21 +113,10 @@ priv fn nt_command(
             app.wins[wi].model.tree.sessions[i].info_until_ns = if after > 0.0f64 { now_ns + (after * 1_000.0f64).to_u64() * 1_000_000u64 } else { 0u64 }
         }
         "session.snooze" => {
-            let wake: str = ca_str(args, "wake") ?? ""
-            if !(wake.is_empty() || wake == "never" || wake == "while-blocked" || wake == "on-blocked") { return .Fail("invalid wake: ${wake}") }
-            let was: u64 = app.wins[wi].model.tree.sessions[i].snooze_ms
-            let wall: u64 = bt_wall_ms()
-            let hours: u64 = match ca_str(args, "for") ?? "" { "1h" => 1u64, "4h" => 4u64, "8h" => 8u64, "1d" => 24u64, "2d" => 48u64, "1w" => 168u64, _ => 0u64 }
-            let until: u64 = if ca_f64(args, "until") is .Some(t) {
-                if !(t > wall.to_f64() / 1000.0f64 && t < 100_000_000_000.0f64) { return .Fail("${cmd}: until must be in the future") }
-                (t * 1000.0f64).to_u64()
-            } else if hours > 0u64 { wall + hours * 3_600_000u64 } else { was }
-            if until == 0u64 { return .Fail(if wake.is_empty() { "${cmd} requires until or wake" } else { "session is not snoozed" }) }
-            app.wins[wi].model.tree.sessions[i].snooze_ms = until
-            if !wake.is_empty() { app.wins[wi].model.tree.sessions[i].snooze_wake = wake } else if was == 0u64 { app.wins[wi].model.tree.sessions[i].snooze_wake = "while-blocked" }
-            sn_hush(mut app.wins[wi].model.tree, id)
+            let why: str = sn_command(mut app.wins[wi].model.tree, i, args, app.cfg.snooze_wake, bt_wall_ms())
+            if !why.is_empty() { return .Fail(why) }
         }
-        "session.unsnooze" => if tr_find_session(app.wins[wi].model.tree, id) is .Some(k) { sn_wake(mut app.wins[wi].model.tree, k) },
+        "session.unsnooze" => sn_wake(mut app.wins[wi].model.tree, i),
         "session.swap" => {
             let tab: TabId = app.wins[wi].model.tree.sessions[i].tab
             let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, tab) else { return .Fail("no split") }

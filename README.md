@@ -145,6 +145,7 @@ macOS asks once whether AgtermBlood may notify, and notifications wait for the a
 | `badge_reset` | `first-key`, `enter`, `never` | Which key typed in a session clears its count |
 | `dock_bounce` | `off`, `once`, `until-focused` | How the Dock icon bounces for one that comes in the background, with banners off too |
 | `notification_sound` | a system sound, `""` | What the banner of a session plays; that of a failed command or hook is silent |
+| `snooze_wake` | `never`, `while-blocked`, `on-blocked` | How a new snooze wakes when it is not told, see [Snoozed sessions](#snoozed-sessions) |
 
 ## Agent status
 
@@ -172,6 +173,25 @@ Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 Auto-follow never leaves a `blocked` session, and does nothing while the settings, a palette, the dashboard or a zoomed
 pane is open, or while an input method has unfinished text in a terminal. A block you snoozed is not followed. From the
 quick terminal the attention keys step in the window behind it.
+
+## Snoozed sessions
+
+`agtermctl session snooze --for 4h` puts a session and its companions away until then: no row, no sound, no banner, no
+count. Next, previous, back, ⌘1-9, the attention keys, auto-follow, a workspace that is selected and a session that
+closes pass by the snoozed ones. Snoozing the session on screen goes to the most recent one that is left; when there is
+none, it stays there. To open a snoozed session from a palette, a notification, the dashboard, a recent list or with
+`session select` ends its snooze, and its parent's.
+
+`--wake`, or `snooze_wake` in the settings, says what happens when the session becomes `blocked`:
+
+- `never`: nothing. This is what a new snooze does unless told otherwise.
+- `while-blocked`: it shows and alerts for so long. The session on screen keeps its row until you leave it.
+- `on-blocked`: the snooze ends.
+
+A session that is blocked when it is snoozed waits for the next time. A companion without a snooze of its own goes by
+its parent's: it shows with the parent beside it, or brings the parent back. `tree` reports `snoozeWake`,
+`snoozeShowing` and `snoozeEffectiveUntil` for both, `snoozedUntil` for a snooze of its own, and the setting as
+`snoozeWakeMode`. What is created or moved under a snoozed parent is away with it.
 
 ## Shells outlive the app
 
