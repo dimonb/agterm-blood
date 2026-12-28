@@ -255,8 +255,9 @@ static __weak NSWindow *g_used;
 static void post(uint64_t host, uint64_t wake, NSDictionary *event) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
     if (!data) return;
+    if (!g_events) g_events = [NSMutableArray new];
     [g_events addObject:data];
-    blood_ui_post_event(host, wake, 0, 0, 0);
+    if (host) blood_ui_post_event(host, wake, 0, 0, 0);
 }
 
 static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
@@ -468,7 +469,7 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
         g_windows = [NSMapTable strongToWeakObjectsMapTable];
         g_pages = [NSMutableDictionary new];
         g_replies = [NSMutableDictionary new];
-        g_events = [NSMutableArray new];
+        if (!g_events) g_events = [NSMutableArray new];
     }
     NSString *want = str(title, title_len);
     for (NSWindow *w in NSApp.windows) {
@@ -1180,58 +1181,260 @@ uint64_t agb_drop_test(uint64_t win, double x, double y, const uint8_t *things, 
     return took;
 }
 
-// MARK: - menu bar and dialogs
+// MARK: - menus and dialogs
 
 /// The window through which a choice wakes the app.
 static uint64_t g_menu_host, g_menu_wake;
+static NSMenu *g_dock;
 
-/// The target of a menu's items, kept by each of them.
-@interface AgbMenu : NSObject
-@property(copy) NSString *title;
-- (void)chosen:(NSMenuItem *)item;
+/// The target of one item: the Dock names no sender, so each has its own.
+@interface AgbPick : NSObject
+@property(copy) NSString *menu;
+@property NSUInteger at;
+@property BOOL off;
+@property(copy) NSString *key;
+- (void)chosen:(id)sender;
 @end
 
-@implementation AgbMenu
-- (void)chosen:(NSMenuItem *)item {
-    post(g_menu_host, g_menu_wake, @{ @"kind" : @"menu", @"menu" : self.title, @"row" : @(item.tag) });
+@implementation AgbPick
+- (BOOL)validateMenuItem:(NSMenuItem *)item { return !self.off; }
+- (void)chosen:(id)sender {
+    post(g_menu_host, g_menu_wake, @{ @"kind" : @"menu", @"menu" : self.menu, @"row" : @(self.at) });
 }
 @end
+
+static BOOL is_own(NSMenuItem *item) { return [item.representedObject isKindOfClass:AgbPick.class]; }
+
+/// Shows the keys of the app's own rows and leaves them to the app, which gives them to its palettes, prompts and
+/// shells first. A menu that took them would act over all of that. The stock rows keep theirs.
+@interface AgbMenu : NSMenu
+@end
+
+@implementation AgbMenu {
+    BOOL _asked;
+}
+
+- (void)show_keys:(BOOL)show {
+    for (NSMenuItem *item in self.itemArray) {
+        if (!is_own(item)) continue;
+        NSString *key = show ? ((AgbPick *)item.representedObject).key ?: @"" : @"";
+        if (![item.keyEquivalent isEqualToString:key]) item.keyEquivalent = key;
+    }
+}
+
+/// Of two rows with one key AppKit empties one for good, though the other may have a new key by now: Window > Close
+/// has another one while a window of this app is in front.
+- (void)update {
+    if (!_asked) [self show_keys:YES];
+    [super update];
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (_asked) return NO;
+    _asked = YES;
+    [self show_keys:NO];
+    BOOL took = [super performKeyEquivalent:event];
+    [self show_keys:YES];
+    _asked = NO;
+    return took;
+}
+@end
+
+static NSEventModifierFlags menu_mods(uint64_t mods) {
+    return (mods & 1 ? NSEventModifierFlagControl : 0) | (mods & 2 ? NSEventModifierFlagOption : 0) | (mods & 4 ? NSEventModifierFlagShift : 0) |
+           (mods & 8 ? NSEventModifierFlagCommand : 0);
+}
+
+/// The items of `rows` from `*at` on that are at least `depth` deep.
+static NSArray<NSMenuItem *> *menu_items(NSString *menu, NSArray<NSDictionary *> *rows, NSUInteger *at, NSUInteger depth) {
+    NSMutableArray<NSMenuItem *> *out = [NSMutableArray new];
+    while (*at < rows.count && [rows[*at][@"depth"] unsignedIntegerValue] >= depth) {
+        NSDictionary *row = rows[*at];
+        AgbPick *target = [AgbPick new];
+        target.menu = menu;
+        target.at = (*at)++;
+        NSString *title = row[@"title"], *sub = row[@"sub"];
+        NSMenuItem *item;
+        if (!title.length) item = NSMenuItem.separatorItem;
+        else if ([row[@"head"] boolValue]) item = [NSMenuItem sectionHeaderWithTitle:title];
+        else {
+            item = [[NSMenuItem alloc] initWithTitle:title action:@selector(chosen:) keyEquivalent:row[@"key"] ?: @""];
+            target.key = row[@"key"];
+            item.keyEquivalentModifierMask = menu_mods([row[@"mods"] unsignedLongLongValue]);
+            // AppKit would put another key in its place on some keyboards, and this one is only for show.
+            item.allowsAutomaticKeyEquivalentLocalization = NO;
+            item.target = target;
+            target.off = [row[@"off"] boolValue];
+            item.enabled = !target.off;
+            item.state = [row[@"on"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+            if (sub.length) {
+                if (@available(macOS 14.4, *)) item.subtitle = sub;
+                else item.title = [NSString stringWithFormat:@"%@ — %@", title, sub];
+            }
+        }
+        item.representedObject = target;
+        if ([row[@"opens"] boolValue]) {
+            item.action = nil;
+            item.target = nil;
+            item.submenu = [[AgbMenu alloc] initWithTitle:title];
+            item.submenu.autoenablesItems = NO;
+            for (NSMenuItem *below in menu_items(menu, rows, at, depth + 1)) [item.submenu addItem:below];
+        }
+        [out addObject:item];
+    }
+    return out;
+}
+
+/// The item of the bar over the menu `title`, made where that menu belongs when there is none.
+static NSMenuItem *menu_top(NSString *title) {
+    NSMenu *bar = NSApp.mainMenu;
+    if (!bar.numberOfItems) return nil;
+    if ([title isEqualToString:@"App"]) return bar.itemArray.firstObject;
+    NSInteger window = -1;
+    for (NSMenuItem *item in bar.itemArray) {
+        if ([item.submenu.title isEqualToString:title]) return item;
+        if (item.submenu == NSApp.windowsMenu) window = [bar indexOfItem:item];
+    }
+    NSMenuItem *top = [NSMenuItem new];
+    if ([title isEqualToString:@"File"]) [bar insertItem:top atIndex:1];
+    else if (![title isEqualToString:@"Help"] && window >= 0) [bar insertItem:top atIndex:window];
+    else [bar addItem:top];
+    return top;
+}
 
 void agb_menu(const uint8_t *title, size_t title_len, uint64_t host, uint64_t wake, const uint8_t *rows, size_t rows_len) {
     g_menu_host = host;
     g_menu_wake = wake;
-    AgbMenu *target = [AgbMenu new];
-    target.title = str(title, title_len);
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:target.title];
-    NSArray<NSString *> *names = [str(rows, rows_len) componentsSeparatedByString:@"\n"];
-    for (NSUInteger i = 0; i < names.count; i++) {
-        if (names[i].length == 0) { [menu addItem:NSMenuItem.separatorItem]; continue; }
-        NSMenuItem *item = [menu addItemWithTitle:names[i] action:@selector(chosen:) keyEquivalent:@""];
-        item.tag = (NSInteger)i;
-        item.target = target;
-        item.representedObject = target;
+    NSString *name = str(title, title_len);
+    NSArray<NSDictionary *> *list = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:rows length:rows_len] options:0 error:nil];
+    if (![list isKindOfClass:NSArray.class]) return;
+    BOOL dock = [name isEqualToString:@"Dock"];
+    NSMenuItem *top = dock ? nil : menu_top(name);
+    if (!dock && !top) return;
+    NSMenu *old = top.submenu;
+    AgbMenu *menu = [old isKindOfClass:AgbMenu.class] ? (AgbMenu *)old : [[AgbMenu alloc] initWithTitle:old.title ?: name];
+    NSMutableArray<NSMenuItem *> *stock = [NSMutableArray new];
+    for (NSMenuItem *item in old.itemArray) if (!is_own(item)) [stock addObject:item];
+    // The stock rows need AppKit to look at them, for "Exit Full Screen" too. It would turn on every row with a submenu.
+    menu.autoenablesItems = stock.count > 0;
+    [old removeAllItems];
+    NSUInteger at = 0;
+    for (NSMenuItem *item in menu_items(name, list, &at, 0)) [menu addItem:item];
+    if (stock.count && !stock.firstObject.separatorItem) {
+        NSMenuItem *rule = NSMenuItem.separatorItem;
+        rule.representedObject = [AgbPick new];
+        [menu addItem:rule];
     }
-    NSMenu *bar = NSApp.mainMenu;
-    NSMenuItem *top = nil;
-    for (NSMenuItem *item in bar.itemArray) if ([item.submenu.title isEqualToString:target.title]) top = item;
-    if (!top) {
-        top = [NSMenuItem new];
-        [bar addItem:top];
-    }
+    for (NSMenuItem *item in stock) [menu addItem:item];
+    if (dock) { g_dock = menu; return; }
     top.submenu = menu;
     // AppKit puts its search field into this one.
-    if ([target.title isEqualToString:@"Help"]) NSApp.helpMenu = menu;
+    if ([name isEqualToString:@"Help"]) NSApp.helpMenu = menu;
+}
+
+/// The menu `title` of the bar, or the Dock's.
+static NSMenu *menu_named(NSString *title) {
+    if ([title isEqualToString:@"Dock"]) return g_dock;
+    if ([title isEqualToString:@"App"]) return NSApp.mainMenu.itemArray.firstObject.submenu;
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray) if ([top.submenu.title isEqualToString:title]) return top.submenu;
+    return nil;
 }
 
 uint64_t agb_menu_test(const uint8_t *menu, size_t menu_len, const uint8_t *item, size_t item_len) {
-    for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
-        if (![top.submenu.title isEqualToString:str(menu, menu_len)]) continue;
-        NSInteger at = [top.submenu indexOfItemWithTitle:str(item, item_len)];
-        if (at < 0) return 0;
-        [top.submenu performActionForItemAtIndex:at];
+    NSMenu *in = menu_named(str(menu, menu_len));
+    NSArray<NSString *> *way = [str(item, item_len) componentsSeparatedByString:@"\n"];
+    for (NSUInteger i = 0; i < way.count; i++) {
+        [in update];
+        NSInteger at = [in indexOfItemWithTitle:way[i]];
+        if (!in || at < 0 || ![in itemAtIndex:at].enabled) return 0;
+        if (i + 1 < way.count) { in = [in itemAtIndex:at].submenu; continue; }
+        if ([in itemAtIndex:at].submenu) return 0;
+        [in performActionForItemAtIndex:at];
         return 1;
     }
     return 0;
+}
+
+static NSArray *menu_said(NSMenu *menu) {
+    NSMutableArray *out = [NSMutableArray new];
+    [menu update];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.hidden || item.alternate) continue;
+        if (item.separatorItem) { [out addObject:@{}]; continue; }
+        NSMutableDictionary *row = [@{ @"title" : item.title } mutableCopy];
+        if (!item.enabled) row[@"off"] = @YES;
+        if (item.state == NSControlStateValueOn) row[@"on"] = @YES;
+        if (item.keyEquivalent.length) {
+            NSEventModifierFlags f = item.keyEquivalentModifierMask;
+            row[@"key"] = [NSString stringWithFormat:@"%@%@%@%@%@", f & NSEventModifierFlagControl ? @"⌃" : @"", f & NSEventModifierFlagOption ? @"⌥" : @"",
+                                                     f & NSEventModifierFlagShift ? @"⇧" : @"", f & NSEventModifierFlagCommand ? @"⌘" : @"", item.keyEquivalent];
+        }
+        if (@available(macOS 14.4, *)) if (item.subtitle.length) row[@"sub"] = item.subtitle;
+        if (item.submenu) row[@"rows"] = menu_said(item.submenu);
+        [out addObject:row];
+    }
+    return out;
+}
+
+uint64_t agb_menu_read(uint8_t *out, size_t cap) {
+    NSMutableArray *all = [NSMutableArray new];
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray) if (top.submenu) [all addObject:@{ @"menu" : top.submenu.title, @"rows" : menu_said(top.submenu) }];
+    if (g_dock) [all addObject:@{ @"menu" : @"Dock", @"rows" : menu_said(g_dock) }];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:all options:0 error:nil];
+    return data ? copy_out(data, out, cap) : 0;
+}
+
+uint64_t agb_menu_takes(const uint8_t *key, size_t key_len, uint64_t mods) {
+    NSString *k = str(key, key_len);
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:menu_mods(mods) timestamp:0 windowNumber:0 context:nil
+                                    characters:k charactersIgnoringModifiers:k isARepeat:NO keyCode:0xFFFF];
+    return [NSApp.mainMenu performKeyEquivalent:event];
+}
+
+void agb_activate(void) {
+    [NSApp unhide:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+/// What the window library's delegate leaves out: the Dock's menu, and files given by Finder, the Dock or `open -a`.
+@interface UiAppDelegate : NSObject
+@end
+
+@interface UiAppDelegate (Agb)
+@end
+
+@implementation UiAppDelegate (Agb)
+- (NSMenu *)applicationDockMenu:(NSApplication *)app { return g_dock; }
+
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+    NSMutableArray<NSString *> *paths = [NSMutableArray new];
+    for (NSURL *url in urls) if (url.fileURL && url.path) [paths addObject:url.path];
+    // At launch they come before the app has a window, and wait in the queue for it.
+    if (paths.count) post(g_menu_host, g_menu_wake, @{ @"kind" : @"open", @"paths" : paths });
+}
+@end
+
+void agb_open_test(const uint8_t *paths, size_t paths_len) {
+    NSMutableArray<NSURL *> *urls = [NSMutableArray new];
+    for (NSString *path in [str(paths, paths_len) componentsSeparatedByString:@"\n"]) if (path.length) [urls addObject:[NSURL fileURLWithPath:path]];
+    [(id<NSApplicationDelegate>)NSApp.delegate application:NSApp openURLs:urls];
+}
+
+void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_t *place, size_t place_len) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w || w.attachedSheet) return;
+    NSString *to = str(place, place_len);
+    NSOpenPanel *panel = NSOpenPanel.openPanel;
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.directoryURL = [NSURL fileURLWithPath:str(from, from_len) isDirectory:YES];
+    panel.prompt = @"Open";
+    panel.message = @"Choose a directory for the new session";
+    [panel beginSheetModalForWindow:w completionHandler:^(NSModalResponse pressed) {
+        NSString *path = panel.URL.path;
+        if (pressed == NSModalResponseOK && path) post(g_menu_host, g_menu_wake, @{ @"kind" : @"folder", @"win" : @(win), @"place" : to, @"path" : path });
+    }];
 }
 
 /// A dialog whose text can be selected, and scrolls when it is long: AppKit's own one grows past the screen.
