@@ -1,0 +1,771 @@
+/// The text of a HUD and the size of its panel, both counted in cells of the terminal's font as in agterm: plain text and
+/// markdown become lines, those are wrapped and cut to rows, and the rows give the panel its share of the pane.
+namespace bterm
+
+/// Where text breaks at most, unless the panel was given a width.
+priv const HU_COLUMNS: u64 = 60u64
+/// Shares of the pane in percent. A panel that keeps its margin leaves a tenth on both sides.
+priv const HU_MOST: u64 = 80u64
+priv const HU_LEAST: u64 = 10u64
+priv const HU_MARGIN: f64 = 0.1f64
+/// Cells left and right of the text, and those of the spinner in front of it.
+priv const HU_SIDE: u64 = 2u64
+priv const HU_SPINNER: u64 = 2u64
+/// Points around the cells on each side.
+priv const HU_PAD_X: f64 = 8.0f64
+priv const HU_PAD_Y: f64 = 6.0f64
+/// Characters of a markdown message.
+priv const HU_TEXT_MAX: u64 = 4_096u64
+priv const HU_TAB: u64 = 4u64
+/// Lists and quotes deeper than this are drawn at this depth, and a table is no wider than this many cells: both are far
+/// past what a panel can show, and a short source can ask for thousands in each of its rows.
+priv const HU_DEPTH: u64 = 32u64
+priv const HU_TABLE: u64 = 512u64
+/// Rows after this many are counted and not laid out: no panel is that tall, and marks and frames can make each of them
+/// far longer than its text.
+priv const HU_TALL: u64 = 512u64
+
+priv const HU_BOLD: u8 = 1u8
+priv const HU_ITALIC: u8 = 2u8
+priv const HU_STRIKE: u8 = 4u8
+priv const HU_DIM: u8 = 8u8
+priv const HU_LINK: u8 = 16u8
+
+/// A piece of a row in one style, and the cells it takes.
+@derive(Eq, Show)
+priv struct HuRun {
+    priv text: str,
+    priv style: u8,
+    priv cols: u64,
+}
+
+priv struct HuRow {
+    priv runs: Vec<HuRun>,
+    priv cols: u64,
+}
+
+@derive(Copy, Eq)
+priv enum HuKind {
+    /// Breaks at spaces.
+    Text
+    /// Breaks at the width and keeps every space.
+    Code
+    /// Never breaks.
+    Table
+    /// As wide as the widest other row.
+    Rule
+}
+
+/// A line before it is wrapped: `lead` goes before its first row, `hang` before the others.
+priv struct HuLine {
+    priv lead: HuRun,
+    priv hang: HuRun,
+    priv runs: Vec<HuRun>,
+    priv kind: HuKind,
+}
+
+/// One character as it is seen, with what belongs to it.
+@derive(Copy)
+priv struct HuCell {
+    priv at: u64,
+    priv end: u64,
+    priv cols: u64,
+    priv style: u8,
+    priv space: bool,
+}
+
+/// A quote, or the list whose item is open.
+@derive(Copy)
+priv struct HuBox {
+    /// Tells a list from every other; 0 for a quote.
+    priv list: u64,
+    priv ordered: bool,
+    priv number: u64,
+    /// The item's marker is drawn.
+    priv used: bool,
+}
+
+/// Takes the pieces of one text. A hard break starts another row.
+priv struct HuPen {
+    priv rows: Vec<Vec<HuRun>>,
+    priv base: u8,
+    priv strong: u64 = 0u64,
+    priv em: u64 = 0u64,
+    priv del: u64 = 0u64,
+    priv link: bool = false,
+}
+
+/// A panel in points, with the rows it shows. `percent` and `tall` are its shares of the pane.
+priv struct HuPanel {
+    priv rect: LyRect,
+    priv percent: u64,
+    priv tall: u64,
+    priv rows: Vec<HuRow>,
+}
+
+priv fn hu_cols(text: str) -> u64 {
+    let (n, i): (u64, u64) = (0u64, 0u64)
+    while i < text.len() {
+        let c = std.text.cluster_bounded(text, i, text.len())
+        if c.end <= i { break }
+        n += c.width
+        i = c.end
+    }
+    n
+}
+
+priv fn hu_run(text: str, style: u8) -> HuRun { HuRun { text: text.clone(), style, cols: hu_cols(text) } }
+
+/// Text that stays on its row: an entity can name any control character.
+priv fn hu_clean(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if dm_is_bidi_control(c) { continue }
+        if c == 0x09u32 { out.push(" ") } else if dm_is_line_control(c) { out.push("\u{FFFD}") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn hu_tabs(line: str) -> str {
+    let out: str = ""
+    let column: u64 = 0u64
+    for c in line.chars() {
+        let step: u64 = if c == 0x09u32 { HU_TAB - column % HU_TAB } else { 1u64 }
+        if c == 0x09u32 { out.push(std.text.repeat(" ", step)) } else { std.text.push_char(mut out, c) }
+        column += step
+    }
+    out
+}
+
+/// A control character a markdown message may not have. The others give way when the text is drawn.
+priv fn hu_unfit(text: str) -> bool {
+    for c in text.chars() { if c != 0x0Au32 && c != 0x09u32 && (c < 0x20u32 || c == 0x7Fu32) { return true } }
+    false
+}
+
+/// Whether a link to `dest` is one that opens: the web, mail, or a file of this Mac. The others are plain text.
+priv fn hu_opens(dest: [u8]) -> bool {
+    for b in dest { if b < 0x21u8 || b == 0x7Fu8 { return false } }
+    // One long destination can be used many times, and only its start tells its kind.
+    let low: str = tr_lower(std.text.from_utf8_lossy(dest[0u64..std.num.min(dest.len, 20u64)]))
+    for start in ["http://", "https://", "mailto:", "ftp://", "~/"] { if low.starts_with(start) { return dest.len > start.len() } }
+    let at: u64 = 0u64
+    for start in ["file://localhost/", "file:///", "file:/"] { if low.starts_with(start) { at = start.len() - 1u64; break } }
+    // Two slashes name another computer.
+    dest.len > at + 1u64 && dest[at] == '/' && dest[at + 1u64] != '/'
+}
+
+priv fn hu_put(mut pen: HuPen, text: str, linked: bool) {
+    let style: u8 = pen.base
+    if pen.strong > 0u64 { style = style | HU_BOLD }
+    if pen.em > 0u64 { style = style | HU_ITALIC }
+    if pen.del > 0u64 { style = style | HU_STRIKE }
+    if pen.link || linked { style = style | HU_LINK }
+    pen.rows[pen.rows.len() - 1u64].push(hu_run(hu_clean(text), style))
+}
+
+priv fn hu_take(mut pen: HuPen, ev: md.Inline) {
+    match ev {
+        .Text { text } | .Html { text } | .Code { text } => hu_put(mut pen, std.text.from_utf8_lossy(text), false),
+        .Autolink { text, safe, kind, .. } => hu_put(mut pen, std.text.from_utf8_lossy(text), if kind is .Uri { hu_opens(text) } else { safe }),
+        .Open { tag } => match tag { .Strong => { pen.strong += 1u64 }, .Em => { pen.em += 1u64 }, .Del => { pen.del += 1u64 } },
+        .Close { tag } => match tag { .Strong => { pen.strong -= 1u64 }, .Em => { pen.em -= 1u64 }, .Del => { pen.del -= 1u64 } },
+        .Link { dest, .. } => { pen.link = hu_opens(dest) },
+        .EndLink => { pen.link = false },
+        .Break { kind } => if kind is .Hard { pen.rows.push(Vec.new<HuRun>()) } else { hu_put(mut pen, " ", false) },
+        .Image { .. } | .EndImage => {},
+    }
+}
+
+/// What stands before a block in its lists and quotes: on its first row, and on the others.
+priv fn hu_lead(mut boxes: Vec<HuBox>) -> (HuRun, HuRun) {
+    let (lead, hang): (str, str) = ("", "")
+    for i in 0..boxes.len() {
+        if i >= HU_DEPTH { break }
+        if boxes[i].list == 0u64 {
+            lead.push("│ ")
+            hang.push("│ ")
+            continue
+        }
+        let marker: str = if boxes[i].ordered { "${boxes[i].number}. " } else { "• " }
+        let pad: str = std.text.repeat(" ", hu_cols(marker))
+        lead.push(if boxes[i].used { pad.clone() } else { marker })
+        hang.push(pad)
+        boxes[i].used = true
+    }
+    (hu_run(lead, 0u8), hu_run(hang, 0u8))
+}
+
+/// Adds a block, after an empty line unless it is in one list with the block before.
+priv fn hu_block(mut out: Vec<HuLine>, mut last: Option<u64>, boxes: Vec<HuBox>, move lines: Vec<HuLine>) {
+    if lines.is_empty() { return }
+    let list: u64 = 0u64
+    for b in boxes { if b.list > 0u64 { list = b.list; break } }
+    if last is .Some(l) && (list == 0u64 || l != list) { out.push(hu_blank()) }
+    last = .Some(list)
+    for l in move lines { out.push(move l) }
+}
+
+priv fn hu_blank() -> HuLine { HuLine { lead: hu_run("", 0u8), hang: hu_run("", 0u8), runs: Vec.new<HuRun>(), kind: .Text } }
+
+/// The rows of one block of text as lines behind the marks of its lists and quotes. A block without text has none, and
+/// leaves the mark of its item to the next.
+priv fn hu_text(mut boxes: Vec<HuBox>, move rows: Vec<Vec<HuRun>>) -> Vec<HuLine> {
+    let out: Vec<HuLine> = Vec.new<HuLine>()
+    if rows.is_empty() { return move out }
+    let (lead, hang): (HuRun, HuRun) = hu_lead(mut boxes)
+    for i in 0..rows.len() { out.push(HuLine { lead: if i == 0u64 { lead.clone() } else { hang.clone() }, hang: hang.clone(), runs: rows[i].clone(), kind: .Text }) }
+    move out
+}
+
+/// The lines of a source, without the end that nothing follows.
+priv fn hu_source(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for l in text.split("\n") { out.push(l.clone()) }
+    if out.len() > 0u64 && out[out.len() - 1u64].is_empty() { out.truncate(out.len() - 1u64) }
+    move out
+}
+
+priv fn hu_cell(mut inlines: md.Inlines, cell: [u8], base: u8) -> Vec<HuRun> {
+    let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base }
+    inlines.parse_cell(cell) { ev => hu_take(mut pen, ev) }
+    let out: Vec<HuRun> = Vec.new<HuRun>()
+    for row in pen.rows { for r in row { out.push(r.clone()) } }
+    move out
+}
+
+priv fn hu_wide(runs: Vec<HuRun>) -> u64 {
+    let n: u64 = 0u64
+    for r in runs { n += r.cols }
+    n
+}
+
+/// A table in a frame, with a rule under its header. A header without text and empty rows at the end are left out.
+priv fn hu_table(mut inlines: md.Inlines, table: [u8], heads: [md.TableColumn], body: u64, mut boxes: Vec<HuBox>) -> Vec<HuLine> {
+    let head: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
+    let named: bool = false
+    for h in heads {
+        let runs: Vec<HuRun> = hu_cell(mut inlines, h.cell.slice(table), HU_BOLD)
+        if hu_wide(runs) > 0u64 { named = true }
+        head.push(move runs)
+    }
+    let grid: Vec<Vec<Vec<HuRun>>> = Vec.new<Vec<Vec<HuRun>>>()
+    if named { grid.push(move head) }
+    let kept: u64 = grid.len()
+    let spans: Vec<md.Span> = Vec.new<md.Span>()
+    let at: u64 = body
+    while at < table.len {
+        let end: u64 = std.bytes.find_byte(table, at, table.len, 10u8)
+        let line: [u8] = table[at..end]
+        md.split_table_row(line, mut spans)
+        let row: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
+        for s in spans { if row.len() < heads.len { row.push(hu_cell(mut inlines, s.slice(line), 0u8)) } }
+        let filled: bool = false
+        for c in row { if hu_wide(c) > 0u64 { filled = true } }
+        grid.push(move row)
+        if filled { kept = grid.len() }
+        at = end + 1u64
+    }
+    grid.truncate(kept)
+    let rows: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
+    if grid.is_empty() { return Vec.new<HuLine>() }
+    let widths: Vec<u64> = Vec.filled<u64>(heads.len, 0u64)
+    for row in grid { for c in 0..row.len() { widths[c] = std.num.max(widths[c], hu_wide(row[c])) } }
+    // The column at the limit is cut there, and those after it are left out.
+    let (shown, wide): (u64, u64) = (0u64, 1u64)
+    while shown < widths.len() && wide + 3u64 < HU_TABLE {
+        widths[shown] = std.num.min(widths[shown], HU_TABLE - wide - 3u64)
+        wide += widths[shown] + 3u64
+        shown += 1u64
+    }
+    // What a row has from each column on when it has no more cells.
+    let empty: Vec<HuRun> = Vec.filled<HuRun>(shown + 1u64, hu_run("", 0u8))
+    for k in 0..shown {
+        let c: u64 = shown - 1u64 - k
+        let here: HuRun = hu_edge(widths[c], c + 1u64 == shown)
+        empty[c] = HuRun { text: "${here.text}${empty[c + 1u64].text}", style: 0u8, cols: here.cols + empty[c + 1u64].cols }
+    }
+    rows.push(hu_border("┌", "┬", "┐", widths, shown))
+    for i in 0..grid.len() {
+        if i >= HU_TALL {
+            rows.push(Vec.new<HuRun>())
+            continue
+        }
+        let row: HuRow = HuRow { runs: [hu_run("│ ", 0u8)], cols: 2u64 }
+        let filled: u64 = std.num.min(grid[i].len(), shown)
+        for c in 0..filled {
+            let cell: Vec<HuRun> = grid[i][c].clone()
+            if hu_wide(cell) > widths[c] { cell = hu_cut(cell, widths[c]).runs.clone() }
+            let left: u64 = widths[c] - hu_wide(cell)
+            for r in cell { hu_add(mut row, r) }
+            hu_add(mut row, hu_edge(left, c + 1u64 == shown))
+        }
+        hu_add(mut row, empty[filled])
+        rows.push(row.runs.clone())
+        if i == 0u64 && named { rows.push(hu_border("├", "┼", "┤", widths, shown)) }
+    }
+    rows.push(hu_border("└", "┴", "┘", widths, shown))
+    let out: Vec<HuLine> = hu_text(mut boxes, move rows)
+    for i in 0..out.len() { out[i].kind = .Table }
+    move out
+}
+
+/// The end of a table's cell: `left` empty places, the line, and the space before the next one.
+priv fn hu_edge(left: u64, last: bool) -> HuRun {
+    HuRun { text: "${std.text.repeat(" ", left + 1u64)}│${if last { "" } else { " " }}", style: 0u8, cols: left + (if last { 2u64 } else { 3u64 }) }
+}
+
+priv fn hu_border(left: str, join: str, right: str, widths: Vec<u64>, shown: u64) -> Vec<HuRun> {
+    let out: str = left.clone()
+    for c in 0..shown {
+        if c > 0u64 { out.push(join) }
+        out.push(std.text.repeat("─", widths[c] + 2u64))
+    }
+    out.push(right)
+    [hu_run(out, 0u8)]
+}
+
+/// Markdown as lines. An empty one stands between two blocks, but not inside one list.
+priv fn hu_markdown(source: str) -> Vec<HuLine> {
+    let out: Vec<HuLine> = Vec.new<HuLine>()
+    let boxes: Vec<HuBox> = Vec.new<HuBox>()
+    let (last, lists, task): (Option<u64>, u64, str) = (.None, 0u64, "")
+    md.parse_events(source, .Gfm) { batch, mut inlines =>
+        for block in batch.events {
+            match block {
+                .Quote { count } => for _ in 0..count { boxes.push(HuBox { list: 0u64, ordered: false, number: 0u64, used: false }) },
+                .EndQuote { count } | .EndList { count, .. } => boxes.truncate(boxes.len() - count),
+                .EndItem => {},
+                .Item { kind, position, task: done } => {
+                    task = match done { .None => "", .Unchecked => "[ ] ", .Checked => "[x] " }
+                    if position is .Next {
+                        let top: u64 = boxes.len() - 1u64
+                        boxes[top].number += 1u64
+                        boxes[top].used = false
+                    } else {
+                        lists += 1u64
+                        let (ordered, number): (bool, u64) = match kind { .Bullet => (false, 0u64), .Ordered { start } => (true, start) }
+                        boxes.push(HuBox { list: lists, ordered, number, used: false })
+                    }
+                }
+                .Heading { text, .. } | .Para { text, .. } => {
+                    let pen: HuPen = HuPen { rows: [Vec.new<HuRun>()], base: if block is .Heading { .. } { HU_BOLD } else { 0u8 } }
+                    if !task.is_empty() { hu_put(mut pen, task, false); task = "" }
+                    inlines.parse(text.slice(batch.text)) { ev => hu_take(mut pen, ev) }
+                    let HuPen { rows, .. } = move pen
+                    let some: bool = false
+                    for row in rows { if !row.is_empty() { some = true } }
+                    if !some { rows.clear() }
+                    hu_block(mut out, mut last, boxes, hu_text(mut boxes, move rows))
+                }
+                .Raw { text } => {
+                    let rows: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
+                    for l in std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().split("\n") { rows.push([hu_run(hu_clean(l), 0u8)]) }
+                    hu_block(mut out, mut last, boxes, hu_text(mut boxes, move rows))
+                }
+                .Code { text, .. } => {
+                    let rows: Vec<Vec<HuRun>> = Vec.new<Vec<HuRun>>()
+                    for l in hu_source(std.text.from_utf8_lossy(text.slice(batch.text))) { rows.push([hu_run(hu_clean(hu_tabs(l)), 0u8)]) }
+                    let lines: Vec<HuLine> = hu_text(mut boxes, move rows)
+                    for i in 0..lines.len() {
+                        lines[i].kind = .Code
+                        lines[i].lead = HuRun { text: "${lines[i].lead.text}  ", style: 0u8, cols: lines[i].lead.cols + 2u64 }
+                        lines[i].hang = HuRun { text: "${lines[i].hang.text}  ", style: 0u8, cols: lines[i].hang.cols + 2u64 }
+                    }
+                    hu_block(mut out, mut last, boxes, move lines)
+                }
+                .Rule => {
+                    let lines: Vec<HuLine> = hu_text(mut boxes, [Vec.new<HuRun>()])
+                    lines[0u64].kind = .Rule
+                    hu_block(mut out, mut last, boxes, move lines)
+                }
+                .Table { text, layout } => {
+                    hu_block(mut out, mut last, boxes, hu_table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut boxes))
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Plain text as lines: one space between words, and no empty lines.
+priv fn hu_plain(text: str, style: u8) -> Vec<HuLine> {
+    let out: Vec<HuLine> = Vec.new<HuLine>()
+    for line in text.split("\n") {
+        let words: Vec<str> = Vec.new<str>()
+        for w in hu_clean(line).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if !words.is_empty() { out.push(HuLine { lead: hu_run("", 0u8), hang: hu_run("", 0u8), runs: [hu_run(std.text.join(words, " "), style)], kind: .Text }) }
+    }
+    move out
+}
+
+/// The text of `runs` in one piece, and its characters up to the first past `most` columns.
+priv fn hu_cells(runs: Vec<HuRun>, most: u64) -> (str, Vec<HuCell>) {
+    let (text, cols): (str, u64) = ("", 0u64)
+    let cells: Vec<HuCell> = Vec.new<HuCell>()
+    for r in runs {
+        if cols > most { break }
+        let (from, i): (u64, u64) = (text.len(), 0u64)
+        text.push(r.text)
+        while i < r.text.len() && cols <= most {
+            let c = std.text.cluster_bounded(r.text, i, r.text.len())
+            if c.end <= i { break }
+            cols += c.width
+            cells.push(HuCell { at: from + i, end: from + c.end, cols: c.width, style: r.style, space: c.end == i + 1u64 && r.text.byte(i) == ' ' })
+            i = c.end
+        }
+    }
+    (text, move cells)
+}
+
+/// A row of the cells from `a` to `b`, behind `lead`.
+priv fn hu_row(lead: HuRun, text: str, cells: Vec<HuCell>, a: u64, b: u64) -> HuRow {
+    let row: HuRow = HuRow { runs: Vec.new<HuRun>(), cols: 0u64 }
+    if !lead.text.is_empty() { hu_add(mut row, lead) }
+    let i: u64 = a
+    while i < b {
+        let (j, cols): (u64, u64) = (i, 0u64)
+        while j < b && cells[j].style == cells[i].style { cols += cells[j].cols; j += 1u64 }
+        hu_add(mut row, HuRun { text: text[cells[i].at..cells[j - 1u64].end].clone(), style: cells[i].style, cols })
+        i = j
+    }
+    move row
+}
+
+priv fn hu_add(mut row: HuRow, r: HuRun) {
+    row.cols += r.cols
+    if row.runs.len() > 0u64 {
+        let last: u64 = row.runs.len() - 1u64
+        if row.runs[last].style == r.style {
+            row.runs[last].text.push(r.text)
+            row.runs[last].cols += r.cols
+            return
+        }
+    }
+    row.runs.push(r.clone())
+}
+
+/// How many cells from `a` on fit in `limit` columns, one at least.
+priv fn hu_fill(cells: Vec<HuCell>, a: u64, b: u64, limit: u64) -> u64 {
+    let (i, cols): (u64, u64) = (a, 0u64)
+    while i < b && (i == a || cols + cells[i].cols <= limit) { cols += cells[i].cols; i += 1u64 }
+    i
+}
+
+/// Where the rows of a line begin and end. Text breaks at spaces, which are dropped there and at the end, and inside a
+/// word only when that is longer than a row.
+priv fn hu_breaks(cells: Vec<HuCell>, words: bool, first: u64, rest: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let n: u64 = cells.len()
+    if !words {
+        let a: u64 = 0u64
+        while a < n {
+            let b: u64 = hu_fill(cells, a, n, if out.is_empty() { first } else { rest })
+            out.push((a, b))
+            a = b
+        }
+        if out.is_empty() { out.push((0u64, 0u64)) }
+        return move out
+    }
+    // The row being filled goes from `a` to `b` and takes `cols`.
+    let (a, b, cols, i): (u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64)
+    while true {
+        let (gap, wide): (u64, u64) = (0u64, 0u64)
+        let from: u64 = i
+        while i < n && cells[i].space { gap += cells[i].cols; i += 1u64 }
+        let word: u64 = i
+        while i < n && !cells[i].space { wide += cells[i].cols; i += 1u64 }
+        if word == i { break }
+        if a < b && cols + gap + wide <= (if out.is_empty() { first } else { rest }) {
+            b = i
+            cols += gap + wide
+            continue
+        }
+        if a < b { out.push((a, b)) }
+        // Spaces before the first word are part of the text.
+        a = if from == 0u64 { 0u64 } else { word }
+        cols = if from == 0u64 { gap + wide } else { wide }
+        while a < i && cols > (if out.is_empty() { first } else { rest }) {
+            let cut: u64 = hu_fill(cells, a, i, if out.is_empty() { first } else { rest })
+            for k in a..cut { cols -= cells[k].cols }
+            out.push((a, cut))
+            a = cut
+        }
+        b = i
+    }
+    if a < b || out.is_empty() { out.push((a, b)) }
+    move out
+}
+
+/// The lines as rows of at most `width` columns, but for tables and marks that are wider on their own.
+priv fn hu_rows(lines: Vec<HuLine>, width: u64) -> Vec<HuRow> {
+    let out: Vec<HuRow> = Vec.new<HuRow>()
+    let (rules, widest): (Vec<(u64, u64)>, u64) = (Vec.new<(u64, u64)>(), 0u64)
+    for k in 0..lines.len() {
+        let l: view HuLine = lines[k]
+        if out.len() >= HU_TALL && (l.kind == .Table || l.kind == .Rule) {
+            out.push(HuRow { runs: Vec.new<HuRun>(), cols: 0u64 })
+            continue
+        }
+        if l.kind == .Rule {
+            rules.push((out.len(), k))
+            out.push(HuRow { runs: Vec.new<HuRun>(), cols: 0u64 })
+            continue
+        }
+        if l.kind == .Table {
+            let row: HuRow = HuRow { runs: Vec.new<HuRun>(), cols: 0u64 }
+            if !l.lead.text.is_empty() { hu_add(mut row, l.lead) }
+            for r in l.runs { hu_add(mut row, r) }
+            widest = std.num.max(widest, row.cols)
+            out.push(move row)
+            continue
+        }
+        let (text, cells): (str, Vec<HuCell>) = hu_cells(l.runs, std.u64.MAX)
+        let breaks: Vec<(u64, u64)> = hu_breaks(cells, l.kind == .Text, std.num.max(width.saturating_sub(l.lead.cols), 1u64), std.num.max(width.saturating_sub(l.hang.cols), 1u64))
+        for i in 0..breaks.len() {
+            if out.len() >= HU_TALL {
+                out.push(HuRow { runs: Vec.new<HuRun>(), cols: 0u64 })
+                continue
+            }
+            let (a, b): (u64, u64) = breaks[i]
+            let row: HuRow = if i == 0u64 { hu_row(l.lead, text, cells, a, b) } else { hu_row(l.hang, text, cells, a, b) }
+            widest = std.num.max(widest, row.cols)
+            out.push(move row)
+        }
+    }
+    for (at, k) in rules {
+        let lead: u64 = lines[k].lead.cols
+        let long: u64 = std.num.max(std.num.min(std.num.max(widest, 3u64), width).saturating_sub(lead), 3u64)
+        out[at] = HuRow { runs: [HuRun { text: "${lines[k].lead.text}${std.text.repeat("─", long)}", style: 0u8, cols: lead + long }], cols: lead + long }
+    }
+    move out
+}
+
+/// Whether anything of the lines can be seen.
+priv fn hu_seen(lines: Vec<HuLine>) -> bool {
+    for l in lines {
+        if l.kind == .Rule || !hu_blanks(l.lead) { return true }
+        for r in l.runs { if !hu_blanks(r) { return true } }
+    }
+    false
+}
+
+priv fn hu_blanks(r: HuRun) -> bool {
+    for c in r.text.chars() { if !in_blank(std.text.from_scalar(c)) { return false } }
+    true
+}
+
+/// Cuts rows to a panel. A row too wide ends in `…`, and rows too many give way to their number.
+priv fn hu_fit(move rows: Vec<HuRow>, columns: u64, limit: u64) -> Vec<HuRow> {
+    let all: u64 = rows.len()
+    if all > limit {
+        rows.truncate(limit - 1u64)
+        let more: HuRow = HuRow { runs: Vec.new<HuRun>(), cols: 0u64 }
+        hu_add(mut more, hu_run("… ${all - rows.len()} more", HU_DIM))
+        rows.push(move more)
+    }
+    for i in 0..rows.len() { if rows[i].cols > columns { rows[i] = hu_cut(rows[i].runs, columns) } }
+    move rows
+}
+
+/// The start of `runs` in `columns` cells, the last of them `…`.
+priv fn hu_cut(runs: Vec<HuRun>, columns: u64) -> HuRow {
+    let (text, cells): (str, Vec<HuCell>) = hu_cells(runs, columns)
+    let (end, cols): (u64, u64) = (0u64, 0u64)
+    while end < cells.len() && cols + cells[end].cols < columns { cols += cells[end].cols; end += 1u64 }
+    let row: HuRow = hu_row(hu_run("", 0u8), text, cells, 0u64, end)
+    hu_add(mut row, hu_run("…", 0u8))
+    move row
+}
+
+/// Everything the panel says: the message, and the detail after an empty row.
+priv fn hu_content(h: TrHud, lines: Vec<HuLine>, columns: u64) -> Vec<HuRow> {
+    let width: u64 = if h.markdown { columns } else { std.num.min(columns, HU_COLUMNS) }
+    let rows: Vec<HuRow> = hu_rows(lines, width)
+    let detail: Vec<HuLine> = hu_plain(h.detail, HU_DIM)
+    if detail.is_empty() { return move rows }
+    rows.push(HuRow { runs: Vec.new<HuRun>(), cols: 0u64 })
+    let more: Vec<HuRow> = hu_rows(detail, width)
+    for r in more { rows.push(HuRow { runs: r.runs.clone(), cols: r.cols }) }
+    move rows
+}
+
+priv fn hu_spins(h: TrHud) -> bool { !h.spinner.is_empty() && h.spinner != "none" }
+
+/// The width asked for, by a resize after it was shown or by the command that did.
+priv fn hu_asked(h: TrHud) -> u64 { if h.resized > 0u64 { h.resized } else { h.size_percent } }
+
+/// The share of `whole` that `need` takes, rounded up so that nothing is cut.
+priv fn hu_share(need: f64, whole: f64) -> u64 { if whole > 0.0f64 { std.f64.ceil(need / whole * 100.0f64 - 0.000_1f64).to_u64() } else { 100u64 } }
+
+/// The columns for text in a panel of `width` points.
+priv fn hu_room(width: f64, cell_w: f64, gutter: u64) -> u64 {
+    let cells: u64 = std.f64.max((width - HU_PAD_X * 2.0f64) / cell_w + 0.001f64, 0.0f64).to_u64()
+    std.num.max(cells.saturating_sub(HU_SIDE * 2u64 + gutter), 1u64)
+}
+
+/// The panel over `area`, whose text has cells of `cell_w` by `cell_h` points. Plain text and markdown both take no more
+/// than they need, unless a width was asked for; the height always follows the text, up to a limit.
+priv fn hu_panel(h: TrHud, area: LyRect, cell_w: f64, cell_h: f64) -> HuPanel {
+    let (w, tall): (f64, f64) = (std.f64.max(area.w.to_f64(), 1.0f64), std.f64.max(area.h.to_f64(), 1.0f64))
+    let gutter: u64 = if hu_spins(h) { HU_SPINNER } else { 0u64 }
+    let most: u64 = if h.sticky && h.position != 4u64 { 100u64 } else { HU_MOST }
+    let asked: u64 = hu_asked(h)
+    if asked > 0u64 { asked = std.num.min(std.num.max(asked, HU_LEAST), most) }
+    let pad: u64 = if h.frame { 1u64 } else { 0u64 }
+    let break_at: u64 = if asked > 0u64 { std.u64.MAX } else { HU_COLUMNS }
+    let lines: Vec<HuLine> = if h.markdown { hu_markdown(h.message) } else { hu_plain(h.message, 0u8) }
+    let first: u64 = std.num.min(hu_room(w * (if asked > 0u64 { asked } else { most }).to_f64() / 100.0f64, cell_w, gutter), break_at)
+    let tried: Vec<HuRow> = hu_content(h, lines, first)
+    let widest: u64 = 1u64
+    for r in tried { widest = std.num.max(widest, r.cols) }
+    let need: f64 = (widest + gutter + HU_SIDE * 2u64).to_f64() * cell_w + HU_PAD_X * 2.0f64
+    let percent: u64 = if asked > 0u64 { asked } else { std.num.min(std.num.max(hu_share(need, w), HU_LEAST), most) }
+    let high: f64 = (std.num.max(tried.len(), 1u64) + pad * 2u64).to_f64() * cell_h + HU_PAD_Y * 2.0f64
+    let (pw, ph): (f64, f64) = (w * percent.to_f64() / 100.0f64, std.f64.min(high, tall * HU_MOST.to_f64() / 100.0f64))
+    let columns: u64 = hu_room(pw, cell_w, gutter)
+    let room: u64 = std.f64.max((ph - HU_PAD_Y * 2.0f64) / cell_h + 0.001f64, 0.0f64).to_u64()
+    // Rows that all fit in fewer columns break at the same places there.
+    let again: u64 = std.num.min(columns, break_at)
+    if again != first && widest > again { tried = hu_content(h, lines, again) }
+    let rows: Vec<HuRow> = hu_fit(move tried, columns, std.num.max(room.saturating_sub(pad * 2u64), 1u64))
+    let margin: f64 = if h.sticky { 0.0f64 } else { HU_MARGIN }
+    HuPanel {
+        rect: LyRect {
+            x: area.x + hu_place(h.position % 3u64, w, pw, margin).to_f32(), y: area.y + hu_place(h.position / 3u64, tall, ph, margin).to_f32(),
+            w: pw.to_f32(), h: ph.to_f32(),
+        },
+        percent, tall: std.num.min(std.num.max(hu_share(high, tall), 1u64), HU_MOST), rows: move rows,
+    }
+}
+
+/// Where a panel of `size` begins in `whole`: at the start, in the middle or at the end, `margin` of it kept free.
+priv fn hu_place(band: u64, whole: f64, size: f64, margin: f64) -> f64 {
+    let middle: f64 = (whole - size) / 2.0f64
+    let travel: f64 = std.f64.max(middle - whole * margin, 0.0f64)
+    match band { 0u64 => middle - travel, 2u64 => middle + travel, _ => middle }
+}
+
+/// The pane whose font a HUD takes: the one it is over, or the one in focus.
+priv fn hu_pane(m: BtWinModel, si: u64, pane: Option<PaneId>) -> Option<u64> {
+    if pane is .Some(p) { return bt_find_pane_idx(m.panes.view_of(), p) }
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return .None }
+    bt_find_pane_idx(m.panes.view_of(), ly_base(m.ws.tabs[ti], m.ws.tabs[ti].focused))
+}
+
+/// The size of a HUD's text, which it keeps once it is open: the one asked for or that of the settings. A terminal in the
+/// dashboard has a smaller one for a while.
+priv fn hu_points(cfg: BtConfig, asked: Option<f64>) -> f64 {
+    asked ?? ch_clamp_f32(cfg.font_size, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32()).to_f64()
+}
+
+/// A cell of the terminal's font at the HUD's size, without the extra line height and letter spacing of the settings.
+priv fn hu_cell_size(m: BtWinModel, si: u64, h: TrHud) -> (f64, f64) {
+    let (metrics, at, spread): (ui.terminal.CellMetrics, f64, f64) = match hu_pane(m, si, h.pane) {
+        .Some(pi) => (m.panes[pi].state.metrics, m.panes[pi].state.font_size_pt.to_f64(), ch_clamp_f32(m.cfg.cell_width, 0.7, 1.8).to_f64()),
+        .None => (ui.terminal.CellMetrics.default_mono(), dm_FONT_SIZE_PT.to_f64(), 1.0f64),
+    }
+    let scale: f64 = (if h.font_pt > 0.0f64 { h.font_pt } else { at }) / std.f64.max(at, 1.0f64)
+    (std.f64.max(metrics.cell_w.to_f64() / spread * scale, 1.0f64), std.f64.max((metrics.ascent + metrics.descent).to_f64() * scale, 1.0f64))
+}
+
+/// Where the HUD of session `si` may lie: over its pane, or over all. A pane that is put away counts with its place in the split.
+priv fn hu_area(m: BtWinModel, si: u64, h: TrHud, avail_w: f32, avail_h: f32) -> LyRect {
+    let all: LyRect = LyRect { x: 0.0, y: 0.0, w: avail_w, h: avail_h }
+    let .Some(pane) = h.pane else { return all }
+    if ch_pane_place(m, si, pane, avail_w, avail_h) is .Some(r) { return r }
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return all }
+    for p in ly_split_rects(m.ws, ti, all, BT_DIVIDER_PT).panes { if ly_base(m.ws.tabs[ti], p.pane) == pane { return p.rect } }
+    all
+}
+
+/// The HUD as it is drawn. One of another Mac that lies over a terminal of this one keeps its frame and its margin, so that
+/// its words cannot pass for those of that terminal. A program over the host's pane runs here. `solo` fills the window, also
+/// when it is hidden otherwise.
+priv fn hu_drawn(s: TrSession, h: TrHud, solo: Option<PaneId>) -> TrHud {
+    if !h.far || (h.frame && !h.sticky) { return h.clone() }
+    let here: bool = false
+    for p in s.panes { if (h.pane is .None || h.pane == .Some(p.pane)) && p.far.is_empty() { here = true } }
+    for c in s.covers { if (!c.hidden || solo == .Some(c.pane)) && (h.pane is .None || c.base is .None || c.base == h.pane) && c.far.is_empty() { here = true } }
+    let out: TrHud = h.clone()
+    if here {
+        out.frame = true
+        out.sticky = false
+    }
+    out
+}
+
+/// The panel of session `si` in its window.
+priv fn hu_of(m: BtWinModel, si: u64, h: TrHud) -> HuPanel {
+    let (w, tall): (f32, f32) = (if width_known(m) { main_width(m) } else { 0.0 }, std.f32.max(m.win_h - bt_chrome_bar_height(m), 0.0))
+    let (cell_w, cell_h): (f64, f64) = hu_cell_size(m, si, h)
+    hu_panel(hu_drawn(m.tree.sessions[si], h, m.ws.solo), hu_area(m, si, h, w, tall), cell_w, cell_h)
+}
+
+priv fn bt_draw_hud(m: BtWinModel, pal: ChPalette, avail_w: f32, avail_h: f32, mut v: ui.View<BtMsg>) {
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return }
+    let .Some(asked) = m.tree.sessions[si].hud else { return }
+    let h: TrHud = hu_drawn(m.tree.sessions[si], asked, m.ws.solo)
+    // Over its pane, also when something covers that, and out of sight while the pane is put away.
+    if h.pane is .Some(pane) && !tr_pane_shown(m.ws, m.tree.sessions[si], pane) { return }
+    let area: LyRect = hu_area(m, si, h, avail_w, avail_h)
+    let (wide, high): (f64, f64) = hu_cell_size(m, si, h)
+    let p: HuPanel = hu_panel(h, area, wide, high)
+    let (cell_w, cell_h): (f32, f32) = (wide.to_f32(), high.to_f32())
+    let paper: ui.terminal.Srgb = m.theme.bg
+    let faces: [u8; 4] = [ui.FACE_REGULAR; 4]
+    let size: f32 = h.font_pt.to_f32()
+    if hu_pane(m, si, h.pane) is .Some(pi) {
+        let s: view ui.terminal.PaneState = m.panes[pi].state
+        faces = [s.mono_face, s.bold_face, s.italic_face, s.bold_italic_face]
+        if size <= 0.0 { size = s.font_size_pt }
+        if bk_of(m.tree, m.panes[pi].id) is .Some(b) && b.kind == "color" && bk_color(b.colorHex) is .Some(c) { paper = c }
+    }
+    let ink: ui.Color = ch_hex(h.ink, ui.terminal.srgb_to_ui(m.theme.fg, 1.0))
+    let ground: ui.Color = ch_hex(h.background, ui.terminal.srgb_to_ui(paper, 1.0))
+    let gutter: f32 = if hu_spins(h) { HU_SPINNER.to_f32() * cell_w } else { 0.0 }
+    // Markdown stays together as one block from the left; plain rows are centered one by one.
+    let widest: u64 = 0u64
+    for r in p.rows { widest = std.num.max(widest, r.cols) }
+    let text_h: f32 = p.rows.len().to_f32() * cell_h
+    v.stack("bt_hud", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.rect.x, top: p.rect.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        v.stack("panel", ui.Box {
+            w: ui.Sizing.fixed(p.rect.w), h: ui.Sizing.fixed(p.rect.h),
+            style: v.style(ui.Style {
+                bg: .Some(ground), clip_children: true, radius: if h.frame { 8.0 } else { 0.0 }, border_w: if h.frame { 1.0 } else { 0.0 },
+                border: if h.frame { .Some(tinted(pal, ground, 0.30, 0.30)) } else { .None },
+            }),
+        }) { mut v =>
+            v.decorative()
+            for i in 0..p.rows.len() {
+                let r: view HuRow = p.rows[i]
+                let own: f32 = (if h.markdown { widest } else { r.cols }).to_f32() * cell_w + (if h.markdown || i == 0u64 { gutter } else { 0.0 })
+                let left: f32 = std.f32.max((p.rect.w - own) / 2.0, 0.0)
+                let top: f32 = std.f32.max((p.rect.h - text_h) / 2.0, 0.0) + i.to_f32() * cell_h
+                v.stack_ix(i, ui.Box { w: .Fill, h: ui.Sizing.fixed(top + cell_h), pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    if i == 0u64 && gutter > 0.0 { v.text("spin", "●", v.style(ui.Style { font: ui.Font.sized(size, faces[0u64]), color: .Some(ink) })) }
+                    let at: f32 = if h.markdown || i == 0u64 { gutter } else { 0.0 }
+                    for k in 0..r.runs.len() {
+                        let s: view HuRun = r.runs[k]
+                        let long: f32 = s.cols.to_f32() * cell_w
+                        let color: ui.Color = if (s.style & HU_DIM) != 0u8 { ink.with_alpha(0.6) } else { ink }
+                        let face: u8 = faces[(s.style & (HU_BOLD | HU_ITALIC)).to_u64()]
+                        v.stack_ix(k, ui.Box { w: ui.Sizing.fixed(at + long + cell_w), h: ui.Sizing.fixed(cell_h), pad: ui.Insets { left: at, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.decorative()
+                            v.text("t", s.text, v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }))
+                            for (mark, down) in [(HU_LINK, 0.92f32), (HU_STRIKE, 0.55f32)] {
+                                if (s.style & mark) == 0u8 { continue }
+                                v.stack_ix(mark.to_u64(), ui.Box { w: ui.Sizing.fixed(long), h: ui.Sizing.fixed(cell_h * down + 1.0), pad: ui.Insets { left: 0.0, top: cell_h * down, right: 0.0, bottom: 0.0 } }) { mut v =>
+                                    v.rect("line", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0), style: v.style(ui.Style { bg: .Some(color) }) })
+                                }
+                            }
+                        }
+                        at += long
+                    }
+                }
+            }
+        }
+    }
+}

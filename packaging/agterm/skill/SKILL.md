@@ -48,10 +48,10 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Italic text and bold code in `session info --markdown` look like the rest: there are no such fonts.
 > - A window always has a session: `workspace delete` of the workspace that holds all of them, or of the last one, first
 >   starts a new session in the workspace used last of those that stay, else in a new `workspace 1`.
-> - Accepted but not acted on yet: `font`
->   with a target, window or pane; `session hud` with `--font-size`,
->   `--size-percent`, `--sticky`, `--no-frame`, `--markdown`, `--pane`, `--pane-id`. Refused:
->   `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+> - Accepted but not acted on yet: `font` with a target, window or pane. Refused: `session lead`, `root` as a workspace,
+>   `--op-id` and `--attach-pending`.
+> - A link in a `session hud --markdown` is underlined, but a click does not open it, and the spinner stands still. A color,
+>   spinner or plain text that agterm refuses is taken, and `session overlay open` needs `session hud close` first.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 
