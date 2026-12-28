@@ -423,8 +423,8 @@ default key.
 - Files and pictures pasted into or dropped on a session of another Mac.
 - Folders dropped on the sidebar.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
-  `--text`), syntax colors; markdown in a HUD. Italic text and bold
-  code in an info line look like the rest: `ui` has no such fonts.
+  `--text`), syntax colors; markdown in a HUD. Italic text and bold code in an info line look like the rest: `ui`
+  has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `window new --minimized`, `session select
   --no-reveal`, `session close --undoable`, `font` with a target, window or pane when no page is there, `theme set
   NAME --dark`, `pick open --session`, `--follow`, and `--timeout` when it comes with `--no-block`, `ask open` with
