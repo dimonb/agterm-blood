@@ -1,0 +1,647 @@
+/// Tests of how things between two Macs end: a watcher, a request, a login, an offer, and the keys that a page had.
+namespace bterm
+
+priv const LNT_S: u64 = 1_000_000_000u64
+
+/// The watcher says this at `now_ns`.
+priv fn lnt_news(mut app: BtApp, watch: u64, state: str, text: str, mux: view BtMux, now_ns: u64) -> str needs { BtHost } {
+    ca_line(ca_run(mut app, mn_request("remote.state", "", [("id", "${watch}"), ("state", state.clone()), ("text", text.clone())]), mux, now_ns))
+}
+
+priv fn lnt_list() -> str { ts_listing([ts_entry(TS_FAR, [TS_DAEMON_A], "")], "") }
+
+/// An app with a row of the host and a helper that starts and does nothing.
+priv fn lnt_app(link: TrLink) -> Option<BtApp> needs { ui.WindowHost, std.sys.Random } {
+    let .Some(app) = ts_app(["row", "own"]) else { return .None }
+    ts_attach(mut app, link)
+    app.agent.jobs.exe = "/nowhere"
+    .Some(move app)
+}
+
+test "a line of the host that cannot be read is a lost link, and the watcher goes on" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = lnt_app(.Connected) else { assert false; return }
+        defer ts_end(move app)
+        for text in ["{\"ok\":tr", "", "Welcome to studio"] {
+            assert lnt_news(mut app, TS_WATCH, "ok", text, mux, LNT_S).starts_with("{\"ok\":true")
+            assert rh_link(app.agent, TS_HOST) == .Some(.Failed) && app.agent.remote.hosts[0u64].error.contains("cannot be read")
+            assert lnt_news(mut app, TS_WATCH, "ok", lnt_list(), mux, 2u64 * LNT_S).starts_with("{\"ok\":true")
+            assert rh_link(app.agent, TS_HOST) == .Some(.Connected)
+        }
+    }
+}
+
+test "a watcher that says nothing for too long is replaced, unless it stopped for the user" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        for link in [TrLink.Connected, TrLink.Failed, TrLink.Paused] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = lnt_app(link) else { assert false; return }
+            defer ts_end(move app)
+            let from: u64 = 1_000u64 * LNT_S
+            if link == .Paused { assert lnt_news(mut app, TS_WATCH, "paused", FR_REFUSED, mux, from).starts_with("{\"ok\":true") }
+            if link == .Connected { assert lnt_news(mut app, TS_WATCH, "ok", lnt_list(), mux, from).starts_with("{\"ok\":true") }
+            // One that speaks up stays, whatever it says.
+            for n in 0u64..40u64 {
+                rm_tick(mut app, mux, from + n * 10u64 * LNT_S)
+                assert app.agent.remote.hosts.len() == 1u64 && app.agent.remote.hosts[0u64].watch == TS_WATCH
+                if link != .Paused { let _ = lnt_news(mut app, TS_WATCH, if link == .Connected { "ok" } else { "waiting" }, if link == .Connected { lnt_list() } else { "" }, mux, from + n * 10u64 * LNT_S) }
+            }
+            let quiet: u64 = from + 390u64 * LNT_S
+            // A connected one reports every ten seconds, any other can be in the middle of a login.
+            let most: u64 = if link == .Connected { 8u64 } else { 18u64 }
+            for n in 0u64..most { rm_tick(mut app, mux, quiet + n * 10u64 * LNT_S) }
+            assert app.agent.remote.hosts[0u64].watch == TS_WATCH && app.agent.remote.hosts[0u64].state == link
+            rm_tick(mut app, mux, quiet + most * 10u64 * LNT_S)
+            assert app.agent.remote.hosts.len() == 1u64
+            if link == .Paused { assert app.agent.remote.hosts[0u64].watch == TS_WATCH; continue }
+            let next: u64 = app.agent.remote.hosts[0u64].watch
+            assert next != TS_WATCH && app.agent.remote.hosts[0u64].state == .Connecting && lnt_news(mut app, TS_WATCH, "waiting", "", mux, quiet + most * 10u64 * LNT_S).contains("not watched")
+            // One that never says a word is replaced as well.
+            for n in 1u64..18u64 { rm_tick(mut app, mux, quiet + (most + n) * 10u64 * LNT_S) }
+            assert app.agent.remote.hosts[0u64].watch == next
+            rm_tick(mut app, mux, quiet + (most + 18u64) * 10u64 * LNT_S)
+            assert app.agent.remote.hosts[0u64].watch != next
+        }
+    } }
+}
+
+test "an app that stood still for a while drops no watcher for that" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = lnt_app(.Connected) else { assert false; return }
+        defer ts_end(move app)
+        assert lnt_news(mut app, TS_WATCH, "ok", lnt_list(), mux, LNT_S).starts_with("{\"ok\":true")
+        rm_tick(mut app, mux, LNT_S)
+        for n in 0u64..4u64 { rm_tick(mut app, mux, (5_000u64 + n * 10u64) * LNT_S) }
+        assert app.agent.remote.hosts[0u64].watch == TS_WATCH && rh_link(app.agent, TS_HOST) == .Some(.Connected)
+    } }
+}
+
+test "a request whose helper never answers ends with an error, and an action is not sent again" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = lnt_app(.Connected) else { assert false; return }
+        defer ts_end(move app)
+        app.agent.remote.jobs.push(RmJob { row: "viewed", ..ts_job(50u64, .Told) })
+        app.agent.remote.jobs.push(RmJob { conn: 5u64, ..ts_job(51u64, .List) })
+        app.agent.remote.jobs.push(RmJob { ..ts_job(52u64, .Refresh) })
+        app.agent.remote.jobs.push(RmJob { cmd: "session.close", mark: .Some(MkMark { id: MKT_OP.clone(), run: "r1", action: "Close Session", session: TS_FAR.clone() }), ..ts_job(53u64, .Forward) })
+        rm_asked(mut app, TS_HOST, TS_FAR, true)
+        let from: u64 = 1_000u64 * LNT_S
+        // As long as a login may take, and the answer after it.
+        for n in 0u64..15u64 { rm_tick(mut app, mux, from + n * 10u64 * LNT_S) }
+        assert app.agent.remote.jobs.len() == 4u64 && app.agent.remote.replies.is_empty()
+        for n in 15u64..40u64 { rm_tick(mut app, mux, from + n * 10u64 * LNT_S) }
+        // At most the question what became of the action is on its way, and that ends too.
+        assert !app.agent.remote.jobs.any(|j| !(j.kind is .Settle))
+        assert app.agent.remote.replies.len() == 1u64 && app.agent.remote.replies[0u64].0 == 5u64 && app.agent.remote.replies[0u64].1.contains("no answer")
+        assert app.wins[0u64].model.marks.len() == 1u64 && app.wins[0u64].model.toast.contains("its outcome is unknown")
+        // The claim on a split went with the listing that was to bring it.
+        assert app.wins[0u64].model.tree.sessions[0u64].far is .Some(f) && !f.asked
+        // The answer that comes after all is nobody's.
+        assert ca_line(ca_run(mut app, mn_request("remote.done", "", [("id", "51"), ("state", "ok"), ("text", "{\"ok\":true}")]), mux, from + 500u64 * LNT_S)).contains("no such request")
+    } }
+}
+
+test "a connection that is asked for while a login is under way waits for that one" {
+    provide { TsApp } {
+        for mirror in [false, true] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = (if mirror { ts_app(["row"]) } else { ts_app(["row", "own"]) }) else { assert false; return }
+            defer ts_end(move app)
+            ts_attach(mut app, .Failed)
+            if mirror { app.wins[0u64].model.uuid = "win"; app.wins[0u64].model.tree.mirror = .Some(ts_mirror("disconnected")) }
+            let line: str = if mirror { mn_request("window.remote.reconnect", "", []) } else { mn_request("session.reconnect", "row", []) }
+            assert lnt_news(mut app, TS_WATCH, "trying", "", mux, 100u64 * LNT_S).starts_with("{\"ok\":true")
+            assert ca_line(ca_run(mut app, line, mux, 110u64 * LNT_S)).starts_with("{\"ok\":true")
+            assert app.agent.remote.hosts.len() == 1u64 && app.agent.remote.hosts[0u64].watch == TS_WATCH && app.agent.remote.hosts[0u64].woken
+            // Between two tries it does not wait for the next one.
+            app.agent.remote.hosts[0u64].trying = .None
+            assert ca_line(ca_run(mut app, line, mux, 120u64 * LNT_S)).starts_with("{\"ok\":true")
+            assert app.agent.remote.hosts.is_empty()
+        }
+    }
+}
+
+test "an overlay that a Mac did not take is not offered to it again for a lead it took meanwhile" {
+    provide { TsApp } {
+        for way in ["late", "refused"] {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(host) = wkt_host() else { assert false; return }
+        defer ts_end(move host)
+        let .Some(here) = wkt_here(host) else { assert false; return }
+        defer ts_end(move here)
+        awt_pair(mut host, mut here)
+        wkt_turn(mut host, mut here, WKT_MAC, mux, 0u64)
+        assert awt_overlay(mut host, "open", "\"command\":\"top\",\"pane\":\"left\"", mux, WKT_S).contains("\"ok\":true")
+        aw_tick(mut host, mux, WKT_S)
+        assert host.agent.remote.away[0u64].state == .Offered && host.agent.remote.away[0u64].offer == 1u64
+        // Its user typed in the pane again.
+        for r in 0..host.agent.remote.viewers[0u64].rows.len() {
+            host.agent.remote.viewers[0u64].rows[r].since += 100u64
+            for l in 0..host.agent.remote.viewers[0u64].rows[r].leads.len() { host.agent.remote.viewers[0u64].rows[r].leads[l].1 += 100u64 }
+        }
+        aw_tick(mut host, mux, 2u64 * WKT_S)
+        assert host.agent.remote.away[0u64].offer == 1u64
+        if way == "late" { aw_tick(mut host, mux, WKT_S + AW_TAKE_NS) } else { let _ = aw_untaken(mut host, 0u64); aw_tick(mut host, mux, 2u64 * WKT_S) }
+        assert !host.agent.remote.away.any(|a| a.state == .Offered)
+        }
+    }
+}
+
+/// A row with a page over its first pane that has the keys, and terminals whose keys can be seen.
+priv fn lnt_paged(mux: view BtMux, now_ns: u64) -> Option<BtApp> needs { BtHost } {
+    let .Some(app) = wvt_app() else { return .None }
+    if app.wins[0u64].model.tree.sessions[0u64].far.clone() is .Some(far) {
+        far.known = [ECT_A.clone(), ECT_B.clone()]
+        app.wins[0u64].model.tree.sessions[0u64].far = .Some(move far)
+    }
+    app.wins[0u64].model.tree.sessions[0u64].panes[0u64].far = ECT_A.clone()
+    app.wins[0u64].model.tree.sessions[0u64].panes[1u64].far = ECT_B.clone()
+    app.agent.remote.hosts[0u64].holds = false
+    let _ = ca_run(mut app, wvt_report(true, false), mux, now_ns - 20u64 * WKT_S)
+    for pi in 0..app.wins[0u64].model.panes.len() { app.wins[0u64].model.panes[pi].mux_id = pi + 1u64; app.wins[0u64].model.panes[pi].running = true }
+    wvt_page(mut app, "p", .Some(0u64), false)
+    let _ = ly_focus_pane(mut app.wins[0u64].model.ws, app.wins[0u64].model.tree.sessions[0u64].covers[0u64].pane)
+    wvt_turn(mut app, mux, now_ns - 10u64 * WKT_S)
+    fw_paged(mut app.wins[0u64].model, now_ns)
+    .Some(move app)
+}
+
+/// Makes the page one that its Mac opened.
+priv fn lnt_far_page(mut app: BtApp) {
+    let .Some(p) = app.wins[0u64].model.tree.sessions[0u64].covers[0u64].page.clone() else { assert false; return }
+    p.far = .Some(PgFar { host: TS_HOST.clone() })
+    app.wins[0u64].model.tree.sessions[0u64].covers[0u64].page = .Some(move p)
+}
+
+test "when its Mac takes the pane under a page away, the keys for the page go to no terminal" {
+    provide { TsApp } {
+        // A listing without the pane, the end of its shell or of the whole session, the page's own script, its Mac that takes it
+        // back or hides it, and the user's own close.
+        for way in ["listed", "exit", "session", "itself", "taken", "hidden", "user"] {
+            let setup: Option<(std.sys.Poller, std.sys.Waker)> = try {
+                let poller: std.sys.Poller = std.sys.Poll.open()?
+                let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: 1u64 })?
+                .Some((move poller, move waker))
+            } catch { std.sys.IoError { .. } => .None }
+            let .Some((poller, waker)) = move setup else { assert false; return }
+            let mux: BtMux = BtMux.Active { shared: bt_mux_new_shared(move poller, 0u64), waker: move waker }
+            defer bt_mux_release(move mux)
+            let now: u64 = 100u64 * WKT_S
+            let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+            defer ts_end(move app)
+            app.cfg.confirm_close = false
+            assert wvt_holds(app) == "page" && wvt_in_page(app)
+            let seen: u64 = 0u64
+            let _ = drt_sent(mux, mut seen)
+            let gone: fn(str) -> Vec<BtMuxEvent> = { id => [BtMuxEvent.Exited { mux_id: if id == "a" { 1u64 } else { 2u64 }, exit_status: pty.ExitStatus.Exited(0u32), status: "" }] }
+            match way {
+                "listed" => { let _ = ca_run(mut app, wvt_report(true, false).replace("${ect_pane(ECT_A).replace("\"", "\\\"")},", ""), mux, now + 100u64 * WVT_MS) }
+                "exit" => bt_apply_mux_events(mut app, gone("a"), mux, now + 100u64 * WVT_MS),
+                "session" => { bt_apply_mux_events(mut app, gone("b"), mux, now); bt_apply_mux_events(mut app, gone("a"), mux, now + 100u64 * WVT_MS) }
+                "itself" => {
+                    lnt_far_page(mut app)
+                    pg_closed(mut app, .Cover { wi: 0u64, i: 0u64, k: 0u64 }, mux, now + 100u64 * WVT_MS)
+                }
+                // Its Mac waits for a pause in the typing before it does these two.
+                "taken" => {
+                    app.wins[0u64].model.tree.sessions[0u64].covers[0u64].run = .Some(TrRun { id: wvt_far("p"), offer: 1u64 })
+                    app.wins[0u64].model.follow.acted_ns = 1u64
+                    app.wins[0u64].model.follow.paged_ns = 1u64
+                    ah_tick(mut app, mux, now + 100u64 * WVT_MS)
+                }
+                "hidden" => {
+                    app.wins[0u64].model.follow.acted_ns = 1u64
+                    app.wins[0u64].model.follow.paged_ns = 1u64
+                    assert ay_obey(mut app, (0u64, 0u64, 0u64), TS_HOST, AyOrder { n: 1u64, word: "hide" }, mux, now + 100u64 * WVT_MS) is .Some(.Done)
+                }
+                _ => bt_exec_action(mut app, app.wins[0u64].model.win_id, .ClosePane, mux, now + 100u64 * WVT_MS),
+            }
+            assert "${way}:${wvt_holds(app)}" == "${way}:"
+            let _ = drt_sent(mux, mut seen)
+            if way != "user" {
+                // The keys that edit a page do nothing either, and leave the pause as it is.
+                let keys: Vec<i32> = [118i32, 99i32, ui.engine.HOST_KEY_LEFT]
+                for code in keys { let _ = bt_handle_host_event(mut app, app.wins[0u64].model.win_id, kmt_key_ev(KMT_MOD_PRIMARY, code), "", mux, now + 200u64 * WVT_MS) }
+                let _ = bt_handle_host_event(mut app, app.wins[0u64].model.win_id, dmtm_host_event(ui.engine.EV_COMMIT, 0u32, 0i32, 97i32), "a", mux, now + 200u64 * WVT_MS)
+            }
+            for key in [4u64, 1u64] { wvt_key(mut app, key, mux, now + 300u64 * WVT_MS) }
+            // What the user closed was the user's to close, and they type on in the terminal at once, as in agterm.
+            assert (drt_sent(mux, mut seen) == "") == (way != "user")
+            bt_sync_tree(mut app, mux, now + 400u64 * WVT_MS)
+            wvt_key(mut app, 4u64, mux, now + 1_700u64 * WVT_MS)
+            assert drt_sent(mux, mut seen).ends_with(":a")
+        }
+    }
+}
+
+test "the other Mac's scratch terminal waits for an open Find bar" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = wvt_app() else { assert false; return }
+        defer ts_end(move app)
+        let now: u64 = 100u64 * WKT_S
+        bt_exec_action(mut app, app.wins[0u64].model.win_id, .OpenFind, mux, now)
+        assert fi_typed(app.wins[0u64].model) is .Some(_)
+        for (after, shows) in [(10u64, false), (20u64, true)] {
+            if shows { bt_exec_action(mut app, app.wins[0u64].model.win_id, .OpenFind, mux, now + 15u64 * WKT_S) }
+            wv_note(mut app, now + after * WKT_S)
+            wvt_scratch(mut app, true, .None, mux, now + after * WKT_S)
+            assert og_scratch_shown(app.wins[0u64].model, 0u64) == shows
+        }
+    }
+}
+
+test "a picture with a step back or two slashes in its path goes with its page" {
+    provide { TsReal } {
+        let dir: str = std.sys.Fs.resolve("/tmp")?
+        dir.push("/agb-le-${bt_fresh_id()}")
+        defer fp_remove(dir)
+        for d in ["site/img", "site/doc", "out"] { std.sys.Fs.make_dir_all("${dir}/${d}")? }
+        for f in ["site/a.png", "site/img/b.png", "site/c d.png", "out/x.png"] { std.sys.Fs.write("${dir}/${f}", fft_png())? }
+        for (src, want) in [
+            ("img/../a.png", "a.png"), ("img//b.png", "img/b.png"), ("doc/../img/./b.png", "img/b.png"), ("../site/img/b.png", "img/b.png"), ("img%2F..%2Fc%20d.png", "c d.png"),
+            ("${dir}/site/a.png", "a.png"), ("~/a.png", ""), ("file:a.png", ""), ("../out/x.png", ""), ("img/../../out/x.png", ""), ("/out/x.png", ""), ("img/..", ""), ("..", ""),
+        ] {
+            std.sys.write_text("${dir}/site/p.md", "![one](${src})")?
+            let .Ok(all) = fp_gather("markdownFile", "${dir}/site/p.md", "") else { assert false; return }
+            assert (if all.len() == 1u64 { "" } else { all[1u64].0.clone() }) == want
+            let .Ok(text) = ff_read("${dir}/site/p.md", 0u64, false) else { assert false; return }
+            let beside: Vec<(str, Vec<u8>)> = ff_pictures("${dir}/site/p.md", text.view_of())
+            assert (if beside.is_empty() { "" } else { beside[0u64].0.clone() }) == want
+        }
+    }
+}
+
+test "a copy of a page shows the pictures that its address names on its own Mac" {
+    if !(std.os.target() is .MacOs) { std.r#test.skip("only macOS looks at files, disks and pages") }
+    provide { TsReal } {
+        let dir: str = std.sys.Fs.resolve("/tmp")?
+        dir.push("/agb-lv-${bt_fresh_id()}")
+        defer fp_remove(dir)
+        std.sys.Fs.make_dir_all("${dir}/site/img")?
+        std.sys.Fs.make_dir_all("${dir}/copy")?
+        for f in ["site/a.png", "copy/a.png", "x.png"] { std.sys.Fs.write("${dir}/${f}", fft_png())? }
+        // The copy has no folder `img`, and a name of its own.
+        for (src, shows) in [("a.png", true), ("img/../a.png", true), (".//a.png", true), ("../site/a.png", true), ("../x.png", false), ("../copy/a.png", false), ("img/../../x.png", false)] {
+            let html: str = "<img src=\"${src}\" alt=\"no\" />"
+            for (source, there) in [("site/p.md", ""), ("copy/p.md", "${dir}/site/p.md")] {
+                assert vw_pictures(html, "${dir}/${source}", true, there).contains("data:image/png") == shows
+            }
+        }
+        let shown: PgPage = PgPage { view: 0u64, kind: .Markdown, source: "${dir}/site/p.md", grant: "", flags: 0u64, clicked: true, far: .Some(PgFar { host: TS_HOST.clone(), folder: "${dir}/copy", file: "${dir}/copy/p.md" }) }
+        assert pg_html(fp_here(shown), "![no](../site/a.png)").contains("data:image/png") && !pg_html(fp_here(shown), "![no](../copy/a.png)").contains("data:image/png")
+        assert pg_html(fp_here(shown), "![no](${dir}/site/a.png)").contains("data:image/png")
+        // The page is loaded from the copy, and knows where its file is.
+        let p: PgPage = PgPage { view: 0u64, kind: .Markdown, source: "/x/site/p.md", grant: "", flags: 0u64, far: .Some(PgFar { host: TS_HOST.clone(), folder: "/c", file: "/c/p.md" }) }
+        assert fp_here(p).source == "/c/p.md" && fp_here(p).there == "/x/site/p.md"
+    }
+}
+
+test "a watcher ends only when the app is gone or wants it no more" {
+    for (answer, runs, want) in [
+        (Option<str>.Some("{\"ok\":true}"), true, FrTaken.Wanted), (.Some(ct_error_line(RM_UNWATCHED)), true, .Unwanted), (.None, false, .Unwanted),
+        (.None, true, .Silent), (.Some(ct_error_line("invalid request")), true, .Refused), (.Some("{\"ok\":fal"), true, .Refused),
+    ] { assert fr_taken(answer, runs) == want }
+}
+
+test "an ssh that hangs or says too much is not waited for" {
+    provide { TsReal } {
+        for (line, most, want) in [("echo a; echo b", 100u64, true), ("echo a; exec sleep 60", 100u64, false), ("echo 0123456789; exec sleep 60", 5u64, false)] {
+            let child: std.sys.IoChild = fr_shell(line)?
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            let since: u64 = std.sys.Clock.now()
+            assert fr_read_all(mut child, mut got, if want || most == 5u64 { 40u64 * LNT_S } else { 5u64 * LNT_S }, most) == want && got.len() > 0u64
+            assert dm_elapsed_ns(since, std.sys.Clock.now()) < 30u64 * LNT_S
+            child.abort()
+        }
+    }
+}
+
+test "a paste and a clicked file leave a login the same time, and the app waits longer than its helpers" {
+    assert fr_time_ns(0u64) == FR_LOGIN_NS && fr_time_ns(5u64 * BU_MEGABYTE) == FR_LOGIN_NS + 5u64 * LNT_S
+    assert SP_GONE_NS >= 5u64 * 60u64 * LNT_S + fr_time_ns(SP_LIMITS.bytes) && FF_GONE_NS > fr_time_ns(FF_LIMITS.bytes)
+    assert rm_most_ns(.Click) > fr_time_ns(FF_LIMITS.bytes) && rm_most_ns(.Page) > fr_time_ns(FP_MAX_ANSWER) && rm_most_ns(.Told) > FR_FETCH_NS
+}
+
+test "a click or a shortcut ends the pause after a page was taken away, and a window that goes hands it to the others" {
+    provide { TsApp } {
+        for way in ["click", "early", "shortcut", "undo", "none"] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let now: u64 = 100u64 * WKT_S
+            let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+            defer ts_end(move app)
+            wv_rob(mut app, [(9_999u64, app.wins[0u64].model.panes[0u64].id)], now)
+            assert wv_robbed(app.wins[0u64].model, now + WO_QUIET_NS - 1u64) && !wv_robbed(app.wins[0u64].model, now + WO_QUIET_NS)
+            let win_id: u64 = app.wins[0u64].model.win_id
+            // A press right after can have been meant for the page.
+            if way == "click" || way == "early" { let _ = bt_handle_host_event(mut app, win_id, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 400i32, 300i32), "", mux, now + if way == "click" { WV_PRESS_NS } else { WV_PRESS_NS - 1u64 }) }
+            if way == "shortcut" { let _ = bt_handle_host_event(mut app, win_id, kmt_key_ev(KMT_MOD_PRIMARY, 107i32), "", mux, now + WVT_MS) }
+            // It would bring back what was closed here last, and is for the page.
+            if way == "undo" { let _ = bt_handle_host_event(mut app, win_id, kmt_key_ev(KMT_MOD_PRIMARY, 122i32), "", mux, now + WVT_MS) }
+            assert "${way}:${wv_robbed(app.wins[0u64].model, now + 600u64 * WVT_MS)}" == "${way}:${way != "click" && way != "shortcut"}"
+        }
+    }
+}
+
+test "a key pressed right after a page was taken away stays the page's until it comes up" {
+    provide { TsApp } {
+        for way in ["letter", "bound", "written", "typed"] {
+            let setup: Option<(std.sys.Poller, std.sys.Waker)> = try {
+                let poller: std.sys.Poller = std.sys.Poll.open()?
+                let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: 1u64 })?
+                .Some((move poller, move waker))
+            } catch { std.sys.IoError { .. } => .None }
+            let .Some((poller, waker)) = move setup else { assert false; return }
+            let mux: BtMux = BtMux.Active { shared: bt_mux_new_shared(move poller, 0u64), waker: move waker }
+            defer bt_mux_release(move mux)
+            let now: u64 = 100u64 * WKT_S
+            let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+            defer ts_end(move app)
+            pg_closed(mut app, .Cover { wi: 0u64, i: 0u64, k: 0u64 }, mux, now)
+            if way != "typed" { wv_rob(mut app, [(9_999u64, app.wins[0u64].model.panes[0u64].id)], now) } else { app.wins[0u64].model.follow.robbed_ns = 0u64 }
+            let win_id: u64 = app.wins[0u64].model.win_id
+            let seen: u64 = 0u64
+            let _ = drt_sent(mux, mut seen)
+            for (at, again) in [(now + 200u64 * WVT_MS, false), (now + 1_700u64 * WVT_MS, true)] {
+                let repeats: u32 = if again { ui.engine.MOD_REPEAT } else { 0u32 }
+                let (ev, text): (ui.engine.HostEvent, str) = match way {
+                    "bound" => (kmt_key_ev(KMT_MOD_PRIMARY | repeats, ui.engine.HOST_KEY_LEFT), ""),
+                    "written" if !again => (dmtm_host_event(ui.engine.EV_COMMIT, 0u32, 0i32, 97i32), "a"),
+                    _ => (dmtm_host_event(ui.engine.EV_TEXT, repeats, 0i32, 97i32), "a"),
+                }
+                let _ = bt_handle_host_event(mut app, win_id, ev, text, mux, at)
+            }
+            // One pressed when nothing was taken away is the terminal's, and repeats there.
+            assert "${way}:${drt_sent(mux, mut seen).is_empty()}" == "${way}:${way != "typed"}"
+        }
+    }
+}
+
+test "text of an input method that is begun right after a page was taken away goes to no terminal when it is finished" {
+    provide { TsApp } {
+        let setup: Option<(std.sys.Poller, std.sys.Waker)> = try {
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: 1u64 })?
+            .Some((move poller, move waker))
+        } catch { std.sys.IoError { .. } => .None }
+        let .Some((poller, waker)) = move setup else { assert false; return }
+        let mux: BtMux = BtMux.Active { shared: bt_mux_new_shared(move poller, 0u64), waker: move waker }
+        defer bt_mux_release(move mux)
+        let now: u64 = 100u64 * WKT_S
+        let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+        defer ts_end(move app)
+        pg_closed(mut app, .Cover { wi: 0u64, i: 0u64, k: 0u64 }, mux, now)
+        wv_rob(mut app, [(9_999u64, app.wins[0u64].model.panes[0u64].id)], now)
+        let win_id: u64 = app.wins[0u64].model.win_id
+        let seen: u64 = 0u64
+        let _ = drt_sent(mux, mut seen)
+        // The next text, which is begun later, is the terminal's.
+        for (from, to, text) in [(200u64, 1_700u64, ""), (1_800u64, 1_900u64, "ni")] {
+            let _ = bt_handle_host_event(mut app, win_id, dmtm_host_event(ui.engine.EV_PREEDIT, 2u32, 0i32, 0i32), "ni", mux, now + from * WVT_MS)
+            let _ = bt_handle_host_event(mut app, win_id, dmtm_host_event(ui.engine.EV_PREEDIT, 0u32, 0i32, 0i32), "", mux, now + to * WVT_MS)
+            let _ = bt_handle_host_event(mut app, win_id, dmtm_host_event(ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, 0i32, 0i32), "ni", mux, now + to * WVT_MS)
+            let sent: str = drt_sent(mux, mut seen)
+            assert if text.is_empty() { sent.is_empty() } else { sent.ends_with(text) }
+        }
+    }
+}
+
+test "a page row that the user closes on its Mac leaves the keys to the terminal, unless they went on with it" {
+    provide { TsApp } {
+        for (cmd, used, closes) in [("session.close", false, true), ("session.split.close", false, true), ("session.close", true, false), ("session.rename", false, false), ("session.undo", false, false)] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = lnt_paged(mux, 100u64 * WKT_S) else { assert false; return }
+            defer ts_end(move app)
+            let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+            // The request names the rows that go with it, however many they are.
+            app.wins[0u64].model.uuid = "win"
+            app.wins[0u64].model.tree.mirror = .Some(ts_mirror("connected"))
+            let .Ok(args) = (try std.json.Doc.parse("{}")) else { assert false; return }
+            let .Some(job) = mi_job(mut app, cmd, args.root(), MiSend { wi: 0u64, aim: id.clone(), ids: [id.clone()], makes: false, line: "" }, 100u64 * WKT_S) else { assert false; return }
+            if cmd == "session.undo" { job.rows = [id.clone()] }
+            app.agent.remote.jobs.push(rm_next(mut app.agent, job, .Shown, "", ""))
+            // The user went on with the page: they do not wait for its end.
+            if used { fw_paged(mut app.wins[0u64].model, 101u64 * WKT_S) }
+            assert "${cmd}:${wv_all_paged(mut app, 101u64 * WKT_S).is_empty()}" == "${cmd}:${closes}"
+            app.agent.remote.jobs.clear()
+            app.wins[0u64].model.tree.mirror = .None
+        }
+    }
+}
+
+test "a session that another Mac makes late does not come in front of a page that the user went to since" {
+    provide { TsApp } {
+        for (asked, used, takes) in [(5u64, 5u64, true), (0u64, 90u64, false), (0u64, 0u64, true)] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let now: u64 = 100u64 * WKT_S
+            let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+            defer ts_end(move app)
+            app.wins[0u64].model.follow.paged_ns = used
+            assert wv_takes(mut app, app.wins[0u64].model.win_id, asked, now) == takes
+            // The answer goes by it.
+            let row: str = app.wins[0u64].model.tree.sessions[1u64].id.clone()
+            let job: RmJob = RmJob { select: true, paged_ns: asked, ..ts_job(61u64, .Forward) }
+            assert rm_next(mut app.agent, job, .Shown, row, "").paged_ns == asked
+            app.agent.remote.jobs.push(RmJob { select: true, paged_ns: asked, session: row.clone(), reply: "{}", ..ts_job(62u64, .Shown) })
+            let list: str = "{\"ok\":true,\"result\":{\"remote\":{\"sessions\":[]}}}"
+            let _ = ca_run(mut app, mn_request("remote.done", "", [("id", "62"), ("state", "ok"), ("text", list)]), mux, now)
+            assert (tr_active_session(app.wins[0u64].model.tree, app.wins[0u64].model.ws) == .Some(1u64)) == takes
+        }
+        // What the user left again a while ago is no page to stay behind.
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let now: u64 = 100u64 * WKT_S
+        let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+        defer ts_end(move app)
+        let _ = ly_focus_pane(mut app.wins[0u64].model.ws, app.wins[0u64].model.tree.sessions[0u64].panes[1u64].pane)
+        wvt_turn(mut app, mux, now + WKT_S)
+        let win_id: u64 = app.wins[0u64].model.win_id
+        assert !wv_takes(mut app, win_id, 0u64, now + 2u64 * WKT_S) && wv_takes(mut app, win_id, 0u64, now + 4u64 * WKT_S)
+    }
+}
+
+test "an attached session that comes late stays behind such a page, and the requests for one note when they were made" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        for (asked, takes) in [(true, true), (false, false)] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let now: u64 = 100u64 * WKT_S
+            let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+            defer ts_end(move app)
+            app.agent.jobs.exe = "/nowhere"
+            let row: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+            app.wins[0u64].model.uuid = "win"
+            mi_todo(mut app, 0u64, "session.duplicate", row, [])
+            rm_todo(mut app, mux, now)
+            assert app.agent.remote.jobs.len() == 1u64 && app.agent.remote.jobs[0u64].paged_ns == now
+            app.agent.remote.jobs.clear()
+            for (cmd, target) in [("zmx.attach", "5e550000-0000-4000-8000-0000000000c1"), ("session.remote.new", "")] {
+                let _ = ca_run(mut app, mn_request(cmd, target, [("host", TS_HOST.clone())]), mux, now)
+                assert "${cmd} ${app.agent.remote.jobs.len()} ${app.agent.remote.jobs.len() == 1u64 && app.agent.remote.jobs[0u64].paged_ns == now}" == "${cmd} 1 true"
+                app.agent.remote.jobs.clear()
+            }
+            let made: str = "5e550000-0000-4000-8000-0000000000c1"
+            app.agent.remote.jobs.push(RmJob { select: true, paged_ns: if asked { now } else { 1u64 }, session: made.clone(), ..ts_job(63u64, .Attach) })
+            let list: str = "{\"ok\":true,\"result\":{\"remote\":{\"sessions\":[{\"id\":\"${made}\",\"name\":\"copy\",\"panes\":[{\"pane\":\"left\",\"daemon\":\"0011223344556699\"}]}]}}}"
+            let _ = ca_run(mut app, mn_request("remote.done", "", [("id", "63"), ("state", "ok"), ("text", list)]), mux, now)
+            let .Some(si) = app.wins[0u64].model.tree.sessions.find_index(|s| s.far is .Some(f) && f.session == made) else { assert false; return }
+            assert (tr_active_session(app.wins[0u64].model.tree, app.wins[0u64].model.ws) == .Some(si)) == takes
+            // Its terminal comes as it is first shown.
+            for ti in 0..app.wins[0u64].model.ws.tabs.len() { bt_realize_tab(mut app, app.wins[0u64].model.win_id, ti, mux, now) }
+        }
+    } }
+}
+
+test "a remote window that opens late over a page takes no keys at first" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        // They stay in the page of then, go on in it, left it long ago, or its Mac closed it with its window a moment ago.
+        for (way, pause) in [("stay", false), ("went on", true), ("left", false), ("closed", true), ("robbed", true)] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let now: u64 = 100u64 * WKT_S
+            let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+            defer ts_end(move app)
+            app.agent.jobs.exe = "/nowhere"
+            let _ = ts_window(mut app, "far", ["x"])
+            app.wins[1u64].model.tree.mirror = .Some(TrMirror { host: TS_HOST.clone(), window: pst_id("w"), state: "connected" })
+            let _ = ca_run(mut app, mn_request("window.remote.open", TS_HOST, []), mux, now)
+            assert app.agent.remote.jobs.len() == 1u64 && app.agent.remote.jobs[0u64].paged_ns == now
+            if way == "went on" || way == "left" { fw_paged(mut app.wins[0u64].model, now + 500u64 * WVT_MS) }
+            if way == "left" {
+                let _ = ly_focus_pane(mut app.wins[0u64].model.ws, app.wins[0u64].model.tree.sessions[0u64].panes[1u64].pane)
+                wvt_turn(mut app, mux, now + 500u64 * WVT_MS)
+            }
+            if way == "closed" { app.agent.remote.lost_ns = now + 2_900u64 * WVT_MS }
+            if way == "robbed" { wv_rob(mut app, [(9_999u64, app.wins[0u64].model.panes[0u64].id)], now + 2_900u64 * WVT_MS); app.wins[1u64].model.follow.robbed_ns = 0u64 }
+            let job: str = "${app.agent.remote.jobs[0u64].id}"
+            let _ = ca_run(mut app, mn_request("remote.done", "", [("id", job), ("state", "ok"), ("text", pst_listing([pst_id("a")], [(pst_id("s"), pst_id("a"))]))]), mux, now + 3u64 * WKT_S)
+            assert app.focused_win_id == app.wins[1u64].model.win_id
+            assert "${way}:${wv_robbed(app.wins[1u64].model, now + 3u64 * WKT_S)}" == "${way}:${pause}"
+            app.wins[1u64].model.tree.mirror = .None
+        }
+    } }
+}
+
+test "a page session of another Mac that closes itself in a remote window sets the pause too" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let now: u64 = 100u64 * WKT_S
+        let .Some(app) = lnt_paged(mux, now) else { assert false; return }
+        defer ts_end(move app)
+        app.wins[0u64].model.uuid = "win"
+        app.wins[0u64].model.tree.mirror = .Some(ts_mirror("connected"))
+        app.wins[0u64].model.tree.sessions[0u64].covers[0u64].kind = .Page
+        let id: str = app.wins[0u64].model.tree.sessions[0u64].id.clone()
+        lnt_far_page(mut app)
+        pg_closed(mut app, .Cover { wi: 0u64, i: 0u64, k: 0u64 }, mux, now + WVT_MS)
+        assert tr_find_session(app.wins[0u64].model.tree, id) is .None && wv_robbed(app.wins[0u64].model, now + 2u64 * WVT_MS)
+        app.wins[0u64].model.tree.mirror = .None
+    }
+}
+
+test "a question of a Mac whose watcher fell silent goes down, and its window says so" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(host) = wkt_host() else { assert false; return }
+        defer ts_end(move host)
+        let .Some(here) = wkt_here(host) else { assert false; return }
+        defer ts_end(move here)
+        wkt_turn(mut host, mut here, WKT_MAC, mux, 0u64)
+        let _ = wkt_open(mut host, "ask.open", WKT_BUTTONS, mux, WKT_S)
+        wkt_turn(mut host, mut here, WKT_MAC, mux, 2u64 * WKT_S)
+        assert here.wins[0u64].model.tree.sessions[0u64].ask is .Some(_)
+        here.agent.jobs.exe = "/nowhere"
+        for n in 0u64..10u64 { rm_tick(mut here, mux, (4u64 + n * 10u64) * WKT_S) }
+        assert here.wins[0u64].model.tree.sessions[0u64].ask is .None && here.agent.remote.hosts.len() == 1u64 && here.agent.remote.hosts[0u64].watch != 7u64
+
+        let .Some(app) = ts_app(["row"]) else { assert false; return }
+        defer ts_end(move app)
+        ts_attach(mut app, .Connected)
+        app.wins[0u64].model.uuid = "win"
+        app.wins[0u64].model.tree.mirror = .Some(ts_mirror("connected"))
+        rh_lost(mut app, TS_WATCH, "no answer", mux, WKT_S)
+        assert rh_link(app.agent, TS_HOST) == .Some(.Failed) && (mi_of(app, 0u64) is .Some(m) && m.state != "connected")
+    } }
+}
+
+test "the watcher goes on after a report that the app refuses, and ends when it is not wanted" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("watch") { ctl, path =>
+            scope {
+                let it = fork { fr_watch(path, "7", "echo motd; echo '{\"ok\":tr'; exec sleep 60") }
+                let first: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                assert first[0u64].line.contains("remote.state") && first[0u64].line.contains("tr\"")
+                bt_ctl_reply(ctl, first[0u64].conn, ct_error_line("invalid request"))
+                let second: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                assert second[0u64].line.contains("\"failed\"") && second[0u64].line.contains("the report of the host cannot be read")
+                bt_ctl_reply(ctl, second[0u64].conn, ct_error_line("busy"))
+                let third: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                assert third[0u64].line.contains("\"trying\"")
+                bt_ctl_reply(ctl, third[0u64].conn, ct_error_line(RM_UNWATCHED))
+                assert std.tasks.Task.join_ok(move it) == 0u8
+            }
+        }?
+        // Lines that are no report, and complaints without end, hold it up no longer than silence does.
+        for noise in ["echo motd", "echo motd; echo x >&2"] {
+            cst_serve("noise") { ctl, path =>
+                scope {
+                    let it = fork {
+                        let rc: u8 = provide { CstFast } { fr_watch(path, "7", "while :; do ${noise}; sleep 0.05; done") }
+                        let _ = try std.sys.write_text("${path}.end", "")
+                        rc
+                    }
+                    // On a slow machine an answer can come too late, and then it asks again.
+                    let said: str = ""
+                    assert ts_until(CST_WAIT_MS) {
+                        for r in bt_ctl_take(ctl) { if said.is_empty() { said = r.line.clone() }; bt_ctl_reply(ctl, r.conn, ct_error_line(RM_UNWATCHED)) }
+                        try { std.sys.Fs.exists("${path}.end")? } catch { std.sys.IoError { .. } => false }
+                    }
+                    let rc: u8 = std.tasks.Task.join_ok(move it)
+                    assert rc == 0u8 && said.contains("\"failed\"")
+                }
+            }?
+        }
+        assert fr_tell("/nowhere/s", "remote.state", "7", .Waiting, "") == .Unwanted
+    }
+}
+
+/// Fast enough to tell the limits apart, with seconds to spare for a slow machine.
+priv layer LntQuick: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() * 20u64 }
+    ..
+}
+
+test "a paste leaves time for a login, and a helper whose ssh never ends says so" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = mtt_dir("slow-paste")?
+        defer { let _ = ciot_remove_tree(dir) }
+        std.sys.write_text("${dir}/a", "x")?
+        std.sys.write_text("${dir}/list", "${dir}/a\n")?
+        // On this clock it takes 20 seconds of 120.
+        provide { LntQuick } { assert sp_sent(dir, "/bin/sh -c 'echo; sleep 1; echo {\\\"ok\\\":true}'") == .Ok("{\"ok\":true}") }
+        cst_serve("fetch") { ctl, path =>
+            scope {
+                let it = fork { provide { CstFast } { fr_fetch_main([path.clone(), "9", "/bin/sh -c 'while :; do echo; sleep 0.05; done'"]) } }
+                let said: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                assert said[0u64].line.contains("remote.done") && said[0u64].line.contains("no answer")
+                bt_ctl_reply(ctl, said[0u64].conn, "{\"ok\":true}")
+                let _ = std.tasks.Task.join_ok(move it)
+            }
+        }?
+    }
+}
