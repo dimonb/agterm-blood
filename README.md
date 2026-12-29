@@ -762,8 +762,9 @@ which has no session, it is about the session of the window in front, as if chos
 
 `{AGT_X}` in the line of a command is `"${AGT_X}"` for the shell, whether it stands bare, inside `"…"` or inside `'…'`: always
 one word, and never read as shell, since a title, a directory or a selection can hold anything. agterm puts the value itself
-there. A command with `{AGT_X}` inside `$(…)`, backticks or `$'…'` is refused, and `keymap list` says so: write `"$AGT_X"` there.
-A line that hands a value on to another shell, with `eval`, `sh -c` or `ssh`, has to quote it for that one.
+there. A command with `{AGT_X}` inside `$(…)`, `((…))`, backticks or `$'…'` is refused, and `keymap list` says so: write
+`"$AGT_X"` there. A line that hands a value on to another shell, with `eval`, `sh -c` or `ssh`, has to quote it for that one.
+Arithmetic runs what is in a value even inside quotes, `[[ … -gt … ]]`, `((…))` and `let` alike: compare with `[ … -gt … ]`.
 
 What another Mac lists is taken only with proper ids for its windows, workspaces and sessions; any other listing is refused.
 

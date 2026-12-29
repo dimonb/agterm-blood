@@ -2683,10 +2683,11 @@ character it types while Command is held, as the menu does (on Dvorak - QWERTY �
 
 Custom-command tokens. `{AGT_X}` becomes `"${AGT_X}"` in the `/bin/sh -c` line, bare, inside `"…"` or inside
 `'…'`, so its value is always one word and never read as shell; `${AGT_X}` stays as written. A command with `{AGT_X}`
-inside `$(…)`, backticks or `$'…'` is refused with a diagnostic: use `"$AGT_X"` there. A remote host can set the
+inside `$(…)`, `((…))`, backticks or `$'…'` is refused with a diagnostic: use `"$AGT_X"` there. A remote host can set the
 session title (OSC) and working directory (OSC 7), so `AGT_SESSION_NAME`, `AGT_SESSION_PWD` and `AGT_SELECTION`
-are untrusted: a line that hands one on to another shell (`eval`, `sh -c`, `ssh`) has to quote it for that one.
-For a selection as several words use `$AGT_SELECTION` without quotes:
+are untrusted: a line that hands one on to another shell (`eval`, `sh -c`, `ssh`) has to quote it for that one,
+and arithmetic (`[[ … -gt … ]]`, `((…))`, `let`) runs what is in a value even when quoted, so compare with `[ … -gt … ]`.
+For a selection as several words use `$AGT_SELECTION` without quotes. The tokens:
 
 - `{AGT_SESSION_NAME}` / `$AGT_SESSION_NAME` — the session's display name (the focused pane's terminal title, remote-settable via OSC).
 - `{AGT_SESSION_PWD}` / `$AGT_SESSION_PWD` — the working directory of the pane the command fired from,
