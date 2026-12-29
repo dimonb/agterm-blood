@@ -73,7 +73,7 @@ priv fn aw_hand(mut app: BtApp, at: CaAt, slot: TrSlot, cwd: str, args: std.json
     let (viewer, key): (str, str) = match to { .Some(r) => (r.viewer.clone(), r.key.clone()), .None => ("", "") }
     let m: view BtWinModel = app.wins[at.wi].model
     let web: AyWeb = AyWeb {}
-    if page is .Some(p) { web = AyWeb { page: .Some(p.clone()), id: bt_fresh_id(), fit: p.kind == .Image && over is .None && percent == 0u64 } }
+    if page is .Some(p) { web = AyWeb { page: .Some(PgPage { look: ay_look(p.look, false), ..p.clone() }), id: bt_fresh_id(), following: p.look.following, fit: p.kind == .Image && over is .None && percent == 0u64 } }
     let (id, share): (str, u64) = (web.id.clone(), if web.fit { OV_PICTURE_PERCENT } else { percent })
     let item: AwItem = AwItem {
         id: bt_fresh_id(), session: m.tree.sessions[at.i].id.clone(), pane: aw_slot_pane(m, slot), command: ca_str(args, "command") ?? "", cwd: cwd.clone(),
@@ -183,7 +183,11 @@ priv fn aw_said(mut app: BtApp, viewer: str, said: std.json.DocNode, news: bool,
         let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.offer == offer) else { continue }
         let state: AwState = app.agent.remote.away[k].state
         let did: str = ca_str(e, "did") ?? ""
-        if (did == "open" || did == "waits") && wk_shows(app, viewer, app.agent.remote.away[k].session) { app.agent.remote.away[k].viewer = viewer.clone() }
+        // A connection made again has a new name, and the old one can go on saying for a while what it said last.
+        let later: bool = (wk_viewer(app, viewer) ?? 0u64) >= (wk_viewer(app, app.agent.remote.away[k].viewer) ?? 0u64)
+        let shows: bool = wk_shows(app, viewer, app.agent.remote.away[k].session)
+        if (did == "open" || did == "waits") && later && shows { app.agent.remote.away[k].viewer = viewer.clone() }
+        if (did == "open" || did == "waits") && shows { ay_named(mut app, k, viewer) }
         match did {
             // A page has no `__run` that would take it.
             "open" => if app.agent.remote.away[k].web.page is .Some(_) {
@@ -193,6 +197,8 @@ priv fn aw_said(mut app: BtApp, viewer: str, said: std.json.DocNode, news: bool,
             // Nobody but a Mac shows what a host without windows has, so there is time.
             "waits" => if state == .Offered && app.serving { app.agent.remote.away[k].since_ns = now_ns },
             "refuse" if state == .Offered => { let _ = aw_untaken(mut app, k, app.agent.remote.away[k].key.clone()) },
+            // The user there closed the row, not the page.
+            "gone" if app.agent.remote.away[k].web.page is .Some(_) => aw_back(mut app, k, ""),
             // Its `__run` has said before how the program ended, unless that was cut off.
             "refuse" | "closed" => aw_end(mut app, k, .None, "canceled"),
             _ => if news { wk_note("an attached Mac did with an overlay what this app does not know") },
@@ -204,7 +210,8 @@ priv fn aw_said(mut app: BtApp, viewer: str, said: std.json.DocNode, news: bool,
 
 /// The Mac that has the lead `key` did not take the item `k`, and is not asked again. Where there is no window it could open
 /// in instead, that is its end, as in agterm: then `false`, and it is gone from the list.
-priv fn aw_untaken(mut app: BtApp, k: u64, key: str) -> bool needs { std.sys.Random } {
+priv fn aw_untaken(mut app: BtApp, k: u64, key: str) -> bool needs { std.sys.Random, std.Log } {
+    if app.serving && app.agent.remote.away[k].web.page is .Some(_) { wk_note("a page was not opened on the other Mac, and there is no window here") }
     if app.serving { aw_end(mut app, k, .None, "launch-failed"); return false }
     aw_back(mut app, k, key)
     true
@@ -244,7 +251,7 @@ priv fn aw_move(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool ne
             } else {
                 app.agent.remote.away[k].gone_ns = 0u64
                 let to: Option<WkRoute> = wk_route(app, wi, si, over)
-                if to is .Some(r) && r.viewer == a.viewer { app.agent.remote.away[k].key = r.key.clone(); return true }
+                if to is .Some(r) && (r.viewer == a.viewer || a.web.names.contains(r.viewer)) { app.agent.remote.away[k].key = r.key.clone(); return true }
                 // It follows the lead, to a Mac that can have it.
                 if match to { .Some(r) => !aw_fits(app, r.viewer), .None => app.serving } { return true }
             }
@@ -275,6 +282,8 @@ priv fn aw_move(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool ne
     if wk_route(app, wi, si, over) is .Some(to) && to.key != app.agent.remote.away[k].barred && aw_fits(app, to.viewer) {
         app.agent.remote.away[k].viewer = to.viewer.clone()
         app.agent.remote.away[k].key = to.key.clone()
+        app.agent.remote.away[k].web.names.clear()
+        ay_named(mut app, k, to.viewer)
         app.agent.remote.away[k].offer += 1u64
         app.agent.remote.away[k].state = .Offered
         app.agent.remote.away[k].since_ns = now_ns
@@ -299,7 +308,10 @@ priv fn aw_due_ns(app: BtApp, now_ns: u64) -> Option<u64> {
     for a in app.agent.remote.away {
         let at: Option<u64> = match a.state {
             .Offered => .Some(a.since_ns + AW_TAKE_NS),
-            .Runs if a.web.page is .Some(_) => if a.gone_ns == 0u64 { ay_late_ns(a.web) } else { .Some(a.gone_ns + AW_TAKE_NS) },
+            .Runs if a.web.page is .Some(_) => {
+                let late: Option<u64> = ay_late_ns(a.web)
+                if a.gone_ns == 0u64 { late } else { .Some(std.num.min(late ?? std.u64.MAX, a.gone_ns + AW_TAKE_NS)) }
+            }
             .Taken | .Runs => .Some(a.look_ns + AW_LOOK_NS),
             .Over => .Some(a.look_ns + AW_TAKE_NS),
             .Waits => if app.serving { .None } else { wo_quiet_ns(app, now_ns) },

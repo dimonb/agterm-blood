@@ -444,29 +444,32 @@ priv fn pg_open(
 ) -> CaRes needs { BtHost } {
     let win_id: u64 = app.wins[at.wi].model.win_id
     let session: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
-    let id: str = match pg_lay(mut app, at, slot, page, percent, points, "", mux, now_ns) { .Ok(made) => made.clone(), .Err(why) => return .Fail(why) }
+    let bad: str = pg_refusal(PG_OPEN, page)
+    if !bad.is_empty() { return .Fail(bad) }
+    // A picture that no size is asked for has its own.
+    let fit: bool = page.kind == .Image && (slot is .Session) && percent == 0u64
+    let id: str = match pg_lay(mut app, at, slot, page, if fit { OV_PICTURE_PERCENT } else { percent }, if fit { TrPoints {} } else { points }, fit, "", mux, now_ns) { .Ok(made) => made.clone(), .Err(why) => return .Fail(why) }
     ca_follow(mut app, at, args, mux, now_ns)
     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { app.wins[wi].model.dirty = true }
     .Result("{\"id\":\"${session}\",\"pageID\":\"${id}\"}")
 }
 
-/// Puts a page over a session or a pane and loads it, as the page `known`, or a new one for "". Returns its id, or why not.
+/// Puts a page over a session or a pane and loads it. Returns its id, or why not. `fit`: a picture has the size it is, on the
+/// axes that `points` leaves open. `known` is the id of a page that comes back from another Mac, "" for a new one: when only its
+/// file is wrong by now, it says so in its place.
 priv fn pg_lay(
-    mut app: BtApp, at: CaAt, slot: TrSlot, page: PgPage, percent: u64, points: TrPoints, known: str, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, at: CaAt, slot: TrSlot, page: PgPage, percent: u64, points: TrPoints, fit: bool, known: str, mux: view BtMux, now_ns: u64,
 ) -> Result<str, str> needs { BtHost } {
-    let bad: str = pg_refusal(PG_OPEN, page)
-    if !bad.is_empty() { return .Err(bad) }
     let win_id: u64 = app.wins[at.wi].model.win_id
-    // A picture that no size is asked for has its own.
-    let own: bool = page.kind == .Image && (slot is .Session) && percent == 0u64
-    let (share, size): (u64, TrPoints) = if own { (OV_PICTURE_PERCENT, ov_picture(app, at.wi, page)) } else { (percent, points) }
-    if !ca_open_slot(mut app, at, slot, "/", PG_FILLER, false, share, mux, now_ns, size) { return .Err("failed to open the overlay") }
+    let size: TrPoints = if fit { ov_merged(ov_picture(app, at.wi, page), points) } else { points }
+    if !ca_open_slot(mut app, at, slot, "/", PG_FILLER, false, percent, mux, now_ns, size) { return .Err("failed to open the overlay") }
     let .Some(k) = tr_cover_in(app.wins[at.wi].model.tree.sessions[at.i], slot) else { return .Err("failed to open the overlay") }
     if !known.is_empty() { app.wins[at.wi].model.tree.sessions[at.i].covers[k].id = known.clone() }
     let id: str = app.wins[at.wi].model.tree.sessions[at.i].covers[k].id.clone()
     app.wins[at.wi].model.tree.sessions[at.i].covers[k].page = .Some(page.clone())
     let why: str = pg_attach(mut app, .Cover { wi: at.wi, i: at.i, k })
-    if !why.is_empty() {
+    let stays: bool = !known.is_empty() && pg_get(app, .Cover { wi: at.wi, i: at.i, k }) is .Some(made) && made.view != 0u64
+    if !why.is_empty() && !stays {
         let pane: PaneId = app.wins[at.wi].model.tree.sessions[at.i].covers[k].pane
         bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
         return .Err("${PG_OPEN}: ${why}")
@@ -562,8 +565,9 @@ priv fn pg_command(
             pg_close(mut app, here, mux, now_ns)
         }
         "session.overlay.reload" => {
-            // Only these can have moved on from their source; the text of the others is read again.
-            let moves: bool = page.kind == .Url || (page.kind == .Html && !page.grant.is_empty() && NvSys.file_check(nv(page.source).view_of(), []) == 0u64)
+            // Only these can have moved on from their source; the text of the others is read again, and files of another Mac are
+            // fetched again.
+            let moves: bool = page.kind == .Url || (page.kind == .Html && page.far is .None && !page.grant.is_empty() && NvSys.file_check(nv(page.source).view_of(), []) == 0u64)
             let load: u64 = page.load + 1u64
             if ca_bool(args, "current") && !page.note && moves && NvSys.page_reload(page.view, load) == 1u64 {
                 pg_set(mut app, here, pg_again(page, load))
@@ -672,6 +676,7 @@ priv fn pg_overlays_node(mut w: std.json.Writer, m: BtWinModel, i: u64, around: 
         if s.covers[k].page is .Some(_) { pages += 1u64 }
         if pg_unseen(s, k) { hidden.push(if name.is_empty() { "session" } else { name.clone() }) }
     }
+    for p in around.pages { if p.session == s.id && p.hidden { hidden.push(if p.pane.is_empty() { "session" } else { tr_side(s, wk_pane(s, p.pane)) }) } }
     for (key, names) in [("paneOverlays", panes), ("hiddenOverlays", hidden)] {
         if names.is_empty() { continue }
         w.key(key)
@@ -770,11 +775,11 @@ priv fn pg_ended(mut app: BtApp, at: PgAt, e: std.json.DocNode) needs { NvSys } 
 }
 
 /// Takes in what the native side reported: what was dropped or opened, the menus, the dialogs, and the web views, whose
-/// pages also send commands.
+/// pages also send commands. `false` when there was nothing.
 priv fn pg_events(
     mut app: BtApp, mux: view BtMux, now_ns: u64,
-) needs { BtHost } {
-    if NvSys.events() == 0u64 { return }
+) -> bool needs { BtHost } {
+    if NvSys.events() == 0u64 { return false }
     let room: buf<u8> = std.buf.filled<u8>(65_536u64, 0u8)
     // A page reporting without end must not hold up the terminals.
     for _ in 0u64..256u64 {
@@ -782,7 +787,7 @@ priv fn pg_events(
             let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
             NvSys.event(mut into)
         }
-        if size == 0u64 { return }
+        if size == 0u64 { return true }
         if size > room.len() {
             room = std.buf.filled<u8>(size, 0u8)
             continue
@@ -850,6 +855,7 @@ priv fn pg_events(
             _ => {},
         }
     }
+    true
 }
 
 /// What an Esc the page left unused does to it: `close`, `hide`, or nothing when empty. The app's own viewers close. A

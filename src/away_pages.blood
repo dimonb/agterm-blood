@@ -55,8 +55,12 @@ priv struct AyWeb {
     priv hidden: bool = false,
     /// A picture that no size was asked for: its size is for the screen it is on.
     priv fit: bool = false,
+    /// Whether a log follows its file here, which it does not on another Mac.
+    priv following: bool = false,
     priv orders: Vec<AyOrder> = Vec.new<AyOrder>(),
     priv ordered: u64 = 0u64,
+    /// The names of the attached Mac that has it: a connection made again has a new one, and the old one can live on for a while.
+    priv names: Vec<str> = Vec.new<str>(),
     /// The last request that ran, and the answers that the other Mac has not taken yet.
     priv asked: u64 = 0u64,
     priv answers: Vec<(u64, str)> = Vec.new<(u64, str)>(),
@@ -114,6 +118,9 @@ priv fn ay_node(mut w: std.json.Writer, web: AyWeb, mut room: u64) {
     if !p.esc.is_empty() { w.field_str("esc", p.esc) }
     if p.line > 0u64 { w.field_u64("line", p.line) }
     if p.log { w.field_u64("tail", p.tail) }
+    if !p.look.query.is_empty() { w.field_str("query", p.look.query) }
+    if p.look.wrap { w.field_bool("wrap", true) }
+    if p.look.expand { w.field_bool("expand", true) }
     w.end_object()
     if web.hidden { w.field_bool("hidden", true) }
     if web.fit { w.field_bool("fit", true) }
@@ -227,13 +234,14 @@ priv fn ay_hide(mut app: BtApp, k: u64, hidden: bool, now_ns: u64) {
     if app.agent.remote.away[k].web.hidden == hidden { return }
     app.agent.remote.away[k].web.hidden = hidden
     // Else the next offer says so.
-    if app.agent.remote.away[k].state == .Runs { let _ = ay_order(mut app, k, if hidden { "hide" } else { "show" }, "{}", 0u64, now_ns) }
+    if app.agent.remote.away[k].state == .Runs || app.agent.remote.away[k].state == .Offered { let _ = ay_order(mut app, k, if hidden { "hide" } else { "show" }, "{}", 0u64, now_ns) }
 }
 
 /// The Mac that had the page of item `k` has it no more: nobody does what was ordered, or takes the answers.
 priv fn ay_drop(mut app: BtApp, k: u64, why: str) {
     for o in std.mem.replace(mut app.agent.remote.away[k].web.orders, Vec.new<AyOrder>()) { if o.conn != 0u64 { app.agent.remote.replies.push((o.conn, ca_line(.Fail(why.clone())))) } }
     app.agent.remote.away[k].web.answers.clear()
+    app.agent.remote.away[k].web.names.clear()
     // The next Mac counts from the start.
     app.agent.remote.away[k].web.asked = 0u64
     app.agent.remote.away[k].web.ordered = 0u64
@@ -282,7 +290,7 @@ priv fn ay_said(mut app: BtApp, k: u64, e: std.json.DocNode) -> Vec<(u64, str)> 
         let state: str = match ca_str(p, "state") ?? "" { "loaded" => "loaded", "failed" => "failed", _ => "loading" }
         app.agent.remote.away[k].web.page = .Some(PgPage {
             state, error: ay_plain(ca_str(p, "error") ?? "", 500u64), title: ay_plain(ca_str(p, "title") ?? "", 500u64), url: ay_plain(ca_str(p, "url") ?? "", AY_MAX_PATH),
-            back: ca_bool(p, "back"), forward: ca_bool(p, "forward"), ..was
+            back: ca_bool(p, "back"), forward: ca_bool(p, "forward"), look: ay_told(p.get("look"), was.look), ..was
         })
         // One from before the last order says what was.
         if done >= web.ordered { app.agent.remote.away[k].web.hidden = ca_bool(p, "hidden") }
@@ -348,18 +356,41 @@ priv fn ay_run(mut app: BtApp, k: u64, line: str, mux: view BtMux, now_ns: u64) 
     ca_run(mut app, "{\"cmd\":${vw_quote(cmd)}${whose},\"args\":${args.encode()}}", mux, now_ns)
 }
 
+/// `viewer` is a name of the Mac that has the item `k`.
+priv fn ay_named(mut app: BtApp, k: u64, viewer: str) {
+    let names: Vec<str> = Vec.new<str>()
+    for n in app.agent.remote.away[k].web.names { if n != viewer && wk_viewer(app, n) is .Some(_) { names.push(n.clone()) } }
+    names.push(viewer.clone())
+    app.agent.remote.away[k].web.names = move names
+}
+
+/// Of the look of a text page what goes with it to another Mac, or home.
+priv fn ay_look(v: VwState, following: bool) -> VwState { VwState { query: v.query.clone(), wrap: v.wrap, expand: v.expand, following } }
+
+priv fn ay_count(v: std.json.DocNode, key: str) -> u64 { ca_u64(v, key) ?? 0u64 }
+
+/// The look of a text page as the other Mac says it is.
+priv fn ay_told(said: Option<std.json.DocNode>, was: VwState) -> VwState {
+    let .Some(v) = said else { return was.clone() }
+    VwState {
+        query: ay_plain(ca_str(v, "query") ?? "", 500u64), matches: ay_count(v, "matches"), current: ay_count(v, "current"), following: ca_bool(v, "following"), wrap: ca_bool(v, "wrap"), expand: ca_bool(v, "expand"),
+        lines: ay_count(v, "lines"), changes: ay_count(v, "changes"), change: ay_count(v, "change"), parts: ay_count(v, "parts"), part: ay_count(v, "part"), path: ay_plain(ca_str(v, "path") ?? "", AY_MAX_PATH),
+        waiting: ca_bool(v, "waiting"), unreadable: ca_bool(v, "unreadable"), clipped: ca_bool(v, "clipped"),
+    }
+}
+
 /// Opens the page of an item that comes home, under the id it has had all the time.
 priv fn ay_home(mut app: BtApp, wi: u64, si: u64, slot: TrSlot, a: AwItem, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(p) = a.web.page else { return }
     if app.agent.remote.barred.len() >= WK_MAX_ROWS { app.agent.remote.barred.clear() }
     if !a.barred.is_empty() { app.agent.remote.barred.insert(a.web.id.clone(), a.barred.clone()) }
-    let fresh: PgPage = PgPage { view: 0u64, state: "loading", error: "", title: "", url: "", back: false, forward: false, note: false, load: 0u64, at: .None, shown: false, under: .None, holes: Vec.new<f32>(), keys: false, zoom: 1.0, ..p.clone() }
-    match pg_lay(mut app, CaAt { wi, i: si }, slot, fresh, if a.web.fit { 0u64 } else { a.percent }, a.points, a.web.id, mux, now_ns) {
+    let fresh: PgPage = PgPage { view: 0u64, state: "loading", error: "", title: "", url: "", back: false, forward: false, note: false, load: 0u64, at: .None, shown: false, under: .None, holes: Vec.new<f32>(), keys: false, zoom: 1.0, look: ay_look(p.look, a.web.following), ..p.clone() }
+    match pg_lay(mut app, CaAt { wi, i: si }, slot, fresh, a.percent, a.points, a.web.fit, a.web.id, mux, now_ns) {
         .Ok(_) => if a.web.hidden && tr_cover_in(app.wins[wi].model.tree.sessions[si], slot) is .Some(c) {
             bt_hide_cover(mut app.wins[wi].model, si, c, true)
             bt_sync_window_layout(mut app, app.wins[wi].model.win_id, mux, now_ns, false)
         },
-        .Err(_) => pg_finish(mut app, a.web.id, .None),
+        .Err(why) => { wk_note("a page that came back from another Mac was not opened: ${why}"); pg_finish(mut app, a.web.id, .None) }
     }
 }
 
@@ -376,9 +407,13 @@ priv fn ay_leave(mut app: BtApp, wi: u64, si: u64, mux: view BtMux, now_ns: u64)
         let pane: str = match c.base { .Some(b) => tr_pane_id(app.wins[wi].model.tree, b), .None => "" }
         if app.agent.remote.barred.get_cloned(c.id) == .Some(to.key.clone()) || !aw_fits(app, to.viewer) || aw_at(app.agent, app.wins[wi].model.tree.sessions[si].id, pane) is .Some(_) { continue }
         let session: str = app.wins[wi].model.tree.sessions[si].id.clone()
+        let fit: bool = p.kind == .Image && c.base is .None && c.percent == OV_PICTURE_PERCENT
+        // The size it has by itself is another one on another screen.
+        let (own, was): (TrPoints, TrPoints) = (if fit { ov_picture(app, wi, p) } else { TrPoints {} }, c.points)
+        let points: TrPoints = TrPoints { wide: if was.wide == own.wide { 0u64 } else { was.wide }, tall: if was.tall == own.tall { 0u64 } else { was.tall } }
         app.agent.remote.away.push(AwItem {
-            id: bt_fresh_id(), session, pane, command: "", cwd: "", hold: false, follow: false, percent: c.percent, points: c.points, color: "", viewer: to.viewer.clone(), key: to.key.clone(), since_ns: now_ns,
-            web: AyWeb { page: .Some(p.clone()), id: c.id.clone(), hidden: c.hidden, fit: p.kind == .Image && c.base is .None && c.percent == OV_PICTURE_PERCENT },
+            id: bt_fresh_id(), session, pane, command: "", cwd: "", hold: false, follow: false, percent: c.percent, points, color: "", viewer: to.viewer.clone(), key: to.key.clone(), since_ns: now_ns,
+            web: AyWeb { page: .Some(PgPage { look: ay_look(p.look, false), ..p.clone() }), id: c.id.clone(), hidden: c.hidden, following: p.look.following, fit },
         })
         // It goes on there, so nobody hears that it was dismissed.
         app.agent.page_live.retain(|l| l.0 != p.view)
@@ -402,7 +437,7 @@ priv fn ay_view(e: std.json.DocNode, host: str) -> Option<AyView> {
     let grant: str = if is == .Html { ca_str(p, "grant") ?? "" } else { "" }
     for path in [source.clone(), grant.clone()] { if path.len() > AY_MAX_PATH || dr_controls(path) || (!path.is_empty() && is != .Url && !path.starts_with("/")) { return .None } }
     if source.is_empty() { return .None }
-    let most: u64 = match is { .Url => FP_FLAGS & ~NV_CHROMELESS, .Html => NV_SCRIPT | NV_NAVIGATION | NV_CHROMELESS, _ => 0u64 }
+    let most: u64 = match is { .Url => fp_most(true), .Html => fp_most(false), _ => 0u64 }
     // Cookies do not know ports: a page that comes through one here would get those of this Mac's own pages on the loopback.
     let way: bool = is == .Url && (fl_page(source) is .Some(_))
     if way { most = most & ~NV_PERSISTENT }
@@ -416,15 +451,26 @@ priv fn ay_view(e: std.json.DocNode, host: str) -> Option<AyView> {
         clicked: is == .Image || is == .Pdf,
         far: .Some(PgFar { host: host.clone(), way }),
     }
-    let form: VwForm = vw_form(page)
-    let expand: bool = !page.log && (form == .Csv || form == .Tsv)
-    .Some(AyView { page: .Some(PgPage { look: VwState { expand }, ..page }), hidden: ca_bool(e, "hidden"), fit: is == .Image && ca_bool(e, "fit") })
+    let look: VwState = if own == NV_VIEWER { VwState { query: ay_plain(ca_str(p, "query") ?? "", 500u64), wrap: ca_bool(p, "wrap"), expand: ca_bool(p, "expand") } } else { VwState {} }
+    .Some(AyView { page: .Some(PgPage { look, ..page }), hidden: ca_bool(e, "hidden"), heard: ay_last(e), ordered: ay_last(e), fit: is == .Image && ca_bool(e, "fit") })
+}
+
+/// The number of the last order in a listing. A page that is not open yet needs none of them: `hidden` has what came of them.
+priv fn ay_last(e: std.json.DocNode) -> u64 {
+    let last: u64 = 0u64
+    if e.get("orders") is .Some(list) { for i in 0..std.num.min(list.len(), AY_MAX_OPEN) { if list.at(i) is .Some(o) { last = std.num.max(last, ca_u64(o, "n") ?? 0u64) } } }
+    last
 }
 
 /// Takes the answers and the new orders for a view that is known.
 priv fn ay_heard(mut v: AhView, e: std.json.DocNode) needs { NvSys } {
     if v.web.page is .None { return }
     v.web.fit = ca_bool(e, "fit")
+    if !v.shown {
+        v.web.hidden = ca_bool(e, "hidden")
+        v.web.heard = std.num.max(v.web.heard, ay_last(e))
+        v.web.ordered = v.web.heard
+    }
     if e.get("answers") is .Some(list) {
         for i in 0..std.num.min(list.len(), AY_MAX_OPEN) {
             let .Some(a) = list.at(i) else { continue }
@@ -440,9 +486,11 @@ priv fn ay_heard(mut v: AhView, e: std.json.DocNode) needs { NvSys } {
             let .Some(o) = list.at(i) else { continue }
             let (n, args): (u64, str) = (ca_u64(o, "n") ?? 0u64, ca_str(o, "args") ?? "{}")
             listed.push(n)
-            if n <= v.web.heard { continue }
+            // What does not fit is listed again.
+            if n <= v.web.heard || v.web.orders.len() >= AY_MAX_OPEN { continue }
             v.web.heard = n
-            v.web.orders.push(AyOrder { n, word: if args.len() > 2u64 * AY_MAX_PATH { "" } else { ca_str(o, "do") ?? "" }, args })
+            let word: str = ca_str(o, "do") ?? ""
+            v.web.orders.push(if word.len() > 32u64 || args.len() > 2u64 * AY_MAX_PATH { AyOrder { n, word: "" } } else { AyOrder { n, word, args } })
         }
     }
     v.web.results.retain(|r| listed.contains(r.0))
@@ -482,7 +530,6 @@ priv fn ay_points(app: BtApp, wi: u64, v: AhView, p: PgPage) -> TrPoints needs {
 
 /// The files of the page at `at` are here.
 priv fn ay_came(mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64) needs { BtHost } {
-    let .Cover { wi, i, .. } = at else { return }
     let .Some(k) = ay_at(app, at) else { return }
     let v: AhView = app.agent.remote.views[k].clone()
     if v.web.fit { ah_resize(mut app, v.host, v, mux, now_ns) }
@@ -585,19 +632,39 @@ priv fn ay_obey(mut app: BtApp, at: (u64, u64, u64), host: str, o: AyOrder, mux:
     }
 }
 
-/// How the page of a cover is, for the host.
+/// Whether a page from the forwarded port is still at the address it was opened at.
+priv fn ay_same(p: PgPage) -> bool {
+    if p.url.is_empty() { return true }
+    let (.Some(at), .Some(home)) = (fl_page(p.url), fl_page(p.source)) else { return false }
+    at == home
+}
+
+/// How the page of a cover is, for the host. Of a web page with the logins of this Mac it hears no title, address or error.
 priv fn ay_state(c: TrCover) -> str {
     let .Some(p) = c.page else { return "{}" }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("state", p.state)
-    if !p.error.is_empty() { w.field_str("error", ay_plain(p.error, 500u64)) }
-    if !p.title.is_empty() { w.field_str("title", ay_plain(p.title, 500u64)) }
-    // The copies here are nothing to the host.
-    if p.kind == .Url && !p.url.is_empty() { w.field_str("url", ay_plain(p.url, AY_MAX_PATH)) }
+    let way: bool = p.far is .Some(f) && f.way && ay_same(p)
+    let own: bool = p.kind != .Url || way
+    // The copy of a file is nothing to the host, but the file is.
+    let error: str = match p.far { .Some(f) if !f.file.is_empty() => p.error.replace(f.file, p.source), _ => p.error.clone() }
+    if !error.is_empty() { w.field_str("error", if own { ay_plain(error, 500u64) } else { "the page cannot be loaded" }) }
+    if own && !p.title.is_empty() { w.field_str("title", ay_plain(p.title, 500u64)) }
+    if way && !p.url.is_empty() { w.field_str("url", ay_plain(p.url, AY_MAX_PATH)) }
     w.field_bool("back", p.back)
     w.field_bool("forward", p.forward)
     w.field_bool("hidden", c.hidden)
+    if p.flags & NV_VIEWER != 0u64 {
+        let v: view VwState = p.look
+        w.key("look")
+        w.begin_object()
+        if !v.query.is_empty() { w.field_str("query", ay_plain(v.query, 500u64)) }
+        if !v.path.is_empty() { w.field_str("path", ay_plain(v.path, AY_MAX_PATH)) }
+        for (key, n) in [("matches", v.matches), ("current", v.current), ("lines", v.lines), ("changes", v.changes), ("change", v.change), ("parts", v.parts), ("part", v.part)] { if n > 0u64 { w.field_u64(key, n) } }
+        for (key, on) in [("following", v.following), ("wrap", v.wrap), ("expand", v.expand), ("waiting", v.waiting), ("unreadable", v.unreadable), ("clipped", v.clipped)] { if on { w.field_bool(key, true) } }
+        w.end_object()
+    }
     w.end_object()
     std.json.Writer.finish(move w)
 }
@@ -608,7 +675,7 @@ priv fn ay_say(mut w: std.json.Writer, v: AhView, mut room: u64) {
     w.field_u64("applied", v.web.ordered)
     if !v.web.said.is_empty() {
         w.key("page")
-        try { w.raw(v.web.said)? } catch { _ => w.null() }
+        try { w.raw(v.web.said)? } catch { std.json.Bad { .. } => w.null() }
     }
     w.key("results")
     w.begin_array()

@@ -56,6 +56,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
 >   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
 >   opened has `agterm.request` there, not one it leads to, with 20 requests in a second and 64 KB for each and its answer.
+>   `--persistent` does nothing there for an address on the loopback, and of another web address `tree` on the session's own Mac
+>   has no `title` and `page`. A page that no other Mac can show opens on the session's own Mac.
 >   A followed log shows its end as it was when it opened there.
 > - A program opens on the session's own Mac when no other Mac has shown it for 30 seconds, or could not show; on a
 >   host with `--serve` it ends as `launch-failed`. `session progress` does not reach a program that another Mac
