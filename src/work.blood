@@ -1,0 +1,548 @@
+/// Questions and pickers of a session here that windows of other Macs show. Whoever works in a pane should be asked there:
+/// one goes to the attached Mac that leads the pane it is about, one about the whole session to the Mac that leads the main
+/// pane. Where no attached Mac leads, the one that attached the session first has it.
+///
+/// Both sides only ever tell the state, never an event. The host's listing says, for each attached Mac, what it is to show
+/// (`wk_tree`). That Mac says which rows it has, in which panes it leads, and what the user answered (`wk_say`), until the
+/// listing has the question no longer. Each time a question is handed over it gets a new number, its offer, and an answer
+/// counts only for the one it has now: the first one ends it, and one from a Mac that had it before is nothing. All that has an
+/// effect is decided here. What came over the link is checked like any other foreign text.
+namespace bterm
+
+/// An attached Mac that said nothing for this long is gone, as in agterm. The end of its ssh says so at once.
+priv const WK_SILENT_NS: u64 = 30_000_000_000u64
+/// The most attached Macs, rows of one of them, and questions one of them has at a time.
+priv const WK_MAX_VIEWERS: u64 = 32u64
+priv const WK_MAX_ROWS: u64 = 512u64
+priv const WK_MAX_OPEN: u64 = 16u64
+/// The longest request of a question that is handed over, and of all that one Mac has: its app takes a listing as one
+/// request, and refuses one over a megabyte. A longer one stays here.
+priv const WK_MAX_BYTES: u64 = 131_072u64
+priv const WK_MAX_ALL: u64 = 262_144u64
+
+/// What a question or picker remembers for its way between two Macs.
+@derive(Eq, Show)
+priv struct WkNote {
+    /// The `args` it was opened with, "" for one that stays where it is.
+    priv args: str = "",
+    /// How often it was handed over.
+    priv offer: u64 = 0u64,
+    /// The lead under which an attached Mac refused it (see `WkRoute.key`): it goes there again only with another.
+    priv barred: str = "",
+    /// The host whose question this is, "" for one of this Mac.
+    priv from: str = "",
+}
+
+@derive(Copy, Eq, Show)
+priv enum WkKind {
+    /// A question of the terminal style.
+    Ask,
+    /// One of the `gui` style, which is the window's.
+    Gui,
+    Pick,
+}
+
+/// A question that an attached Mac shows, or on a host without windows one that waits for a Mac.
+priv struct WkItem {
+    priv id: str,
+    priv kind: WkKind,
+    priv note: WkNote,
+    priv until_ns: u64,
+    priv session: str,
+    /// The pane it is about, by its id, "" for the whole session.
+    priv pane: str,
+    /// The window it was opened in, which `ask.result` may name.
+    priv window: str,
+    /// Who shows it, "" for nobody.
+    priv viewer: str,
+    /// The lead it went there for.
+    priv key: str,
+}
+
+/// A session here that rows of an attached Mac show.
+priv struct WkRow {
+    priv session: str,
+    priv count: u64,
+    /// When it came and when it took the lead of a pane, as numbers that only grow.
+    priv since: u64,
+    priv leads: Vec<(str, u64)>,
+}
+
+/// A Mac whose `__follow` runs here. The name is one that `__follow` makes for itself.
+priv struct WkViewer {
+    priv name: str,
+    priv heard_ns: u64,
+    priv rows: Vec<WkRow> = Vec.new<WkRow>(),
+    /// What it said last. `__follow` repeats that with every request.
+    priv said: str = "",
+}
+
+priv struct WkRoute {
+    priv viewer: str,
+    /// Another one each time this Mac takes the lead.
+    priv key: str,
+}
+
+/// The window and place of a session that runs here.
+priv fn wk_session(app: BtApp, id: str) -> Option<(u64, u64)> {
+    for wi in 0..app.wins.len() {
+        let m: view BtWinModel = app.wins[wi].model
+        if m.is_quick || m.tree.mirror is .Some(_) { continue }
+        if tr_find_session(m.tree, id) is .Some(si) && m.tree.sessions[si].far is .None && m.tree.sessions[si].id == id { return .Some((wi, si)) }
+    }
+    .None
+}
+
+/// The panes of a session that has its place in its window, the main one first.
+priv fn wk_panes(m: BtWinModel, si: u64) -> Vec<PaneId> {
+    match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => ly_tab_panes(m.ws.tabs[ti]), .None => Vec.new<PaneId>() }
+}
+
+priv fn wk_viewer(app: BtApp, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..app.agent.remote.viewers.len() { if app.agent.remote.viewers[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Whether the attached Mac `name` still shows the session.
+priv fn wk_shows(app: BtApp, name: str, session: str) -> bool {
+    match wk_viewer(app, name) { .Some(v) => app.agent.remote.viewers[v].rows.any(|r| r.session == session), .None => false }
+}
+
+/// Which attached Mac a question about `pane`, or the whole session, goes to. `.None` keeps it here: nobody is attached, or
+/// the pane is used on this Mac. A host without windows has nobody to use it.
+priv fn wk_route(app: BtApp, wi: u64, si: u64, pane: Option<PaneId>) -> Option<WkRoute> {
+    if app.agent.remote.viewers.is_empty() { return .None }
+    let m: view BtWinModel = app.wins[wi].model
+    if m.is_quick || m.tree.mirror is .Some(_) || m.tree.sessions[si].far is .Some(_) { return .None }
+    let main: PaneId = match pane {
+        .Some(p) => p,
+        .None => {
+            let all: Vec<PaneId> = wk_panes(m, si)
+            if all.is_empty() { return .None }
+            all[0u64]
+        }
+    }
+    if !app.serving && !le_covers(m, main) { return .None }
+    let (id, daemon): (str, str) = (m.tree.sessions[si].id.clone(), kp_name(tr_pane_id(m.tree, main)))
+    let (lead, first): (Option<(u64, u64)>, Option<(u64, u64)>) = (.None, .None)
+    for v in 0..app.agent.remote.viewers.len() {
+        for r in app.agent.remote.viewers[v].rows {
+            if r.session != id { continue }
+            if (match first { .Some(f) => r.since < f.0, .None => true }) { first = .Some((r.since, v)) }
+            for l in r.leads { if l.0 == daemon && (match lead { .Some(have) => l.1 > have.0, .None => true }) { lead = .Some((l.1, v)) } }
+        }
+    }
+    match (if lead is .Some(_) { lead } else { first }) {
+        .Some(at) => .Some(WkRoute { viewer: app.agent.remote.viewers[at.1].name.clone(), key: "${at.0}" }),
+        .None => .None,
+    }
+}
+
+/// How many bytes of questions the attached Mac has, and how many of them.
+priv fn wk_load(app: BtApp, viewer: str) -> (u64, u64) {
+    let (bytes, count): (u64, u64) = (0u64, 0u64)
+    for i in app.agent.remote.work { if i.viewer == viewer { bytes += i.note.args.len(); count += 1u64 } }
+    (bytes, count)
+}
+
+/// Where a question with this note may go now.
+priv fn wk_wants(app: BtApp, wi: u64, si: u64, pane: Option<PaneId>, note: WkNote) -> Option<WkRoute> {
+    if note.args.is_empty() || !note.from.is_empty() { return .None }
+    let .Some(to) = wk_route(app, wi, si, pane) else { return .None }
+    if to.key == note.barred { return .None }
+    .Some(to)
+}
+
+priv fn wk_fits(app: BtApp, viewer: str, bytes: u64) -> bool {
+    let (all, count): (u64, u64) = wk_load(app, viewer)
+    count < WK_MAX_OPEN && all + bytes <= WK_MAX_ALL
+}
+
+/// The request of a question as it is kept for its way to another Mac. One too long stays here.
+priv fn wk_args(args: std.json.DocNode) -> str {
+    let text: str = args.encode()
+    if text.len() > WK_MAX_BYTES { "" } else { text }
+}
+
+/// Whether an attached Mac shows a question of the session, or a picker of it. A session has one of each.
+priv fn wk_pending(app: BtApp, session: str, pick: bool) -> bool { app.agent.remote.work.any(|i| i.session == session && (i.kind is .Pick) == pick) }
+
+/// Gives a question that was just asked for to the attached Mac it belongs to. `false` when it is for this one.
+priv fn wk_hand(mut app: BtApp, wi: u64, si: u64, pane: Option<PaneId>, id: str, kind: WkKind, note: WkNote, until_ns: u64) -> bool {
+    let .Some(to) = wk_wants(app, wi, si, pane, note) else { return false }
+    if !wk_fits(app, to.viewer, note.args.len()) { return false }
+    let m: view BtWinModel = app.wins[wi].model
+    let item: WkItem = WkItem {
+        id: id.clone(), kind, note: WkNote { offer: note.offer + 1u64, ..note.clone() }, until_ns, session: m.tree.sessions[si].id.clone(),
+        pane: match pane { .Some(p) => tr_pane_id(m.tree, p), .None => "" }, window: m.uuid.clone(), viewer: to.viewer.clone(), key: to.key.clone(),
+    }
+    app.agent.remote.work.push(move item)
+    true
+}
+
+/// Reads the request of an item again: the text typed so far does not come along, as in agterm.
+priv fn wk_ask(i: WkItem) -> Option<AkAsk> {
+    let .Ok(doc) = (try std.json.Doc.parse(i.note.args)) else { return .None }
+    match ak_parse("ask.open", doc.root(), i.id, 0u64, true) {
+        .Ok(a) => {
+            a.until_ns = i.until_ns
+            a.note = i.note.clone()
+            .Some(move a)
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Ends the item `k` with what `ask.result` or `pick.result` is to say.
+priv fn wk_end(mut app: BtApp, k: u64, ask: str, pick: AgAnswer) {
+    let .Some(i) = app.agent.remote.work.try_remove(k) else { return }
+    if i.kind is .Pick {
+        app.agent.answers.push(AgAnswer { id: i.id.clone(), window: i.window.clone(), ..pick.clone() })
+        if app.agent.answers.len() > AG_ANSWER_CAP { let _ = app.agent.answers.try_remove(0u64) }
+    } else { bt_ask_keep(mut app.agent, i.id, ask, i.window) }
+}
+
+priv fn wk_no_pick() -> AgAnswer { AgAnswer { id: "", item: "", label: "", row: .None, custom: "" } }
+
+priv fn wk_cancel(mut app: BtApp, k: u64) { wk_end(mut app, k, ak_plain("cancelled"), wk_no_pick()) }
+
+/// The Mac that had it is gone or does not want it, and there is no place for it here.
+priv fn wk_lose(mut app: BtApp, k: u64) { wk_end(mut app, k, "{\"ask\":{\"result\":\"cancelled\",\"reason\":\"presentation-lost\"}}", wk_no_pick()) }
+
+/// Shows the item `k` on this Mac. `false` while its place is taken: a picker and a question of the `gui` style need the
+/// window's, and that one also its session on screen.
+priv fn wk_home(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let .Some((wi, si)) = wk_session(app, app.agent.remote.work[k].session) else { return false }
+    let kind: WkKind = app.agent.remote.work[k].kind
+    let m: view BtWinModel = app.wins[wi].model
+    if kind is .Ask { if m.tree.sessions[si].ask is .Some(_) { return false } }
+    else {
+        if !(m.overlay is BtOverlay.None) || m.ask is .Some(_) || m.pick is .Some(_) { return false }
+        if kind is .Gui && (tr_active_session(m.tree, m.ws) != .Some(si) || m.zoom is .Some(_) || m.dash is .Some(_)) { return false }
+    }
+    if kind is .Pick {
+        let args: str = app.agent.remote.work[k].note.args.clone()
+        let .Ok(doc) = (try std.json.Doc.parse(args)) else { return false }
+        let .Ok((read, rows)) = pk_parse(doc.root(), app.agent.remote.work[k].id, now_ns) else { return false }
+        let pick: BtPick = BtPick { session: app.agent.remote.work[k].session.clone(), until_ns: app.agent.remote.work[k].until_ns, note: app.agent.remote.work[k].note.clone(), ..read.clone() }
+        let _ = app.agent.remote.work.try_remove(k)
+        pk_show(mut app, wi, move pick, rows.clone(), doc.root(), mux, now_ns)
+        return true
+    }
+    let .Some(read) = wk_ask(app.agent.remote.work[k]) else { return false }
+    let ask: AkAsk = move read
+    let pane: str = app.agent.remote.work[k].pane.clone()
+    for p in app.wins[wi].model.tree.sessions[si].panes { if !pane.is_empty() && p.id == pane { ask.pane = .Some(p.pane) } }
+    let session: str = app.agent.remote.work[k].session.clone()
+    let _ = app.agent.remote.work.try_remove(k)
+    if kind is .Gui {
+        ask.session = session
+        ak_over_window(mut app, wi, move ask, mux, now_ns)
+    } else { app.wins[wi].model.tree.sessions[si].ask = .Some(move ask) }
+    app.wins[wi].model.dirty = true
+    ak_look(mut app.wins[wi], now_ns)
+    true
+}
+
+/// Hands the open questions of this Mac to those who should have them, moves those that are elsewhere after the lead, and
+/// takes back what nobody shows any more.
+priv fn wk_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if app.agent.remote.viewers.is_empty() && app.agent.remote.work.is_empty() { return }
+    app.agent.remote.viewers.retain(|v| dm_elapsed_ns(v.heard_ns, now_ns) < WK_SILENT_NS)
+    let k: u64 = 0u64
+    while k < app.agent.remote.work.len() { if wk_move(mut app, k, mux, now_ns) { k += 1u64 } }
+    for wi in 0..app.wins.len() {
+        if app.agent.remote.viewers.is_empty() { return }
+        for si in 0..app.wins[wi].model.tree.sessions.len() { wk_leave(mut app, wi, si) }
+    }
+}
+
+/// Settles one item. `false` when it is gone from the list.
+priv fn wk_move(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let i: view WkItem = app.agent.remote.work[k]
+    let (session, viewer, pane, until_ns, bytes): (str, str, str, u64, u64) = (i.session.clone(), i.viewer.clone(), i.pane.clone(), i.until_ns, i.note.args.len())
+    let .Some((wi, si)) = wk_session(app, session) else { wk_cancel(mut app, k); return false }
+    let over: Option<PaneId> = .None
+    for p in app.wins[wi].model.tree.sessions[si].panes { if !pane.is_empty() && p.id == pane { over = .Some(p.pane) } }
+    if (until_ns > 0u64 && now_ns >= until_ns) || (!pane.is_empty() && over is .None) { wk_cancel(mut app, k); return false }
+    let there: bool = wk_shows(app, viewer, session)
+    if wk_wants(app, wi, si, over, app.agent.remote.work[k].note) is .Some(to) {
+        if to.viewer == viewer { app.agent.remote.work[k].key = to.key.clone(); return true }
+        if wk_fits(app, to.viewer, bytes) {
+            app.agent.remote.work[k].viewer = to.viewer.clone()
+            app.agent.remote.work[k].key = to.key.clone()
+            app.agent.remote.work[k].note.offer += 1u64
+            return true
+        }
+        if there { return true }
+    }
+    if app.serving {
+        app.agent.remote.work[k].viewer = ""
+        return true
+    }
+    if wk_home(mut app, k, mux, now_ns) { return false }
+    // It waits where it is until there is a place here.
+    if there { return true }
+    wk_lose(mut app, k)
+    false
+}
+
+/// Takes what is open here for a session to the attached Mac that has the lead by now.
+priv fn wk_leave(mut app: BtApp, wi: u64, si: u64) {
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    for (at, kind) in [(AkAt.Session(si), WkKind.Ask), (AkAt.Window, WkKind.Gui)] {
+        let .Some(a) = ak_of(app.wins[wi].model, at) else { continue }
+        if at == .Window && a.session != id { continue }
+        let (ask, pane, note, until_ns): (str, Option<PaneId>, WkNote, u64) = (a.id.clone(), a.pane, a.note.clone(), a.until_ns)
+        if wk_pending(app, id, false) || !wk_hand(mut app, wi, si, pane, ask, kind, note, until_ns) { continue }
+        let _ = ak_take(mut app.wins[wi].model, at)
+        app.wins[wi].model.dirty = true
+    }
+    let .Some(p) = app.wins[wi].model.pick.clone() else { return }
+    if p.session != id || wk_pending(app, id, true) || !wk_hand(mut app, wi, si, .None, p.id, .Pick, p.note, p.until_ns) { return }
+    pk_drop(mut app.wins[wi].model)
+}
+
+/// `zmx.tree` of an attached Mac's `__follow`: takes what that Mac says of itself, and answers with the listing and what it
+/// is to show. `gone` is its last word.
+priv fn wk_serve(mut app: BtApp, viewer: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } {
+    if !ms_is_uuid(viewer) { return .Fail("a viewer needs an id") }
+    if ca_bool(args, "gone") {
+        app.agent.remote.viewers.retain(|v| v.name != viewer)
+        wk_tick(mut app, mux, now_ns)
+        return .Done
+    }
+    if wk_viewer(app, viewer) is .None {
+        if app.agent.remote.viewers.len() >= WK_MAX_VIEWERS { return .Fail("too many Macs are attached") }
+        app.agent.remote.viewers.push(WkViewer { name: viewer.clone(), heard_ns: now_ns })
+    }
+    let .Some(v) = wk_viewer(app, viewer) else { return .Fail("a viewer needs an id") }
+    app.agent.remote.viewers[v].heard_ns = now_ns
+    if ca_str(args, "says") is .Some(says) {
+        let news: bool = app.agent.remote.viewers[v].said != says
+        app.agent.remote.viewers[v].said = says.clone()
+        match try std.json.Doc.parse(says) {
+            .Ok(doc) => {
+                wk_rows(mut app, viewer, doc.root())
+                wk_answers(mut app, viewer, doc.root(), news, mux, now_ns)
+            }
+            .Err(_) => if news { wk_note("an attached Mac said what cannot be read") },
+        }
+    }
+    wk_tick(mut app, mux, now_ns)
+    .Result(wk_tree(app, viewer))
+}
+
+/// Which rows the attached Mac has. A session that is not one of this app, and a pane that is not one of that session, are
+/// left out.
+priv fn wk_rows(mut app: BtApp, viewer: str, said: std.json.DocNode) {
+    let .Some(v) = wk_viewer(app, viewer) else { return }
+    let .Some(list) = said.get("rows") else { return }
+    let rows: Vec<WkRow> = Vec.new<WkRow>()
+    for i in 0..std.num.min(list.len(), WK_MAX_ROWS) {
+        let .Some(e) = list.at(i) else { continue }
+        let id: str = ca_str(e, "session") ?? ""
+        if !ms_is_uuid(id) || rows.any(|r| r.session == id) { continue }
+        let .Some((wi, si)) = wk_session(app, id) else { continue }
+        let m: view BtWinModel = app.wins[wi].model
+        let own: Vec<str> = m.tree.sessions[si].panes.map(|p| kp_name(p.id))
+        let leads: Vec<(str, u64)> = Vec.new<(str, u64)>()
+        let since: u64 = 0u64
+        for daemon in ca_strings(e, "leads") {
+            if own.contains(daemon) && !leads.any(|l| l.0 == daemon) { leads.push((daemon.clone(), 0u64)) }
+        }
+        for was in app.agent.remote.viewers[v].rows {
+            if was.session != id { continue }
+            since = was.since
+            for l in mut leads { for old in was.leads { if old.0 == l.0 { l.1 = old.1 } } }
+        }
+        if since == 0u64 { since = wk_next(mut app) }
+        for l in mut leads { if l.1 == 0u64 { l.1 = wk_next(mut app) } }
+        rows.push(WkRow { session: id, count: std.num.clamp(ca_u64(e, "count") ?? 1u64, 1u64, WK_MAX_ROWS), since, leads: move leads })
+    }
+    app.agent.remote.viewers[v].rows = move rows
+}
+
+priv fn wk_note(text: str) needs { std.Log } { std.Log.log(.Warn, "bterm", text, []) }
+
+priv fn wk_next(mut app: BtApp) -> u64 {
+    app.agent.remote.turns += 1u64
+    app.agent.remote.turns
+}
+
+/// What the user of the attached Mac did with its questions. It says the same again until the listing has them no more, so
+/// what fits no open one is nothing new.
+priv fn wk_answers(mut app: BtApp, viewer: str, said: std.json.DocNode, news: bool, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(list) = said.get("given") else { return }
+    for n in 0..std.num.min(list.len(), 4u64 * WK_MAX_OPEN) {
+        let .Some(e) = list.at(n) else { continue }
+        let (id, offer): (str, u64) = (ca_str(e, "id") ?? "", ca_u64(e, "offer") ?? 0u64)
+        let .Some(k) = app.agent.remote.work.find_index(|i| i.id == id && i.viewer == viewer && i.note.offer == offer) else { continue }
+        let kind: WkKind = app.agent.remote.work[k].kind
+        match ca_str(e, "did") ?? "" {
+            "refuse" => wk_refused(mut app, k, mux, now_ns),
+            "answer" => {
+                let .Some(what) = e.get("said") else { continue }
+                let late: bool = app.agent.remote.work[k].until_ns > 0u64 && now_ns >= app.agent.remote.work[k].until_ns
+                if late { wk_cancel(mut app, k); continue }
+                if kind is .Pick {
+                    if wk_picked(app.agent.remote.work[k], what) is .Some(a) { wk_end(mut app, k, "", a) } else { wk_refused(mut app, k, mux, now_ns) }
+                } else if wk_asked(app.agent.remote.work[k], what) is .Some(result) { wk_end(mut app, k, result, wk_no_pick()) } else { wk_refused(mut app, k, mux, now_ns) }
+            }
+            _ => if news { wk_note("an attached Mac did with a question what this app does not know") },
+        }
+    }
+}
+
+/// The Mac does not show it, or answered what cannot be an answer. Then it is this Mac's, and never waits where nobody sees it.
+priv fn wk_refused(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    app.agent.remote.work[k].note.barred = app.agent.remote.work[k].key.clone()
+    if app.serving { app.agent.remote.work[k].viewer = ""; return }
+    if !wk_home(mut app, k, mux, now_ns) { wk_lose(mut app, k) }
+}
+
+/// What `ask.result` says for an answer from another Mac, made from the question as it is here. `.None` for one that this
+/// question cannot have.
+priv fn wk_asked(i: WkItem, said: std.json.DocNode) -> Option<str> needs { NvSys } {
+    let .Some(r) = said.get("ask") else { return .None }
+    match ca_str(r, "result") ?? "" { "escaped" => return .Some(ak_plain("escaped")), "answered" => {}, _ => return .None }
+    let .Some(read) = wk_ask(i) else { return .None }
+    let a: AkAsk = move read
+    let id: str = ca_str(r, "id") ?? ""
+    let .Some(button) = a.buttons.find_index(|b| b.id == id) else { return .None }
+    let text: Option<str> = ca_str(r, "text")
+    let picked: Vec<str> = ca_strings(r, "selected")
+    let asks: bool = !(a.input is .None)
+    if text is .Some(t) {
+        if (!asks && a.other is .None) || t.len() > AK_MAX_TEXT || ak_forbidden(t, a.input is .Multiline) || (!(a.input is .Multiline) && t.contains("\n")) { return .None }
+        if !asks && t.trim().is_empty() { return .None }
+        a.field.set(if a.input is .Multiline { ln_pack(t) } else { t })
+        a.other_on = !asks
+    } else {
+        if asks { return .None }
+        a.other_on = false
+    }
+    for k in 0..picked.len() { if !a.choices.any(|c| c.id == picked[k]) || picked.find_index(|p| p == picked[k]) != .Some(k) { return .None } }
+    if a.choices.len() > 0u64 && !a.multiple && picked.len() + (if a.other_on { 1u64 } else { 0u64 }) != 1u64 { return .None }
+    for c in mut a.choices { c.checked = picked.contains(c.id) }
+    .Some(ak_answer(a, .Some(button)))
+}
+
+/// The same for a picker.
+priv fn wk_picked(i: WkItem, said: std.json.DocNode) -> Option<AgAnswer> needs { NvSys } {
+    let .Some(r) = said.get("pick") else { return .None }
+    let .Ok(doc) = (try std.json.Doc.parse(i.note.args)) else { return .None }
+    let .Ok((p, _)) = pk_parse(doc.root(), i.id, 0u64) else { return .None }
+    match ca_str(r, "result") ?? "" {
+        "cancelled" => .Some(wk_no_pick()),
+        "picked" => {
+            let id: str = ca_str(r, "id") ?? ""
+            let .Some(row) = p.ids.find_index(|x| x == id) else { return .None }
+            if rf_has(r, "id") { .Some(AgAnswer { id: "", item: id, label: p.labels[row].clone(), row: .Some(row), custom: "" }) } else { .None }
+        }
+        "custom" => {
+            let text: str = ca_str(r, "query") ?? ""
+            if !p.allow_custom || text.trim().is_empty() || text.len() > AK_MAX_TEXT || ak_controls(text, false) { return .None }
+            .Some(AgAnswer { id: "", item: "", label: "", row: .None, custom: text })
+        }
+        _ => .None,
+    }
+}
+
+/// The listing for the attached Mac `viewer`: with what it is to show, the sessions it is the first to show, and those
+/// whose sounds another one makes.
+priv fn wk_tree(app: BtApp, viewer: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    let (firsts, others): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
+    if wk_viewer(app, viewer) is .Some(v) {
+        for r in app.agent.remote.viewers[v].rows {
+            if !app.agent.remote.viewers.any(|o| o.rows.any(|x| x.session == r.session && x.since < r.since)) { firsts.push(r.session.clone()) }
+            let .Some((wi, si)) = wk_session(app, r.session) else { continue }
+            if wk_route(app, wi, si, app.wins[wi].model.tree.sessions[si].mark.pane) is .Some(to) && to.viewer != viewer { others.push(r.session.clone()) }
+        }
+    }
+    w.begin_object()
+    ms_write_strings(mut w, "presents", firsts.view_of())
+    ms_write_strings(mut w, "elsewhere", others.view_of())
+    w.end_object()
+    let head: str = std.json.Writer.finish(move w)
+    let work: str = ""
+    for i in app.agent.remote.work {
+        if i.viewer != viewer { continue }
+        let one: std.json.Writer = std.json.Writer.new()
+        one.begin_object()
+        one.field_str("id", i.id)
+        one.field_u64("offer", i.note.offer)
+        one.field_str("kind", match i.kind { .Ask => "ask", .Gui => "gui", .Pick => "pick" })
+        one.field_str("session", i.session)
+        if !i.pane.is_empty() { one.field_str("daemon", kp_name(i.pane)) }
+        one.end_object()
+        let text: str = std.json.Writer.finish(move one)
+        work.push("${if work.is_empty() { "" } else { "," }}${text[0u64..text.len() - 1u64]},\"args\":${i.note.args}}")
+    }
+    let list: str = rm_own_tree(app)
+    let open: str = "{\"remote\":{"
+    "${open}\"work\":[${work}],${head[1u64..head.len() - 1u64]},${list[open.len()..list.len()]}"
+}
+
+/// When time alone changes something here.
+priv fn wk_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
+    let due: u64 = std.u64.MAX
+    for v in app.agent.remote.viewers { due = std.num.min(due, v.heard_ns + WK_SILENT_NS) }
+    for i in app.agent.remote.work { if i.until_ns > 0u64 { due = std.num.min(due, i.until_ns) } }
+    if wo_due_ns(app, now_ns) is .Some(at) { due = std.num.min(due, at) }
+    if due == std.u64.MAX { .None } else { .Some((due.saturating_sub(now_ns) + 999_999u64) / 1_000_000u64) }
+}
+
+/// What `tree` says of attached Macs, for all windows.
+priv struct WkAround {
+    /// The rows of other Macs that show a session, by its id.
+    priv seen: Map<str, u64> = Map.new<str, u64>(),
+    /// The panes, by id, whose next question goes to another Mac.
+    priv goes: Set<str> = Set.new<str>(),
+    /// The rows here that show a session of another Mac first.
+    priv presents: Set<str> = Set.new<str>(),
+    /// The questions and pickers other Macs show: the session, whether it is a picker, the id, the title and the pane.
+    priv away: Vec<(str, bool, str, str, str)> = Vec.new<(str, bool, str, str, str)>(),
+}
+
+priv fn wk_around(app: BtApp, wi: u64) -> WkAround {
+    let around: WkAround = WkAround {}
+    for v in app.agent.remote.viewers { for r in v.rows { around.seen.insert(r.session.clone(), (around.seen.get_cloned(r.session) ?? 0u64) + r.count) } }
+    let m: view BtWinModel = app.wins[wi].model
+    for si in 0..m.tree.sessions.len() { if m.tree.sessions[si].far is .Some(_) && wo_presents(app, wi, si) { let _ = around.presents.insert(m.tree.sessions[si].id.clone()) } }
+    if !app.agent.remote.viewers.is_empty() {
+        for si in 0..m.tree.sessions.len() {
+            for p in m.tree.sessions[si].panes { if wk_route(app, wi, si, .Some(p.pane)) is .Some(_) { let _ = around.goes.insert(p.id.clone()) } }
+        }
+    }
+    for i in app.agent.remote.work {
+        if i.viewer.is_empty() { continue }
+        let title: str = match try std.json.Doc.parse(i.note.args) { .Ok(d) => ca_str(d.root(), "title") ?? "", .Err(_) => "" }
+        around.away.push((i.session.clone(), i.kind is .Pick, i.id.clone(), title, i.pane.clone()))
+    }
+    around
+}
+
+/// The questions of a session in `tree` that another Mac shows, and how many rows of other Macs show it.
+priv fn wk_node(mut w: std.json.Writer, s: TrSession, around: WkAround) {
+    for a in around.away {
+        if a.0 != s.id || s.far is .Some(_) { continue }
+        w.key(if a.1 { "pick" } else { "ask" })
+        w.begin_object()
+        w.field_str("id", a.2)
+        if !a.1 { w.field_str("title", a.3) }
+        for p in s.panes { if !a.4.is_empty() && p.id == a.4 { w.field_str("pane", tr_side(s, .Some(p.pane))) } }
+        w.field_bool("remote", true)
+        w.end_object()
+    }
+    if s.far is .None && around.seen.get_cloned(s.id) is .Some(n) {
+        w.key("presenters")
+        w.begin_object()
+        w.field_u64("mirrors", n - 1u64)
+        w.field_bool("presenter", true)
+        w.field_u64("viewers", n)
+        w.end_object()
+    }
+}

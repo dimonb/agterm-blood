@@ -116,6 +116,13 @@ uint64_t agb_wait_two(int32_t fd, uint64_t want_write, int32_t ms) {
     return (p[0].revents & in ? 1 : 0) | (p[1].revents & in ? 2 : 0) | (p[1].revents & POLLOUT ? 4 : 0);
 }
 
+/// Waits for `fd`, or for the reader of stdout to go. Bits: 1 stdout has no reader any more, 2 `fd` has input or ended.
+uint64_t agb_wait_out(int32_t fd, int32_t ms) {
+    struct pollfd p[2] = {{.fd = 1, .events = POLLHUP}, {.fd = fd, .events = POLLIN}};
+    if (poll(p, 2, ms) <= 0) return 0;
+    return (p[0].revents & (POLLHUP | POLLERR | POLLNVAL) ? 1 : 0) | (p[1].revents ? 2 : 0);
+}
+
 static const char *base_of(const char *s) {
     const char *slash = strrchr(s, '/');
     return slash ? slash + 1 : s;
