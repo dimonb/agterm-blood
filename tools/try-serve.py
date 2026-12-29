@@ -7,6 +7,7 @@ running app is not touched. Every wait has a limit; when something fails, what t
 """
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -77,18 +78,19 @@ def main():
     exe = os.path.abspath(sys.argv[1])
     for name, check, threads in [("a shell over the socket", use_a_shell, None), ("one thread", one_thread, "1")]:
         # Not in $TMPDIR: the path of a socket has to be short.
-        with tempfile.TemporaryDirectory(prefix="serve-", dir="/tmp", ignore_cleanup_errors=True) as home:
-            server = Server(exe, home, threads)
-            try:
-                check(server)
-                print("ok:", name)
-            except Exception as err:
-                sys.exit(f"failed: {name}: {err or type(err).__name__}\n-- the server said:\n{server.said()}")
-            finally:
-                if server.process.poll() is None:
-                    server.process.kill()
-                    server.process.wait()
-                server.log.close()
+        home = tempfile.mkdtemp(prefix="serve-", dir="/tmp")
+        server = Server(exe, home, threads)
+        try:
+            check(server)
+            print("ok:", name)
+        except Exception as err:
+            sys.exit(f"failed: {name}: {err or type(err).__name__}\n-- the server said:\n{server.said()}")
+        finally:
+            if server.process.poll() is None:
+                server.process.kill()
+                server.process.wait()
+            server.log.close()
+            shutil.rmtree(home, ignore_errors=True)
 
 
 main()
