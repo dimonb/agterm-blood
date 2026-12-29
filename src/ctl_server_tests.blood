@@ -1,0 +1,394 @@
+/// Tests of the control socket as its clients see it: a real socket, the worker thread and what comes back over the wire.
+namespace bterm
+
+/// What a server on a thread of its own needs.
+priv bundle CstReal = {
+    pty.PtySys, DmHostPostSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Unix.Live, std.os.Libc, std.Log.Null,
+    std.sys.Clock.Live,
+}
+
+/// A clock that runs sixty times faster, so that half a minute of silence takes half a second.
+priv layer CstFast: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() * 60u64 }
+    ..
+}
+
+/// One client: its end of the connection, and what it heard.
+priv struct CstClient { priv fd: std.os.Fd, priv heard: std.bytes.Bytes = std.bytes.Bytes.new(), priv ended: bool = false }
+
+priv const CST_WAIT_MS: u64 = 10_000u64
+
+/// Serves a new socket on a thread of its own while `go` is a client and answers, and cleans up. Inlined, or `go` would count
+/// as one more thread.
+@inline
+priv fn cst_serve(tag: str, go: (view BtCtl, str) -> ())
+    needs { DmHostPostSys, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.os.Libc, std.Log, std.sys.Clock, pty.PtySys, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    std.sys.Process.ignore_sigpipe()
+    let dir: str = mtt_dir("ctl-${tag}")?
+    defer { let _ = ciot_remove_tree(dir) }
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: CT_WAKER_TOKEN })?
+    defer std.sys.Waker.release(move waker)
+    let other: std.sys.Poller = std.sys.Poll.open()?
+    let own: CtOwn = ct_acquire(dir)
+    let .Owned { lock, listener } = move own else { assert false; dm_close_poller(mut poller); dm_close_poller(mut other); return }
+    defer std.os.close_quiet(move lock)
+    let shared: std.sync.Shared<std.sync.Mutex<Vec<CtShared>>> = ct_new_shared(move poller, move listener)
+    defer ct_release_shared(move shared)
+    let mux: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>> = bt_mux_new_shared(move other, 0u64)
+    defer bt_mux_release_shared(move mux)
+    let parent_tid: u64 = std.perf.thread_id()
+    scope {
+        let worker = fork { bt_ctl_worker_main(parent_tid, shared.share(), mux.share()) }
+        let ctl: BtCtl = BtCtl.Active { shared: shared.share(), waker: waker.share() }
+        go(ctl, ct_socket_path(dir))
+        bt_ctl_release(move ctl)
+        ct_signal_shutdown(shared, waker)
+        std.tasks.Task.join_ok(move worker)
+    }
+}
+
+priv fn cst_open(path: str) -> CstClient needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let since: u64 = std.sys.Clock.now()
+    loop {
+        if kp_connect(path) is .Some(fd) { return CstClient { fd: move fd } }
+        assert dm_elapsed_ns(since, std.sys.Clock.now()) < CST_WAIT_MS * 1_000_000u64
+        dm_sleep_backoff_ms(1u64)
+    }
+}
+
+/// Whether the server took all of it.
+priv fn cst_send(c: view CstClient, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in bytes { tx.push_byte(b) }
+    let (off, since): (u64, u64) = (0u64, std.sys.Clock.now())
+    while off < tx.len() {
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(c.fd, tx, off)
+        match sent {
+            .Ok(n) => { off += n }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) || dm_elapsed_ns(since, std.sys.Clock.now()) > CST_WAIT_MS * 1_000_000u64 { return false }
+                dm_sleep_backoff_ms(1u64)
+            }
+        }
+    }
+    true
+}
+
+priv fn cst_say(c: view CstClient, text: str) needs { std.sys.Net, std.sys.Clock } { assert cst_send(c, std.bytes.of_str(text)) }
+
+/// Reads what is there. `true` once the server has closed the connection.
+priv fn cst_read(mut c: CstClient) -> bool needs { std.sys.Net } {
+    while !c.ended {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.heard, 65_536u64)
+        match got {
+            .Ok(n) => { if n == 0u64 { c.ended = true } }
+            .Err(e) => { if e.kind is .WouldBlock { return false }; c.ended = true }
+        }
+    }
+    true
+}
+
+/// All the client hears, to the end of the connection, which has to come.
+priv fn cst_hears(mut c: CstClient) -> str needs { std.sys.Net, std.sys.Clock } {
+    assert ts_until(CST_WAIT_MS) { cst_read(mut c) }
+    std.text.from_utf8_lossy(c.heard.view_of())
+}
+
+priv fn cst_bye(move c: CstClient) needs { std.os.Libc } {
+    let CstClient { fd, .. } = move c
+    std.os.close_quiet(move fd)
+}
+
+/// The next `n` requests that reach the app.
+priv fn cst_asked(ctl: view BtCtl, n: u64) -> Vec<CtRequest> needs { std.sys.Clock } {
+    let all: Vec<CtRequest> = Vec.new<CtRequest>()
+    let _ = ts_until(CST_WAIT_MS) {
+        for r in bt_ctl_take(ctl) { all.push(r.clone()) }
+        all.len() >= n
+    }
+    assert all.len() == n
+    all
+}
+
+/// Whether nothing reaches the app for a while.
+priv fn cst_silence(ctl: view BtCtl) -> bool needs { std.sys.Clock } { !ts_until(30u64) { !bt_ctl_take(ctl).is_empty() } }
+
+test "a request that comes in pieces reaches the app once and whole" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("cut") { ctl, path =>
+            let c: CstClient = cst_open(path)
+            for piece in ["{\"cmd\":\"no", "tify\",\"args\":{\"body\":\"привет", " \\n\"}}"] {
+                cst_say(c, piece)
+                assert cst_silence(ctl)
+            }
+            cst_say(c, "\n")
+            let asked: Vec<CtRequest> = cst_asked(ctl, 1u64)
+            assert asked[0u64].line == "{\"cmd\":\"notify\",\"args\":{\"body\":\"привет \\n\"}}"
+            bt_ctl_reply(ctl, asked[0u64].conn, "yes")
+            assert cst_hears(mut c) == "yes\n"
+            cst_bye(move c)
+        }?
+    }
+}
+
+test "a request can be cut anywhere, also inside a letter" (seed: u64) {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("any${seed}") { ctl, path =>
+            verify.property(name: "cut", seed: seed + 1u64, trials: 4u64, shrink_replays: 20u64) { mut t =>
+                let line: str = "{\"cmd\":\"session.type\",\"args\":{\"text\":\"${"żółć 👩‍💻 ".repeat(1u64 + t.pick(200u64))}\"}}"
+                let bytes: [u8] = std.bytes.of_str(line)
+                let c: CstClient = cst_open(path)
+                let (at, whole): (u64, bool) = (0u64, true)
+                while at < bytes.len() {
+                    let end: u64 = std.num.min(bytes.len(), at + 1u64 + t.pick(500u64))
+                    whole = cst_send(c, bytes[at..end]) && whole
+                    at = end
+                }
+                cst_say(c, "\n")
+                let asked: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                bt_ctl_reply(ctl, asked[0u64].conn, line.clone())
+                let heard: str = cst_hears(mut c)
+                cst_bye(move c)
+                whole && asked[0u64].line == line && heard == "${line}\n"
+            }
+        }?
+    }
+}
+
+test "several clients at once each hear their own answer, in any order" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("many") { ctl, path =>
+            let clients: Vec<CstClient> = Vec.new<CstClient>()
+            for _ in 0..6u64 { clients.push(cst_open(path)) }
+            // One is slow to say what it wants, and nobody waits for it.
+            cst_say(clients[0u64], "{\"cmd\":")
+            for i in 1u64..6u64 { cst_say(clients[i], "ask ${i}\n") }
+            let asked: Vec<CtRequest> = cst_asked(ctl, 5u64)
+            let k: u64 = 5u64
+            while k > 0u64 {
+                k -= 1u64
+                bt_ctl_reply(ctl, asked[k].conn, "to ${asked[k].line}")
+            }
+            for i in 1u64..6u64 { assert cst_hears(mut clients[i]) == "to ask ${i}\n" }
+            cst_say(clients[0u64], "\"tree\"}\n")
+            let last: Vec<CtRequest> = cst_asked(ctl, 1u64)
+            assert last[0u64].line == "{\"cmd\":\"tree\"}"
+            bt_ctl_reply(ctl, last[0u64].conn, "late")
+            assert cst_hears(mut clients[0u64]) == "late\n"
+            for c in move clients { cst_bye(move c) }
+        }?
+    }
+}
+
+test "a client that goes away takes only its own answer with it" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("gone") { ctl, path =>
+            // One says nothing, one waits for no answer.
+            cst_bye(cst_open(path))
+            let hasty: CstClient = cst_open(path)
+            cst_say(hasty, "hasty\n")
+            let first: Vec<CtRequest> = cst_asked(ctl, 1u64)
+            cst_bye(move hasty)
+            let c: CstClient = cst_open(path)
+            cst_say(c, "next\n")
+            let second: Vec<CtRequest> = cst_asked(ctl, 1u64)
+            assert first[0u64].line == "hasty" && second[0u64].line == "next" && first[0u64].conn != second[0u64].conn
+            bt_ctl_reply(ctl, first[0u64].conn, "x".repeat(1_000_000u64))
+            bt_ctl_reply(ctl, second[0u64].conn, "yes")
+            assert cst_hears(mut c) == "yes\n"
+            cst_bye(move c)
+            // An answer to nobody, too.
+            bt_ctl_reply(ctl, 999u64, "who")
+            assert cst_silence(ctl)
+        }?
+    }
+}
+
+test "a client that ends its side after the request has said all, with or without a newline" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("half") { ctl, path =>
+            for text in ["{\"cmd\":\"tree\"}", "{\"cmd\":\"tree\"}\n"] {
+                let c: CstClient = cst_open(path)
+                cst_say(c, text)
+                std.sys.Net.shutdown_write(c.fd) catch { _ => { assert false } }
+                let asked: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                assert asked[0u64].line == "{\"cmd\":\"tree\"}"
+                bt_ctl_reply(ctl, asked[0u64].conn, "yes")
+                assert cst_hears(mut c) == "yes\n"
+                cst_bye(move c)
+            }
+        }?
+    }
+}
+
+test "a line that is too long or cannot be read is refused, and the server goes on" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("bad") { ctl, path =>
+            // The longest line there may be, and one byte more, whether its end came along or not.
+            let most: str = "x".repeat(CT_MAX_REQUEST)
+            let c: CstClient = cst_open(path)
+            cst_say(c, "${most}\n")
+            let asked: Vec<CtRequest> = cst_asked(ctl, 1u64)
+            assert asked[0u64].line.len() == CT_MAX_REQUEST
+            bt_ctl_reply(ctl, asked[0u64].conn, "yes")
+            assert cst_hears(mut c) == "yes\n"
+            cst_bye(move c)
+            for end in ["x", "x\n"] {
+                let long: CstClient = cst_open(path)
+                // The server may close before it has read the last of it.
+                let _ = cst_send(long, std.bytes.of_str("${most}${end}"))
+                assert cst_hears(mut long) == "{\"ok\":false,\"error\":\"request too large or read failed\"}\n"
+                cst_bye(move long)
+            }
+            for bytes in [[32u8, 0xffu8, 10u8], [10u8, 10u8, 10u8]] {
+                let odd: CstClient = cst_open(path)
+                assert cst_send(odd, bytes)
+                assert cst_hears(mut odd) == "{\"ok\":false,\"error\":\"invalid request\"}\n"
+                cst_bye(move odd)
+            }
+            assert cst_silence(ctl)
+            let after: CstClient = cst_open(path)
+            cst_say(after, "tree\n")
+            bt_ctl_reply(ctl, cst_asked(ctl, 1u64)[0u64].conn, "yes")
+            assert cst_hears(mut after) == "yes\n"
+            cst_bye(move after)
+        }?
+    }
+}
+
+test "one that says nothing for half a minute is told so, one that waits for its answer is not" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { CstFast } {
+            cst_serve("slow") { ctl, path =>
+                let waits: CstClient = cst_open(path)
+                cst_say(waits, "later\n")
+                let asked: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                let mute: CstClient = cst_open(path)
+                cst_say(mute, "{\"cmd\"")
+                assert ts_until(600_000u64) { cst_read(mut mute) }
+                assert std.text.from_utf8_lossy(mute.heard.view_of()) == "{\"ok\":false,\"error\":\"request too large or read failed\"}\n"
+                cst_bye(move mute)
+                bt_ctl_reply(ctl, asked[0u64].conn, "here")
+                assert cst_hears(mut waits) == "here\n"
+                cst_bye(move waits)
+            }?
+        }
+    }
+}
+
+test "more clients than are served at once wait for their turn, and none is refused" {
+    provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("crowd") { ctl, path =>
+            let clients: Vec<CstClient> = Vec.new<CstClient>()
+            let n: u64 = CT_MAX_CONNS + 20u64
+            for i in 0..n {
+                clients.push(cst_open(path))
+                cst_say(clients[i], "${i}\n")
+            }
+            let first: Vec<CtRequest> = cst_asked(ctl, CT_MAX_CONNS)
+            assert cst_silence(ctl)
+            for r in first { bt_ctl_reply(ctl, r.conn, "to ${r.line}") }
+            for r in cst_asked(ctl, 20u64) { bt_ctl_reply(ctl, r.conn, "to ${r.line}") }
+            for i in 0..n { assert cst_hears(mut clients[i]) == "to ${i}\n" }
+            for c in move clients { cst_bye(move c) }
+        }?
+    }
+}
+
+test "one instance serves a folder, its socket is the user's alone, and what a crash left does not stop the next" {
+    provide { CstReal } {
+        let dir: str = mtt_dir("ctl-own")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path: str = ct_socket_path(dir)
+        // What a run that crashed leaves behind.
+        std.os.close_quiet(std.sys.Unix.listen_with_mode(path, 1i32, 0o600u32)?)
+        let own: CtOwn = ct_acquire(dir)
+        let .Owned { lock, listener } = move own else { assert false; return }
+        let mode: u16 = std.sys.Fs.stat(path)?.mode
+        assert mode & 0o777u16 == 0o600u16
+        match ct_acquire(dir) {
+            .Owned { lock: other, listener: ears } => { std.os.close_quiet(move other); std.os.close_quiet(move ears); assert false }
+            .Failed(why) => { assert why == "another instance owns ${dir}" }
+        }
+        // The one that was refused has not touched the socket.
+        let c: Option<std.os.Fd> = kp_connect(path)
+        assert c is .Some(_)
+        if move c is .Some(fd) { std.os.close_quiet(move fd) }
+        std.os.close_quiet(move listener)
+        std.os.close_quiet(move lock)
+        let next: CtOwn = ct_acquire(dir)
+        let .Owned { lock: held, listener: ears } = move next else { assert false; return }
+        std.os.close_quiet(move ears)
+        std.os.close_quiet(move held)
+    }
+}
+
+/// What the whole app needs, with a server on a thread of its own.
+priv bundle CstApp = {
+    NvSys, ui.WindowHost, pty.PtySys, DmHostPostSys, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live,
+    std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Live,
+    ui.terminal.KittyTransferSys,
+}
+
+/// Whether `n` requests come to wait for the app, which takes none yet.
+priv fn cst_waiting(ctl: view BtCtl, n: u64) -> bool needs { std.sys.Clock } {
+    ts_until(CST_WAIT_MS) {
+        match ctl {
+            .Active { shared, .. } => std.sync.Shared.with_mutex<Vec<CtShared>, u64>(shared, |mut stb: Vec<CtShared>| -> u64 { stb[0u64].requests.len() }) == n,
+            .None => false,
+        }
+    }
+}
+
+test "one turn of the app answers all who wait, each after the one before, and a later answer finds who asked" {
+    provide { CstApp, std.tasks.Tasks = std.tasks.PoolTasks } {
+        cst_serve("turn") { ctl, path =>
+            let mux: BtMux = BtMux.None
+            let .Some(app) = ts_app(["row", "own"]) else { assert false; return }
+            ts_attach(mut app, .Connected)
+            app.agent.jobs.exe = "/usr/bin/true"
+            let (first, second, bad): (CstClient, CstClient, CstClient) = (cst_open(path), cst_open(path), cst_open(path))
+            cst_say(first, "{\"cmd\":\"session.rename\",\"target\":\"own\",\"args\":{\"name\":\"deploy\"}}\n")
+            assert cst_waiting(ctl, 1u64)
+            cst_say(second, "{\"cmd\":\"tree\"}\n")
+            assert cst_waiting(ctl, 2u64)
+            cst_say(bad, "{\"cmd\":\"nothing\"}\n")
+            assert cst_waiting(ctl, 3u64)
+            bt_serve_control(mut app, ctl, mux, 0u64)
+            assert cst_hears(mut first) == "{\"ok\":true,\"result\":{\"id\":\"own\"}}\n"
+            let tree: str = cst_hears(mut second)
+            assert tree.contains("\"name\":\"deploy\"") && tree.ends_with("}\n")
+            assert cst_hears(mut bad) == "{\"ok\":false,\"error\":\"unsupported command: nothing\"}\n"
+
+            // The other Mac has to say whether the name is taken, so the answer waits for it. Others do not.
+            let (far, near): (CstClient, CstClient) = (cst_open(path), cst_open(path))
+            cst_say(far, "{\"cmd\":\"session.rename\",\"target\":\"row\",\"args\":{\"name\":\"there\"}}\n")
+            assert cst_waiting(ctl, 1u64)
+            cst_say(near, "{\"cmd\":\"version\"}\n")
+            assert cst_waiting(ctl, 2u64)
+            bt_serve_control(mut app, ctl, mux, 0u64)
+            assert cst_hears(mut near).starts_with("{\"ok\":true") && !cst_read(mut far) && far.heard.is_empty()
+            // First that it is done, then the listing that shows it.
+            for said in ["{\"ok\":true,\"result\":{\"id\":\"${TS_FAR}\"}}", ts_listing([ts_entry(TS_FAR, [TS_DAEMON_A], "")], "")] {
+                assert app.agent.remote.jobs.len() == 1u64 && !cst_read(mut far) && far.heard.is_empty()
+                let told: CstClient = cst_open(path)
+                cst_say(told, "${mn_request("remote.done", "", [("id", "${app.agent.remote.jobs[0u64].id}"), ("state", "ok"), ("text", said.clone())]).trim()}\n")
+                assert cst_waiting(ctl, 1u64)
+                bt_serve_control(mut app, ctl, mux, 0u64)
+                assert cst_hears(mut told).starts_with("{\"ok\":true")
+                cst_bye(move told)
+            }
+            assert cst_hears(mut far) == "{\"ok\":true,\"result\":{\"id\":\"row\"}}\n"
+            cst_bye(move first)
+            cst_bye(move second)
+            cst_bye(move bad)
+            cst_bye(move far)
+            cst_bye(move near)
+            ts_end(move app)
+            bt_mux_release(move mux)
+        }?
+    }
+}

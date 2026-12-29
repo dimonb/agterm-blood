@@ -9,9 +9,13 @@ priv const CT_WAKER_TOKEN: u64 = 2u64
 priv const CT_CONN_TOKEN_BASE: u64 = 16u64
 /// agterm's own request cap.
 priv const CT_MAX_REQUEST: u64 = 1_048_576u64
+/// How many are served at once. The next ones wait in the listener's backlog, which is as long as macOS allows.
 priv const CT_MAX_CONNS: u64 = 64u64
-/// A peer that has not sent a whole request, or not read its reply, by then is dropped.
+priv const CT_BACKLOG: i32 = 128i32
+/// A peer that has not sent a whole request by then is told so, and one that has not read its reply is dropped.
 priv const CT_STALL_NS: u64 = 30_000_000_000u64
+/// agterm's words for a request that never came whole.
+priv const CT_NOT_READ: str = "request too large or read failed"
 priv const CT_SOCKET_NAME: str = "agterm.sock"
 priv const CT_LOCK_NAME: str = "agterm.lock"
 
@@ -96,7 +100,7 @@ priv fn ct_acquire(state_dir: str) -> CtOwn needs { std.sys.Fs, std.sys.Unix, st
         .Err(_) => {}
     }
     dm_unlink(path)
-    let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(path, 64i32, 0o600u32)
+    let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(path, CT_BACKLOG, 0o600u32)
     match move bound {
         .Ok(listener) => {
             let ready: bool = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch {
@@ -211,20 +215,33 @@ priv fn ct_flush(mut c: CtConn) -> bool needs { std.sys.Net } {
     true
 }
 
-priv enum CtRead { More, Line(str), Gone }
+/// `Bad` says why there is no request.
+priv enum CtRead { More, Line(str), Bad(str) }
+
+/// The request `rx` begins with. As in agterm, the end of the client's side ends a line too.
+priv fn ct_request(rx: [u8], ended: bool) -> CtRead {
+    let end: u64 = match ct_first_line(rx) {
+        .Some(at) => at,
+        .None => {
+            if !ended && rx.len() <= CT_MAX_REQUEST { return .More }
+            if rx.is_empty() { return .Bad(CT_NOT_READ) }
+            rx.len()
+        }
+    }
+    if end > CT_MAX_REQUEST { return .Bad(CT_NOT_READ) }
+    let line: Result<str, std.Malformed> = try std.text.from_utf8_slice(rx[0u64..end])
+    match line { .Ok(s) if !s.is_empty() => .Line(s), _ => .Bad("invalid request") }
+}
 
 priv fn ct_read(mut c: CtConn) -> CtRead needs { std.sys.Net } {
     loop {
         let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.rx, 65_536u64)
-        match got {
-            .Ok(n) => if n == 0u64 { return .Gone },
-            .Err(e) => return if e.kind is .WouldBlock { .More } else { .Gone },
+        let ended: bool = match got {
+            .Ok(n) => n == 0u64,
+            .Err(e) => return if e.kind is .WouldBlock { .More } else { .Bad(CT_NOT_READ) },
         }
-        if ct_first_line(c.rx.view_of()) is .Some(end) {
-            let line: Result<str, std.Malformed> = try std.text.from_utf8_slice(c.rx.view_of()[0u64..end])
-            return match line { .Ok(s) => .Line(s), .Err(_) => .Line("") }
-        }
-        if c.rx.len() > CT_MAX_REQUEST { return .Line("") }
+        let read: CtRead = ct_request(c.rx.view_of(), ended)
+        if !(read is .More) { return read }
     }
 }
 
@@ -239,12 +256,12 @@ priv fn ct_drop_conn(mut conns: Vec<CtConn>, mut poller: std.sys.Poller, i: u64)
 priv fn ct_accept_all(
     listener: std.os.Fd, mut conns: Vec<CtConn>, mut next_id: u64, now_ns: u64,
 ) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    loop {
+    while conns.len() < CT_MAX_CONNS {
         let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
         match move got {
             .Ok(fd) => {
                 let ready: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
-                if !ready || conns.len() >= CT_MAX_CONNS {
+                if !ready {
                     std.os.close_quiet(move fd)
                     continue
                 }
@@ -316,20 +333,23 @@ priv fn bt_ctl_worker_main(
             if !conns[i].asked {
                 match ct_read(mut conns[i]) {
                     .More => {}
-                    .Gone => { done = true }
                     .Line(line) => {
                         conns[i].asked = true
-                        if line.is_empty() {
-                            ct_queue_reply(mut conns[i], ct_error_line("invalid request"))
-                        } else {
-                            asks.push(CtRequest { conn: conns[i].id, line })
-                        }
+                        asks.push(CtRequest { conn: conns[i].id, line })
+                    }
+                    .Bad(why) => {
+                        conns[i].asked = true
+                        ct_queue_reply(mut conns[i], ct_error_line(why))
                     }
                 }
             }
+            if !conns[i].asked && dm_elapsed_ns(conns[i].since_ns, now_ns) > CT_STALL_NS {
+                conns[i].asked = true
+                conns[i].since_ns = now_ns
+                ct_queue_reply(mut conns[i], ct_error_line(CT_NOT_READ))
+            }
             if conns[i].has_reply && ct_flush(mut conns[i]) { done = true }
-            let waits_on_peer: bool = !conns[i].asked || conns[i].has_reply
-            if waits_on_peer && dm_elapsed_ns(conns[i].since_ns, now_ns) > CT_STALL_NS { done = true }
+            if conns[i].has_reply && dm_elapsed_ns(conns[i].since_ns, now_ns) > CT_STALL_NS { done = true }
             if done {
                 ct_drop_conn(mut conns, mut poller, i)
                 continue
@@ -348,6 +368,9 @@ priv fn bt_ctl_worker_main(
             })
             ct_wake_ui(mux)
         }
+        // A full house leaves the next ones in the backlog, and is not told of them until there is room.
+        let room: u8 = if conns.len() < CT_MAX_CONNS { 1u8 } else { 0u8 }
+        let _ = dm_sync_pty_watch_token(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: CT_LISTENER_TOKEN }, room, mut listen_watch)
         let timeout_ns: Option<u64> = if conns.len() > 0u64 { .Some(1_000_000_000u64) } else { .None }
         if !dm_poll_wait(mut poller, mut events, timeout_ns, mut reported) { dm_sleep_backoff_ms(20u64) }
     }
