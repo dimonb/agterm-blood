@@ -641,13 +641,16 @@ palette, or use the CLI:
   up by itself takes no answer for half a second, as a question does.
 - What you type for one Mac does not go to another: no question comes up over a program that runs on this Mac, such as
   an overlay over a session of the other one. One that is out of sight there goes down again, with what was typed in it.
-- Over a page that the other Mac opened, a question or picker is first only a strip: who asks, its title, and Show. The
-  page keeps the keyboard, and all you type goes to it, until you press Show. Over a page of this Mac there is no strip.
+- None comes up over a page either, and one that is open goes down when a page opens under it. A question waits until no
+  page lies over its session or in a pane of it, a picker until a session of that Mac without a page is in front. A question
+  of the terminal style about one pane minds only a page over that pane. A strip over the other Mac's page says who asks and
+  what, and all you type goes to the page. Where a page of this Mac has the keyboard there is no strip. A host with
+  `--serve` refuses a question for a session that is a page.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
-- In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, a pane has `remote` when the
-  next one goes elsewhere, and a session has `presenters`, the rows on other Macs that show it. The sound for a new blocked
-  status plays on the same Mac as a question about the pane would show, and only there: it is that Mac's own setting, so with
-  none set there it is silent. A sound named with `--sound` always plays on the session's own Mac.
+- In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
+  no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
+  other Macs that show it. The sound for a new blocked status plays on the same Mac as a question about the pane would show,
+  and only there: it is that Mac's own setting, so with none set there it is silent. A sound named with `--sound` always plays on the session's own Mac.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
