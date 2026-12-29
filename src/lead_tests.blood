@@ -191,7 +191,7 @@ priv fn let_sent(tx: std.bytes.Bytes) -> str {
 test "an attached terminal hears the role, and a claim that comes late is one while it can still come" {
     let a: FrAttach = FrAttach { who: "n" }
     assert std.text.from_utf8_lossy(fr_frame(mut a, HD_NOTED, std.bytes.of_str("7-3"), 1u64).view_of()) == ta_mark(7u64, 3u64) && a.numbered
-    // One that leads from the start has sent no claim, so its Escape does not wait.
+    // One that claimed with its connection and leads from the start sends no claim, so its Escape does not wait.
     assert std.text.from_utf8_lossy(fr_frame(mut a, HD_ROLE, [HD_LEADS], 1u64).view_of()) == le_mark("n", true)
     let tx: std.bytes.Bytes = std.bytes.Bytes.new()
     fr_typed(mut a.typed, mut tx, std.bytes.of_str("\x1b"), le_claim("n"), 2u64)
@@ -209,6 +209,12 @@ test "an attached terminal hears the role, and a claim that comes late is one wh
     fr_typed(mut a.typed, mut tx, std.bytes.of_str("\x1b_a"), claim, 7u64 + FR_CLAIM_NS * 9u64)
     fr_typed_late(mut a.typed, mut tx, a.typed.until_ns)
     assert let_sent(tx) == "!\x1b_a"
+    // One that came back was covered until it heard that it leads, so a claim can follow, but only after the first word.
+    let b: FrAttach = FrAttach { who: "n", back: true }
+    for (now, until) in [(1u64, 1u64 + FR_LATE_NS), (9u64, 1u64 + FR_LATE_NS)] {
+        let _ = fr_frame(mut b, HD_ROLE, [HD_LEADS], now)
+        assert !b.typed.follows && b.typed.until_ns == until
+    }
     assert fr_frame(mut a, 99u8, [1u8], 8u64).len() == 0u64 && fr_frame(mut a, HD_EXIT, [], 8u64).len() == 0u64 && a.ended
 }
 
@@ -494,7 +500,7 @@ test "a pane of another Mac listens only to the mark with its own name, and clai
         rh_pane_ended(mut app, 0u64, pi, .Exited(RM_EXIT_LOST), FWT_S)
         app.wins[0u64].model.panes[pi].running = false
         // Who leads now nobody here knows, and there is nothing to take.
-        assert app.wins[0u64].model.panes[pi].role == .Unknown && agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"${id}\"}", mux).contains("pane has no lead to take")
+        assert app.wins[0u64].model.panes[pi].role == .Awaited && agt_run(mut app, "{\"cmd\":\"session.lead\",\"target\":\"${id}\"}", mux).contains("pane has no lead to take")
         le_want(mut app, 0u64, pane, mux, FWT_S)
         assert std.text.join(fr_attach_words(app.wins[0u64].model.tree, pane, "n"), " ") == "__attach n claim ${who}"
         app.wins[0u64].model.panes[pi].running = true
@@ -508,5 +514,98 @@ test "a pane of another Mac listens only to the mark with its own name, and clai
         assert app.wins[0u64].model.tree.rev != rev
         le_said(mut app, 0u64, pi, true, mux, FWT_S)
         assert std.text.join(fr_attach_words(app.wins[0u64].model.tree, pane, "n"), " ") == "__attach n back ${who}"
+    }
+}
+
+/// The pane's connection ends and is made again: a program stands in for its ssh.
+priv fn let_again(mut app: BtApp, pane: PaneId, mux: view BtMux) -> u64 needs { BtHost } {
+    let .Some(was) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { return 0u64 }
+    app.wins[0u64].model.panes[was].running = false
+    app.wins[0u64].model.panes[was].exited_banner = true
+    app.wins[0u64].model.panes[was].far_end = .Some(.Lost)
+    rh_pane_ended(mut app, 0u64, was, .Exited(RM_EXIT_LOST), FWT_S)
+    rm_revive(mut app, "studio", true, mux, FWT_S)
+    let pi: u64 = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) ?? 0u64
+    assert app.wins[0u64].model.panes[pi].running && (app.wins[0u64].model.panes[pi].far_end is .None)
+    pi
+}
+
+test "a pane that connects again is covered until its host says who leads, and a key there takes the lead of that connection" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        std.sys.Env.Test.set("AGTERM_BLOOD_SSH", "true")
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        let lead: str = "{\"cmd\":\"session.lead\",\"target\":\"${app.wins[0u64].model.tree.sessions[0u64].id}\"}"
+        assert ly_focus_pane(mut app.wins[0u64].model.ws, pane)
+        // A holder that never said who leads will not say so now either, and its terminal is there to be used.
+        let pi: u64 = let_again(mut app, pane, mux)
+        assert app.wins[0u64].model.panes[pi].role == .Unknown && !le_covered(app.wins[0u64].model.panes[pi])
+        le_said(mut app, 0u64, pi, true, mux, FWT_S)
+        for way in ["key", "click", "command"] {
+            pi = let_again(mut app, pane, mux)
+            assert le_covered(app.wins[0u64].model.panes[pi]) && !mkt_tree(mut app, mux).contains("\"lead\"")
+            assert cht_render_a11y(app.wins[0u64].model).1.contains("Reconnecting…. Press any key or click")
+            bt_exec_action(mut app, 1u64, .Paste, mux, FWT_S)
+            assert app.wins[0u64].model.toast == "Not pasted: the pane is not connected"
+            match way {
+                "key" => let_types(mut app, 97i32, false, 0u32, mux, FWT_S),
+                "click" => {
+                    let at: LyPaneRect = LyPaneRect { pane, rect: bt_pane_rect_for(app.wins[0u64].model, pane) }
+                    assert le_press(mut app, 1u64, 0u64, at, false, mux, FWT_S) && !app.wins[0u64].model.panes[pi].claims
+                    assert le_press(mut app, 1u64, 0u64, at, true, mux, FWT_S)
+                }
+                _ => assert agt_run(mut app, lead, mux).contains("\"ok\":true"),
+            }
+            assert app.wins[0u64].model.panes[pi].claims && app.wins[0u64].model.panes[pi].taking_ns == 0u64
+            // Lost before the holder said a word, the claim is over and the cover comes back.
+            pi = let_again(mut app, pane, mux)
+            assert le_covered(app.wins[0u64].model.panes[pi]) && !app.wins[0u64].model.panes[pi].claims
+            assert fr_attach_words(app.wins[0u64].model.tree, pane, "n")[2u64] == "back"
+            // Heard, it asks for the lead also when this window has it: that one may be lent. The answer ends it.
+            for leads in [false, true] {
+                pi = let_again(mut app, pane, mux)
+                assert agt_run(mut app, lead, mux).contains("\"ok\":true")
+                le_said(mut app, 0u64, pi, leads, mux, FWT_S)
+                assert !app.wins[0u64].model.panes[pi].claims && app.wins[0u64].model.panes[pi].taking_ns != 0u64
+                assert le_covered(app.wins[0u64].model.panes[pi]) == !leads
+                le_said(mut app, 0u64, pi, true, mux, FWT_S)
+                assert app.wins[0u64].model.panes[pi].taking_ns == 0u64
+            }
+        }
+        // Without a claim nothing is taken. One that came with the connection has nothing more to be asked for.
+        pi = let_again(mut app, pane, mux)
+        le_said(mut app, 0u64, pi, false, mux, FWT_S)
+        assert app.wins[0u64].model.panes[pi].taking_ns == 0u64
+        pi = let_again(mut app, pane, mux)
+        le_want(mut app, 0u64, pane, mux, FWT_S)
+        assert le_cover(app.wins[0u64].model, pi, true) is .Some(c) && c.title == "Taking over…" && c.hint.is_empty()
+        let_types(mut app, 97i32, false, 0u32, mux, FWT_S)
+        assert !app.wins[0u64].model.panes[pi].claims
+        le_said(mut app, 0u64, pi, true, mux, FWT_S)
+        assert app.wins[0u64].model.panes[pi].taking_ns == 0u64
+        // A scratch terminal is not covered.
+        let far: str = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].far.clone()
+        app.wins[0u64].model.tree.sessions[0u64].covers.push(TrCover { kind: .Scratch, tab: app.wins[0u64].model.tree.sessions[0u64].tab, pane, id: "s", hold: false, percent: 0u64, hidden: false, far })
+        app.wins[0u64].model.panes[pi].running = false
+        rh_pane_ended(mut app, 0u64, pi, .Exited(RM_EXIT_LOST), FWT_S)
+        assert app.wins[0u64].model.panes[pi].role == .Unknown
+    }
+}
+
+test "the ssh of a pane never asks, for a cover could hide the question" {
+    provide { std.sys.Env.Test } {
+        for terminal in [false, true] { assert fr_ssh("studio", terminal, ["__attach"]).contains(" -o BatchMode=yes ") }
+        // Nor does the one it starts for a jump host, but for the user's own program for that.
+        assert fr_ssh("studio", true, ["__attach"]).starts_with("exec env 'SSH_ASKPASS=false' SSH_ASKPASS_REQUIRE=force 'ssh' -t ")
+        std.sys.Env.Test.set("SSH_ASKPASS", "/a b/ask")
+        assert fr_ssh("studio", true, ["__attach"]).starts_with("exec env 'SSH_ASKPASS=/a b/ask' SSH_ASKPASS_REQUIRE=force 'ssh' -t ")
     }
 }
