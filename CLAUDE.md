@@ -26,6 +26,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 
 ## Gotchas
 - `src/chrome.blood` draws the window; the palette is in `src/palette_view.blood`, Settings in `src/settings_view.blood`, the confirm dialog in `src/confirm.blood`, shared helpers in `src/draw.blood`, the model and messages in `src/win_model.blood`. The input of overlays is `bt_handle_overlay_event` in `src/input.blood`
+- Who has the keys, who gets typed text, what lies over a pane and why something may not open now: ask `src/front.blood`, and add no order of your own. `src/front_tests.blood` has the table of two things open at once; a new thing that takes keys gets its rows there
 - Write no path of a drawn element (`ui.key("bt_root").child(…)`) outside the function for it, such as `sb_list_id()`, which stands beside the code that draws the element: a wrong path gives no error
 - `ui` scene fields keep mouse selection to themselves and know only single clicks; the palette field sends the mouse to `ui.TextField.pointer_event`
 - A focused scene field also moves the IME cursor; `bt_sync_cursor_and_ime` runs after present and must set it again. A field's unfinished text is in the model (`src/compose.blood`), and the scene gets a copy only while it draws the text it belongs to: a changed text makes it cancel the input method
