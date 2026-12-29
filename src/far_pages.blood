@@ -31,6 +31,9 @@ priv struct PgFar {
     priv daemon: str = "",
     /// The copy is new and has not been shown.
     priv fresh: bool = false,
+    /// The address is on that Mac's loopback, and is loaded through a port that ssh forwards: its number here, 0 until it is open.
+    priv way: bool = false,
+    priv local: u64 = 0u64,
 }
 
 priv fn fp_folder(state_dir: str) -> str { "${state_dir}/far-pages" }
@@ -68,6 +71,10 @@ priv fn fp_node(mut w: std.json.Writer, s: TrSession) {
     w.end_object()
 }
 
+/// What a page of another Mac may have at most: a web address, or one of files. Only a page of this Mac's own server goes
+/// without the strip that says where it comes from.
+priv fn fp_most(url: bool) -> u64 { if url { FP_FLAGS & ~NV_CHROMELESS } else { NV_SCRIPT | NV_NAVIGATION | NV_CHROMELESS } }
+
 /// What a row here shows of the page in a host's entry. `.None` when it has none, or none that can be shown.
 priv fn fp_of(entry: std.json.DocNode) -> Option<SsPage> {
     if ca_str(entry, "content") != .Some("page") { return .None }
@@ -75,8 +82,7 @@ priv fn fp_of(entry: std.json.DocNode) -> Option<SsPage> {
     let (id, kind, source): (str, str, str) = (ca_str(e, "id") ?? "", ca_str(e, "kind") ?? "", ca_str(e, "source") ?? "")
     if !ms_is_uuid(id) || source.is_empty() || !(kind == "url" || kind == "html" || kind == "markdownFile") { return .None }
     let color: str = ca_str(e, "color") ?? ""
-    // Only a page of this Mac's own server goes without the strip that says where it comes from.
-    let most: u64 = if kind == "url" { FP_FLAGS & ~NV_CHROMELESS } else { NV_SCRIPT | NV_NAVIGATION | NV_CHROMELESS }
+    let most: u64 = fp_most(kind == "url")
     let grant: str = if kind == "html" { ca_str(e, "grant") ?? "" } else { "" }
     .Some(SsPage { id, kind, source, grant, flags: (ca_u64(e, "flags") ?? 0u64) & most, color: if bk_is_color(color) { color } else { "" } })
 }
@@ -114,7 +120,7 @@ priv fn fp_say(mut app: BtApp, at: PgAt, text: str, state: str) needs { NvSys } 
 /// Asks the hosts for the files of the pages that want them, and removes the copies of those that are gone.
 priv fn fp_tick(mut app: BtApp, now_ns: u64) needs { BtHost } {
     let used: Vec<str> = Vec.new<str>()
-    let due: Vec<(PgAt, str, str, PgFar)> = Vec.new<(PgAt, str, str, PgFar)>()
+    let due: Vec<(PgAt, Vec<str>, str, PgFar)> = Vec.new<(PgAt, Vec<str>, str, PgFar)>()
     for wi in 0..app.wins.len() {
         for i in 0..app.wins[wi].model.tree.sessions.len() {
             let s: view TrSession = app.wins[wi].model.tree.sessions[i]
@@ -123,7 +129,8 @@ priv fn fp_tick(mut app: BtApp, now_ns: u64) needs { BtHost } {
                 let .Some(f) = p.far else { continue }
                 if !f.folder.is_empty() { used.push(f.folder.clone()) }
                 if p.kind == .Url || p.view == 0u64 || !f.wanted || f.job != 0u64 || now_ns < f.due_ns { continue }
-                due.push((.Cover { wi, i, k }, if s.far is .Some(o) { o.session.clone() } else { "" }, s.covers[k].id.clone(), f.clone()))
+                let whose: Vec<str> = match s.covers[k].run { .Some(r) => ["__page", r.id.clone(), "${r.offer}"], .None => ["__page", if s.far is .Some(o) { o.session.clone() } else { "" }] }
+                due.push((.Cover { wi, i, k }, move whose, s.covers[k].id.clone(), f.clone()))
             }
         }
     }
@@ -137,14 +144,14 @@ priv fn fp_tick(mut app: BtApp, now_ns: u64) needs { BtHost } {
         let _ = app.agent.copies.try_remove(k)
     }
     for d in due {
-        let (at, session, page, f): (PgAt, str, str, PgFar) = (d.0, d.1.clone(), d.2.clone(), d.3.clone())
+        let (at, whose, page, f): (PgAt, Vec<str>, str, PgFar) = (d.0, d.1.clone(), d.2.clone(), d.3.clone())
         if rh_link(app.agent, f.host) != .Some(.Connected) { fp_say(mut app, at, "waiting for ${f.host}", "loading"); continue }
         if f.folder.is_empty() { fp_say(mut app, at, "getting the page from ${f.host}", "loading") }
         let job: RmJob = rm_job(mut app.agent, .Page, 0u64, f.host, page)
         job.conn = 0u64
         let id: u64 = job.id
         let folder: str = "${fp_folder(app.agent.state_dir)}/${bt_fresh_id()}"
-        let words: Vec<str> = [app.agent.jobs.exe.clone(), "__getpage", ct_socket_path(app.agent.state_dir), "${id}", folder.clone(), fr_ssh(f.host, false, ["__page", session])]
+        let words: Vec<str> = [app.agent.jobs.exe.clone(), "__getpage", ct_socket_path(app.agent.state_dir), "${id}", folder.clone(), fr_ssh(f.host, false, whose.view_of())]
         if !f.daemon.is_empty() { if pg_get(app, at) is .Some(p) { words = ff_words(app.agent, id, folder, f.host, f.daemon, p.line, false, p.source) } }
         if app.agent.jobs.exe.is_empty() || !kp_detach([], words.view_of(), "") {
             fp_say(mut app, at, "cannot start ssh", "failed")
@@ -159,7 +166,7 @@ priv fn fp_tick(mut app: BtApp, now_ns: u64) needs { BtHost } {
 }
 
 /// The helper has the files, or knows why not. `told`: the host itself refused.
-priv fn fp_done(mut app: BtApp, job: RmJob, root: std.json.DocNode, refusal: str, told: bool, now_ns: u64) needs { BtHost } {
+priv fn fp_done(mut app: BtApp, job: RmJob, root: std.json.DocNode, refusal: str, told: bool, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let (why, heard): (str, bool) = (refusal.clone(), told)
     let found: Option<PgAt> = .None
     for wi in 0..app.wins.len() {
@@ -188,6 +195,7 @@ priv fn fp_done(mut app: BtApp, job: RmJob, root: std.json.DocNode, refusal: str
     }
     pg_set(mut app, at, PgPage { far: .Some(PgFar { folder: job.reply.clone(), file: "${job.reply}/${file}", job: 0u64, ..f }), ..p })
     let _ = pg_show(mut app, at)
+    ay_came(mut app, at, mux, now_ns)
 }
 
 /// Removes a folder of copies.
@@ -276,9 +284,15 @@ priv fn fp_take(path: str, mut left: u64) -> Option<Vec<u8>> needs { std.sys.Fs 
     } catch { std.sys.IoError { .. } => .None }
 }
 
-/// `__page ID`: the files of the page session ID of the app here, on stdout.
+/// `__page ID`: the files of the page session ID of the app here, on stdout. `__page ID OFFER`: those of a page over a session.
 priv fn fp_page_main(words: [str]) -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if words.is_empty() { return 2u8 }
+    if words.len() > 1u64 {
+        let made: Result<Vec<(str, Vec<u8>)>, str> = ay_gather(words[0u64], words[1u64])
+        if made is .Err(why) && why.is_empty() { dm_write_stderr("agterm-blood is not running on this host\n"); return 1u8 }
+        let line: str = match made { .Ok(files) => fp_answer(files.view_of()), .Err(why) => ct_error_line(why) }
+        return if fr_print("${line}\n") && (made is .Ok(_)) { 0u8 } else { 1u8 }
+    }
     // Without the app nothing goes to stdout: the other Mac takes that for a host out of reach, and tries again.
     let .Some(line) = fr_ask(ct_socket_path(fr_state_dir()), RM_LIST) else { dm_write_stderr("agterm-blood is not running on this host\n"); return 1u8 }
     let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)

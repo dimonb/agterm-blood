@@ -20,8 +20,12 @@ priv struct AhView {
     priv points: TrPoints = TrPoints {},
     priv color: str = "",
     priv shown: bool = false,
-    /// `refuse` or `closed`, once it is one of them. It is said until the host lists it no more.
+    /// The row it was opened over.
+    priv row: str = "",
+    /// `refuse`, `closed`, or `gone` for a page whose row went away under it, once it is one of them. It is said until the host lists it no more.
     priv done: str = "",
+    /// Instead of a program: see away_pages.blood.
+    priv web: AyView = AyView {},
 }
 
 priv fn ah_holder(run: Option<TrRun>) -> str { match run { .Some(r) => kp_name(r.id), .None => "" } }
@@ -53,28 +57,58 @@ priv fn ah_heard(mut app: BtApp, h: u64, remote: Option<std.json.DocNode>, mux: 
         }
         if ah_was(app, host, e) is .Some(was) {
             // Only its size changes.
-            if was.shown && (was.percent != v.percent || was.points != v.points) { ah_resize(mut app, host, v, mux, now_ns) }
-            next.push(AhView { percent: v.percent, points: v.points, ..was })
+            let now: AhView = AhView { percent: v.percent, points: v.points, ..was.clone() }
+            ay_heard(mut now, e)
+            if was.shown && (was.percent != v.percent || was.points != v.points || was.web.fit != now.web.fit) { ah_resize(mut app, host, now, mux, now_ns) }
+            next.push(move now)
             continue
         }
-        if count >= WO_MAX || ca_str(e, "kind") != .Some("run") || (!daemon.is_empty() && !rm_name_ok(daemon)) { v.done = "refuse" } else { count += 1u64 }
+        let page: Option<AyView> = if ca_str(e, "kind") == .Some("page") { ay_view(e, host) } else { .None }
+        if page is .Some(web) { v.web = web.clone() }
+        if count >= WO_MAX || (ca_str(e, "kind") != .Some("run") && (page is .None)) || (!daemon.is_empty() && !rm_name_ok(daemon)) { v.done = "refuse" } else { count += 1u64 }
         next.push(move v)
     }
-    // Those that the host has no more.
-    let gone: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
-    for w in app.wins {
-        for s in w.model.tree.sessions {
-            if !(s.far is .Some(f) && f.host == host) { continue }
-            for c in s.covers { if c.run is .Some(x) && !next.any(|v| v.id == x.id && v.offer == x.offer) { gone.push((w.model.win_id, c.pane)) } }
+    for v in mut app.agent.remote.views {
+        if v.host != host { next.push(v.clone()) } else if !next.any(|n| n.id == v.id && n.offer == v.offer) { ay_flush(mut v, "the page is closed") }
+    }
+    app.agent.remote.views = move next
+    ah_close(mut app, mux, now_ns)
+}
+
+/// The covers of overlays that their host has no more: the window, the row and the cover. One without a pane is closed already
+/// and leaves the tree by itself.
+priv fn ah_left(app: BtApp) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+            let .Some(f) = s.far.clone() else { continue }
+            for k in 0..s.covers.len() {
+                if !(s.covers[k].run is .Some(x) && !app.agent.remote.views.any(|v| v.host == f.host && v.id == x.id && v.offer == x.offer)) { continue }
+                if app.wins[wi].model.ws.tabs.any(|t| ly_find_pane_in_tab(t, s.covers[k].pane) is .Some(_)) { out.push((wi, si, k)) }
+            }
         }
     }
-    for v in app.agent.remote.views { if v.host != host { next.push(v.clone()) } }
-    app.agent.remote.views = move next
+    out
+}
+
+/// Closes them, but a page that the user types in only after a pause.
+priv fn ah_close(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let gone: Vec<(u64, PaneId, str)> = Vec.new<(u64, PaneId, str)>()
+    for at in ah_left(app) {
+        let m: view BtWinModel = app.wins[at.0].model
+        if wv_waits(m, at.1, .Some(at.2), .None, now_ns) is .Some(_) { continue }
+        gone.push((m.win_id, m.tree.sessions[at.1].covers[at.2].pane, match m.tree.sessions[at.1].far { .Some(f) => f.host.clone(), .None => "" }))
+    }
     for g in gone {
         // A host that takes them back before the login is done gets the next one no sooner than after a login that failed.
-        if bt_find_win_idx(app.wins.view_of(), g.0) is .Some(wi) { app.agent.remote.hosts[h].view_fails = if ah_came(app, wi, g.1) { 0u64 } else { app.agent.remote.hosts[h].view_fails + 1u64 } }
+        if bt_find_win_idx(app.wins.view_of(), g.0) is .Some(wi) && (wo_host(app, g.2) is .Some(h)) { app.agent.remote.hosts[h].view_fails = if ah_came(app, wi, g.1) { 0u64 } else { app.agent.remote.hosts[h].view_fails + 1u64 } }
+        // Its session shows what is under it. Without that the tab used last comes up, which can be of another session.
+        if bt_find_win_idx(app.wins.view_of(), g.0) is .Some(wi) && (tr_find_cover(app.wins[wi].model.tree, g.1) is .Some((si, k))) { wv_hide(mut app, wi, si, k, true, mux, now_ns) }
         bt_close_pane_force(mut app, g.0, g.1, mux, now_ns)
     }
+    // What opens in the same turn waits for the keys of a page that closed, too.
+    if !gone.is_empty() { wv_note(mut app, now_ns) }
 }
 
 /// Where an overlay of `host` is shown here: the window, the row and the cover.
@@ -92,26 +126,31 @@ priv fn ah_find(app: BtApp, host: str, id: str, offer: u64) -> Option<(u64, u64,
 priv fn ah_resize(mut app: BtApp, host: str, v: AhView, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some((wi, si, k)) = ah_find(app, host, v.id, v.offer) else { return }
     if app.wins[wi].model.tree.sessions[si].covers[k].kind != .Overlay { return }
+    let points: TrPoints = match app.wins[wi].model.tree.sessions[si].covers[k].page { .Some(p) => ay_points(app, wi, v, p), .None => v.points }
     app.wins[wi].model.tree.sessions[si].covers[k].percent = v.percent
-    app.wins[wi].model.tree.sessions[si].covers[k].points = v.points
+    app.wins[wi].model.tree.sessions[si].covers[k].points = points
     app.wins[wi].model.dirty = true
     bt_sync_window_layout(mut app, app.wins[wi].model.win_id, mux, now_ns, false)
 }
 
 /// Opens the overlays that have their place by now, and notes those that were closed.
 priv fn ah_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
-    if app.agent.remote.views.is_empty() { return }
+    if app.agent.remote.views.is_empty() && ah_left(app).is_empty() { return }
     // The keys of a page that has closed since the last turn are not for what opens now.
     fw_pages(mut app, now_ns)
     wv_note(mut app, now_ns)
+    ah_close(mut app, mux, now_ns)
     ah_back(mut app, mux, now_ns)
     for k in 0..app.agent.remote.views.len() {
         let v: AhView = app.agent.remote.views[k].clone()
         if !v.done.is_empty() { continue }
         let link: Option<u64> = wo_host(app, v.host)
         if v.shown {
-            if ah_find(app, v.host, v.id, v.offer) is .Some(_) { continue }
-            app.agent.remote.views[k].done = "closed"
+            if ah_find(app, v.host, v.id, v.offer) is .Some(_) { ay_tick(mut app, k, mux, now_ns); continue }
+            ay_flush(mut app.agent.remote.views[k], "the page is closed")
+            // The page goes on elsewhere when it was not itself closed; a program ended with its terminal.
+            let row: bool = app.wins.any(|w| w.model.tree.sessions.any(|s| s.id == v.row))
+            app.agent.remote.views[k].done = if row || v.web.page is .None { "closed" } else { "gone" }
             if link is .Some(h) { app.agent.remote.hosts[h].view_fails = 0u64 }
             continue
         }
@@ -120,6 +159,7 @@ priv fn ah_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
         match ah_open(mut app, v.host, v, mux, now_ns) {
             .Some(true) => {
                 app.agent.remote.views[k].shown = true
+                if ah_find(app, v.host, v.id, v.offer) is .Some((wi, si, _)) { app.agent.remote.views[k].row = app.wins[wi].model.tree.sessions[si].id.clone() }
                 app.agent.remote.hosts[h].view_ns = now_ns
             }
             .Some(false) => { app.agent.remote.views[k].done = "refuse" }
@@ -164,10 +204,7 @@ priv fn ah_back(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
                 let .Some(beside) = m.tree.sessions[si].covers[k].held else { continue }
                 if beside && ah_paged(m.tree.sessions[si]) { continue }
                 if tr_active_session(m.tree, m.ws) == .Some(si) && wo_held(app, now_ns) { continue }
-                let front: bool = tr_active_session(m.tree, m.ws) == .Some(si)
-                bt_hide_cover(mut app.wins[wi].model, si, k, false)
-                if front && tr_tab_index(app.wins[wi].model.ws, tr_front_tab(app.wins[wi].model.tree.sessions[si])) is .Some(ti) { let _ = ly_select_tab(mut app.wins[wi].model.ws, ti) }
-                bt_sync_window_layout(mut app, app.wins[wi].model.win_id, mux, now_ns, false)
+                wv_hide(mut app, wi, si, k, false, mux, now_ns)
             }
         }
     }
@@ -175,12 +212,13 @@ priv fn ah_back(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
 
 /// Whether something of `host` may open now over its row, or over the pane `over` of it: its place is free, what it would cover
 /// is a terminal of the same Mac, and it takes no keys that the user is typing. It opens neither over a program of this Mac nor
-/// while the session has a page, where what is typed can be for anyone: there it waits.
-priv fn ah_may(app: BtApp, wi: u64, si: u64, over: Option<PaneId>, host: str, now_ns: u64) -> bool needs { ui.WindowHost } {
+/// while the session has a page, where what is typed can be for anyone: there it waits. `held` is its own place, for a page
+/// that was hidden.
+priv fn ah_may(app: BtApp, wi: u64, si: u64, over: Option<PaneId>, host: str, now_ns: u64, held: Option<u64> = .None) -> bool needs { ui.WindowHost } {
     let m: view BtWinModel = app.wins[wi].model
     let s: view TrSession = m.tree.sessions[si]
     let slot: TrSlot = match over { .Some(p) => .Pane(p), .None => .Session }
-    if tr_cover_in(s, slot) is .Some(_) || (over is .Some(p) && tr_put_away(s, p)) { return false }
+    if tr_cover_in(s, slot) != held || (over is .Some(p) && tr_put_away(s, p)) { return false }
     // Also a page out of sight counts: an overlay can bring it back on screen, and would come back over it when another ends.
     if !wo_under(m, si, over, host) || ah_paged(s) { return false }
     // One over the whole session lies over its other pane too.
@@ -201,16 +239,17 @@ priv fn ah_open(mut app: BtApp, host: str, v: AhView, mux: view BtMux, now_ns: u
     let aside: Option<TrHud> = if over is .None { ec_yield(mut app.wins[wi].model.tree.sessions[si]) } else { .None }
     let (win_id, run): (u64, TrRun) = (app.wins[wi].model.win_id, TrRun { id: v.id.clone(), offer: v.offer })
     let back: Option<TrBack> = bk_plain(v.color)
-    let opened: bool = match over {
+    let opened: bool = if v.web.page is .Some(_) { ay_open(mut app, wi, si, over, v, mux, now_ns) } else { match over {
         .Some(p) => bt_open_pane_cover(mut app, win_id, si, p, "", "", v.hold, mux, now_ns, back, .Some(run)),
         .None => bt_open_cover(mut app, win_id, si, .Overlay, "", "", v.hold, v.percent, mux, now_ns, v.points, back, .Some(run)),
-    }
+    } }
     if !opened && aside is .Some(_) { app.wins[wi].model.tree.sessions[si].hud = aside }
     .Some(opened)
 }
 
-/// Whether the program of the overlay `pane` ever showed: its holder has said who leads.
+/// Whether the program of the overlay `pane` ever showed: its holder has said who leads. A page has none.
 priv fn ah_came(app: BtApp, wi: u64, pane: PaneId) -> bool {
+    if tr_find_cover(app.wins[wi].model.tree, pane) is .Some((si, k)) && app.wins[wi].model.tree.sessions[si].covers[k].page is .Some(_) { return true }
     match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) {
         .Some(pi) => app.wins[wi].model.panes[pi].role == .Leads || app.wins[wi].model.panes[pi].role == .Follows,
         .None => false,
@@ -238,12 +277,14 @@ priv fn ah_say(app: BtApp, h: u64) -> str {
     w.begin_object()
     w.key("views")
     w.begin_array()
+    let room: u64 = AY_MAX_BYTES
     for v in app.agent.remote.views {
         if v.host != app.agent.remote.hosts[h].host { continue }
         w.begin_object()
         w.field_str("id", v.id)
         w.field_u64("offer", v.offer)
         w.field_str("did", if !v.done.is_empty() { v.done.clone() } else if v.shown { "open" } else { "waits" })
+        ay_say(mut w, v, mut room)
         w.end_object()
     }
     w.end_array()
@@ -257,8 +298,13 @@ priv fn ah_due_ns(app: BtApp, now_ns: u64) -> Option<u64> {
     // And one that was put out of sight.
     let held: bool = app.wins.any(|w| w.model.tree.sessions.any(|s| s.covers.any(|c| c.held is .Some(_))))
     let due: Option<u64> = if held { wo_quiet_ns(app, now_ns) } else { .None }
+    for x in ah_left(app) {
+        let at: u64 = wv_waits(app.wins[x.0].model, x.1, .Some(x.2), .None, now_ns) ?? now_ns
+        due = .Some(std.num.min(due ?? at, at))
+    }
     for v in app.agent.remote.views {
-        if v.shown || !v.done.is_empty() { continue }
+        if !v.done.is_empty() { continue }
+        if v.shown { if ay_due_ns(app, v, now_ns) is .Some(t) { due = .Some(std.num.min(due ?? t, t)) }; continue }
         let next: u64 = match wo_host(app, v.host) { .Some(h) => ah_next_ns(app.agent.remote.hosts[h]), .None => 0u64 }
         for at in [wo_quiet_ns(app, now_ns), if next > now_ns { .Some(next) } else { .None }] { if at is .Some(t) { due = .Some(std.num.min(due ?? t, t)) } }
     }
