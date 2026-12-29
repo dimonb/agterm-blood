@@ -75,7 +75,7 @@ priv struct RmJob {
     priv each: bool = false,
     /// A script or a page asked for it, so what it brings on screen is no visit of the user's.
     priv scripted: bool = false,
-    /// With `session.scratch`, `follow.paged_ns` of the window as it was asked for.
+    /// `follow.paged_ns` of the window as it was asked for, see `wv_takes`.
     priv paged_ns: u64 = 0u64,
     /// What a remote window shows of it until it is done.
     priv mark: Option<MkMark> = .None,
@@ -83,6 +83,7 @@ priv struct RmJob {
     priv makes: bool = false,
     /// What it makes is a new session over the one it names.
     priv converts: bool = false,
+    /// The rows of the window that it brings back, or closes.
     priv rows: Vec<str> = Vec.new<str>(),
     /// When it ends without an answer, 0 until `rm_expire` has seen it.
     priv until_ns: u64 = 0u64,
@@ -478,6 +479,7 @@ priv fn rm_command(
         if !barred.is_empty() { return .Fail(barred) }
         let job: RmJob = rm_job(mut app.agent, .New, win_id, host, "")
         job.select = !ca_bool(args, "noSelect")
+        job.paged_ns = app.wins[wi].model.follow.paged_ns
         job.workspace = place.clone()
         // From among the top-level sessions here it goes among those there.
         let (name, root): (str, bool) = if ca_str(args, "workspaceName") is .Some(n) { (n, false) } else {
@@ -524,6 +526,7 @@ priv fn rm_command(
     }
     let job: RmJob = rm_job(mut app.agent, .Attach, win_id, host, session)
     job.workspace = place
+    job.paged_ns = app.wins[wi].model.follow.paged_ns
     job.group = cmd == "zmx.attach.group"
     rm_send(mut app.agent, move job, RM_LIST)
 }
@@ -815,6 +818,7 @@ priv fn rm_next(mut agent: BtAgent, job: RmJob, move kind: RmKind, session: str,
     next.makes = job.makes
     next.converts = job.converts
     next.rows = job.rows.clone()
+    next.paged_ns = job.paged_ns
     next
 }
 
@@ -872,13 +876,15 @@ priv fn rm_finish(
             rm_mirror(mut app, job.host, root, true, mux, now_ns)
             if job.cmd == "session.restart" { rm_revive(mut app, job.host, false, mux, now_ns) }
             if job.makes && bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) { for id in mi_made(job) { le_want_row(mut app, wi, id, mux, now_ns) } }
-            if bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_session(app.wins[wi].model.tree, job.session) is .Some(si) && job.select {
-                sn_open(mut app.wins[wi].model.tree, si)
+            if job.select && bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_session(app.wins[wi].model.tree, job.session) is .Some(si) {
                 let place: str = app.wins[wi].model.tree.sessions[si].workspace.clone()
                 if job.adds { tr_join_focus(mut app.wins[wi].model.tree, place) }
-                let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
-                bt_show_tab(mut app, job.win_id, tab, mux, now_ns)
-                bt_realize_active(mut app, job.win_id, mux, now_ns)
+                if wv_takes(mut app, job.win_id, job.paged_ns, now_ns) {
+                    sn_open(mut app.wins[wi].model.tree, si)
+                    let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
+                    bt_show_tab(mut app, job.win_id, tab, mux, now_ns)
+                    bt_realize_active(mut app, job.win_id, mux, now_ns)
+                }
             }
             // A new workspace, see `mi_forward`.
             if job.select && bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_workspace(app.wins[wi].model.tree, job.session) is .Some(_) {
@@ -1005,7 +1011,7 @@ priv fn rm_attach(
         }
     }
     members.end_array()
-    if job.select {
+    if job.select && wv_takes(mut app, job.win_id, job.paged_ns, now_ns) {
         if tr_find_session(app.wins[wi].model.tree, id) is .Some(si) {
             sn_open(mut app.wins[wi].model.tree, si)
             let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
@@ -1411,7 +1417,7 @@ priv fn rm_todo(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
 
 /// How long the app waits for the answer to a request: longer than the helper that runs it may take.
 priv fn rm_most_ns(kind: RmKind) -> u64 {
-    FR_SPARE_NS + (match kind { .Page => fr_time_ns(FP_MAX_BYTES), .Click => fr_time_ns(FF_LIMITS.bytes), _ => FR_FETCH_NS })
+    FR_SPARE_NS + (match kind { .Page => fr_time_ns(FP_MAX_ANSWER), .Click => fr_time_ns(FF_LIMITS.bytes), _ => FR_FETCH_NS })
 }
 
 /// Ends the requests whose helper is gone without a word, as if it had said that no answer came. Whether the host did what it
@@ -1464,7 +1470,7 @@ priv fn rm_tick(
         if used.contains(app.agent.remote.hosts[k].host) || rc_waits(app.agent, app.agent.remote.hosts[k].host, now_ns) { k += 1u64; continue }
         rm_drop_host(mut app.agent, k)
     }
-    rh_silence(mut app, now_ns)
+    rh_silence(mut app, mux, now_ns)
     for host in used {
         let has: bool = false
         for h in app.agent.remote.hosts { if h.host == host { has = true } }
@@ -1476,11 +1482,7 @@ priv fn rm_tick(
         app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, state: .Connecting, error: "", said_ns: .Some(now_ns) })
         let words: Vec<str> = [app.agent.jobs.exe.clone(), "__watch", ct_socket_path(app.agent.state_dir), "${id}", fr_ssh(host, false, ["__follow"])]
         // Without a watcher it counts as silent after a while, and gets another.
-        if !kp_detach([], words.view_of(), "") {
-            let k: u64 = app.agent.remote.hosts.len() - 1u64
-            app.agent.remote.hosts[k].state = .Failed
-            app.agent.remote.hosts[k].error = "cannot start ssh"
-        }
+        if !kp_detach([], words.view_of(), "") { rh_lost(mut app, id, "cannot start ssh", mux, now_ns) }
     }
     rh_share(mut app)
 }
