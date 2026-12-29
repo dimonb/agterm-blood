@@ -1,14 +1,16 @@
 /// The other side of `work.blood`: questions and pickers of another Mac that this one shows, over the rows attached from it.
 /// The host's listing says which there are. A new one opens when its place is free, one that is not listed any more is taken
 /// down, and what the user answered goes to the host. They are read by the same rules as those of a script here, each says
-/// which Mac asks, and none comes up while the user types. A picker has no place of its own, so it also waits until the user
-/// works in a session of the same host: what is typed on after a pause cannot go to another Mac than the one it was meant for.
+/// which Mac asks, and none comes up while the user types, nor while the keys go to anything that runs elsewhere than on the
+/// host that asks: what is typed on after a pause cannot go to another Mac than the one it was meant for.
 namespace bterm
 
 /// The most open questions of one host; more are refused, so that it cannot bury this Mac in dialogs.
 priv const WO_MAX: u64 = 16u64
 /// For how long after a key or a click a question of another Mac does not take the keys.
 priv const WO_QUIET_NS: u64 = 1_500_000_000u64
+/// The least time between two messages that something of a host waits.
+priv const WO_TELL_NS: u64 = 30_000_000_000u64
 
 /// A question of a host that is for this Mac.
 priv struct WoTask {
@@ -132,6 +134,42 @@ priv fn wo_typing(app: BtApp, now_ns: u64) -> bool needs { ui.WindowHost } {
     false
 }
 
+/// Whether what `pane` shows runs on `host`: a terminal there, or a page of it. A program or a page that lies over its row can
+/// be one of this Mac.
+priv fn wo_runs(m: BtWinModel, pane: PaneId, host: str) -> bool {
+    if rm_pane(m.tree, pane) is .Some(at) { return at.0 == host }
+    m.tree.sessions.any(|s| s.covers.any(|c| c.pane == pane && c.page is .Some(g) && g.far is .Some(f) && f.host == host))
+}
+
+/// The same for what has the keys in the window.
+priv fn wo_keys(m: BtWinModel, host: str) -> bool { ly_active_pane(m.ws) is .Some(pane) && wo_runs(m, pane, host) }
+
+/// The same for what a question of a session would lie over, on screen or not, about the pane `over` or the whole session: what
+/// has the keys there, and for a pane beside that one what is seen in its place.
+priv fn wo_under(m: BtWinModel, si: u64, over: Option<PaneId>, host: str) -> bool {
+    let s: view TrSession = m.tree.sessions[si]
+    // A zoom keeps what it shows on screen, whatever opens.
+    if m.ws.solo is .Some(_) && tr_active_session(m.tree, m.ws) == .Some(si) && !wo_keys(m, host) { return false }
+    let front: TabId = tr_front_tab(s)
+    let .Some(ti) = tr_tab_index(m.ws, front) else { return false }
+    let tab: view LyTab = m.ws.tabs[ti]
+    if over is .Some(p) && front == s.tab && ly_base(tab, tab.focused) != p { return wo_runs(m, ly_front(tab, p), host) }
+    wo_runs(m, ly_front(tab, tab.focused), host)
+}
+
+/// Says that a question of the host `h` waits, in the window that the user works in; while there is none it is said later. A host has this once in a while, however many it sends, and what else the app has to say goes first.
+priv fn wo_tell(mut app: BtApp, h: u64, k: u64, name: str, now_ns: u64) {
+    let .Some(wi) = app.wins.find_index(|w| w.model.is_focused) else { return }
+    let acted: u64 = app.wins[wi].model.follow.acted_ns
+    if acted == 0u64 || dm_elapsed_ns(acted, now_ns) >= WO_TELL_NS { return }
+    if app.agent.remote.hosts[h].tasks[k].told || !app.wins[wi].model.toast.is_empty() { return }
+    let host: str = app.agent.remote.hosts[h].host.clone()
+    if app.agent.remote.told.get_cloned(host) is .Some(at) && dm_elapsed_ns(at, now_ns) < WO_TELL_NS { return }
+    app.agent.remote.told.insert(host.clone(), std.num.max(now_ns, 1u64))
+    app.agent.remote.hosts[h].tasks[k].told = true
+    bt_set_toast(mut app, app.wins[wi].model.win_id, "${ch_truncate_utf8(host, 60u64)} asks something in ${ch_truncate_utf8(name, 60u64)}", now_ns)
+}
+
 /// Opens the questions that have their place by now, and forgets those that lost it with a row or a window: they come up
 /// where the session is shown next.
 priv fn wo_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
@@ -141,7 +179,13 @@ priv fn wo_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
             let id: str = app.agent.remote.hosts[h].tasks[k].id.clone()
             if !app.agent.remote.hosts[h].tasks[k].given.is_empty() { continue }
             if app.agent.remote.hosts[h].tasks[k].shown {
-                if wo_find(app, host, id) is .Some(_) { continue }
+                if wo_find(app, host, id) is .Some((wi, place)) {
+                    // One that the user has not come to yet goes down again when something of this Mac opens there.
+                    let m: view BtWinModel = app.wins[wi].model
+                    let clear: bool = match place { .Some(.Session(si)) => tr_active_session(m.tree, m.ws) == .Some(si) || wo_under(m, si, match m.tree.sessions[si].ask { .Some(a) => a.pane, .None => .None }, host), _ => true }
+                    if clear { continue }
+                    wo_down(mut app, host, id)
+                }
                 app.agent.remote.hosts[h].tasks[k].shown = false
             }
             match wo_open(mut app, h, k, mux, now_ns) {
@@ -155,7 +199,7 @@ priv fn wo_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
 
 /// Shows the task `k` of the host `h`. `.Some(false)` when it cannot be shown here, `.None` when it has to wait. As in agterm
 /// a question whose session has one already goes back to its host, unless that `holds` its questions, and one of the `gui`
-/// style waits until its session is on screen. The request is read only when there is a place for it.
+/// style waits until its session is on screen. None comes up over a program of this Mac. The request is read only when there is a place for it.
 priv fn wo_open(mut app: BtApp, h: u64, k: u64, mux: view BtMux, now_ns: u64) -> Option<bool> needs { BtHost } {
     let host: str = app.agent.remote.hosts[h].host.clone()
     let t: WoTask = app.agent.remote.hosts[h].tasks[k].clone()
@@ -172,22 +216,21 @@ priv fn wo_open(mut app: BtApp, h: u64, k: u64, mux: view BtMux, now_ns: u64) ->
     let m: view BtWinModel = app.wins[wi].model
     let sid: str = m.tree.sessions[si].id.clone()
     let asks: bool = m.tree.sessions[si].ask is .Some(_) || (m.ask is .Some(a) && a.session == sid)
-    if !(t.kind is .Pick) && asks { return if app.agent.remote.hosts[h].holds { .None } else { .Some(false) } }
-    if !(t.kind is .Ask) {
-        let active: Option<u64> = tr_active_session(m.tree, m.ws)
-        let near: bool = active is .Some(i) && m.dash is .None && m.tree.sessions[i].far is .Some(f) && f.host == host
-        let seen: bool = ak_on_screen(m, si) && (t.daemon.is_empty() || tr_pane_shown(m.ws, m.tree.sessions[si], pane))
-        if !(if t.kind is .Pick { near } else { seen }) {
-            if !t.told {
-                let (win_id, name): (u64, str) = (m.win_id, sb_session_label(m, m.tree.sessions[si]))
-                app.agent.remote.hosts[h].tasks[k].told = true
-                bt_set_toast(mut app, win_id, "${ch_truncate_utf8(host, 60u64)} asks something in ${ch_truncate_utf8(name, 60u64)}", now_ns)
-            }
-            return .None
-        }
-        if !(m.overlay is BtOverlay.None) || m.ask is .Some(_) || m.pick is .Some(_) || app.wins.any(|w| w.model.is_quick && w.model.is_focused) { return .None }
+    if !(t.kind is .Pick) && asks && !app.agent.remote.hosts[h].holds { return .Some(false) }
+    let active: bool = tr_active_session(m.tree, m.ws) == .Some(si)
+    let place: bool = match t.kind {
+        .Pick => m.dash is .None && wo_keys(m, host),
+        .Gui => ak_on_screen(m, si) && (t.daemon.is_empty() || tr_pane_shown(m.ws, m.tree.sessions[si], pane)) && wo_keys(m, host),
+        .Ask => (t.daemon.is_empty() || tr_pane_shown(m.ws, m.tree.sessions[si], pane)) && wo_under(m, si, if t.daemon.is_empty() { .None } else { .Some(pane) }, host),
     }
-    if (!(t.kind is .Ask) || tr_active_session(m.tree, m.ws) == .Some(si)) && wo_typing(app, now_ns) { return .None }
+    let quick: bool = !(t.kind is .Ask) && app.wins.any(|w| w.model.is_quick && w.model.is_focused)
+    let busy: bool = if t.kind is .Pick { false } else { asks }
+    if !(t.kind is .Ask) && (!(m.overlay is BtOverlay.None) || m.ask is .Some(_) || m.pick is .Some(_)) { busy = true }
+    if !place || busy || quick {
+        wo_tell(mut app, h, k, sb_session_label(m, m.tree.sessions[si]), now_ns)
+        return .None
+    }
+    if (!(t.kind is .Ask) || active) && wo_typing(app, now_ns) { return .None }
     let .Ok(doc) = (try std.json.Doc.parse(t.args)) else { return .Some(false) }
     let note: WkNote = WkNote { from: host.clone() }
     if t.kind is .Pick {
@@ -296,10 +339,16 @@ priv fn wo_push(mut app: BtApp) {
     }
 }
 
-/// When a question that waits for the user to stop typing may come up.
+/// When a question that waits may come up, or the user hear of it.
 priv fn wo_due_ns(app: BtApp, now_ns: u64) -> Option<u64> {
     let waits: bool = app.agent.remote.hosts.any(|h| h.tasks.any(|t| !t.shown && t.given.is_empty()))
-    if waits { wo_quiet_ns(app, now_ns) } else { .None }
+    if !waits { return .None }
+    let due: Option<u64> = wo_quiet_ns(app, now_ns)
+    for h in app.agent.remote.hosts {
+        if !h.tasks.any(|t| !t.shown && !t.told && t.given.is_empty()) { continue }
+        if app.agent.remote.told.get_cloned(h.host) is .Some(at) && at + WO_TELL_NS > now_ns { due = .Some(std.num.min(due ?? std.u64.MAX, at + WO_TELL_NS)) }
+    }
+    due
 }
 
 /// When the user will have typed nothing for long enough, `.None` when that is so by now.
