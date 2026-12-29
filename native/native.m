@@ -596,6 +596,10 @@ static const size_t kHole = 6;
 @property(copy) NSString *session, *window;
 /// Whether the document on screen is one that the app itself loaded. Of a page of another Mac only that one can ask its Mac.
 @property BOOL given;
+/// Whether that document is the page's own, not a text that the app put in its place.
+@property BOOL own;
+/// Whether the last load has come to its end. What the page itself loads later is no part of that.
+@property BOOL ended;
 /// The request that the next files answer, and which one it is. While `saving`, the app saves a picture for it.
 @property(copy) void (^files)(id, NSString *);
 @property uint64_t turn;
@@ -617,7 +621,7 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     post(page.host, page.wake, e);
 }
 
-static const void *kLoad = &kLoad, *kGiven = &kGiven;
+static const void *kLoad = &kLoad, *kGiven = &kGiven, *kNote = &kNote;
 
 /// Marks a navigation as part of the load `number`.
 static void number_load(WKNavigation *n, uint64_t number) {
@@ -643,6 +647,12 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 static const NSUInteger kMostAsked = 65536;
 
 @implementation AgbPage
+/// Tells the app how the load `number` ended: with `why` it failed.
+- (void)end:(NSNumber *)number why:(NSString *)why {
+    if (number.unsignedLongLongValue == self.load) self.ended = YES;
+    if (why) emit(self, @"failed", @{ @"load" : number, @"error" : why });
+    else emit(self, @"loaded", @{ @"load" : number });
+}
 /// Where the page is. One that may go to other sites counts as there once their document shows.
 - (NSURL *)at { return (self.flags & AgbBrowse) ? (self.shown ?: self.home) : self.web.URL; }
 - (void)report {
@@ -696,6 +706,7 @@ static const NSUInteger kMostAsked = 65536;
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
     if (self.flags & AgbAccept) [self endFiles:@"document changed"];
     self.given = n && objc_getAssociatedObject(n, kGiven) != nil;
+    self.own = !(n && objc_getAssociatedObject(n, kNote));
     if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
     self.shown = w.URL;
     [self report];
@@ -783,8 +794,12 @@ static const NSUInteger kMostAsked = 65536;
     BOOL astray = [self astray:a.request.URL];
     if (exposed || astray) ok = NO;
     BOOL asked = !ok && [self offer:a astray:astray];
-    if (astray && a.targetFrame && !frame && !asked) emit(self, @"failed", @{ @"load" : @(self.load), @"error" : @"a page of another Mac cannot open this Mac's loopback" });
-    if (exposed && !frame && !asked) emit(self, @"failed", @{ @"load" : @(self.load), @"error" : [NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host] });
+    if (astray && a.targetFrame && !frame && !asked) [self end:@(self.load) why:@"a page of another Mac cannot open this Mac's loopback"];
+    if (exposed && !frame && !asked) [self end:@(self.load) why:[NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host]];
+    // Sent elsewhere before it showed anything, as by a redirect to another site: there is nothing to stay at.
+    // Only the site is named: the rest can hold a login, and the reason goes to the Mac that the page is from.
+    if (!ok && !exposed && !astray && !asked && a.targetFrame && !frame && !self.own && !self.ended)
+        [self end:@(self.load) why:[NSString stringWithFormat:@"the page may not go to %@", a.request.URL.host ?: a.request.URL.scheme]];
     done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r
@@ -793,20 +808,28 @@ static const NSUInteger kMostAsked = 65536;
 }
 /// One that the page itself starts belongs to the load it starts under.
 - (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n { number_load(n, load_of(self, n).unsignedLongLongValue); }
-- (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { emit(self, @"loaded", @{ @"load" : load_of(self, n) }); [self report]; }
+- (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self end:load_of(self, n) why:nil]; [self report]; }
+/// WebKit broke the load off when the page stopped it, when another one took its place, or when the answer is nothing it can
+/// show, as a file to download (102). The page that is on show then stays, and one that has shown nothing yet failed.
 - (void)failed:(NSError *)e in:(WKNavigation *)n {
-    if (e.code == NSURLErrorCancelled || e.code == 102) return;
-    emit(self, @"failed", @{ @"load" : load_of(self, n), @"error" : e.localizedDescription ?: @"load failed" });
+    NSNumber *number = load_of(self, n);
+    BOOL off = ([e.domain isEqual:NSURLErrorDomain] && e.code == NSURLErrorCancelled) || ([e.domain isEqual:@"WebKitErrorDomain"] && e.code == 102);
+    if (off) {
+        // The one that took its place has an end of its own, and an address that was refused has said why.
+        if (number.unsignedLongLongValue != self.load || self.ended || self.web.isLoading) return;
+        if (self.own) { [self end:number why:nil]; [self report]; return; }
+    }
+    [self end:number why:e.localizedDescription ?: @"load failed"];
 }
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e in:n]; }
 - (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e in:n]; }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
     [self endFiles:@"page closed"];
     self.shown = nil;
-    self.given = NO;
+    self.given = self.own = NO;
     if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
     [self report];
-    emit(self, @"failed", @{ @"load" : @(self.load), @"error" : @"the page's process ended" });
+    [self end:@(self.load) why:@"the page's process ended"];
 }
 - (void)webViewDidClose:(WKWebView *)w { emit(self, @"closed", nil); }
 - (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c
@@ -1134,7 +1157,7 @@ static void load_guarded(AgbPage *p, NSString *name, BOOL keep, NSArray * (^rule
         // The list takes a while the first time, and another load may have come since.
         if (!open || !g_pages[@(open.ident)] || open.load != number) return;
         if (!lists[name]) {
-            emit(open, @"failed", @{ @"load" : @(number), @"error" : @"the network filter of this page could not be made" });
+            [open end:@(number) why:@"the network filter of this page could not be made"];
             return;
         }
         [open.web.configuration.userContentController removeAllContentRuleLists];
@@ -1188,15 +1211,23 @@ static void load_fenced(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
 }
 
 /// `kind`: 0 the text itself, 1 a file read from inside `grant`, 2 a web address, 3 a text that reaches no server,
-/// 4 the picture or PDF that `agb_path_open` read, which reaches none either. `number` comes back with `loaded` and `failed`.
+/// 4 the picture or PDF that `agb_path_open` read, which reaches none either, 5 a text of the app in
+/// the page's place. `number` comes back with `loaded` and `failed`.
 uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *grant, size_t grant_len) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     p.load = number;
+    p.ended = NO;
     __weak AgbPage *page = p;
     NSString *text = str(source, source_len);
     if (kind == 0) {
         load_fenced(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
+    } else if (kind == 5) {
+        load_fenced(p, ^(WKWebView *web) {
+            WKNavigation *n = [web loadHTMLString:text baseURL:nil];
+            if (n) objc_setAssociatedObject(n, kNote, @YES, OBJC_ASSOCIATION_RETAIN);
+            return n;
+        });
     } else if (kind == 3) {
         load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
     } else if (kind == 4) {
@@ -1274,6 +1305,7 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     AgbPage *p = g_pages[@(ident)];
     if (!p.web.backForwardList.currentItem) return 0;
     p.load = number;
+    p.ended = NO;
     if (p.given) give_load([p.web reload], number); else number_load([p.web reload], number);
     return 1;
 }
