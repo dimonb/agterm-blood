@@ -36,8 +36,10 @@ priv struct GyRead {
     priv idle: Vec<str> = [],
     /// The directory of `ghostty.conf`.
     priv dir: str = "",
-    /// Whether `ghostty.conf` or the user's own config is there and could not be read.
+    /// Whether `ghostty.conf` is there and could not be read.
     priv lost: bool = false,
+    /// Whether that is so of any of the files, or one that has to be there is not.
+    priv gap: bool = false,
 }
 
 /// Keys of Ghostty that do nothing here.
@@ -54,6 +56,8 @@ priv fn gy_read(dir: str, home: str, global: bool) -> GyRead needs { std.sys.Fs 
     let out: GyRead = GyRead { dir: dir.clone(), ..gy_none() }
     let next: Vec<(str, bool)> = Vec.new<(str, bool)>()
     if global && !home.is_empty() { gy_file(mut out, "${home}/.config/ghostty/config", true, "~/.config/ghostty/config", home, mut next) }
+    // Only `ghostty.conf` itself makes the whole wait: what it says counts whether the others can be read or not.
+    out.lost = false
     if !dir.is_empty() { gy_file(mut out, "${dir}/ghostty.conf", true, "ghostty.conf", home, mut next) }
     let (seen, lost): (Vec<str>, bool) = (Vec.new<str>(), out.lost)
     while next.try_remove(0u64) is .Some((path, may_miss)) {
@@ -63,19 +67,18 @@ priv fn gy_read(dir: str, home: str, global: bool) -> GyRead needs { std.sys.Fs 
         seen.push(real)
         gy_file(mut out, path, may_miss, if !home.is_empty() && path.starts_with("${home}/") { "~${path[home.len()..path.len()]}" } else { path.clone() }, home, mut next)
     }
-    // An include that cannot be read is one mistake, and what the others say counts.
     out.lost = lost
     out
 }
 
 priv fn gy_file(mut out: GyRead, path: str, may_miss: bool, called: str, home: str, mut next: Vec<(str, bool)>) needs { std.sys.Fs } {
     if cio_stat_checked(path) is .Missing {
-        if !may_miss { out.notes.push("${called}: there is no such file") }
+        if !may_miss { out.notes.push("${called}: there is no such file"); out.gap = true }
         return
     }
     let text: str = match cio_read_text_bounded(path, "") {
         .Ok(t) => t,
-        .TransientErr(why) | .PermanentErr(why) => { out.notes.push("${called}: ${why}"); out.lost = true; return }
+        .TransientErr(why) | .PermanentErr(why) => { out.notes.push("${called}: ${why}"); out.lost = true; out.gap = true; return }
     }
     let lines: Vec<str> = std.text.lines(text)
     for i in 0..lines.len() {
@@ -143,8 +146,10 @@ priv fn gy_take(mut cfg: BtConfig, key: str, value: str, mut bad: Vec<str>, mut 
         "mouse-scroll-multiplier" => {
             if value.is_empty() { cfg.term.scroll = 0.0f64 }
             else if value.contains(":") { idle.push("mouse-scroll-multiplier takes one number for wheel and trackpad here") }
-            else if cfg_parse_f64_opt(value) is .Some(n) && n >= 0.01f64 && n <= 10_000.0f64 { cfg.term.scroll = n }
-            else { bad.push("mouse-scroll-multiplier is a number from 0.01 to 10000") }
+            else if cfg_parse_f64_opt(value) is .Some(n) && std.f64.is_finite(n) {
+                cfg.term.scroll = std.num.clamp(n, 0.01f64, 10_000.0f64)
+                if cfg.term.scroll != n { bad.push("mouse-scroll-multiplier goes from 0.01 to 10000") }
+            } else { bad.push("mouse-scroll-multiplier is a number like 0.5") }
         }
         "theme" if !value.is_empty() && (th_index(value, true) is .None || th_index(value, false) is .None) => bad.push("there is no theme ${value}"),
         "confirm-close-surface" if value == "always" => cfg.confirm_close = true,
@@ -243,12 +248,22 @@ priv fn gy_settled(store: BtConfigStore) -> Option<BtConfig> {
     match cfg_parse_toml_over(store.raw, cfg_clone(store.ghostty.base)) { .Ok(load) => { let BtConfigLoad { config, .. } = move load; .Some(move config) }, .Err(_) => .None }
 }
 
-/// Reads the files again and puts `config.toml` over them. While `ghostty.conf` cannot be read, what was read before counts.
+priv fn gy_stricter(a: BtClipboardPolicy, b: BtClipboardPolicy) -> BtClipboardPolicy {
+    if a == .Deny || b == .Deny { .Deny } else if a == .Ask || b == .Ask { .Ask } else { .Allow }
+}
+
+/// Reads the files again and puts `config.toml` over them. While `ghostty.conf` cannot be read, what was read before counts,
+/// and while any of them cannot, programs may do no more with the clipboard than before.
 /// The caller shows the result.
 priv fn gy_load(mut app: BtApp) needs { std.sys.Env, std.sys.Fs } {
     if app.cfg_store.path.is_empty() { return }
     let next: GyRead = gy_read(cd_dir(app.agent), app.home, app.cfg.use_ghostty)
     if next.lost && next.dir == app.cfg_store.ghostty.dir { next.base = cfg_clone(app.cfg_store.ghostty.base) }
+    // The line that kept programs from the clipboard may stand in the file that is not read.
+    if next.gap {
+        next.base.clipboard_write = gy_stricter(next.base.clipboard_write, app.cfg_store.ghostty.base.clipboard_write)
+        next.base.term.read = gy_stricter(next.base.term.read, app.cfg_store.ghostty.base.term.read)
+    }
     app.cfg_store.ghostty = move next
     if gy_settled(app.cfg_store) is .Some(cfg) { app.cfg = move cfg }
 }

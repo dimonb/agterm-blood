@@ -232,9 +232,11 @@ came earlier.
 
 An empty value brings the default back. `palette`, `env`, `keybind` and `font-feature` add up over their lines. A
 `background-blur` of `macos-glass-regular` or `macos-glass-clear` is the translucent window of Settings, and any other
-value blurs without that glass. No `env` line changes `TERM_PROGRAM` or a variable that begins with `AGTERM_` or
-`DYLD_`. A line with a mistake changes nothing, save that a number out of range becomes the nearest one in it, and the
-others count. While `ghostty.conf` cannot be read, a reload leaves what it said before.
+value turns that off: `true` or a number blurs instead, `false` and `0` do nothing more. No `env` line changes
+`TERM_PROGRAM` or a variable that begins with `AGTERM_` or `DYLD_`. A line with a mistake changes nothing, save that an
+amount out of range, such as a font size, becomes the nearest one in it, and the others count. While `ghostty.conf`
+cannot be read, a reload leaves what it said before, and while any of the files cannot, `clipboard-read` and
+`clipboard-write` get no looser.
 
 **File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
 `agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included.
@@ -243,7 +245,8 @@ Ghostty knows and this app does nothing with; that is not counted, as a config w
 reload gives every terminal the font size of the settings again.
 
 Import from Ghostty in Settings ▸ Behavior is another thing: it copies the settings that `config.toml` knows into that
-file once. That file then has every key, so what `ghostty.conf` says of the same settings counts no more.
+file once. That file then has every key, so what `ghostty.conf` says of the same settings counts no more. Without a line
+for `clipboard-write` in what it copies, that setting stays as it is.
 
 ## What the window shows
 
@@ -283,11 +286,12 @@ Settings ▸ Appearance, or `config.toml`:
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane and backdrop opacity": how much is left of the panes of a split beside the one in focus, and of the whole session behind a floating overlay |
 
-⌘+, ⌘− and ⌘0 change the size of the text in the terminal in focus and in no other. `font inc`, `dec` and `reset` do that for the session
-that `--target` names, in its first terminal, or with `--pane right` or `scratch` in that one; `tree` has the sizes as
-`fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with the session, and a new split,
-scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the settings. A change of that one, and Reload
-Config, give it to every terminal, those of closed windows too.
+⌘+, ⌘− and ⌘0 change the size of the text in the terminal in focus and in no other. `font inc`, `dec` and `reset` do
+that for the session that `--target` names, in its first terminal, or with `--pane right` or `scratch` in that one;
+`tree` has the sizes as `fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with
+the session, and a new split, scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the
+settings. A change of that one, and Reload Config, give it to every terminal, those of closed windows too. In a
+dashboard with a size of its own the new size shows when that closes.
 
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
@@ -889,6 +893,6 @@ remote window takes no folders, as its sessions run on the other Mac.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
-- The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
+- The captions of the dashboard do not pulse, and ⌘+ and ⌘− do not change its cells while it has a font size of its own.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
