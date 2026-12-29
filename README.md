@@ -518,7 +518,8 @@ palette, or use the CLI:
     agtermctl zmx attach studio.local SESSION --companions
     agtermctl session new --remote studio.local
 
-- ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
+- ssh has to log in without asking: a login that needs a password, a passphrase or a word about a host key fails, and
+  the pane shows ssh's message. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too. An info line
   or a HUD of this Mac goes before the host's, and a HUD leaves when its time is over there. One over a pane lies over
@@ -526,13 +527,14 @@ palette, or use the CLI:
   terminal of this Mac it always has its frame.
 - One window at a time leads in a pane: the terminal has its size, and only it types. The others show a cover, "In use
   from another Mac" or "In use on the Mac it runs on". Any key or a click there takes the lead, and that key does not
-  reach the program; the next one does. `session lead` does the same. Attaching a session, opening a remote window, and
-  what you create, reopen, split or restart from here take the lead at once. A connection that comes back, a restarted app
-  and a reopened window take back only a lead they had, if nobody used the pane since. Who leaves gives the lead to
-  whoever still watches. A Mac that sleeps or drops off the net keeps it until its ssh connection ends or somebody else
-  takes it, whichever is first. On the Mac the session runs on `session type`, `session text` and `surface cursor` work
-  under the cover as well, elsewhere they are refused. A shell started by a version without this knows no lead: there the
-  terminal has the size of whoever typed last, until it is restarted.
+  reach the program; the next one does. `session lead` does the same. A pane whose connection is made again stays
+  covered, "Reconnecting…", until the host says who leads, and a key there takes the lead then. Attaching a session,
+  opening a remote window, and what you create, reopen, split or restart from here take the lead at once. A connection
+  that comes back, a restarted app and a reopened window take back only a lead they had, if nobody used the pane since.
+  Who leaves gives the lead to whoever still watches. A Mac that sleeps or drops off the net keeps it until its ssh
+  connection ends or somebody else takes it, whichever is first. On the Mac the session runs on `session type`,
+  `session text` and `surface cursor` work under the cover as well, elsewhere they are refused. A shell started by a
+  version without this knows no lead: there the terminal has the size of whoever typed last, until it is restarted.
 - Each notification of the session counts here once: through the pane, or by that Mac's next report when the pane was
   not connected, still logging in or has ended. Those sent before the row was attached, or while the whole link was down, do
   not count. A row closed here and brought back counts what came meanwhile, as long as the link stayed up: the
@@ -579,10 +581,10 @@ up here. ⌘W and Detach only hide a session here and leave it running; Detached
 back, and Terminate ends it. Detached ones also show while the window over there has no others. What an undo or Recently
 Closed brings back shows up in the sidebar and is not selected.
 
-While the Mac can't be reached the last sidebar stays, with the reason on top and in a strip over the terminals. After a
-login that the ssh agent refused that strip has Retry, as `window remote reconnect`. When the answer to an action is lost,
-nobody knows whether it was done: a strip counts those, and the host is asked about each as soon as it answers. One it
-never got is given up and will not run later. Dismiss, or `window remote dismiss`, drops the count.
+While the Mac can't be reached the last sidebar stays, with the reason on top and in a strip over terminals and pages.
+After a login that the ssh agent refused that strip has Retry, as `window remote reconnect`. When the answer to an
+action is lost, nobody knows whether it was done: a strip counts those, and the host is asked about each as soon as it
+answers. One it never got is given up and will not run later. Dismiss, or `window remote dismiss`, drops the count.
 
 A page that is a session there shows in the remote window too, and as a companion under an attached row, in a view of
 its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. In a remote window ⌘W hides

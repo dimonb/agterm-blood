@@ -492,7 +492,7 @@ static NSArray<NSPasteboardType> *dragged_types(void);
 
 /// The ground of a page. What the app draws over a page shows through a hole in it, since views lie above all of its drawing.
 @interface AgbBox : NSView
-/// Each hole: x, y, width, height and radius, from the top left of the box.
+/// Each hole: x, y, width, height and radius, from the top left of the box, and 1 when it takes every click, else 0.
 @property(nonatomic, strong) NSData *holes;
 /// Dims a page that lies behind a floating overlay and leaves every click and drop to the app's own view.
 @property(nonatomic, strong) NSView *lid;
@@ -509,21 +509,25 @@ static NSArray<NSPasteboardType> *dragged_types(void);
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)drag { return [self.shell performDragOperation:drag]; }
 @end
 
+static const size_t kHole = 6;
+
 @implementation AgbBox
+- (const float *)at:(size_t)i { return (const float *)self.holes.bytes + i * kHole; }
 - (NSRect)hole:(size_t)i {
-    const float *f = (const float *)self.holes.bytes + i * 5;
+    const float *f = [self at:i];
     return NSMakeRect(f[0], self.bounds.size.height - f[1] - f[3], f[2], f[3]);
 }
-- (size_t)count { return self.holes.length / (5 * sizeof(float)); }
+- (size_t)count { return self.holes.length / (kHole * sizeof(float)); }
 - (NSView *)hitTest:(NSPoint)point {
     if (self.lid) return nil;
-    // Without a lid the holes are those of a HUD. Its links take ⌘ and ⌘⌥, `hl_chord`, and all else goes to what is below it.
+    // Without a lid the holes are those of a strip, which has buttons and takes everything, and of a HUD. The links of that
+    // take ⌘ and ⌘⌥, `hl_chord`, and all else goes to what is below it.
     // Moves always go to the app, which has to know the link under a resting pointer when ⌘ comes down.
     NSEventModifierFlags held = NSEvent.modifierFlags;
     BOOL chord = (held & NSEventModifierFlagCommand) && !(held & (NSEventModifierFlagShift | NSEventModifierFlagControl));
-    if (!chord && NSApp.currentEvent.type != NSEventTypeMouseMoved) return [super hitTest:point];
+    BOOL all = chord || NSApp.currentEvent.type == NSEventTypeMouseMoved;
     NSPoint p = [self convertPoint:point fromView:self.superview];
-    for (size_t i = 0; i < self.count; i++) if (NSPointInRect(p, [self hole:i])) return nil;
+    for (size_t i = 0; i < self.count; i++) if ((all || [self at:i][5] != 0) && NSPointInRect(p, [self hole:i])) return nil;
     return [super hitTest:point];
 }
 /// Cuts the holes out of what is drawn.
@@ -532,7 +536,7 @@ static NSArray<NSPasteboardType> *dragged_types(void);
     CGPathRef path = CGPathCreateWithRect(NSRectToCGRect(self.bounds), NULL);
     for (size_t i = 0; i < self.count; i++) {
         CGRect at = NSRectToCGRect([self hole:i]);
-        CGFloat radius = MIN(((const float *)self.holes.bytes)[i * 5 + 4], MIN(at.size.width, at.size.height) / 2);
+        CGFloat radius = MIN([self at:i][4], MIN(at.size.width, at.size.height) / 2);
         CGPathRef hole = CGPathCreateWithRoundedRect(at, radius, radius, NULL);
         // Holes may overlap, so each is taken out of what is left.
         CGPathRef rest = CGPathCreateCopyBySubtractingPath(path, hole, false);
