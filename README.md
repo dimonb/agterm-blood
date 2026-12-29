@@ -440,6 +440,14 @@ stay. Another Mac that shows the session connects to the new shell. A fresh one 
 session with its companions; Open Recent has them. Without companions the session closes, and of a split the other pane
 stays.
 
+A new shell starts where the program in the terminal says it is (`OSC 7`). On a disk of another machine, and in a folder that is
+mounted or fetched on demand, that counts only when macOS says too that a program of this terminal is there: text alone, such as
+from a program on another host, sends no shell to a server. The programs in tmux, screen and zellij count for the terminals
+that show one of these. On Linux the word of the program is enough.
+
+With `quick_terminal_hotkey` set the app stays without a window, and keeps a shell for the hotkey. When that shell ends within two
+seconds of its start and no window is open, the app quits.
+
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, the
 shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
 after that a reopened session starts new ones. As in agterm, a script has to ask for this: `session close` and `session

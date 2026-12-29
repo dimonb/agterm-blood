@@ -494,6 +494,8 @@ static __weak NSWindow *g_used;
 
 @interface AgbPage : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply>
 @property uint64_t ident, host, wake;
+/// The number the app gave to the last load it asked for.
+@property uint64_t load;
 @property AgbFlags flags;
 @property(strong) NSView *box, *strip;
 @property(strong) NSTextField *label, *source;
@@ -524,6 +526,16 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     [e addEntriesFromDictionary:more ?: @{}];
     post(page.host, page.wake, e);
 }
+
+static const void *kLoad = &kLoad;
+
+/// Marks a navigation as part of the load `number`.
+static void number_load(WKNavigation *n, uint64_t number) {
+    if (n) objc_setAssociatedObject(n, kLoad, @(number), OBJC_ASSOCIATION_RETAIN);
+}
+
+/// Of which load a navigation is: WebKit can still report the end of one after the app has asked for the next.
+static NSNumber *load_of(AgbPage *page, WKNavigation *n) { return (n ? objc_getAssociatedObject(n, kLoad) : nil) ?: @(page.load); }
 
 static BOOL same_site(NSURL *a, NSURL *b) {
     return [a.scheme.lowercaseString isEqual:b.scheme.lowercaseString] && [a.host.lowercaseString isEqual:b.host.lowercaseString] &&
@@ -667,26 +679,28 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     BOOL astray = [self astray:a.request.URL];
     if (exposed || astray) ok = NO;
     BOOL asked = !ok && [self offer:a astray:astray];
-    if (astray && a.targetFrame && !frame && !asked) emit(self, @"failed", @{ @"error" : @"a page of another Mac cannot open this Mac's loopback" });
-    if (exposed && !frame && !asked) emit(self, @"failed", @{ @"error" : [NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host] });
+    if (astray && a.targetFrame && !frame && !asked) emit(self, @"failed", @{ @"load" : @(self.load), @"error" : @"a page of another Mac cannot open this Mac's loopback" });
+    if (exposed && !frame && !asked) emit(self, @"failed", @{ @"load" : @(self.load), @"error" : [NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host] });
     done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r
     decisionHandler:(void (^)(WKNavigationResponsePolicy))done {
     done(r.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
-- (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { emit(self, @"loaded", nil); [self report]; }
-- (void)failed:(NSError *)e {
+/// One that the page itself starts belongs to the load it starts under.
+- (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n { number_load(n, load_of(self, n).unsignedLongLongValue); }
+- (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { emit(self, @"loaded", @{ @"load" : load_of(self, n) }); [self report]; }
+- (void)failed:(NSError *)e in:(WKNavigation *)n {
     if (e.code == NSURLErrorCancelled || e.code == 102) return;
-    emit(self, @"failed", @{ @"error" : e.localizedDescription ?: @"load failed" });
+    emit(self, @"failed", @{ @"load" : load_of(self, n), @"error" : e.localizedDescription ?: @"load failed" });
 }
-- (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
-- (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
+- (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e in:n]; }
+- (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e in:n]; }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
     [self endFiles:@"page closed"];
     self.shown = nil;
     [self report];
-    emit(self, @"failed", @{ @"error" : @"the page's process ended" });
+    emit(self, @"failed", @{ @"load" : @(self.load), @"error" : @"the page's process ended" });
 }
 - (void)webViewDidClose:(WKWebView *)w { emit(self, @"closed", nil); }
 - (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c
@@ -994,19 +1008,21 @@ static BOOL is_pdf(NSData *d) { return d.length >= 5 && !memcmp(d.bytes, "%PDF-"
 
 /// Lets a page reach no server. Its own policy, in the text, cannot stop the hints to connect to a site early or to look up its
 /// name, which WebKit holds only against such a list. Without the list the page is not shown.
-static void load_sealed(AgbPage *p, void (^load)(WKWebView *)) {
+static void load_sealed(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
     static WKContentRuleList *list;
     __weak AgbPage *page = p;
+    uint64_t number = p.load;
     void (^show)(void) = ^{
         AgbPage *open = page;
-        if (!open || !g_pages[@(open.ident)]) return;
+        // The list takes a while the first time, and another load may have come since.
+        if (!open || !g_pages[@(open.ident)] || open.load != number) return;
         if (!list) {
-            emit(open, @"failed", @{ @"error" : @"the network filter of this page could not be made" });
+            emit(open, @"failed", @{ @"load" : @(number), @"error" : @"the network filter of this page could not be made" });
             return;
         }
         [open.web.configuration.userContentController removeAllContentRuleLists];
         [open.web.configuration.userContentController addContentRuleList:list];
-        load(open.web);
+        number_load(load(open.web), number);
     };
     if (list) return show();
     NSMutableArray *rules = [NSMutableArray new];
@@ -1021,36 +1037,37 @@ static void load_sealed(AgbPage *p, void (^load)(WKWebView *)) {
 }
 
 /// `kind`: 0 the text itself, 1 a file read from inside `grant`, 2 a web address, 3 a text that reaches no server,
-/// 4 the picture or PDF that `agb_path_open` read, which reaches none either.
-uint64_t agb_page_load(uint64_t ident, uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *grant, size_t grant_len) {
+/// 4 the picture or PDF that `agb_path_open` read, which reaches none either. `number` comes back with `loaded` and `failed`.
+uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *grant, size_t grant_len) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
+    p.load = number;
     NSString *text = str(source, source_len);
     if (kind == 0) {
-        [p.web loadHTMLString:text baseURL:nil];
+        number_load([p.web loadHTMLString:text baseURL:nil], number);
     } else if (kind == 3) {
-        load_sealed(p, ^(WKWebView *web) { [web loadHTMLString:text baseURL:nil]; });
+        load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
     } else if (kind == 4) {
         NSData *d = g_read;
         g_read = nil;
         NSString *kind = picture_kind(d);
         if (is_pdf(d)) {
-            load_sealed(p, ^(WKWebView *web) { [web loadData:d MIMEType:@"application/pdf" characterEncodingName:@"utf-8" baseURL:[NSURL URLWithString:@"about:blank"]]; });
+            load_sealed(p, ^(WKWebView *web) { return [web loadData:d MIMEType:@"application/pdf" characterEncodingName:@"utf-8" baseURL:[NSURL URLWithString:@"about:blank"]]; });
         } else if (kind) {
             // WebKit shows nothing of a picture loaded as a page of its own from memory.
             NSString *html = [NSString stringWithFormat:@"<!doctype html><style>:root{color-scheme:light dark}body{margin:0;display:grid;place-items:center;height:100vh}"
                                                         @"img{max-width:100%%;max-height:100vh}</style><img src=\"data:image/%@;base64,%@\">",
                                                         kind, [d base64EncodedStringWithOptions:0]];
-            load_sealed(p, ^(WKWebView *web) { [web loadHTMLString:html baseURL:nil]; });
+            load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:html baseURL:nil]; });
         } else return 0;
     } else if (kind == 1) {
         p.home = [NSURL fileURLWithPath:text];
         p.grant = [NSURL fileURLWithPath:str(grant, grant_len) isDirectory:![str(grant, grant_len) isEqual:text]];
-        [p.web loadFileURL:p.home allowingReadAccessToURL:p.grant];
+        number_load([p.web loadFileURL:p.home allowingReadAccessToURL:p.grant], number);
     } else {
         p.home = [NSURL URLWithString:text];
         if (!p.home) return 0;
-        [p.web loadRequest:[NSURLRequest requestWithURL:p.home]];
+        number_load([p.web loadRequest:[NSURLRequest requestWithURL:p.home]], number);
     }
     return 1;
 }
@@ -1345,8 +1362,20 @@ static int fetch_nothing(void) {
 /// To the end of the block this thread fetches no file and no folder that is not on this Mac: such a call fails instead.
 #define OFFLINE __attribute__((cleanup(fetch_again), unused)) int fetches = fetch_nothing()
 
+/// Where a walk did not go on, for a disk that may not be read or a folder not on this Mac: that place, and the whole path by
+/// way of it, whose rest nobody looked at.
+typedef struct { NSString *top, *path; } Halt;
+
+static int halted(Halt *halt, int why, NSString *top, NSArray<NSString *> *rest) {
+    if (halt) {
+        halt->top = halt->path = top;
+        for (NSString *name in rest.reverseObjectEnumerator) if (name.length && ![name isEqualToString:@"."]) halt->path = [halt->path stringByAppendingFormat:@"/%@", name];
+    }
+    return why;
+}
+
 /// What is at `path`, behind its links. `real` is where that is, with no link left in it. Under `OFFLINE` only.
-static int walk(NSString *path, const Mounts *m, NSString **real, struct stat *st) {
+static int walk_to(NSString *path, const Mounts *m, NSString **real, struct stat *st, Halt *halt) {
     if (![path hasPrefix:@"/"] || path.length > PATH_MAX) return kNothing;
     NSMutableArray<NSString *> *rest = [[path componentsSeparatedByString:@"/"].reverseObjectEnumerator.allObjects mutableCopy];
     NSString *at = @"";
@@ -1369,9 +1398,9 @@ static int walk(NSString *path, const Mounts *m, NSString **real, struct stat *s
         if (!file || strlen(file) >= PATH_MAX) return kNothing;
         if (!known && lstat(at.length ? at.fileSystemRepresentation : "/", &here) != 0) return kNothing;
         known = YES;
-        if (foreign_mount(m, &here, name)) return kBarred;
-        if (lstat(file, st) != 0) return errno == EDEADLK ? kAway : kNothing;
-        if (!own_device(m, st->st_dev)) return kBarred;
+        if (foreign_mount(m, &here, name)) return halted(halt, kBarred, next, rest);
+        if (lstat(file, st) != 0) return errno == EDEADLK ? halted(halt, kAway, next, rest) : kNothing;
+        if (!own_device(m, st->st_dev)) return halted(halt, kBarred, next, rest);
         if (S_ISLNK(st->st_mode)) {
             char to[PATH_MAX];
             ssize_t n = readlink(file, to, sizeof to - 1);
@@ -1386,17 +1415,19 @@ static int walk(NSString *path, const Mounts *m, NSString **real, struct stat *s
         // The system would refuse the next step, but `..` is taken here.
         if (!S_ISDIR(st->st_mode) && rest.count) return kNothing;
         // Looking into a folder of iCloud that is not on this Mac yet would fetch its list.
-        if ((st->st_flags & SF_DATALESS) && rest.count) return kAway;
+        if ((st->st_flags & SF_DATALESS) && rest.count) return halted(halt, kAway, next, rest);
         at = next;
         here = *st;
     }
     if (!at.length) at = @"/";
     if (lstat(at.UTF8String, st) != 0) return kNothing;
     if (real) *real = at;
-    if (st->st_flags & SF_DATALESS) return kAway;
+    if (st->st_flags & SF_DATALESS) return halted(halt, kAway, at, @[]);
     if (S_ISDIR(st->st_mode)) return kFolder;
     return S_ISREG(st->st_mode) ? kFile : kOther;
 }
+
+static int walk(NSString *path, const Mounts *m, NSString **real, struct stat *st) { return walk_to(path, m, real, st, NULL); }
 
 uint64_t agb_path_look(const uint8_t *path, size_t path_len) {
     @autoreleasepool {
@@ -1406,6 +1437,35 @@ uint64_t agb_path_look(const uint8_t *path, size_t path_len) {
         int is = walk(str(path, path_len), &m, NULL, &st);
         mounts_free(&m);
         return (uint64_t)is;
+    }
+}
+
+NSArray<NSString *> *agb_dirs_of(uint64_t shell);
+
+/// The directory to go by when a program of the pane with this shell says that it is in `path`. A folder on a disk of this Mac
+/// is taken at its word: 1. On any other disk a program of the pane has to be there by what the kernel says, and nothing asks
+/// that disk: then the kernel's path is written, and its length returned. Where a link on that disk hides which folder is
+/// meant, it is that of the program in the foreground. Otherwise 0.
+uint64_t agb_dir_told(uint64_t shell, const uint8_t *path, size_t path_len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        OFFLINE;
+        Mounts m = mounts_now(nil);
+        struct stat st;
+        Halt halt = {0};
+        int is = walk_to(str(path, path_len), &m, NULL, &st, &halt);
+        mounts_free(&m);
+        if (is == kFolder) return 1;
+        if (!halt.path) return 0;
+        NSArray<NSString *> *dirs = agb_dirs_of(shell);
+        NSString *in = nil;
+        // `fileSystemRepresentation` throws at a path that is too long.
+        const char *said = short_path(halt.path.UTF8String);
+        for (NSString *dir in dirs) if (!in && dir.length && same_name(@(short_path(dir.UTF8String)), @(said))) in = dir;
+        if (!in && dirs.firstObject.length && is_under(short_path(dirs.firstObject.UTF8String), short_path(halt.top.UTF8String))) in = dirs.firstObject;
+        NSData *d = [in dataUsingEncoding:NSUTF8StringEncoding];
+        if (d.length < 2 || d.length > cap) return 0;
+        memcpy(out, d.bytes, d.length);
+        return d.length;
     }
 }
 

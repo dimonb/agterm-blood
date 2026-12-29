@@ -80,17 +80,75 @@ static NSArray<NSString *> *argv_of(pid_t pid, bool *cut) {
     return out;
 }
 
-/// Of a process group whose leader's arguments cannot be read: those of the leader's own child, since the others of a
-/// pipeline are not what it runs. Once the leader is gone any of the group will do. The lowest pid first.
-static NSData *args_of_group(pid_t leader) {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, leader};
+/// What the system knows of the processes that `what` and `which` name, nil when it does not say.
+static NSData *procs(int what, int which) {
+    int mib[4] = {CTL_KERN, KERN_PROC, what, which};
     size_t size = 0;
     if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0) return nil;
     NSMutableData *room = [NSMutableData dataWithLength:size + 32 * sizeof(struct kinfo_proc)];
     size = room.length;
     if (sysctl(mib, 4, room.mutableBytes, &size, NULL, 0) != 0) return nil;
-    const struct kinfo_proc *all = room.bytes;
-    size_t n = size / sizeof *all;
+    room.length = size;
+    return room;
+}
+
+/// The directory a process is in, nil when that is not ours to read.
+static NSString *cwd_of(pid_t pid) {
+    struct proc_vnodepathinfo v;
+    return proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) == (int)sizeof v ? @(v.pvi_cdir.vip_path) : nil;
+}
+
+/// Adds to `ours` all that its processes have started.
+static void with_children(NSMutableIndexSet *ours, NSData *data) {
+    const struct kinfo_proc *all = data.bytes;
+    size_t n = data.length / sizeof *all;
+    for (bool more = true; more;) {
+        more = false;
+        for (size_t i = 0; i < n; i++) {
+            NSUInteger pid = (NSUInteger)all[i].kp_proc.p_pid;
+            if ([ours containsIndex:pid] || ![ours containsIndex:(NSUInteger)all[i].kp_eproc.e_ppid]) continue;
+            [ours addIndex:pid];
+            more = true;
+        }
+    }
+}
+
+/// The directories that the programs of a pane are in, as the kernel has them: first that of the one in the foreground,
+/// empty when unknown. The shells in tmux and its like are no children of the pane's shell but of a server that all the
+/// panes share, so with one in the foreground the programs under every process of its name count.
+NSArray<NSString *> *agb_dirs_of(uint64_t shell) {
+    struct proc_bsdinfo b;
+    if (shell < 2 || !info_of((pid_t)shell, &b)) return @[];
+    pid_t front = (pid_t)b.e_tpgid;
+    NSData *data = procs(KERN_PROC_ALL, 0);
+    const struct kinfo_proc *all = data.bytes;
+    size_t n = data.length / sizeof *all;
+    NSMutableIndexSet *ours = [NSMutableIndexSet indexSetWithIndex:(NSUInteger)shell];
+    with_children(ours, data);
+    const char *shared = NULL;
+    for (size_t i = 0; i < n; i++) {
+        const char *name = all[i].kp_proc.p_comm;
+        if (all[i].kp_eproc.e_pgid != front || ![ours containsIndex:(NSUInteger)all[i].kp_proc.p_pid]) continue;
+        if (!strcmp(name, "tmux") || !strcmp(name, "screen") || !strcmp(name, "zellij")) shared = name;
+    }
+    if (shared) {
+        for (size_t i = 0; i < n; i++) if (!strcmp(all[i].kp_proc.p_comm, shared)) [ours addIndex:(NSUInteger)all[i].kp_proc.p_pid];
+        with_children(ours, data);
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithObject:(front > 1 ? cwd_of(front) : nil) ?: @""];
+    [ours enumerateIndexesUsingBlock:^(NSUInteger pid, BOOL *stop) {
+        NSString *dir = cwd_of((pid_t)pid);
+        if (dir.length) [out addObject:dir];
+    }];
+    return out;
+}
+
+/// Of a process group whose leader's arguments cannot be read: those of the leader's own child, since the others of a
+/// pipeline are not what it runs. Once the leader is gone any of the group will do. The lowest pid first.
+static NSData *args_of_group(pid_t leader) {
+    NSData *data = procs(KERN_PROC_PGRP, leader);
+    const struct kinfo_proc *all = data.bytes;
+    size_t n = data.length / sizeof *all;
     bool led = false;
     for (size_t i = 0; i < n; i++) led |= all[i].kp_proc.p_pid == leader;
     for (pid_t last = 0;;) {
@@ -159,8 +217,7 @@ uint64_t agb_front(uint64_t shell, uint8_t *out, size_t cap) {
         if (!argv || !info_of(pid, &b)) return 0;
         char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
         proc_pidpath(pid, exe, sizeof exe);
-        struct proc_vnodepathinfo v;
-        NSString *cwd = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) == (int)sizeof v ? @(v.pvi_cdir.vip_path) : nil;
+        NSString *cwd = cwd_of(pid);
         NSDictionary *said = @{ @"pid" : @(pid), @"start" : @(started(&b)), @"argv" : argv, @"exe" : @(exe) ?: @"", @"cut" : @(cut), @"cwd" : cwd ?: @"" };
         NSData *json = [NSJSONSerialization dataWithJSONObject:said options:0 error:nil];
         if (!json || json.length > cap) return 0;
