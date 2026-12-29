@@ -492,7 +492,8 @@ palette, or use the CLI:
   terminal of this Mac it always has its frame.
 - One window at a time leads in a pane: the terminal has its size, and only it types. The others show a cover, "In use
   from another Mac" or "In use on the Mac it runs on". Any key or a click there takes the lead, and that key does not
-  reach the program; the next one does. `session lead` does the same. Attaching a session, opening a remote window, and
+  reach the program; the next one does. `session lead` does the same. While a lost connection to
+  another Mac is made again the cover says "Reconnecting…", and a key there takes the lead once it is back. Attaching a session, opening a remote window, and
   what you create, reopen, split or restart from here take the lead at once. A connection that comes back, a restarted app
   and a reopened window take back only a lead they had, if nobody used the pane since. Who leaves gives the lead to
   whoever still watches. A Mac that sleeps or drops off the net keeps it until its ssh connection ends or somebody else
