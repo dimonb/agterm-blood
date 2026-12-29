@@ -33,9 +33,9 @@ priv struct ZxRow {
     priv pane: str = "",
 }
 
-/// `what` and `lines` are those of `HD_ASK`.
-priv fn zx_open(dir: str, name: str, what: u8, lines: u64) -> Option<ZxProbe> needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let fd: std.os.Fd = match kp_connect("${dir}/${name}") { .Some(f) => move f, .None => return .None }
+/// Asks the holder at `path`. `what` and `lines` are those of `HD_ASK`.
+priv fn zx_open(path: str, what: u8, lines: u64) -> Option<ZxProbe> needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let fd: std.os.Fd = match kp_connect(path) { .Some(f) => move f, .None => return .None }
     let wire: HdWire = hd_wire(move fd)
     let ask: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
     ask.push_byte(what)
@@ -43,7 +43,7 @@ priv fn zx_open(dir: str, name: str, what: u8, lines: u64) -> Option<ZxProbe> ne
     hd_put(mut wire.tx, HD_ASK, ask.view_of())
     hd_flush(mut wire)
     let shell: u64 = NvSys.child(NvSys.peer_pid(wire.raw))
-    .Some(ZxProbe { name: name.clone(), wire: move wire, shell, text: std.bytes.Bytes.new(), clients: .None })
+    .Some(ZxProbe { name: rp_base(path), wire: move wire, shell, text: std.bytes.Bytes.new(), clients: .None })
 }
 
 priv fn zx_close(move p: ZxProbe) needs { std.os.Libc } {
@@ -79,10 +79,9 @@ priv fn zx_wait(mut probes: Vec<ZxProbe>, limit_ns: u64) needs { std.os.Libc, st
     }
 }
 
-/// The shell of the holder `name`, 0 when none runs.
-priv fn zx_shell(dir: str, name: str) -> u64 needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
-    if name.is_empty() { return 0u64 }
-    match kp_connect("${dir}/${name}") {
+/// The shell of the holder at `path`, 0 when none runs.
+priv fn zx_shell(path: str) -> u64 needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    match kp_connect(path) {
         .Some(fd) => {
             let shell: u64 = NvSys.child(NvSys.peer_pid(fd.borrow().raw_fd()))
             std.os.close_quiet(move fd)
@@ -92,28 +91,16 @@ priv fn zx_shell(dir: str, name: str) -> u64 needs { NvSys, std.sys.Unix, std.sy
     }
 }
 
-/// Ends the holder and its shell, and waits until it is gone. `false` when it is still there. `again`: another one takes its
+/// Ends the holder at `path` and its shell, and waits until it is gone. `false` when it is still there. `again`: another one takes its
 /// place, which its windows on other Macs wait for.
 /// An ending holder takes no more callers and removes its socket last, so this waits for that and does not call again:
 /// a full queue refuses callers on a Mac as if nobody were there, and lets them wait on Linux.
-priv fn zx_end(dir: str, name: str, again: bool) -> bool needs { NvSys, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log } {
-    let path: str = "${dir}/${name}"
+priv fn zx_end(path: str, again: bool) -> bool needs { NvSys, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log } {
     let since: u64 = std.sys.Clock.now()
     let nobody: bool = false
-    let holder: KpHolder = KpHolder { pid: 0u64, born: 0u64 }
-    match kp_try(path, mut nobody) {
-        .Some(fd) => {
-            let wire: HdWire = hd_wire(move fd)
-            holder = kp_holder(wire.raw)
-            hd_put(mut wire.tx, HD_KILL, [if again { 1u8 } else { 0u8 }])
-            hd_flush(mut wire)
-            let HdWire { fd: open, .. } = move wire
-            std.os.close_quiet(move open)
-        }
-        .None => {
-            if nobody { dm_unlink(path) }
-            return nobody
-        }
+    let .Some(holder) = kp_kill(path, again, mut nobody) else {
+        if nobody { dm_unlink(path) }
+        return nobody
     }
     // The directory may be a relative one.
     while (try { let _ = cio_stat_follow(path)?; true } catch { std.sys.IoError { .. } => false }) {
@@ -193,14 +180,14 @@ priv fn zx_rows(app: BtApp, now_ns: u64) -> Option<Vec<ZxRow>> needs { NvSys, st
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
     let found: Vec<std.sys.DirEntry> = match move listed { .Ok(l) => move l, .Err(_) => return .None }
     for e in found {
-        if e.name.len() != 16u64 { continue }
+        if !kp_is_name(e.name) { continue }
         let known: bool = false
         for r in rows { if r.name == e.name { known = true } }
         if !known { rows.push(ZxRow { name: e.name.clone(), state: "orphan", observation: "absent" }) }
     }
     rows.sort_by(|a, b| a.name.cmp(b.name))
     let probes: Vec<ZxProbe> = Vec.new<ZxProbe>()
-    for r in rows { if zx_open(dir, r.name, 0u8, 0u64) is .Some(p) { probes.push(move p) } }
+    for r in rows { if zx_open(kp_socket(app.agent.state_dir, r.name), 0u8, 0u64) is .Some(p) { probes.push(move p) } }
     zx_wait(mut probes, ZX_ANSWER_NS)
     for p in move probes {
         for k in 0..rows.len() {
@@ -259,19 +246,19 @@ priv fn zx_list(app: BtApp, rows: [ZxRow]) -> str {
 
 priv fn zx_prune(mut app: BtApp, now_ns: u64) -> CaRes needs { NvSys, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.Log } {
     let rows: Vec<ZxRow> = match zx_rows(app, now_ns) { .Some(r) => move r, .None => return .Fail("could not read the zmx session list") }
-    let dir: str = kp_dir(app.agent.state_dir)
     let said: Vec<str> = Vec.new<str>()
     let killed: u64 = 0u64
     for r in rows {
         if r.state != "orphan" { continue }
+        let path: str = kp_socket(app.agent.state_dir, r.name)
         if r.observation == "absent" {
-            dm_unlink("${dir}/${r.name}")
+            dm_unlink(path)
             said.push("${r.name}: cleaned up a stale socket")
         } else if r.clients is .None {
             said.push("${r.name}: not killed (it does not say whether a window is attached)")
         } else if r.clients != .Some(0u64) {
             said.push("${r.name}: not killed (a window is attached)")
-        } else if zx_end(dir, r.name, false) {
+        } else if zx_end(path, false) {
             said.push("killed ${r.name}")
             killed += 1u64
         } else {
@@ -332,8 +319,8 @@ priv fn zx_kill(
 /// Ends the holder of `pane`, and answers for it.
 priv fn zx_stop(app: BtApp, session: str, pane: str, side: str) -> CaRes needs { NvSys, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log } {
     let name: str = kp_name(pane)
-    let dir: str = kp_dir(app.agent.state_dir)
-    let runs: bool = match kp_connect("${dir}/${name}") {
+    let path: str = kp_socket(app.agent.state_dir, name)
+    let runs: bool = match kp_connect(path) {
         .Some(fd) => {
             std.os.close_quiet(move fd)
             true
@@ -341,7 +328,7 @@ priv fn zx_stop(app: BtApp, session: str, pane: str, side: str) -> CaRes needs {
         .None => false,
     }
     if !runs { return .Fail("${name} is not running") }
-    if !zx_end(dir, name, false) { return .Fail("${name} did not end") }
+    if !zx_end(path, false) { return .Fail("${name} did not end") }
     .Result("{\"id\":\"${session}\",\"text\":\"killed ${name}\",\"pane\":\"${side}\"}")
 }
 
@@ -363,9 +350,7 @@ priv fn zx_command(
         "zmx.screen" => {
             let lines: Option<u64> = ca_u64(args, "lines")
             let probes: Vec<ZxProbe> = Vec.new<ZxProbe>()
-            let plain: bool = name.len() == 16u64
-            for i in 0..name.len() { if ch_hex_digit(name.byte(i)) is .None { plain = false } }
-            if plain { if zx_open(kp_dir(app.agent.state_dir), name, if ca_bool(args, "all") { 3u8 } else if lines is .Some(_) { 2u8 } else { 1u8 }, lines ?? 0u64) is .Some(p) { probes.push(move p) } }
+            if kp_is_name(name) { if zx_open(kp_socket(app.agent.state_dir, name), if ca_bool(args, "all") { 3u8 } else if lines is .Some(_) { 2u8 } else { 1u8 }, lines ?? 0u64) is .Some(p) { probes.push(move p) } }
             zx_wait(mut probes, ZX_ANSWER_NS * 10u64)
             let res: CaRes = .Fail("could not read the zmx screen of ${name}")
             for p in move probes {

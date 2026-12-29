@@ -17,6 +17,20 @@ priv fn kp_name(pane_id: str) -> str {
     if hex.len() < 16u64 { "" } else { tr_lower(hex[0u64..16u64].clone()) }
 }
 
+/// Whether a text is the name of a holder. One from another Mac goes into a command line there, and what else lies in the
+/// folder of the sockets is not the app's.
+priv fn kp_is_name(name: str) -> bool {
+    if name.len() != 16u64 { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if !((b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8)) { return false }
+    }
+    true
+}
+
+/// Where the holder of this name listens, "" without a name.
+priv fn kp_socket(state_dir: str, name: str) -> str { if name.is_empty() { "" } else { "${kp_dir(state_dir)}/${name}" } }
+
 /// Entries of `kept` that no name in `wanted` keeps.
 priv fn kp_orphans(kept: [str], wanted: [str]) -> Vec<str> {
     let names: Set<str> = Set.new<str>()
@@ -43,15 +57,14 @@ priv fn bt_keep_init(mut agent: BtAgent) needs { std.sys.Env, std.sys.Fs, std.sy
     // every holder once shells are no longer kept. Not when the file that names the panes could not be read.
     if agent.unread { return }
     let found: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { err => { dm_report_io("cannot list the shell holders", err); Vec.new<std.sys.DirEntry>() } }
-    for e in found { if e.name.len() == 16u64 { agent.kept.push(e.name.clone()) } }
+    for e in found { if kp_is_name(e.name) { agent.kept.push(e.name.clone()) } }
 }
 
 /// The holder socket of this pane, empty for one without: overlays and the quick terminal.
 priv fn bt_keep_socket(app: BtApp, wi: u64, pane: PaneId) -> str {
     if app.agent.holder.is_empty() || app.wins[wi].model.is_quick { return "" }
     if tr_find_cover(app.wins[wi].model.tree, pane) is .Some((si, k)) && app.wins[wi].model.tree.sessions[si].covers[k].kind != .Scratch { return "" }
-    let name: str = tr_holder(app.wins[wi].model.tree, pane)
-    if name.is_empty() { "" } else { "${kp_dir(app.agent.state_dir)}/${name}" }
+    kp_socket(app.agent.state_dir, tr_holder(app.wins[wi].model.tree, pane))
 }
 
 priv fn kp_connect(path: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
@@ -62,6 +75,7 @@ priv fn kp_connect(path: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys
 /// `nobody`: it failed because nothing listens there, as far as the system tells.
 priv fn kp_try(path: str, mut nobody: bool) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     nobody = false
+    if path.is_empty() { return .None }
     let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
     match move got {
         .Ok(fd) => {
@@ -201,7 +215,7 @@ priv fn bt_keep_open(exe: str, path: str, launch: DmLaunch, cwd: str, scrollback
 }
 
 /// Ends the holders whose panes are gone.
-priv fn bt_reap_kept(mut app: BtApp, now_ns: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.Log } {
+priv fn bt_reap_kept(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.Log } {
     if app.agent.kept.is_empty() { return }
     let wanted: Vec<str> = Vec.new<str>()
     for w in app.wins {
@@ -216,21 +230,28 @@ priv fn bt_reap_kept(mut app: BtApp, now_ns: u64) needs { std.sys.Unix, std.sys.
     if gone.is_empty() { return }
     app.agent.kept = kp_orphans(app.agent.kept.view_of(), gone.view_of())
     for g in gone {
-        let path: str = "${kp_dir(app.agent.state_dir)}/${g}"
+        let path: str = kp_socket(app.agent.state_dir, g)
         // Killed with its machine or by hand: only the file is left.
         if !kp_end(path) { dm_unlink(path) }
     }
 }
 
-/// Tells the holder at `path` to end its shell. `false` when none listens.
-priv fn kp_end(path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let .Some(fd) = kp_connect(path) else { return false }
-    let wire: HdWire = hd_wire(move fd)
-    hd_put(mut wire.tx, HD_KILL, [])
+/// Tells the holder at `path` to end its shell, and with `again` that another one takes its place. `.None` when it takes no
+/// call: `nobody` as in `kp_try`.
+priv fn kp_kill(path: str, again: bool, mut nobody: bool) -> Option<KpHolder> needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let wire: HdWire = match kp_try(path, mut nobody) { .Some(fd) => hd_wire(move fd), .None => return .None }
+    let holder: KpHolder = kp_holder(wire.raw)
+    hd_put(mut wire.tx, HD_KILL, [if again { 1u8 } else { 0u8 }])
     hd_flush(mut wire)
     let HdWire { fd: open, .. } = move wire
     std.os.close_quiet(move open)
-    true
+    .Some(holder)
+}
+
+/// Ends the holder at `path` without a wait for it, which `zx_end` has. `false` when none listens.
+priv fn kp_end(path: str) -> bool needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let nobody: bool = false
+    kp_kill(path, false, mut nobody) is .Some(_)
 }
 
 /// A scratch terminal without a holder ends with the app or with the close of its session, and nothing is saved of it.
