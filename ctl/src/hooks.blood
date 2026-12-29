@@ -135,10 +135,7 @@ priv fn hk_codex_block(dir: str) -> str {
 }
 
 priv fn hk_codex(existing: str, dir: str) -> HkMerge {
-    if existing.contains(HK_BEGIN) {
-        let new: str = hk_codex_refresh(existing, dir)
-        return if new == existing { .Same } else { .New(new) }
-    }
+    if existing.contains(HK_BEGIN) { return hk_codex_refresh(existing, dir) }
     let text: str = existing.clone()
     if !existing.trim().is_empty() {
         let got: Result<toml.Value, toml.Error> = try toml.parse(existing)
@@ -151,26 +148,89 @@ priv fn hk_codex(existing: str, dir: str) -> HkMerge {
     .New("${text}${gap}${HK_BEGIN}\n${hk_codex_block(dir)}\n${HK_END}\n")
 }
 
-/// Rewrites agterm's own block. The trust Codex records for the hooks inside it stays.
-priv fn hk_codex_refresh(text: str, dir: str) -> str {
-    let lines: Vec<str> = text.split("\n").map(|l| l.clone())
-    let .Some(begin) = lines.find_index(|l| l.trim() == HK_BEGIN) else { return text.clone() }
-    let end: u64 = begin + 1u64
-    while end < lines.len() && lines[end].trim() != HK_END { end += 1u64 }
-    if end == lines.len() { return text.clone() }
-    let ours: bool = false
-    let state: u64 = end
-    for i in (begin + 1u64)..end {
-        if lines[i].contains(HK_GENERIC) || lines[i].contains(HK_CODEX) { ours = true }
-        if state == end && lines[i].trim().starts_with("[hooks.state") { state = i }
+/// Rewrites agterm's own hooks between its marks. Codex adds its settings at the end of the file but before a comment that ends
+/// it, so its tables land there too: all that is not one of these hooks stays, in its order, behind them.
+priv fn hk_codex_refresh(text: str, dir: str) -> HkMerge {
+    let (from, to, at): (u64, u64, u64) = (0u64, 0u64, 0u64)
+    for line in text.split("\n") {
+        let next: u64 = std.num.min(at + line.len() + 1u64, text.len())
+        if from == 0u64 { if line.trim() == HK_BEGIN { from = next } } else if to == 0u64 && line.trim() == HK_END { to = at }
+        at = next
     }
-    if !ours { return text.clone() }
-    let out: Vec<str> = Vec.new<str>()
-    for i in 0u64..(begin + 1u64) { out.push(lines[i].clone()) }
-    out.push(hk_codex_block(dir))
-    if state < end { out.push("") }
-    for i in state..lines.len() { out.push(lines[i].clone()) }
-    std.text.join(out, "\n")
+    // Marks around no hook of agterm's are somebody else's.
+    if to == 0u64 || !(text[from..to].contains(HK_GENERIC) || text[from..to].contains(HK_CODEX)) { return .Same }
+    let got: Result<toml.CstDoc, toml.Error> = try toml.parse_cst_bytes_with(text, .V1_1)
+    let .Ok(doc) = move got else { return .Broken }
+    let own: Vec<bool> = hk_codex_own(text, doc, from, to)
+    // Keys before the first header belong to the table above the block.
+    let (above, below, first): (str, str, bool) = ("", "", true)
+    let pos: u64 = from
+    for i in 1u64..doc.sections.len() {
+        let head: toml.Span = doc.sections[i].header_line_span
+        if head.start < from || head.start >= to { continue }
+        if first { pos = std.num.max(from, doc.sections[i].start_offset); above = text[from..pos].clone(); first = false }
+        if !own[i] { continue }
+        below.push(text[pos..head.start])
+        pos = head.end
+        for item in doc.sections[i].items {
+            match item {
+                .Entry(e) => { below.push(text[pos..e.line_span.start]); pos = e.line_span.end }
+                .Blank { span } => { if span.start < to { below.push(text[pos..span.start]); pos = span.end } }
+                .Comment { .. } => {}
+            }
+        }
+    }
+    below.push(text[pos..to])
+    while below.starts_with("\n") || below.starts_with("\r\n") { below = below[(below.find("\n") ?? 0u64) + 1u64..].clone() }
+    let gap: str = if below.is_empty() { "" } else { "\n" }
+    let new: str = "${text[0u64..from]}${above}${hk_codex_block(dir)}\n${gap}${below}${text[to..]}"
+    if new == text { return .Same }
+    let good: bool = try { toml.check(new)?; true } catch { _ => false }
+    if good { .New(new) } else { .Broken }
+}
+
+/// Which sections of the file are agterm's hooks between `from` and `to`: each handler that runs an adapter, and each entry of
+/// an event all of whose handlers do.
+priv fn hk_codex_own(text: str, doc: toml.CstDoc, from: u64, to: u64) -> Vec<bool> {
+    let own: Vec<bool> = doc.sections.map(|s| {
+        let within: bool = s.header_line_span.start >= from && s.header_line_span.start < to
+        within && s.addr.len() == 3u64 && s.addr[0u64].key == "hooks" && s.addr[2u64].key == "hooks" && hk_codex_runs(hk_codex_command(text, s))
+    })
+    for i in 0..doc.sections.len() {
+        let s: view toml.CstSection = doc.sections[i]
+        if s.header_line_span.start < from || s.header_line_span.start >= to || s.addr.len() != 2u64 || s.addr[0u64].key != "hooks" { continue }
+        let (ours, others): (bool, bool) = (false, false)
+        for k in i + 1u64..doc.sections.len() {
+            let h: view toml.CstSection = doc.sections[k]
+            if h.addr.len() == 3u64 && h.addr[0u64] == s.addr[0u64] && h.addr[1u64] == s.addr[1u64] { if own[k] { ours = true } else { others = true } }
+        }
+        own[i] = ours && !others
+    }
+    own
+}
+
+/// The `command` of a handler, "" for none.
+priv fn hk_codex_command(text: str, s: toml.CstSection) -> str {
+    for item in s.items {
+        let .Entry(e) = item else { continue }
+        if e.keys.len() != 1u64 || e.keys[0u64].name != "command" { continue }
+        let got: Result<toml.Value, toml.Error> = try toml.parse("v = ${text[e.value_span.start..e.value_span.end]}")
+        return match got { .Ok(v) => v.get_str("v") ?? "", .Err(_) => "" }
+    }
+    ""
+}
+
+/// Whether `command` is one that agterm wrote for Codex, now or in its first version, in any folder.
+priv fn hk_codex_runs(command: str) -> bool {
+    let known: Vec<(str, str)> = [(HK_GENERIC, "idle"), (HK_GENERIC, "active --blink"), (HK_GENERIC, "blocked"), (HK_GENERIC, "completed --auto-reset")]
+    for h in HK_CODEX_EVENTS { known.push((HK_CODEX, h.1.clone())) }
+    for k in known {
+        let tail: str = "/${k.0}' ${k.1}"
+        if !command.starts_with("'") || !command.ends_with(tail) || command.len() <= tail.len() { continue }
+        let folder: str = command[1u64..command.len() - tail.len()].clone().replace("'\\''", "'")
+        if command == "${hk_quote("${folder}/${k.0}")} ${k.1}" { return true }
+    }
+    false
 }
 
 /// Removes the `notify` line of agterm's first Codex integration, which these hooks replace.
