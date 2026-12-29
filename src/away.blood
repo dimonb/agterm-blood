@@ -52,6 +52,8 @@ priv struct AwItem {
     /// When its holder was looked for last, and since when it is not there, 0 while it is.
     priv look_ns: u64 = 0u64,
     priv gone_ns: u64 = 0u64,
+    /// Instead of a program: see away_pages.blood.
+    priv web: AyWeb = AyWeb {},
 }
 
 priv fn aw_slot_pane(m: BtWinModel, slot: TrSlot) -> str { match slot { .Pane(p) => tr_pane_id(m.tree, p), _ => "" } }
@@ -59,25 +61,28 @@ priv fn aw_slot_pane(m: BtWinModel, slot: TrSlot) -> str { match slot { .Pane(p)
 /// The overlay that holds this place of a session, `pane` as in `AwItem`.
 priv fn aw_at(agent: BtAgent, session: str, pane: str) -> Option<u64> { agent.remote.away.find_index(|a| a.session == session && a.pane == pane) }
 
-/// Gives an overlay that is opened just now to the attached Mac it belongs to. `false` when it is for this one. A host without
-/// windows shows none itself, and keeps it for the next Mac.
-priv fn aw_hand(mut app: BtApp, at: CaAt, slot: TrSlot, cwd: str, args: std.json.DocNode, percent: u64, points: TrPoints, now_ns: u64) -> bool needs { std.sys.Random } {
+/// Gives an overlay that is opened just now to the attached Mac it belongs to, and returns the id of its page, "" for a program.
+/// `.None` when it is for this Mac. A host without windows shows none itself, and keeps it for the next Mac.
+priv fn aw_hand(mut app: BtApp, at: CaAt, slot: TrSlot, cwd: str, args: std.json.DocNode, percent: u64, points: TrPoints, now_ns: u64, page: Option<PgPage> = .None) -> Option<str> needs { std.sys.Random } {
     // Without holders nothing could be shown from elsewhere.
-    if app.agent.holder.is_empty() { return false }
-    let over: Option<PaneId> = match slot { .Pane(p) => .Some(p), .Session => .None, .Nowhere => return false }
+    if app.agent.holder.is_empty() { return .None }
+    let over: Option<PaneId> = match slot { .Pane(p) => .Some(p), .Session => .None, .Nowhere => return .None }
     let to: Option<WkRoute> = wk_route(app, at.wi, at.i, over)
     if to is .Some(r) && !aw_fits(app, r.viewer) { to = .None }
-    if to is .None && (!app.serving || app.wins[at.wi].model.tree.sessions[at.i].far is .Some(_)) { return false }
+    if to is .None && (!app.serving || app.wins[at.wi].model.tree.sessions[at.i].far is .Some(_)) { return .None }
     let (viewer, key): (str, str) = match to { .Some(r) => (r.viewer.clone(), r.key.clone()), .None => ("", "") }
     let m: view BtWinModel = app.wins[at.wi].model
+    let web: AyWeb = AyWeb {}
+    if page is .Some(p) { web = AyWeb { page: .Some(PgPage { look: ay_look(p.look, false), ..p.clone() }), id: bt_fresh_id(), following: p.look.following, fit: p.kind == .Image && over is .None && percent == 0u64 } }
+    let (id, share): (str, u64) = (web.id.clone(), if web.fit { OV_PICTURE_PERCENT } else { percent })
     let item: AwItem = AwItem {
         id: bt_fresh_id(), session: m.tree.sessions[at.i].id.clone(), pane: aw_slot_pane(m, slot), command: ca_str(args, "command") ?? "", cwd: cwd.clone(),
-        hold: ca_bool(args, "wait"), follow: ca_bool(args, "follow"), percent, points, color: ca_str(args, "color") ?? "", state: if viewer.is_empty() { .Waits } else { .Offered }, viewer: viewer.clone(), key: key.clone(), since_ns: now_ns,
+        hold: ca_bool(args, "wait"), follow: ca_bool(args, "follow"), percent: share, points: if web.fit { TrPoints {} } else { points }, color: ca_str(args, "color") ?? "", state: if viewer.is_empty() { .Waits } else { .Offered }, viewer: viewer.clone(), key: key.clone(), since_ns: now_ns, web: move web,
     }
     aw_record(mut app, at.wi, at.i, item.pane, .None, "")
     app.agent.remote.away.push(move item)
     app.wins[at.wi].model.dirty = true
-    true
+    .Some(id)
 }
 
 priv fn aw_fits(app: BtApp, viewer: str) -> bool {
@@ -102,6 +107,16 @@ priv fn aw_record(mut app: BtApp, wi: u64, si: u64, pane: str, code: Option<u64>
 /// With `held` its place stays taken until the other Mac has closed it.
 priv fn aw_end(mut app: BtApp, k: u64, code: Option<u64>, why: str, held: bool = false) {
     let (session, pane): (str, str) = (app.agent.remote.away[k].session.clone(), app.agent.remote.away[k].pane.clone())
+    if app.agent.remote.away[k].web.page is .Some(_) {
+        // Submitted, it has its outcome already.
+        let page: str = app.agent.remote.away[k].web.id.clone()
+        pg_finish(mut app, page, .None)
+        ay_drop(mut app, k, AY_GONE)
+        let _ = app.agent.remote.barred.remove(page)
+        if wk_session(app, session) is .Some((wi, _)) { app.wins[wi].model.dirty = true }
+        let _ = app.agent.remote.away.try_remove(k)
+        return
+    }
     if app.agent.remote.away[k].state != .Over && (wk_session(app, session) is .Some((wi, si))) {
         aw_record(mut app, wi, si, pane, code, why)
         app.wins[wi].model.dirty = true
@@ -110,14 +125,15 @@ priv fn aw_end(mut app: BtApp, k: u64, code: Option<u64>, why: str, held: bool =
 }
 
 /// A `session.overlay` command for a place that the item `k` holds. The words are agterm's.
-priv fn aw_command(mut app: BtApp, cmd: str, at: CaAt, k: u64, args: std.json.DocNode) -> CaRes {
+priv fn aw_command(mut app: BtApp, cmd: str, at: CaAt, k: u64, args: std.json.DocNode, now_ns: u64) -> CaRes {
     let a: AwItem = app.agent.remote.away[k].clone()
+    if a.web.page is .Some(_) && cmd != "session.overlay.open" && cmd != "session.overlay.resize" { return ay_command(mut app, cmd, k, args, now_ns) }
     match cmd {
-        "session.overlay.open" => return .Fail(if a.pane.is_empty() { "overlay already open" } else { "pane overlay already open" }),
+        "session.overlay.open" => return .Fail(if a.web.hidden { "overlay hidden" } else if a.pane.is_empty() { "overlay already open" } else { "pane overlay already open" }),
         "session.overlay.result" => return .Fail("overlay still running"),
         "session.overlay.close" => aw_end(mut app, k, .None, "canceled"),
         "session.overlay.resize" => {
-            if !wk_shows(app, a.viewer, a.session) { return .Fail("the viewer showing this overlay is gone") }
+            if !wk_shows(app, a.viewer, a.session) { return .Fail(AY_GONE) }
             let points: TrPoints = ov_points(args)
             let axis: bool = points != TrPoints {} && ca_f64(args, "sizePercent") is .None
             if axis {
@@ -126,6 +142,7 @@ priv fn aw_command(mut app: BtApp, cmd: str, at: CaAt, k: u64, args: std.json.Do
             } else {
                 app.agent.remote.away[k].percent = ca_u64(args, "sizePercent") ?? 0u64
                 app.agent.remote.away[k].points = points
+                app.agent.remote.away[k].web.fit = false
             }
         }
         "session.overlay.text" | "session.overlay.copy" => return .Fail(AW_THERE),
@@ -157,30 +174,46 @@ priv fn aw_restarted(mut app: BtApp, session: str, pane: str) {
 
 /// What the attached Mac `viewer` says of the overlays it has. It says the same until the listing changes. Who names an
 /// overlay by its id is the Mac that has the offer, also under a new name after its connection was made again.
-priv fn aw_said(mut app: BtApp, viewer: str, said: std.json.DocNode, news: bool, now_ns: u64) needs { std.Log, std.sys.Random } {
+priv fn aw_said(mut app: BtApp, viewer: str, said: std.json.DocNode, news: bool, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(list) = said.get("views") else { return }
+    let asks: Vec<(str, u64, u64, str)> = Vec.new<(str, u64, u64, str)>()
     for n in 0..std.num.min(list.len(), 4u64 * WK_MAX_OPEN) {
         let .Some(e) = list.at(n) else { continue }
         let (id, offer): (str, u64) = (ca_str(e, "id") ?? "", ca_u64(e, "offer") ?? 0u64)
         let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.offer == offer) else { continue }
         let state: AwState = app.agent.remote.away[k].state
         let did: str = ca_str(e, "did") ?? ""
-        if (did == "open" || did == "waits") && wk_shows(app, viewer, app.agent.remote.away[k].session) { app.agent.remote.away[k].viewer = viewer.clone() }
+        // A connection made again has a new name, and the old one can go on saying for a while what it said last.
+        let later: bool = (wk_viewer(app, viewer) ?? 0u64) >= (wk_viewer(app, app.agent.remote.away[k].viewer) ?? 0u64)
+        let shows: bool = wk_shows(app, viewer, app.agent.remote.away[k].session)
+        if (did == "open" || did == "waits") && shows {
+            ay_named(mut app, k, viewer)
+            if later { app.agent.remote.away[k].viewer = viewer.clone() }
+        }
         match did {
-            "open" => {}
+            // A page has no `__run` that would take it.
+            "open" => if app.agent.remote.away[k].web.page is .Some(_) {
+                if state == .Offered { app.agent.remote.away[k].state = .Runs; app.agent.remote.away[k].gone_ns = 0u64 }
+                if app.agent.remote.away[k].viewer == viewer { for q in ay_said(mut app, k, e) { asks.push((id.clone(), offer, q.0, q.1.clone())) } }
+            },
             // Nobody but a Mac shows what a host without windows has, so there is time.
             "waits" => if state == .Offered && app.serving { app.agent.remote.away[k].since_ns = now_ns },
             "refuse" if state == .Offered => { let _ = aw_untaken(mut app, k, app.agent.remote.away[k].key.clone()) },
+            // The user there closed the row, not the page.
+            "gone" if app.agent.remote.away[k].web.page is .Some(_) => aw_back(mut app, k, ""),
             // Its `__run` has said before how the program ended, unless that was cut off.
             "refuse" | "closed" => aw_end(mut app, k, .None, "canceled"),
             _ => if news { wk_note("an attached Mac did with an overlay what this app does not know") },
         }
     }
+    // Each of them can open and close overlays.
+    for q in asks { ay_asked(mut app, q.0, q.1, q.2, q.3, mux, now_ns) }
 }
 
 /// The Mac that has the lead `key` did not take the item `k`, and is not asked again. Where there is no window it could open
 /// in instead, that is its end, as in agterm: then `false`, and it is gone from the list.
-priv fn aw_untaken(mut app: BtApp, k: u64, key: str) -> bool needs { std.sys.Random } {
+priv fn aw_untaken(mut app: BtApp, k: u64, key: str) -> bool needs { std.sys.Random, std.Log } {
+    if app.serving && app.agent.remote.away[k].web.page is .Some(_) { wk_note("a page was not opened on the other Mac, and there is no window here") }
     if app.serving { aw_end(mut app, k, .None, "launch-failed"); return false }
     aw_back(mut app, k, key)
     true
@@ -188,6 +221,7 @@ priv fn aw_untaken(mut app: BtApp, k: u64, key: str) -> bool needs { std.sys.Ran
 
 /// Nobody has the item `k` any more, and what is said of the last offer counts no more.
 priv fn aw_back(mut app: BtApp, k: u64, barred: str) needs { std.sys.Random } {
+    ay_drop(mut app, k, AY_GONE)
     app.agent.remote.away[k].id = bt_fresh_id()
     app.agent.remote.away[k].barred = barred.clone()
     app.agent.remote.away[k].viewer = ""
@@ -209,7 +243,22 @@ priv fn aw_move(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool ne
     let over: Option<PaneId> = wk_pane(app.wins[wi].model.tree.sessions[si], a.pane)
     if !a.pane.is_empty() && over is .None { aw_end(mut app, k, .None, "canceled"); return false }
     let there: bool = wk_shows(app, a.viewer, a.session)
+    ay_late(mut app, k, now_ns)
     match a.state {
+        .Runs if a.web.page is .Some(_) => {
+            if !there {
+                // The connection may be made again.
+                if a.gone_ns == 0u64 { app.agent.remote.away[k].gone_ns = now_ns; return true }
+                if dm_elapsed_ns(a.gone_ns, now_ns) < AW_TAKE_NS { return true }
+            } else {
+                app.agent.remote.away[k].gone_ns = 0u64
+                let to: Option<WkRoute> = wk_route(app, wi, si, over)
+                if to is .Some(r) && (r.viewer == a.viewer || a.web.names.contains(r.viewer)) { app.agent.remote.away[k].key = r.key.clone(); return true }
+                // It follows the lead, to a Mac that can have it.
+                if match to { .Some(r) => !aw_fits(app, r.viewer), .None => app.serving } { return true }
+            }
+            aw_back(mut app, k, "")
+        }
         .Over => {
             // A short break of the connection does not take the last screen away there.
             if there { app.agent.remote.away[k].look_ns = now_ns } else if dm_elapsed_ns(a.look_ns, now_ns) >= AW_TAKE_NS { let _ = app.agent.remote.away.try_remove(k); return false }
@@ -235,6 +284,8 @@ priv fn aw_move(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool ne
     if wk_route(app, wi, si, over) is .Some(to) && to.key != app.agent.remote.away[k].barred && aw_fits(app, to.viewer) {
         app.agent.remote.away[k].viewer = to.viewer.clone()
         app.agent.remote.away[k].key = to.key.clone()
+        app.agent.remote.away[k].web.names.clear()
+        ay_named(mut app, k, to.viewer)
         app.agent.remote.away[k].offer += 1u64
         app.agent.remote.away[k].state = .Offered
         app.agent.remote.away[k].since_ns = now_ns
@@ -243,9 +294,12 @@ priv fn aw_move(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool ne
     // It takes the keys, so it does not come up in the middle of a word.
     let slot: TrSlot = match over { .Some(p) => .Pane(p), .None => .Session }
     if app.serving || wo_typing(app, now_ns) || tr_cover_in(app.wins[wi].model.tree.sessions[si], slot) is .Some(_) { return true }
+    let barred: str = app.agent.remote.away[k].barred.clone()
     let _ = app.agent.remote.away.try_remove(k)
     app.wins[wi].model.dirty = true
-    if !ca_open_slot(mut app, CaAt { wi, i: si }, slot, a.cwd, a.command, a.hold, a.percent, mux, now_ns, a.points, a.color) { aw_record(mut app, wi, si, a.pane, .None, "launch-failed"); return false }
+    if a.web.page is .Some(_) {
+        ay_home(mut app, wi, si, slot, AwItem { barred, ..a.clone() }, mux, now_ns)
+    } else if !ca_open_slot(mut app, CaAt { wi, i: si }, slot, a.cwd, a.command, a.hold, a.percent, mux, now_ns, a.points, a.color) { aw_record(mut app, wi, si, a.pane, .None, "launch-failed"); return false }
     if a.follow && sn_follows(app.wins[wi].model.tree, si) { bt_show_tab(mut app, app.wins[wi].model.win_id, app.wins[wi].model.tree.sessions[si].tab, mux, now_ns) }
     false
 }
@@ -256,6 +310,10 @@ priv fn aw_due_ns(app: BtApp, now_ns: u64) -> Option<u64> {
     for a in app.agent.remote.away {
         let at: Option<u64> = match a.state {
             .Offered => .Some(a.since_ns + AW_TAKE_NS),
+            .Runs if a.web.page is .Some(_) => {
+                let late: Option<u64> = ay_late_ns(a.web)
+                if a.gone_ns == 0u64 { late } else { .Some(std.num.min(late ?? std.u64.MAX, a.gone_ns + AW_TAKE_NS)) }
+            }
             .Taken | .Runs => .Some(a.look_ns + AW_LOOK_NS),
             .Over => .Some(a.look_ns + AW_TAKE_NS),
             .Waits => if app.serving { .None } else { wo_quiet_ns(app, now_ns) },
@@ -274,12 +332,13 @@ priv fn aw_list(app: BtApp, viewer: str) -> str {
     w.begin_object()
     w.key("views")
     w.begin_array()
+    let room: u64 = AY_MAX_BYTES
     for a in app.agent.remote.away {
         if a.viewer != viewer { continue }
         w.begin_object()
         w.field_str("id", a.id)
         w.field_u64("offer", a.offer)
-        w.field_str("kind", "run")
+        w.field_str("kind", if a.web.page is .Some(_) { "page" } else { "run" })
         w.field_str("session", a.session)
         if !a.pane.is_empty() { w.field_str("daemon", kp_name(a.pane)) }
         if a.hold { w.field_bool("wait", true) }
@@ -287,6 +346,7 @@ priv fn aw_list(app: BtApp, viewer: str) -> str {
         if a.points.wide > 0u64 { w.field_u64("width", a.points.wide) }
         if a.points.tall > 0u64 { w.field_u64("height", a.points.tall) }
         if !a.color.is_empty() { w.field_str("color", a.color) }
+        ay_node(mut w, a.web, mut room)
         w.end_object()
     }
     w.end_array()
@@ -308,6 +368,7 @@ priv fn aw_run(mut app: BtApp, id: str, args: std.json.DocNode, now_ns: u64) -> 
     let offer: u64 = li_number(ca_str(args, "offer") ?? "") ?? 0u64
     let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.offer == offer) else { return .Fail("this overlay is over") }
     let a: AwItem = app.agent.remote.away[k].clone()
+    if a.web.page is .Some(_) { return .Fail("this overlay has no program") }
     let did: str = ca_str(args, "did") ?? ""
     if did == "take" {
         if a.state != .Offered || dm_elapsed_ns(a.since_ns, now_ns) >= AW_TAKE_NS { return .Fail("this overlay is not to be taken any more") }

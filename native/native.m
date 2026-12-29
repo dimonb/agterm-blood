@@ -574,6 +574,8 @@ static const size_t kHole = 6;
 // never does. Within the site shown it is taken at once, since a document can change its own address too.
 @property(strong) NSURL *shown;
 @property(copy) NSString *session, *window;
+/// Whether the document on screen is one that the app itself loaded. Of a page of another Mac only that one can ask its Mac.
+@property BOOL given;
 /// The request that the next files answer, and which one it is. While `saving`, the app saves a picture for it.
 @property(copy) void (^files)(id, NSString *);
 @property uint64_t turn;
@@ -595,11 +597,17 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     post(page.host, page.wake, e);
 }
 
-static const void *kLoad = &kLoad;
+static const void *kLoad = &kLoad, *kGiven = &kGiven;
 
 /// Marks a navigation as part of the load `number`.
 static void number_load(WKNavigation *n, uint64_t number) {
     if (n) objc_setAssociatedObject(n, kLoad, @(number), OBJC_ASSOCIATION_RETAIN);
+}
+
+/// The same for a load that the app starts.
+static void give_load(WKNavigation *n, uint64_t number) {
+    number_load(n, number);
+    if (n) objc_setAssociatedObject(n, kGiven, @YES, OBJC_ASSOCIATION_RETAIN);
 }
 
 /// Of which load a navigation is: WebKit can still report the end of one after the app has asked for the next. One without a
@@ -610,6 +618,9 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     return [a.scheme.lowercaseString isEqual:b.scheme.lowercaseString] && [a.host.lowercaseString isEqual:b.host.lowercaseString] &&
            (a.port ?: @0).intValue == (b.port ?: @0).intValue;
 }
+
+/// The most that a page of another Mac may ask at once: `AY_MAX_LINE`.
+static const NSUInteger kMostAsked = 65536;
 
 @implementation AgbPage
 /// Where the page is. One that may go to other sites counts as there once their document shows.
@@ -664,6 +675,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 }
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
     if (self.flags & AgbAccept) [self endFiles:@"document changed"];
+    self.given = n && objc_getAssociatedObject(n, kGiven) != nil;
+    if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
     self.shown = w.URL;
     [self report];
 }
@@ -703,6 +716,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 /// frame goes: change both together.
 - (BOOL)astray:(NSURL *)url {
     if (!(self.flags & AgbAway) || url.isFileURL) return NO;
+    // The port that ssh forwards for this page: the app loads no other address of the loopback.
+    if (self.home && !self.home.isFileURL && same_site(url, self.home)) return NO;
     NSString *host = [url.host.lowercaseString ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
     struct in_addr four;
     struct in6_addr six;
@@ -768,6 +783,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
     [self endFiles:@"page closed"];
     self.shown = nil;
+    self.given = NO;
+    if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
     [self report];
     emit(self, @"failed", @{ @"load" : @(self.load), @"error" : @"the page's process ended" });
 }
@@ -797,7 +814,18 @@ static BOOL same_site(NSURL *a, NSURL *b) {
         emit(self, @"view", m.body);
         return reply(@YES, nil);
     }
+    if (self.flags & AgbAway) {
+        // It is for that Mac, which puts in what is missing. Nothing of it runs here.
+        if (!self.given) return reply(nil, @"this document cannot ask the other Mac");
+        NSData *line = [NSJSONSerialization dataWithJSONObject:m.body options:0 error:nil];
+        if (line.length > kMostAsked) return reply(nil, @"the request is too large");
+        uint64_t rid = g_next_reply++;
+        g_replies[@(rid)] = reply;
+        emit(self, @"asks", @{ @"reply" : @(rid), @"line" : [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding] });
+        return;
+    }
     NSMutableDictionary *req = [m.body mutableCopy];
+    // `AY_BARRED` and `ay_run` say the same for a page that another Mac shows: change both together.
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
     if ([@[ @"session.overlay.page", @"window.input", @"job.done", @"install.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
@@ -1075,34 +1103,69 @@ static NSString *picture_kind(NSData *d) {
 
 static BOOL is_pdf(NSData *d) { return d.length >= 5 && !memcmp(d.bytes, "%PDF-", 5); }
 
-/// Lets a page reach no server. Its own policy, in the text, cannot stop the hints to connect to a site early or to look up its
-/// name, which WebKit holds only against such a list. Without the list the page is not shown.
-static void load_sealed(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
-    static WKContentRuleList *list;
+/// Loads a page under the list of blocked addresses `name`, which `rules` makes when it is needed first. Without the list the
+/// page is not shown. `keep` it on disk too, for the next run.
+static void load_guarded(AgbPage *p, NSString *name, BOOL keep, NSArray * (^rules)(void), WKNavigation * (^load)(WKWebView *)) {
+    static NSMutableDictionary<NSString *, WKContentRuleList *> *lists;
+    if (!lists) lists = [NSMutableDictionary new];
     __weak AgbPage *page = p;
     uint64_t number = p.load;
     void (^show)(void) = ^{
         AgbPage *open = page;
         // The list takes a while the first time, and another load may have come since.
         if (!open || !g_pages[@(open.ident)] || open.load != number) return;
-        if (!list) {
+        if (!lists[name]) {
             emit(open, @"failed", @{ @"load" : @(number), @"error" : @"the network filter of this page could not be made" });
             return;
         }
         [open.web.configuration.userContentController removeAllContentRuleLists];
-        [open.web.configuration.userContentController addContentRuleList:list];
-        number_load(load(open.web), number);
+        [open.web.configuration.userContentController addContentRuleList:lists[name]];
+        give_load(load(open.web), number);
     };
-    if (list) return show();
-    NSMutableArray *rules = [NSMutableArray new];
-    for (NSString *scheme in @[ @"^https?://", @"^wss?://", @"^ftps?://" ])
-        [rules addObject:@{ @"trigger" : @{ @"url-filter" : scheme }, @"action" : @{ @"type" : @"block" } }];
-    NSString *source = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:rules options:0 error:nil] encoding:NSUTF8StringEncoding];
-    [WKContentRuleListStore.defaultStore compileContentRuleListForIdentifier:@"agterm-blood.sealed" encodedContentRuleList:source
+    if (lists[name]) return show();
+    NSString *source = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:rules() options:0 error:nil] encoding:NSUTF8StringEncoding];
+    [WKContentRuleListStore.defaultStore compileContentRuleListForIdentifier:name encodedContentRuleList:source
         completionHandler:^(WKContentRuleList *made, NSError *e) {
-            if (made) list = made;
+            if (made) lists[name] = made;
+            if (!keep) [WKContentRuleListStore.defaultStore removeContentRuleListForIdentifier:name completionHandler:^(NSError *gone) {}];
             show();
         }];
+}
+
+static NSDictionary *rule(NSString *filter, NSString *action) {
+    return @{ @"trigger" : @{ @"url-filter" : filter }, @"action" : @{ @"type" : action } };
+}
+
+/// Lets a page reach no server. Its own policy, in the text, cannot stop the hints to connect to a site early or to look up its
+/// name, which WebKit holds only against such a list.
+static void load_sealed(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
+    load_guarded(p, @"agterm-blood.sealed", YES, ^{
+        return @[ rule(@"^https?://", @"block"), rule(@"^wss?://", @"block"), rule(@"^ftps?://", @"block") ];
+    }, load);
+}
+
+/// Loads a page. One of another Mac gets nothing from this Mac's loopback, whatever asks for it: `astray:` is for where the page
+/// goes, and this for what it fetches. Only the port that ssh forwards for it is open. A name of somebody's own that leads to
+/// the loopback is not seen here.
+static void load_fenced(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
+    if (!(p.flags & AgbAway)) { give_load(load(p.web), p.load); return; }
+    NSURL *home = p.home;
+    p.home = nil;
+    BOOL own = [p astray:home];
+    p.home = home;
+    NSString *site = own ? [NSString stringWithFormat:@"%@:%@", home.host.lowercaseString, home.port ?: @80] : @"";
+    load_guarded(p, [@"agterm-blood.fence" stringByAppendingString:site], !own, ^{
+        NSMutableArray *rules = [NSMutableArray new];
+        for (NSString *host in @[ @"localhost\\.?[:/]", @"[^/:@]*\\.localhost\\.?[:/]", @"127\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]", @"0\\.0\\.0\\.0[:/]",
+                                  @"\\[::1?\\]", @"\\[::ffff:7f", @"\\[::ffff:0:0\\]" ])
+            [rules addObject:rule([@"^[a-z]+://([^/@]*@)?" stringByAppendingString:host], @"block")];
+        if (own) {
+            NSString *name = [home.host containsString:@":"] && ![home.host hasPrefix:@"["] ? [NSString stringWithFormat:@"[%@]", home.host] : home.host;
+            NSString *open = [NSRegularExpression escapedPatternForString:[NSString stringWithFormat:@"%@:%@/", name.lowercaseString, home.port ?: @80]];
+            for (NSString *scheme in @[ @"^https?://", @"^wss?://" ]) [rules addObject:rule([[scheme stringByAppendingString:@"([^/@]*@)?"] stringByAppendingString:open], @"ignore-previous-rules")];
+        }
+        return rules;
+    }, load);
 }
 
 /// `kind`: 0 the text itself, 1 a file read from inside `grant`, 2 a web address, 3 a text that reaches no server,
@@ -1111,9 +1174,10 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     p.load = number;
+    __weak AgbPage *page = p;
     NSString *text = str(source, source_len);
     if (kind == 0) {
-        number_load([p.web loadHTMLString:text baseURL:nil], number);
+        load_fenced(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
     } else if (kind == 3) {
         load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
     } else if (kind == 4) {
@@ -1132,11 +1196,11 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     } else if (kind == 1) {
         p.home = [NSURL fileURLWithPath:text];
         p.grant = [NSURL fileURLWithPath:str(grant, grant_len) isDirectory:![str(grant, grant_len) isEqual:text]];
-        number_load([p.web loadFileURL:p.home allowingReadAccessToURL:p.grant], number);
+        load_fenced(p, ^(WKWebView *web) { return [web loadFileURL:page.home allowingReadAccessToURL:page.grant]; });
     } else {
         p.home = [NSURL URLWithString:text];
         if (!p.home) return 0;
-        number_load([p.web loadRequest:[NSURLRequest requestWithURL:p.home]], number);
+        load_fenced(p, ^(WKWebView *web) { return [web loadRequest:[NSURLRequest requestWithURL:page.home]]; });
     }
     return 1;
 }
@@ -1192,7 +1256,7 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     AgbPage *p = g_pages[@(ident)];
     if (!p.web.backForwardList.currentItem) return 0;
     p.load = number;
-    number_load([p.web reload], number);
+    if (p.given) give_load([p.web reload], number); else number_load([p.web reload], number);
     return 1;
 }
 

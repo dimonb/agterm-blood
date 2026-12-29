@@ -53,12 +53,19 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   ends is gone, not kept closed.
 > - Refused: `--op-id` and `--attach-pending`.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
-> - A page over a session that another Mac shows opens on the session's own Mac only, and so does a program that no
->   other Mac has shown for 30 seconds, or could not show; on a host with `--serve` it ends as `launch-failed`. `session
->   progress` does not reach a program that another Mac shows. A `--sound` plays on the session's own Mac, and
->   `--follow` selects no row and raises no window on another Mac. A picker for another Mac waits there until its user
->   works in a session of this one. No question or picker for another Mac opens over a page there by itself: a strip offers
->   it, a click on Show opens it, and until then `tree` there has it with `waiting`.
+> - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
+>   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
+>   opened has `agterm.request` there, not one it leads to, with 20 requests in a second for all pages of a Mac together,
+>   and 64 KB for each and its answer. It waits while its session has another page open there. `--persistent` does nothing
+>   there for an address on the loopback, and of another web address `tree` on the session's own Mac has no `title` and
+>   `page`. A page that no other Mac can show opens on the session's own Mac; on a host with `--serve` it ends as `dismissed`.
+>   A followed log shows its end as it was when it opened there.
+> - A program opens on the session's own Mac when no other Mac has shown it for 30 seconds, or could not show; on a
+>   host with `--serve` it ends as `launch-failed`. `session progress` does not reach a program that another Mac
+>   shows. A `--sound` plays on the session's own Mac, and `--follow` selects no row and raises no window on another
+>   Mac. A picker for another Mac waits there until its user works in a session of this one. No question or picker for
+>   another Mac opens over a page there by itself: a strip offers it, a click on Show opens it, and until then `tree` there
+>   has it with `waiting`.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another
 >   Mac follows no links between markdown files and takes no dropped files. A log clicked in a session of another Mac shows its end
 >   as it was then: `session overlay follow on` is refused for it, and `session overlay reload` reads it again.
