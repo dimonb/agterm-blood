@@ -388,6 +388,8 @@ priv fn bt_exec_action(
 ) needs { BtHost } {
     cm_action(mut app, win_id, action, now_ns)
     if rn_action(mut app, win_id, action, now_ns) || ak_action(mut app, win_id, action, now_ns) { return }
+    // A name just typed for another Mac's session goes first: the action may close the session.
+    rm_todo(mut app, mux, now_ns)
     match action {
         .Unbound => {}
         .NewTab => bt_exec_new_tab(mut app, win_id, mux, now_ns),
@@ -401,10 +403,7 @@ priv fn bt_exec_action(
                 }
             }
         }
-        .CloseWindow => {
-            rn_end_all(mut app, mux, now_ns)
-            bt_request_close_window(mut app, win_id, mux, now_ns)
-        }
+        .CloseWindow => bt_request_close_window(mut app, win_id, mux, now_ns),
         .QuitApp => bt_request_quit(mut app, mux, now_ns),
         .NextTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -615,7 +614,7 @@ priv fn bt_exec_action(
         .FontIncrease | .FontDecrease | .FontReset => {
             let dir: i32 = match action { .FontIncrease => 1i32, .FontDecrease => -1i32, _ => 0i32 }
             let page: bool = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { pg_zooms(app.wins[wi].model) } else { false }
-            if page { pg_zoom(mut app, win_id, dir, mux, now_ns) } else { bt_font_step(mut app, win_id, dir, mux, now_ns) }
+            if page { pg_zoom(mut app, win_id, dir, mux, now_ns) } else { fz_focused(mut app, win_id, dir, mux, now_ns) }
         }
         .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
         .JumpPrevPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(-1i64), mux, now_ns),
@@ -684,7 +683,7 @@ priv fn bt_exec_request(
                     return
                 }
             },
-            "editKeymap" | "editHooks" | "editRemotes" => { ed_open(mut app, wi, row.0, mux, now_ns); return }
+            "editKeymap" | "editHooks" | "editGhosttyConfig" | "editRemotes" => { ed_open(mut app, wi, row.0, mux, now_ns); return }
             "rename_window" => { bt_ask_window_name(mut app.wins[wi].model); return }
             "delete_window" => { bt_request_delete_window(mut app, front, mux, now_ns); return }
             // In the same window as from the menu Open Recent.
@@ -843,7 +842,7 @@ priv fn bt_handle_msg(
         | .ToggleFollowFromActive | .ResetStatusLook | .ToggleNoteBanners | .ToggleNoteBadges | .PickBadgeReset(_)
         | .PickDockBounce(_) | .PickNoteSound(_) | .PickSnoozeWake(_) | .OpenNoteSettings | .CycleNewDir | .ChooseNewDir | .ToggleNewAfter
         | .ChooseConfigDir | .DefaultConfigDir | .PickLayout(_) | .CycleLayoutMode
-        | .CycleRestore | .ToggleConfirmQuit | .ToggleCloseUndo | .StepScrollSpeed(_) | .ToggleClickFolds | .CycleFlaggedLayout
+        | .CycleRestore | .ToggleConfirmQuit | .ToggleCloseUndo | .ToggleGhosttyConfig | .StepScrollSpeed(_) | .ToggleClickFolds | .CycleFlaggedLayout
         | .CycleSessionInfo | .ToggleSidebarActive | .StepQuickSize(_) | .ToggleAttentionButton | .CycleCursorShape | .StepBlur(_)
         | .ToggleIgnoreReduced | .StepSidebarTint(_) | .StepSidebarFont(_) | .StepInterfaceFont(_) | .ToggleDensity | .CycleWorkspaceWeight
         | .ToggleElement(_) | .ToggleFollowSystem | .EditThemeSide(_) => bt_change_setting(mut app, win_id, msg, mux, now_ns),
@@ -1136,7 +1135,8 @@ priv fn bt_forward_ev_to_pane(
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return }
     if le_covered(app.wins[wi].model.panes[pi]) { return }
-    let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: now_ns, ..bh_scroll(ev, app.cfg.scroll_speed) }
+    let speed: f64 = gy_scroll(app.cfg)
+    let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: now_ns, ..bh_scroll(ev, speed, mut app.wins[wi].scroll_rest) }
     let inp_opt: Option<ui.terminal.PaneInput> = bt_translate_pane_ev(
         mut app.wins[wi],
         pi,
@@ -1612,7 +1612,6 @@ priv fn bt_reopen(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost }
 priv fn bt_quit_event(
     mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
-    rn_end_all(mut app, mux, now_ns)
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if (ev.mods & bt_UI_QUIT_APP) != 0u32 {
         if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) || app.quit_prompted_this_tick {
@@ -1652,13 +1651,7 @@ priv fn bt_resized(
             next_scale
         }
         if next_scale != cur_scale {
-            let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
-            let font_size: f32 = ch_clamp_f32(app.cfg.font_size, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32())
-            let pi: u64 = 0u64
-            while pi < app.wins[wi].model.panes.len() {
-                app.wins[wi].model.panes[pi].state.set_metrics(metrics, font_size)
-                pi += 1u64
-            }
+            fz_apply(mut app.wins[wi], app.cfg, app.is_headless)
         }
         let _ = bt_scene_input(mut app.wins[wi], ev, 0.0, 0.0)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)

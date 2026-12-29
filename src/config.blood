@@ -187,6 +187,10 @@ priv struct BtConfig {
     priv layout: str = "",
     priv layout_mode: BtLayoutMode = .Lock,
     priv keys: Vec<BtKeybind> = [],
+    /// The user's own Ghostty config lies below `ghostty.conf`.
+    priv use_ghostty: bool = false,
+    /// What `config.toml` has no keys for.
+    priv term: GyTerm = GyTerm {},
 }
 
 priv struct BtConfigLoad {
@@ -527,6 +531,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
             .Str(s) => cfg.new_custom_dir = s.trim().clone(),
             _ => warnings.push("invalid value for new_session_custom_directory: expected string"),
         },
+        "use_ghostty_config" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.use_ghostty = v
+        },
         "config_directory" => match val {
             .Str(s) if cd_fits(s.trim()) => cfg.config_dir = s.trim().clone(),
             _ => warnings.push("invalid value for config_directory: expected an absolute path, or one from ~/"),
@@ -553,6 +560,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "scroll_speed" => if cfg_parse_toml_u64(val, key, 1u64, CFG_MAX_SCROLL_SPEED, mut warnings) is .Some(n) {
             cfg.scroll_speed = n
+            cfg.term.scroll = 0.0f64
         },
         "workspace_click_folds" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.click_folds = v
@@ -674,10 +682,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
                 let i: u64 = 0u64
                 while i < key_entries.len() {
                     match key_entries[i].value {
-                        .Str(action) => cfg.keys.push(BtKeybind {
-                            chord: key_entries[i].key.clone(),
-                            action: action.clone(),
-                        }),
+                        .Str(action) => cfg_upsert_keybind(mut cfg.keys, key_entries[i].key.clone(), action.clone()),
                         _ => warnings.push("invalid value for keys.${key_entries[i].key}: expected string"),
                     }
                     i += 1u64
@@ -689,8 +694,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
     }
 }
 
-priv fn cfg_decode_doc(doc: toml.Value) -> BtConfigLoad {
-    let cfg: BtConfig = cfg_default()
+priv fn cfg_decode_doc(doc: toml.Value, move cfg: BtConfig) -> BtConfigLoad {
     let warnings: Vec<str> = Vec.new<str>()
     let .Table(entries) = doc else {
         warnings.push("expected top-level TOML table")
@@ -706,14 +710,17 @@ priv fn cfg_decode_doc(doc: toml.Value) -> BtConfigLoad {
 
 /// Parses a canonical `bterm` TOML document into a validated `BtConfig` and non-fatal warnings.
 /// Returns `.Err` on syntactically invalid TOML; silently ignores unknown top-level keys.
-priv fn cfg_parse_toml(src: str) -> Result<BtConfigLoad, str> {
+priv fn cfg_parse_toml(src: str) -> Result<BtConfigLoad, str> { cfg_parse_toml_over(src, cfg_default()) }
+
+/// The same with `base` for what the document does not say.
+priv fn cfg_parse_toml_over(src: str, move base: BtConfig) -> Result<BtConfigLoad, str> {
     let parsed: Result<toml.Value, str> = try {
         .Ok(toml.parse(src)?)
     } catch {
         e => .Err(cfg_fmt_parse_error(e.line, e.col, e.msg)),
     }
     match move parsed {
-        .Ok(doc) => .Ok(cfg_decode_doc(doc)),
+        .Ok(doc) => .Ok(cfg_decode_doc(doc, move base)),
         .Err(msg) => .Err(msg),
     }
 }
@@ -924,6 +931,14 @@ priv fn cfg_upsert_keybind(mut keys: Vec<BtKeybind>, move chord: str, move actio
     }
 }
 
+/// A chord and its action. The chord may be of the key `=` itself: `super+ctrl+==action`, `==action`.
+priv fn cfg_split_keybind(val: str) -> Option<(str, str)> {
+    let vn: u64 = val.len()
+    let eq_pos: u64 = std.text.find_byte_in(val, 0u64, vn, '=')
+    if eq_pos + 1 < vn && val.byte(eq_pos + 1) == '=' && (eq_pos == 0 || val.byte(eq_pos - 1) == '+' || val.byte(eq_pos - 1) == ':') { eq_pos += 1 }
+    if eq_pos < vn { .Some((val[0u64..eq_pos].trim(), val[(eq_pos + 1u64)..vn].trim_start())) } else { .None }
+}
+
 priv fn cfg_apply_ghostty_entry(
     mut cfg: BtConfig,
     mut warnings: Vec<str>,
@@ -951,6 +966,7 @@ priv fn cfg_apply_ghostty_entry(
             "cursor-style-blink" => cfg.cursor_blink = def.cursor_blink,
             "cursor-style" => cfg.cursor_shape = def.cursor_shape,
             "background-blur" => cfg.background_blur = def.background_blur,
+            "clipboard-write" => cfg.clipboard_write = def.clipboard_write,
             "font-feature" => {
                 cfg.font_features.clear()
                 feat_capped = false
@@ -1050,6 +1066,10 @@ priv fn cfg_apply_ghostty_entry(
                 warnings.push("ignored Ghostty value for right-click-action: a right click can only paste or do nothing here")
             }
         },
+        "clipboard-write" => match cfg_parse_clipboard_policy(val) {
+            .Some(p) => cfg.clipboard_write = p,
+            .None => warnings.push("clipboard-write is ask, allow or deny"),
+        },
         "cursor-style" => match cfg_parse_cursor(val) {
             .Some(.Some(s)) => cfg.cursor_shape = .Some(s),
             _ => warnings.push("invalid Ghostty value for cursor-style: expected block, bar, or underline"),
@@ -1075,24 +1095,8 @@ priv fn cfg_apply_ghostty_entry(
             if val.eq_ignore_ascii_case("clear") {
                 cfg.keys.clear()
             } else {
-                let vn: u64 = val.len()
-                let eq_pos: u64 = std.text.find_byte_in(val, 0u64, vn, '=')
-                // Ghostty formats chords targeting the '=' key as 'super+ctrl+==action' or '==action';
-                // advance past the key '=' when it starts the chord or follows '+' or a prefix ':'.
-                if eq_pos + 1 < vn
-                    && val.byte(eq_pos + 1) == '='
-                    && (eq_pos == 0 || val.byte(eq_pos - 1) == '+' || val.byte(eq_pos - 1) == ':')
-                {
-                    eq_pos += 1
-                }
-                if eq_pos < vn {
-                    let chord: str = val[0u64..eq_pos].trim()
-                    if chord.len() == 0u64 {
-                        warnings.push("ignored Ghostty keybind with empty chord")
-                    } else {
-                        let action: str = val[(eq_pos + 1u64)..vn].trim_start()
-                        cfg_upsert_keybind(mut cfg.keys, move chord, move action)
-                    }
+                if cfg_split_keybind(val) is .Some((chord, action)) {
+                    if chord.is_empty() { warnings.push("ignored Ghostty keybind with empty chord") } else { cfg_upsert_keybind(mut cfg.keys, move chord, move action) }
                 } else {
                     warnings.push("invalid Ghostty keybind: expected chord=action")
                 }
@@ -1104,8 +1108,9 @@ priv fn cfg_apply_ghostty_entry(
 
 /// Imports a Ghostty key-value config file into a `BtConfig`, recording warnings for unknown or
 /// malformed entries without failing.
-priv fn cfg_import_ghostty(src: str) -> BtConfigLoad {
+priv fn cfg_import_ghostty(src: str, write: BtClipboardPolicy = .Allow) -> BtConfigLoad {
     let cfg: BtConfig = cfg_default()
+    cfg.clipboard_write = write
     let warnings: Vec<str> = Vec.new<str>()
     let feat_capped: bool = false
     let lines: Vec<str> = std.text.lines(src)
@@ -1318,9 +1323,12 @@ priv fn cfg_render_toml(cfg: BtConfig) -> str {
         elements: _,
         attention_button,
         config_dir,
+        use_ghostty,
         layout,
         layout_mode,
         keys,
+        // It has no keys for this.
+        term: _,
     } = cfg
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
     cfg_push_kv_str(mut out, "theme", theme)
@@ -1387,6 +1395,7 @@ priv fn cfg_render_toml(cfg: BtConfig) -> str {
     for shown in [false, true] { out.push_str("${el_key(shown)} = ${el_list(cfg, shown)}\n") }
     cfg_push_kv_bool(mut out, "attention_button", attention_button)
     cfg_push_kv_str(mut out, "config_directory", config_dir)
+    cfg_push_kv_bool(mut out, "use_ghostty_config", use_ghostty)
     cfg_push_kv_str(mut out, "keyboard_layout", layout)
     cfg_push_kv_str(mut out, "keyboard_layout_mode", cfg_layout_mode_str(layout_mode))
     if keys.len() > 0u64 {
