@@ -1,5 +1,6 @@
 // The parts of AppKit that Blood's window library has no call for: web pages over a session, and window
-// placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
+// placement. Everything runs on the UI thread. What happens later comes back
+// through one event queue, read by `agb_event`. A call that answers with bytes at once leaves them by `agb_answer`.
 #include <sys/stat.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AppKit/AppKit.h>
