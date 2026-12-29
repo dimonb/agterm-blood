@@ -1,0 +1,204 @@
+/// Whose a key is while it is down. A press belongs to what took it: a list, a question, the terminal in focus. What closed
+/// or opened meanwhile gets neither its repeats nor its release, as in agterm, where the monitor of the keyboard owns each
+/// physical press that it claimed. The one place that says so, for every part of the app.
+namespace bterm
+
+/// What has the keyboard of a window.
+@derive(Eq, Show)
+priv enum HkFront {
+    Terminal,
+    /// The list or the prompt with this field, see `BtWinModel.field_no`.
+    List(u64),
+    /// The actions of a row of that list.
+    Actions(u64),
+    /// The menu of a row, or its submenu.
+    Menu(bool),
+    Pop,
+    Settings,
+    Confirm,
+    Dash,
+    /// The name typed in a row of the sidebar.
+    Row,
+    Ask(str),
+    Find(PaneId),
+}
+
+/// Who took a press.
+@derive(Eq, Show)
+priv enum HkBy {
+    /// The app, with this in front.
+    App(HkFront),
+    /// A sequence of `keymap.conf`.
+    Sequence,
+    /// The list of ⌃Tab.
+    Switcher,
+    /// The terminal, and whether its program was sent something for it.
+    Pane { pane: PaneId, saw: bool },
+}
+
+priv struct HkHold {
+    priv key: LdKey,
+    priv win: u64,
+    priv by: HkBy,
+    /// The terminal in focus then.
+    priv at: Option<PaneId>,
+    /// The character it came as, 0 for a key.
+    priv typed: i32,
+    /// Which key typed that is not known: its release may have any name.
+    priv nameless: bool,
+}
+
+/// The window, what was in front in it, and the terminal in focus.
+@derive(Eq)
+priv struct HkWrote {
+    priv win: u64,
+    priv front: HkFront,
+    priv at: Option<PaneId>,
+}
+
+priv struct HkState {
+    /// The keys that are down, the last press at the end.
+    priv keys: Vec<HkHold> = Vec.new<HkHold>(),
+    /// Whether the event on its way is the press of that last one.
+    priv fresh: bool = false,
+    /// Where an input method wrote last, until another key is known to go down or up, or the keyboard goes elsewhere. It
+    /// keeps the presses it uses to itself, and the repeats of one that ends the writing come as those of a key that nobody pressed.
+    priv ime: Option<HkWrote> = .None,
+}
+
+/// More keys than fingers: some releases got lost.
+priv const HK_MOST: u64 = 16u64
+
+/// Where an event goes after `hk_event`.
+@derive(Copy, Eq, Show)
+priv enum HkGo {
+    /// To whatever has the keyboard.
+    On,
+    /// A repeat for the terminal that has its press, whatever the key is bound to by now.
+    Shell,
+    /// A repeat that may do an action of the app and is nothing else to anyone. With `types` also one that sends text.
+    Act { types: bool },
+    Nowhere,
+}
+
+/// In the order in which `bt_host_event` asks them.
+priv fn hk_front(m: BtWinModel) -> HkFront {
+    match m.overlay {
+        .None => if m.dash is .Some(_) && m.ask is .None { return .Dash },
+        .Palette { .. } => return if pl_menu_shown(m) { .Actions(m.field_no) } else { .List(m.field_no) },
+        .Prompt { .. } => return .List(m.field_no),
+        .Menu(open) => return .Menu(match open.under { .Some(u) => u.picked is .Some(_), .None => false }),
+        .Pop { .. } => return .Pop,
+        .Settings { .. } => return .Settings,
+        .Confirm { .. } => return .Confirm,
+    }
+    if m.rename is .Some(_) { return .Row }
+    if ak_shown(m) is .Some(at) { return .Ask(match ak_of(m, at) { .Some(a) => a.id.clone(), .None => "" }) }
+    if fi_typed(m) is .Some(pi) { return .Find(m.panes[pi].id) }
+    .Terminal
+}
+
+priv fn hk_wrote(m: BtWinModel) -> HkWrote { HkWrote { win: m.win_id, front: hk_front(m), at: ly_active_pane(m.ws) } }
+
+/// Whether it lies over the window, so that no action of a key held since before belongs there.
+priv fn hk_sheet(f: HkFront) -> bool { !(f is .Terminal) && !(f is .Row) && !(f is .Ask(_)) && !(f is .Find(_)) }
+
+priv fn hk_find(h: HkState, key: LdKey) -> Option<u64> {
+    for i in 0..h.keys.len() { if ld_same(h.keys[i].key, key) { return .Some(i) } }
+    .None
+}
+
+/// Whether nothing tells which key a press was. A Mac names each key of the layout, and 0 is one of them. Elsewhere typed
+/// text says nothing of its key.
+priv fn hk_nameless(kind: u32, key: LdKey, platform: ui.terminal.HostPlatform) -> bool {
+    kind != ui.engine.EV_KEY && (key.code < 0i32 || platform != .MacOs)
+}
+
+/// The press that a release ends. A key of the keypad types the text of one in the main row and is taken for that, but its
+/// release goes by its own code and by what it typed.
+priv fn hk_ended(h: HkState, key: LdKey) -> Option<u64> {
+    for way in 0u64..4u64 {
+        for n in 0..h.keys.len() {
+            let i: u64 = h.keys.len() - 1u64 - n
+            let k: view HkHold = h.keys[i]
+            let same: bool = match way {
+                0u64 => key.code > 0i32 && k.key.code == key.code,
+                1u64 => ld_same(k.key, key),
+                2u64 => k.typed != 0i32 && k.typed == key.key,
+                _ => k.nameless,
+            }
+            if same { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Whose the event is. Remembers a press, which whoever takes it may claim, and brings a release to the program that saw
+/// the press, wherever that is now.
+priv fn hk_event(
+    mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64,
+) -> HkGo needs { BtHost } {
+    app.down.fresh = false
+    let up: bool = ev.kind == ui.engine.EV_KEY_UP
+    if !up && ev.kind != ui.engine.EV_KEY && !ld_types(ev) {
+        let writes: bool = ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT
+        if writes && bt_find_win_idx(app.wins.view_of(), win_id) is .Some(at) { app.down.ime = .Some(hk_wrote(app.wins[at].model)) }
+        return .On
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Nowhere }
+    let (key, chord) = ld_key(ev, app.platform)
+    if up {
+        app.down.ime = .None
+        let .Some(i) = hk_ended(app.down, key) else { ld_let_go(mut app.leader, key, now_ns); return .Nowhere }
+        let .Some(hold) = app.down.keys.try_remove(i) else { return .Nowhere }
+        ld_let_go(mut app.leader, hold.key, now_ns)
+        if hold.by is .Pane { pane, saw } && saw { bt_forward_ev_to_pane(mut app, hold.win, pane, ev, 0.0, 0.0, "", mux, now_ns) }
+        return .Nowhere
+    }
+    let front: HkFront = hk_front(app.wins[wi].model)
+    let at: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+    let again: bool = ev.mods & ui.engine.MOD_REPEAT != 0u32
+    let wrote: bool = app.down.ime == .Some(hk_wrote(app.wins[wi].model))
+    // Something else had its press: a page that closed, or another app.
+    if again && !wrote && hk_find(app.down, key) is .None { return if hk_sheet(front) { .Nowhere } else { .Act { types: false } } }
+    if hk_find(app.down, key) is .Some(i) {
+        if again {
+            return match app.down.keys[i].by {
+                .Sequence => { ld_held(mut app, win_id, key, chord, mux, now_ns); .Nowhere }
+                .Switcher => { let _ = sw_event(mut app, win_id, ev, mux, now_ns); .Nowhere }
+                .Pane { pane, .. } => if app.down.keys[i].win == win_id && front is .Terminal && at == .Some(pane) { .Shell } else { .Nowhere },
+                .App(was) => if was is .Terminal && front is .Terminal { .Act { types: app.down.keys[i].win == win_id && app.down.keys[i].at == at } } else if was == front { .On } else if hk_sheet(was) || hk_sheet(front) { .Nowhere } else { .Act { types: false } },
+            }
+        }
+        // Its release got lost.
+        let _ = app.down.keys.try_remove(i)
+    }
+    if app.down.keys.len() >= HK_MOST { let _ = app.down.keys.try_remove(0u64) }
+    app.down.ime = .None
+    let typed: i32 = if ev.kind == ui.engine.EV_KEY { 0i32 } else { km_lower(ev.b) }
+    app.down.keys.push(HkHold { key, win: win_id, by: .App(front), at, typed, nameless: hk_nameless(ev.kind, key, app.platform) })
+    app.down.fresh = true
+    .On
+}
+
+/// The press on its way is one of a sequence.
+priv fn hk_sequence(mut h: HkState) { if h.fresh && !h.keys.is_empty() { h.keys[h.keys.len() - 1u64].by = .Sequence } }
+
+/// The press on its way is the switcher's.
+priv fn hk_switcher(mut h: HkState) { if h.fresh && !h.keys.is_empty() { h.keys[h.keys.len() - 1u64].by = .Switcher } }
+
+/// The press on its way went to a terminal.
+priv fn hk_pane(mut h: HkState, pane: PaneId, saw: bool) { if h.fresh && !h.keys.is_empty() { h.keys[h.keys.len() - 1u64].by = .Pane { pane, saw } } }
+
+/// The window loses the keyboard: its programs hear now that their keys are up, as in Ghostty, for the releases go elsewhere.
+priv fn hk_away(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    app.down.fresh = false
+    app.down.ime = .None
+    for i in 0..app.down.keys.len() {
+        if app.down.keys[i].win != win_id { continue }
+        let .Pane { pane, saw } = app.down.keys[i].by else { continue }
+        let key: LdKey = app.down.keys[i].key
+        app.down.keys[i].by = .App(.Terminal)
+        if saw { bt_forward_ev_to_pane(mut app, win_id, pane, ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, mods: 0u32, a: key.key, b: key.code, t_ns: now_ns }, 0.0, 0.0, "", mux, now_ns) }
+    }
+}
