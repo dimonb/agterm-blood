@@ -237,7 +237,7 @@ uint64_t agb_layout_focus(void) {
 
 typedef NS_OPTIONS(uint64_t, AgbFlags) {
     AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512, AgbFar = 1024, AgbAway = 2048,
+    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512, AgbFar = 1024, AgbAway = 2048, AgbAccept = 4096, AgbDropsOn = 8192,
 };
 
 void agb_insert_track(WKUserContentController *ucc);
@@ -271,8 +271,21 @@ static NSString *const kTagScript = @"(()=>{"
 static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',{value:Object.freeze({"
     "request:(cmd,o={})=>webkit.messageHandlers.agterm.postMessage({cmd,target:o.target,args:o.args||{}})})})";
 
+/// Hands files to a page opened with `--accept-files`, whose script hears of them as an event. The page keeps a request open
+/// for the next ones: a script run in the page for it would count as a press of the user there. As in agterm: the first
+/// request comes when the document's own scripts have run, and one from before the page was left does not count.
+static NSString *const kFilesScript = @"(()=>{const h=webkit.messageHandlers.agtermFiles;let loop=0;"
+    "const arm=()=>{const mine=++loop;h.postMessage(null).then(files=>{if(mine!==loop)return;"
+    "dispatchEvent(new CustomEvent('agterm:files',{detail:files}));arm()},"
+    "e=>{if(mine===loop&&e.message==='document changed')arm()})};"
+    "addEventListener('pagehide',()=>{loop++});addEventListener('pageshow',e=>{if(e.persisted)arm()});"
+    "addEventListener('DOMContentLoaded',arm,{once:true,capture:true})})()";
+
 @interface WKWebView (AgbPrivate)
 - (void)_setShouldSuppressFirstResponderChanges:(BOOL)on;
+- (void)paste:(id)sender;
+- (void)pasteAsPlainText:(id)sender;
+- (BOOL)readSelectionFromPasteboard:(NSPasteboard *)board;
 @end
 
 @interface WKNavigationAction (AgbPrivate)
@@ -280,7 +293,39 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 @property(nonatomic, readonly) BOOL _isUserInitiated;
 @end
 
+static BOOL has_promises(NSPasteboard *board) {
+    for (NSString *type in NSFilePromiseReceiver.readableDraggedTypes) if ([board.types containsObject:type]) return YES;
+    return NO;
+}
+
+static NSData *g_dropped;
+static NSData *dragged_picture(NSPasteboard *board, BOOL *large);
+
+static NSArray<NSURL *> *files_on(NSPasteboard *board) {
+    return [board readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }] ?: @[];
+}
+
+static BOOL has_files(NSPasteboard *board) {
+    return [board canReadObjectForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
+}
+
+@class AgbWebView;
+
+/// Stands in for WebKit's own Paste in the menu of a page, which does not go by `paste:`.
+@interface AgbMenuPaste : NSObject <NSMenuItemValidation>
+@property(nonatomic, weak) AgbWebView *web;
+@property(nonatomic, strong) id target;
+@property(nonatomic) SEL action;
+@end
+
 @interface AgbWebView : WKWebView
+/// Gets the files and pictures that are dropped or pasted on a page that takes them, `at` where they fell, and says whether it
+/// has a use for them. None on any other page.
+@property(nonatomic, copy) BOOL (^onFiles)(NSPasteboard *board, BOOL drop, NSPoint at);
+/// Files dragged over the page are the page's own affair, as in a browser.
+@property(nonatomic) BOOL leavesDrops;
+@property(nonatomic) BOOL draggedIn;
+@property(nonatomic, strong) AgbMenuPaste *menuPaste;
 @property(nonatomic, weak) NSView *shell;
 @property(nonatomic) BOOL quiet;
 @property(nonatomic, copy) void (^onCancel)(void);
@@ -300,6 +345,64 @@ static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',
 static __weak NSWindow *g_used;
 
 @implementation AgbWebView
+// A page's script could read the contents of a dropped or pasted file, where a terminal gets no more than its path. So no page
+// gets one from WebKit, but for drops on a page opened with `--file-drops`.
+- (BOOL)takes:(NSPasteboard *)board {
+    return self.onFiles && (has_files(board) || (![board availableTypeFromArray:@[ NSPasteboardTypeString ]] &&
+                                                 [board availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]]));
+}
+- (BOOL)refusesDrag:(NSPasteboard *)board { return has_promises(board) || (!self.leavesDrops && has_files(board)); }
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)drag {
+    if ([self takes:drag.draggingPasteboard]) return NSDragOperationCopy;
+    if ([self refusesDrag:drag.draggingPasteboard]) return NSDragOperationNone;
+    self.draggedIn = YES;
+    return [super draggingEntered:drag];
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)drag {
+    if (self.draggedIn) return [super draggingUpdated:drag];
+    return [self takes:drag.draggingPasteboard] ? NSDragOperationCopy : NSDragOperationNone;
+}
+// WebKit counts the items of a drag from its own beginning of it, so it hears of no end without one.
+- (void)draggingExited:(id<NSDraggingInfo>)drag {
+    if (self.draggedIn) [super draggingExited:drag];
+    self.draggedIn = NO;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)drag {
+    BOOL own = self.draggedIn;
+    self.draggedIn = NO;
+    if (own) return [super performDragOperation:drag];
+    if (![self takes:drag.draggingPasteboard]) return NO;
+    NSPoint p = [self convertPoint:drag.draggingLocation fromView:nil];
+    if (!self.isFlipped) p.y = self.bounds.size.height - p.y;
+    // In the page's own pixels.
+    return self.onFiles(drag.draggingPasteboard, YES, NSMakePoint(p.x / self.pageZoom, p.y / self.pageZoom));
+}
+/// Whether a paste of `board` ends here: the page takes the files as paths, or nothing of them.
+- (BOOL)keepsPaste:(NSPasteboard *)board {
+    if ([self takes:board]) { self.onFiles(board, NO, NSZeroPoint); return YES; }
+    if (!has_files(board) && !has_promises(board)) return NO;
+    if (!hidden_run()) NSBeep();
+    return YES;
+}
+- (void)paste:(id)sender { if (![self keepsPaste:NSPasteboard.generalPasteboard]) [super paste:sender]; }
+- (void)pasteAsPlainText:(id)sender { if (![self keepsPaste:NSPasteboard.generalPasteboard]) [super pasteAsPlainText:sender]; }
+- (BOOL)readSelectionFromPasteboard:(NSPasteboard *)board {
+    if ([self takes:board]) return self.onFiles(board, NO, NSZeroPoint);
+    return !has_files(board) && !has_promises(board) && [super readSelectionFromPasteboard:board];
+}
+- (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
+    [super willOpenMenu:menu withEvent:event];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (![item.identifier isEqualToString:@"WKMenuItemIdentifierPaste"] || !item.action) continue;
+        AgbMenuPaste *own = [AgbMenuPaste new];
+        own.web = self;
+        own.target = item.target;
+        own.action = item.action;
+        self.menuPaste = own;
+        item.target = own;
+        item.action = @selector(pasteFrom:);
+    }
+}
 - (void)otherMouseDown:(NSEvent *)event { self.refused = NO; [super otherMouseDown:event]; }
 - (void)mouseDown:(NSEvent *)event { g_used = self.window; self.refused = NO; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
@@ -332,6 +435,14 @@ static __weak NSWindow *g_used;
     NSArray *edits = @[ @"c", @"v", @"x", @"a", @"z" ];
     BOOL edit = [edits containsObject:key] || [edits containsObject:event.characters.lowercaseString ?: @""];
     BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [event.characters isEqualToString:@"."];
+    // WebKit has a paste of its own for the key, which does not go by `paste:` in every version.
+    BOOL pastes = (mods & NSEventModifierFlagCommand) && ([key isEqualToString:@"v"] || [event.characters.lowercaseString isEqualToString:@"v"]) &&
+        [self.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)self.window.firstResponder isDescendantOf:self];
+    if (pastes && (has_files(NSPasteboard.generalPasteboard) || [self takes:NSPasteboard.generalPasteboard])) {
+        g_used = self.window;
+        if (!event.isARepeat) [self keepsPaste:NSPasteboard.generalPasteboard];
+        return YES;
+    }
     if (cancel) g_used = self.window;
     if (cancel && event.isARepeat) return YES;
     // AppKit knows Cmd-period only by the letter without Cmd, so the page gets the event of a Latin layout.
@@ -374,6 +485,13 @@ static __weak NSWindow *g_used;
 }
 @end
 
+@implementation AgbMenuPaste
+- (void)pasteFrom:(NSMenuItem *)item {
+    if (![self.web keepsPaste:NSPasteboard.generalPasteboard]) [NSApp sendAction:self.action to:self.target from:item];
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item { return item.isEnabled; }
+@end
+
 @interface AgbPage : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply>
 @property uint64_t ident, host, wake;
 @property AgbFlags flags;
@@ -386,6 +504,10 @@ static __weak NSWindow *g_used;
 // never does. Within the site shown it is taken at once, since a document can change its own address too.
 @property(strong) NSURL *shown;
 @property(copy) NSString *session, *window;
+/// The request that the next files answer, and which one it is. While `saving`, the app saves a picture for it.
+@property(copy) void (^files)(id, NSString *);
+@property uint64_t turn;
+@property BOOL saving;
 @end
 
 /// Queues an event and wakes the app with `wake` on `host`.
@@ -420,7 +542,47 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     if (same_site(self.web.URL, self.shown)) self.shown = self.web.URL;
     [self report];
 }
+/// Ends the open request for files. A picture still being saved for it goes nowhere.
+- (void)endFiles:(NSString *)why {
+    void (^open)(id, NSString *) = self.files;
+    self.files = nil;
+    self.saving = NO;
+    self.turn++;
+    if (open) open(nil, why);
+}
+- (void)giveFiles:(NSArray<NSString *> *)paths drop:(BOOL)drop at:(NSPoint)at {
+    void (^open)(id, NSString *) = self.files;
+    self.files = nil;
+    self.saving = NO;
+    NSMutableDictionary *detail = [@{ @"paths" : paths, @"kind" : drop ? @"drop" : @"paste" } mutableCopy];
+    if (drop) { detail[@"x"] = @(at.x); detail[@"y"] = @(at.y); }
+    if (open) open(detail, nil);
+}
+/// The window says why, but may do so behind the page.
+- (BOOL)refuse:(NSString *)why {
+    if (!hidden_run()) NSBeep();
+    emit(self, @"refused", @{ @"why" : why });
+    return NO;
+}
+- (BOOL)takeFiles:(NSPasteboard *)board drop:(BOOL)drop at:(NSPoint)at {
+    if (!self.files || self.saving) {
+        return [self refuse:@"The page isn't ready to receive files"];
+    }
+    NSMutableArray<NSString *> *paths = [NSMutableArray new];
+    for (NSURL *url in files_on(board)) if (url.filePathURL.path.length) [paths addObject:url.filePathURL.path];
+    if (paths.count) { [self giveFiles:paths drop:drop at:at]; return YES; }
+    BOOL large = NO;
+    NSData *picture = dragged_picture(board, &large);
+    if (!picture.length) {
+        return [self refuse:large ? @"The picture is too large" : @"The picture could not be read"];
+    }
+    g_dropped = picture;
+    self.saving = YES;
+    emit(self, @"files", @{ @"turn" : @(self.turn), @"drop" : @(drop), @"x" : @(at.x), @"y" : @(at.y) });
+    return YES;
+}
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
+    if (self.flags & AgbAccept) [self endFiles:@"document changed"];
     self.shown = w.URL;
     [self report];
 }
@@ -521,6 +683,7 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
 - (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e]; }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
+    [self endFiles:@"page closed"];
     self.shown = nil;
     [self report];
     emit(self, @"failed", @{ @"error" : @"the page's process ended" });
@@ -538,6 +701,12 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)m
     replyHandler:(void (^)(id, NSString *))reply {
+    if ([m.name isEqual:@"agtermFiles"]) {
+        if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
+        [self endFiles:@"document changed"];
+        self.files = reply;
+        return;
+    }
     if (!m.frameInfo.isMainFrame || ![m.body isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:m.body]) {
         return reply(nil, @"invalid request");
     }
@@ -572,8 +741,9 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 
 - (void)closeTapped { emit(self, @"close", nil); }
 - (void)hideTapped { emit(self, @"hide", nil); }
-- (void)backTapped { [self.web goBack]; }
-- (void)forwardTapped { [self.web goForward]; }
+// The app keeps the history of a viewer's page itself.
+- (void)backTapped { if (self.flags & AgbViewer) emit(self, @"go", @{ @"to" : @"back" }); else [self.web goBack]; }
+- (void)forwardTapped { if (self.flags & AgbViewer) emit(self, @"go", @{ @"to" : @"forward" }); else [self.web goForward]; }
 - (void)reloadTapped { emit(self, @"reload", nil); }
 - (void)browserTapped { if (!hidden_run()) agb_page_do(self.ident, 3); }
 - (void)finderTapped { if (!hidden_run()) agb_page_do(self.ident, 4); }
@@ -704,6 +874,10 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
                 [ucc addUserScript:[[WKUserScript alloc] initWithSource:kRequestScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
             }
         }
+        if ((flags & AgbAccept) && (flags & AgbScript)) {
+            [ucc addScriptMessageHandlerWithReply:p contentWorld:WKContentWorld.pageWorld name:@"agtermFiles"];
+            [ucc addUserScript:[[WKUserScript alloc] initWithSource:kFilesScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
+        }
         NSColor *ground = ns_color(str(bg, bg_len), NSColor.windowBackgroundColor), *ink = ns_color(str(fg, fg_len), NSColor.labelColor);
         p.box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 640, 480)];
         p.box.wantsLayer = YES;
@@ -716,6 +890,8 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         __weak AgbPage *page = p;
         p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
         p.web.quiet = (flags & AgbPanel) != 0;
+        p.web.leavesDrops = (flags & AgbDropsOn) != 0;
+        if ((flags & AgbAccept) && (flags & AgbScript)) p.web.onFiles = ^BOOL(NSPasteboard *board, BOOL drop, NSPoint at) { return [page takeFiles:board drop:drop at:at]; };
         p.web.cancels = (flags & (AgbEsc | AgbViewer)) != 0;
         p.web.onCancel = ^{
             AgbPage *open = page;
@@ -931,6 +1107,8 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
 void agb_page_close(uint64_t ident) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return;
+    [p endFiles:@"page closed"];
+    p.web.onFiles = nil;
     NSWindow *w = p.box.window;
     BOOL had = [w.firstResponder isKindOfClass:NSView.class] && [(NSView *)w.firstResponder isDescendantOf:p.box];
     [p.web removeObserver:p forKeyPath:@"title"];
@@ -943,6 +1121,15 @@ void agb_page_close(uint64_t ident) {
     if (had) [w makeFirstResponder:p.web.shell];
     [p.box removeFromSuperview];
     [g_pages removeObjectForKey:@(ident)];
+}
+
+/// Gives a page the picture that was dropped or pasted there, saved at `path`; none when that failed. `turn` is the request it
+/// was for: the page may have gone on meanwhile.
+void agb_page_files(uint64_t ident, uint64_t turn, uint64_t drop, float x, float y, const uint8_t *path, size_t path_len) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p || p.turn != turn || !p.saving) return;
+    p.saving = NO;
+    if (path_len) [p giveFiles:@[ str(path, path_len) ] drop:drop != 0 at:NSMakePoint(x, y)];
 }
 
 void agb_reply(uint64_t rid, const uint8_t *line, size_t line_len) {
@@ -1029,7 +1216,9 @@ void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
 // MARK: - files that a program named
 
 /// What `path_look` finds, and why `path_open` does not read: change with `LI_*` in links.blood.
-enum { kNothing = 0, kFile = 1, kFolder = 2, kOther = 3, kBarred = 4, kAway = 5, kLarge = 6, kFalse = 7 };
+enum { kNothing = 0, kFile = 1, kFolder = 2, kOther = 3, kBarred = 4, kAway = 5, kLarge = 6, kFalse = 7, kOutside = 8, kClipped = 128 };
+/// `VW_TAIL` in viewer.blood.
+static const uint64_t kLogLines = 5000;
 
 /// A program in a terminal names the paths below, so finding out about one must not mount a disk, wait for a server or
 /// fetch a file. Every step of a path is compared with the mounted disks before anything asks it, and links are followed
@@ -1222,10 +1411,11 @@ uint64_t agb_path_look(const uint8_t *path, size_t path_len) {
 
 /// Opens the regular file at `path` for reading, on a disk that may be read, `trusted` as in `mounts_now`, and with its contents
 /// there. `why` says why not. Under `OFFLINE` only.
-static int open_own(NSString *path, uint64_t most, NSString *trusted, struct stat *st, int *why) {
+static int open_own(NSString *path, uint64_t most, NSString *trusted, struct stat *st, int *why, NSString **where) {
     Mounts m = mounts_now(trusted);
     NSString *real = nil;
     *why = walk(path, &m, &real, st);
+    if (where) *where = real;
     int fd = -1;
     if (*why == kFile) {
         // Between the look and now a link may have taken the place of a folder or of the file.
@@ -1261,20 +1451,26 @@ static BOOL good_text(const uint8_t *b, size_t n) {
 /// The end of a log as a page shows it, nil when that is no text. agterm's rules (`LogTail`): the line that the start cuts goes,
 /// a letter that is still being written at the end does not count, nor do the zeros a log starts with after it was emptied under
 /// its writer.
-static NSData *log_end(int fd, off_t size, uint64_t most) {
-    BOOL cut = size > (off_t)most;
-    NSData *d = read_from(fd, cut ? size - (off_t)most : 0, (size_t)MIN((uint64_t)size, most));
+/// `lines` is how many of them the page shows. `clipped`: all there is to show is the end of one line.
+static NSData *log_end(int fd, off_t size, uint64_t most, uint64_t lines, BOOL *clipped) {
+    // One byte before them tells whether they start with a whole line.
+    off_t start = MAX(0, size - (off_t)most - 1);
+    BOOL cut = start > 0;
+    NSData *d = read_from(fd, start, (size_t)(size - start));
     const uint8_t *b = d.bytes;
     size_t from = 0, to = d.length;
     const uint8_t *nl = cut && to ? memchr(b, '\n', to) : NULL;
     if (nl && nl + 1 < b + to) from = (size_t)(nl - b) + 1;
-    else if (cut) while (from < to && from < 3 && (b[from] & 0xC0) == 0x80) from++;
+    else if (cut) {
+        while (from < to && from < 3 && (b[from] & 0xC0) == 0x80) from++;
+        *clipped = YES;
+    }
     size_t zeros = from;
     while (zeros < to && !b[zeros]) zeros++;
     if (zeros < to) from = zeros;
-    // Only what the page shows has to be text: its last 5000 lines, `VW_TAIL` in viewer.blood.
+    // Only what the page shows has to be text.
     size_t shown = to;
-    for (int lines = 0; shown > from; shown--) if (b[shown - 1] == '\n' && shown < to && ++lines == 5000) break;
+    for (uint64_t n = 0; shown > from; shown--) if (b[shown - 1] == '\n' && shown < to && ++n == lines) break;
     size_t end = to;
     for (int back = 1; back <= 3 && end - shown >= (size_t)back; back++) {
         uint8_t c = b[to - (size_t)back];
@@ -1287,17 +1483,18 @@ static NSData *log_end(int fd, off_t size, uint64_t most) {
 
 /// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it
 /// read: text for `agb_page_take`, the others for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
-/// of which the last `most` bytes are read. Returns 1 for a good one, else why not. The length of a text or a log is in the
-/// bits from the eighth on.
+/// of which the last `most` bytes are read. Returns 1 for a good one, else why not, and `kClipped` with it for a log that
+/// `log_end` calls so. The length of a text or a log is in the bits from the eighth on. A clicked log shows `kLogLines` lines.
 uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint64_t most) {
     g_read = nil;
     @autoreleasepool {
         OFFLINE;
         struct stat st;
         int why = kNothing;
-        int fd = open_own(str(path, path_len), form == 3 ? UINT64_MAX : most, nil, &st, &why);
+        int fd = open_own(str(path, path_len), form == 3 ? UINT64_MAX : most, nil, &st, &why, NULL);
         if (fd < 0) return (uint64_t)why;
-        NSData *d = form == 3 ? log_end(fd, st.st_size, most) : read_from(fd, 0, (size_t)st.st_size);
+        BOOL clipped = NO;
+        NSData *d = form == 3 ? log_end(fd, st.st_size, most, kLogLines, &clipped) : read_from(fd, 0, (size_t)st.st_size);
         close(fd);
         if (form != 3 && d.length != (size_t)st.st_size) return kOther;
         BOOL good = d != nil;
@@ -1306,7 +1503,64 @@ uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint
         if (form == 2) good = is_pdf(d);
         if (!good) return kFalse;
         g_read = d;
-        return kFile | (form == 1 || form == 2 ? 0 : (uint64_t)d.length << 8);
+        return kFile | (clipped ? kClipped : 0) | (form == 1 || form == 2 ? 0 : (uint64_t)d.length << 8);
+    }
+}
+
+/// The folder of the file `first`, whose disk may be read: whoever named the file without a click chose it.
+static NSString *trusted_folder(NSString *first, uint64_t clicked) {
+    char at[PATH_MAX];
+    return !clicked && realpath(first.stringByDeletingLastPathComponent.fileSystemRepresentation, at) ? str((const uint8_t *)at, strlen(at)) : nil;
+}
+
+uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
+    g_read = nil;
+    @autoreleasepool {
+        OFFLINE;
+        struct stat st;
+        NSString *real = nil, *named = str(path, path_len);
+        Mounts m = mounts_now(trusted_folder(named, clicked));
+        BOOL is = walk(named, &m, &real, &st) == kFile && lstat(named.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
+        mounts_free(&m);
+        if (is) g_read = [real dataUsingEncoding:NSUTF8StringEncoding];
+        return g_read.length;
+    }
+}
+
+/// Reads the markdown file at `path`, to which one opened from `origin` has a link. It must be in the folder of that file or
+/// below it, both looked up to where they really are, and not in one that is / or the home folder. Whoever wrote the
+/// page chose the path, so it is looked up as a clicked one is. `clicked`: a program in a terminal chose the folder too.
+/// Answers as `agb_path_open` does.
+uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t *path, size_t path_len, uint64_t clicked, uint64_t most) {
+    g_read = nil;
+    @autoreleasepool {
+        OFFLINE;
+        struct stat st;
+        NSString *first = str(origin, origin_len), *from = nil, *real = nil;
+        NSString *trusted = trusted_folder(first, clicked);
+        Mounts m = mounts_now(trusted);
+        int why = walk(first, &m, &from, &st);
+        mounts_free(&m);
+        if (why != kFile) return (uint64_t)why;
+        NSString *root = from.stringByDeletingLastPathComponent;
+        // By what they are, as one folder can have two paths.
+        struct stat in, whole;
+        if (stat(root.fileSystemRepresentation, &in) != 0) return kNothing;
+        for (NSString *wide in @[ @"/", NSHomeDirectory() ])
+            if (stat(wide.fileSystemRepresentation, &whole) == 0 && whole.st_dev == in.st_dev && whole.st_ino == in.st_ino) return kOutside;
+        int fd = open_own(str(path, path_len), most, trusted, &st, &why, &real);
+        // Where a file is that was not opened is nobody's business.
+        if (real && !([real hasPrefix:[root stringByAppendingString:@"/"]] && [@[ @"md", @"markdown" ] containsObject:real.pathExtension.lowercaseString])) {
+            if (fd >= 0) close(fd);
+            return kOutside;
+        }
+        if (fd < 0) return (uint64_t)why;
+        NSData *d = read_from(fd, 0, (size_t)st.st_size);
+        close(fd);
+        if (d.length != (size_t)st.st_size) return kOther;
+        if (!good_text(d.bytes, d.length)) return kFalse;
+        g_read = d;
+        return kFile | (uint64_t)d.length << 8;
     }
 }
 
@@ -1320,7 +1574,7 @@ uint64_t agb_path_mark(const uint8_t *path, size_t path_len) {
         OFFLINE;
         struct stat st;
         int why = kNothing;
-        int fd = open_own(str(path, path_len), UINT64_MAX, nil, &st, &why);
+        int fd = open_own(str(path, path_len), UINT64_MAX, nil, &st, &why, NULL);
         if (fd < 0) return 0;
         close(fd);
         return mark_of(&st);
@@ -1334,20 +1588,21 @@ uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
     return mark_of(&st);
 }
 
-/// The end of a file, from the start of a line where it holds one.
-size_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most) {
+/// The end of a log that a script named, of which the page shows `lines` lines. Answers as `agb_path_open` does.
+uint64_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most, uint64_t lines) {
     g_read = nil;
-    NSFileHandle *f = [NSFileHandle fileHandleForReadingAtPath:str(path, path_len)];
-    unsigned long long size = 0;
-    if (![f seekToEndReturningOffset:&size error:nil]) return 0;
-    BOOL cut = size > most;
-    if (![f seekToOffset:cut ? size - most : 0 error:nil]) return 0;
-    NSData *d = [f readDataUpToLength:most error:nil];
-    [f closeAndReturnError:nil];
-    const void *nl = cut && d.length ? memchr(d.bytes, '\n', d.length) : NULL;
-    if (nl) d = [d subdataWithRange:NSMakeRange((const char *)nl - (const char *)d.bytes + 1, d.length - ((const char *)nl - (const char *)d.bytes) - 1)];
-    g_read = d;
-    return d.length;
+    @autoreleasepool {
+        struct stat st;
+        // One that is no file can keep the reader waiting.
+        int fd = open(str(path, path_len).fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return kNothing;
+        BOOL file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode), clipped = NO;
+        NSData *d = file ? log_end(fd, st.st_size, most, lines, &clipped) : nil;
+        close(fd);
+        if (!d) return file ? kFalse : kOther;
+        g_read = d;
+        return kFile | (clipped ? kClipped : 0) | (uint64_t)d.length << 8;
+    }
 }
 
 /// A picture inside `folder` as a `data:` address. Whoever wrote the page chose `path`, so it is looked up as a clicked
@@ -1367,7 +1622,7 @@ size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path
         mounts_free(&m);
         if (!inside || ![@[ @"png", @"jpg", @"jpeg", @"gif", @"webp" ] containsObject:file.pathExtension.lowercaseString]) return 0;
         int why = kNothing;
-        int fd = open_own(file, most > 64 ? (most - 64) / 4 * 3 : 0, trusted, &st, &why);
+        int fd = open_own(file, most > 64 ? (most - 64) / 4 * 3 : 0, trusted, &st, &why, NULL);
         if (fd < 0) return 0;
         NSData *d = read_from(fd, 0, (size_t)st.st_size);
         close(fd);
@@ -1722,8 +1977,6 @@ uint64_t agb_window_blur(uint64_t win, int64_t blur) {
 
 static char kDrops;
 
-static NSData *g_dropped;
-
 /// No bar of the app is higher.
 static const CGFloat kDoubleBand = 80;
 
@@ -1885,9 +2138,29 @@ void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, s
 @interface AgbTestDrag : NSObject
 @property(strong) NSPasteboard *draggingPasteboard;
 @property NSPoint draggingLocation;
+@property(weak) NSWindow *window;
 @end
 
+// WebKit asks for more.
 @implementation AgbTestDrag
+- (NSDragOperation)draggingSourceOperationMask { return NSDragOperationCopy; }
+- (NSInteger)draggingSequenceNumber { return 1; }
+- (id)draggingSource { return nil; }
+- (NSWindow *)draggingDestinationWindow { return self.window; }
+- (NSPoint)draggedImageLocation { return self.draggingLocation; }
+- (NSInteger)numberOfValidItemsForDrop { return (NSInteger)self.draggingPasteboard.pasteboardItems.count; }
+- (void)setNumberOfValidItemsForDrop:(NSInteger)n {}
+- (NSDraggingFormation)draggingFormation { return NSDraggingFormationDefault; }
+- (void)setDraggingFormation:(NSDraggingFormation)f {}
+- (BOOL)animatesToDestination { return NO; }
+- (void)setAnimatesToDestination:(BOOL)on {}
+- (NSSpringLoadingHighlight)springLoadingHighlight { return NSSpringLoadingHighlightNone; }
+- (void)enumerateDraggingItemsWithOptions:(NSDraggingItemEnumerationOptions)o forView:(NSView *)v classes:(NSArray<Class> *)c
+                            searchOptions:(NSDictionary<NSPasteboardReadingOptionKey, id> *)s usingBlock:(void (^)(NSDraggingItem *, NSInteger, BOOL *))b {}
+- (void)slideDraggedImageTo:(NSPoint)p {}
+- (NSArray<NSString *> *)namesOfPromisedFilesDroppedAtDestination:(NSURL *)u { return nil; }
+- (NSImage *)draggedImage { return nil; }
+- (void)resetSpringLoading {}
 @end
 
 /// Puts things on a pasteboard, each with the letter in front that says what it is.
@@ -1934,14 +2207,20 @@ uint64_t agb_drop_test(uint64_t win, double x, double y, uint64_t hold, const ui
     if (!w) return 0;
     NSView<NSDraggingDestination> *view = (id)shell_view(w);
     AgbTestDrag *drag = [AgbTestDrag new];
+    drag.window = w;
     drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
     put_things(drag.draggingPasteboard, str(things, things_len));
     drag.draggingLocation = [view convertPoint:NSMakePoint(x, view.isFlipped ? y : view.bounds.size.height - y) toView:nil];
+    // A page in front gets it, as from AppKit.
+    for (AgbPage *p in g_pages.objectEnumerator) {
+        if (p.box.window == w && !p.box.hidden && NSPointInRect([p.web convertPoint:drag.draggingLocation fromView:nil], p.web.bounds)) view = (id)p.web;
+    }
     id<NSDraggingInfo> info = (id)drag;
     BOOL took = [view draggingEntered:info] == NSDragOperationCopy;
     if (!hold) took = took && [view performDragOperation:info];
     if (!took) [view draggingExited:info];
-    [drag.draggingPasteboard releaseGlobally];
+    // The process of a page reads it later.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [drag.draggingPasteboard releaseGlobally]; });
     return took;
 }
 
