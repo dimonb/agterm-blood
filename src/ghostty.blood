@@ -50,25 +50,68 @@ priv const GY_MAX_FILES: u64 = 64u64
 
 priv fn gy_none() -> GyRead { GyRead { base: cfg_default() } }
 
-/// Reads `ghostty.conf` in `dir`, "" for none, over the user's own Ghostty config with `global`. What they include comes
+/// The user's own Ghostty config, where an import finds it. A link to nowhere counts as found: what it kept programs from is
+/// not known then, see `gy_load`.
+priv fn gy_global(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    for path in cio_ghostty_places(home) { if cio_path_exists(path) || gy_dangles(path) { return path.clone() } }
+    ""
+}
+
+/// `path` as the user knows it.
+priv fn gy_called(path: str, home: str) -> str { if !home.is_empty() && path.starts_with("${home}/") { "~${path[home.len()..path.len()]}" } else { path.clone() } }
+
+/// Reads `ghostty.conf` in `dir` over the user's own Ghostty config `global`, "" for none of either. What they include comes
 /// after both, each file once, and what an included file includes after that, as in Ghostty.
-priv fn gy_read(dir: str, home: str, global: bool) -> GyRead needs { std.sys.Fs } {
+priv fn gy_read(dir: str, home: str, global: str) -> GyRead needs { std.sys.Fs } {
     let out: GyRead = GyRead { dir: dir.clone(), ..gy_none() }
     let next: Vec<(str, bool)> = Vec.new<(str, bool)>()
-    if global && !home.is_empty() { gy_file(mut out, "${home}/.config/ghostty/config", true, "~/.config/ghostty/config", home, mut next) }
+    if !global.is_empty() { gy_file(mut out, global, true, gy_called(global, home), home, mut next) }
     // Only `ghostty.conf` itself makes the whole wait: what it says counts whether the others can be read or not.
     out.lost = false
     if !dir.is_empty() { gy_file(mut out, "${dir}/ghostty.conf", true, "ghostty.conf", home, mut next) }
-    let (seen, lost): (Vec<str>, bool) = (Vec.new<str>(), out.lost)
+    let lost: bool = out.lost
+    gy_follow(mut out, home, mut next)
+    out.lost = lost
+    out
+}
+
+/// Reads what is in `next`, each file once, and what that includes.
+priv fn gy_follow(mut out: GyRead, home: str, mut next: Vec<(str, bool)>) needs { std.sys.Fs } {
+    let seen: Vec<str> = Vec.new<str>()
     while next.try_remove(0u64) is .Some((path, may_miss)) {
         let real: str = gy_real(path)
         if seen.contains(real) { continue }
         if seen.len() == GY_MAX_FILES { out.notes.push("more than ${GY_MAX_FILES} included files"); break }
         seen.push(real)
-        gy_file(mut out, path, may_miss, if !home.is_empty() && path.starts_with("${home}/") { "~${path[home.len()..path.len()]}" } else { path.clone() }, home, mut next)
+        gy_file(mut out, path, may_miss, gy_called(path, home), home, mut next)
     }
-    out.lost = lost
-    out
+}
+
+/// The keys of Ghostty that `config.toml` has too, but for `clipboard-write`.
+priv const GY_COPIED: [str; 20] = [
+    "theme", "font-family", "font-size", "font-feature", "adjust-cell-width", "adjust-cell-height", "window-padding-x", "window-padding-y",
+    "background-opacity", "background-blur", "unfocused-split-opacity", "macos-option-as-alt", "scrollback-limit", "shell-integration", "confirm-close-surface",
+    "copy-on-select", "right-click-action", "cursor-style", "cursor-style-blink", "keybind",
+]
+
+/// The settings `now` with those of Ghostty's as the file `path` and what it includes say them, or as they are from the start.
+/// What Ghostty has no setting for stays. So does what programs may do with the clipboard, unless a file says it, and what
+/// `config.toml` cannot say: that is warned of. Says why when the file itself cannot be read.
+priv fn gy_import(path: str, home: str, now: BtConfig) -> Result<BtConfigLoad, str> needs { std.sys.Fs } {
+    if cio_read_text_bounded(path, "") is .TransientErr(why) | .PermanentErr(why) { return .Err(why) }
+    let out: GyRead = GyRead { base: cfg_clone(now), ..gy_none() }
+    let (bad, idle): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
+    out.base.term = GyTerm {}
+    for key in GY_COPIED { gy_take(mut out.base, key, "", mut bad, mut idle) }
+    let next: Vec<(str, bool)> = Vec.new<(str, bool)>()
+    gy_file(mut out, path, false, gy_called(path, home), home, mut next)
+    gy_follow(mut out, home, mut next)
+    let GyRead { base, notes, idle: unused, .. } = move out
+    let none: GyTerm = GyTerm {}
+    if base.term != none { notes.push("config.toml has no colors, env, term, title, command, clipboard-read or mouse-scroll-multiplier: ghostty.conf takes them") }
+    for l in unused { notes.push(l.clone()) }
+    base.term = now.term.clone()
+    .Ok(BtConfigLoad { config: move base, warnings: move notes })
 }
 
 /// Whether there is no file at `path` because it, or a directory on the way there, is a link to nowhere.
@@ -203,12 +246,12 @@ priv fn gy_shared(mut cfg: BtConfig, key: str, value: str, mut bad: Vec<str>, mu
 
 /// `#RRGGBB`, `#RGB`, and both without the `#`.
 priv fn gy_hex(value: str) -> Option<u32> {
-    let digits: str = if value.starts_with("#") { value[1u64..value.len()].clone() } else { value.clone() }
-    if digits.len() != 3u64 && digits.len() != 6u64 { return .None }
+    let from: u64 = if value.starts_with("#") { 1u64 } else { 0u64 }
+    if value.len() != from + 3u64 { return sb_parse_hex(value) }
     let n: u32 = 0u32
-    for i in 0..digits.len() {
-        let .Some(d) = ch_hex_digit(digits.byte(i)) else { return .None }
-        n = if digits.len() == 3u64 { n * 256u32 + d * 17u32 } else { n * 16u32 + d }
+    for i in from..value.len() {
+        let .Some(d) = ch_hex_digit(value.byte(i)) else { return .None }
+        n = n * 256u32 + d * 17u32
     }
     .Some(n)
 }
@@ -273,7 +316,7 @@ priv fn gy_stricter(a: BtClipboardPolicy, b: BtClipboardPolicy) -> BtClipboardPo
 /// The caller shows the result.
 priv fn gy_load(mut app: BtApp) needs { std.sys.Env, std.sys.Fs } {
     if app.cfg_store.path.is_empty() { return }
-    let next: GyRead = gy_read(cd_dir(app.agent), app.home, app.cfg.use_ghostty)
+    let next: GyRead = gy_read(cd_dir(app.agent), app.home, if app.cfg.use_ghostty { gy_global(app.home) } else { "" })
     if next.lost && next.dir == app.cfg_store.ghostty.dir { next.base = cfg_clone(app.cfg_store.ghostty.base) }
     // The line that kept programs from the clipboard may stand in the file that is not read.
     let linked: bool = gy_dangles(app.cfg_store.path)
