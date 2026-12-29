@@ -730,7 +730,7 @@ palette, or use the CLI:
 
 A remote window shows a whole window of another Mac: `agtermctl window remote open studio.local`, right-click a
 workspace ▸ Open Remote Window…, or pick it in the command palette. The command answers once the window has connected
-or failed to, and after 20 seconds in any case. Creating, copying, renaming, moving, flagging and
+or failed to, at the latest 20 seconds after it opened. Creating, copying, renaming, moving, flagging and
 closing sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show
 up here. ⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it
 back, and Terminate ends it. Detached ones also show while the window over there has no others. What an undo or Recently
