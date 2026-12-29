@@ -80,9 +80,11 @@ icon:
 	test -s $(APP)/Contents/Resources/AppIcon.icns && test -s $(APP)/Contents/Resources/Assets.car
 
 # The command first: the seal of the bundle covers it.
+# The entitlements let macOS ask the user when a program in a terminal wants the camera and the like. They are for the app alone:
+# `agbloodctl` starts nothing of the kind. codesign takes no comments in that file.
 sign:
 	codesign --force --sign "$(or $(SIGN_ID),-)" $(APP)/Contents/MacOS/agbloodctl
-	codesign --force --sign "$(or $(SIGN_ID),-)" $(APP)
+	codesign --force --entitlements packaging/AgtermBlood.entitlements --sign "$(or $(SIGN_ID),-)" $(APP)
 
 # Runs beside a real agterm without touching it: own state directory, own socket.
 run: build
