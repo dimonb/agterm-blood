@@ -1,0 +1,347 @@
+/// Tests of the settings sheet as its user has it: every control that a tab draws is pressed, and what counts is what the
+/// sheet, the files, the other window and the next start of the app say after it.
+namespace bterm
+
+/// One thing on the sheet as it is read out.
+priv struct StNode { priv said: str, priv label: str, priv id: u64 }
+
+priv const STT_CONFIG: str = "/cfg/config.toml"
+/// Values in the middle, from which each button has somewhere to go. The first line is the user's own.
+priv const STT_TEXT: str = "# mine\nfont_size = 14.0\nline_height = 1.2\ncell_width = 1.2\npadding_x = 10.0\npadding_y = 10.0\nbackground_opacity = 0.5\nunfocused_split_opacity = 0.5\nbackground_blur = 20\nscrollback_lines = 10000\nscroll_speed = 3\nquick_terminal_size = 60\nsidebar_tint = 5\nsidebar_font_size = 13\ninterface_font_size = 13\nkeyboard_layout = \"us\"\nauto_follow_seconds = 5\nnew_session_directory = \"custom\"\nnew_session_custom_directory = \"/opt\"\n"
+
+/// A scene with the tab drawn in it.
+priv fn stt_open(mut m: BtWinModel, tab: BtSettingsTab) -> ui.Scene<BtMsg> {
+    m.overlay = BtOverlay.Settings { tab }
+    m.pending_msgs = Vec.new<BtMsg>()
+    let scene = ui.Scene.open<BtMsg>(256u64, m.win_w, m.win_h)
+    scene.prefer(.Instant)
+    stt_step(mut scene, m)
+    move scene
+}
+
+priv fn stt_step(mut scene: ui.Scene<BtMsg>, m: BtWinModel) {
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+}
+
+/// All that is read out, also of what is out of sight below, and one number that changes when the page moves.
+priv fn stt_nodes(scene: ui.Scene<BtMsg>) -> (Vec<StNode>, f32) {
+    let nodes = Vec.new<ui.engine.A11yNode>()
+    let removed = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let (all, at): (Vec<StNode>, f32) = (Vec.new<StNode>(), 0.0)
+    for n in nodes {
+        let label: str = std.text.from_utf8_lossy(bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()])
+        let value: str = std.text.from_utf8_lossy(bytes.view_of()[n.value_at.to_u64()..(n.value_at + n.value_len).to_u64()])
+        at += n.y
+        all.push(StNode { said: "${label}|${value}|${n.flags}", label: if label.is_empty() { value } else { label }, id: n.id })
+    }
+    (move all, at)
+}
+
+/// What the tab says, all of it.
+priv fn stt_look(mut m: BtWinModel, tab: BtSettingsTab) -> Vec<StNode> {
+    let scene = stt_open(mut m, tab)
+    let all: Vec<StNode> = stt_nodes(scene).0
+    scene.close()
+    m.overlay = BtOverlay.None
+    all
+}
+
+priv fn stt_said(nodes: Vec<StNode>) -> str {
+    let all: Vec<str> = Vec.new<str>()
+    for n in nodes { all.push(n.said.clone()) }
+    std.text.join(all, "\n")
+}
+
+/// Reads the settings and the saved state as a start of the app does.
+priv fn stt_start(mut app: BtApp, mux: view BtMux) needs { BtHost } {
+    app.cfg_store.path = STT_CONFIG.clone()
+    app.agent.state_dir = "/state"
+    bt_agent_load(mut app.agent)
+    // The windows are there already.
+    app.agent.restore = Vec.new<SsWindow>()
+    bt_reload_config(mut app, 1u64, mux, 0u64, false)
+    lk_share(mut app)
+}
+
+/// Fonts and keyboard layouts to choose from, which else come from the system.
+priv fn stt_offers(mut app: BtApp) {
+    // Without it a chosen sound is played.
+    app.agent.hidden = true
+    for wi in 0..app.wins.len() {
+        app.wins[wi].model.fonts = ["Fira Code", "Menlo"]
+        app.wins[wi].model.problems.layouts = [("us", "U.S."), ("french", "French")]
+    }
+}
+
+/// An app of two windows with settings of its own and nothing saved yet.
+priv fn stt_app(mux: view BtMux) -> Option<BtApp> needs { BtHost } {
+    let made: bool = try {
+        for dir in ["/cfg", "/state", "/opt"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(STT_CONFIG, std.bytes.of_str(STT_TEXT))?
+        if std.sys.Fs.exists("/state/state.json")? { std.sys.Fs.remove("/state/state.json")? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made { return .None }
+    let .Some(app) = ts_app(["a", "b"]) else { return .None }
+    let _ = ts_window(mut app, "back", ["c"])
+    app.focused_win_id = 1u64
+    stt_start(mut app, mux)
+    stt_offers(mut app)
+    .Some(move app)
+}
+
+/// Buttons that open something, go somewhere, read files again or ask for a folder.
+priv fn stt_only_acts(msg: BtMsg) -> bool {
+    match msg {
+        .CloseOverlay | .SettingsTab(_) | .ReloadKeymap | .ReloadHooks | .ReloadConfig | .RevealConfig | .ImportGhostty | .ChooseConfigDir | .DefaultConfigDir
+        | .ChooseNewDir | .OpenNoteSettings | .EditThemeSide(_) => true,
+        _ => false,
+    }
+}
+
+priv fn stt_file(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "no file", std.Malformed { .. } => "no text" } }
+
+/// What a control is called and what a press on it sends.
+priv struct StControl { priv id: u64, priv label: str, priv msg: BtMsg }
+
+/// All of the tab that sets something. Only what is in sight can be pressed, so the wheel goes down to the end.
+priv fn stt_controls(mut m: BtWinModel, tab: BtSettingsTab) -> Vec<StControl> {
+    let (out, seen, themes): (Vec<StControl>, Vec<BtMsg>, u64) = (Vec.new<StControl>(), Vec.new<BtMsg>(), 0u64)
+    let pressed: Map<u64, bool> = Map.new<u64, bool>()
+    let scene = stt_open(mut m, tab)
+    let last: Option<f32> = .None
+    loop {
+        let (nodes, at): (Vec<StNode>, f32) = stt_nodes(scene)
+        if last == .Some(at) { break }
+        last = .Some(at)
+        for n in nodes {
+            if pressed.contains(n.id) { continue }
+            scene.input_with(mut m, .Activate { id: ui.Id { bits: n.id } }, bt_draw_window, bt_on_msg)
+            let .Some(msg) = m.pending_msgs.try_pop() else { continue }
+            pressed.insert(n.id, true)
+            if seen.contains(msg) || stt_only_acts(msg) { continue }
+            seen.push(msg)
+            // The list of themes is long, and one is as another.
+            if msg is .PickTheme(_) { themes += 1u64; if themes > 3u64 { continue } }
+            out.push(StControl { id: n.id, label: n.label.clone(), msg })
+        }
+        // On the right, beside the list of themes.
+        scene.input_with(mut m, .Wheel { x: m.win_w * 0.7, y: m.win_h * 0.6, dy: 150.0 }, bt_draw_window, bt_on_msg)
+        stt_step(mut scene, m)
+    }
+    scene.close()
+    m.overlay = BtOverlay.None
+    out
+}
+
+/// The sheet and the files as they are now, and what one control says.
+priv struct StNow { priv said: str, priv own: str, priv text: str, priv files: str }
+
+priv fn stt_now(mut app: BtApp, tab: BtSettingsTab, id: u64) -> StNow needs { std.sys.Fs } {
+    let (text, all): (str, Vec<StNode>) = (stt_file(STT_CONFIG), stt_look(mut app.wins[0u64].model, tab))
+    let own: str = ""
+    for n in all { if n.id == id { own = n.said.clone() } }
+    StNow { said: stt_said(all), own, files: "${text}${stt_file("/state/state.json")}", text }
+}
+
+/// The number that a setting has in the file.
+priv fn stt_number(text: str, key: str) -> f64 {
+    for line in text.split("\n") { if line.starts_with("${key} = ") { return try { std.num.parse_f64(line.replace("${key} = ", ""))? } catch { _ => 0.0f64 } } }
+    0.0f64
+}
+
+/// The settings that differ between the two files, by their keys. What is not in `config.toml` is `state`.
+priv fn stt_changed(was: StNow, now: StNow) -> str {
+    let keys: Vec<str> = Vec.new<str>()
+    for (one, other) in [(now.text.clone(), was.text.clone()), (was.text.clone(), now.text.clone())] {
+        let there: Vec<str> = other.split("\n")
+        for line in one.split("\n") {
+            if there.contains(line) { continue }
+            for key in line.split(" =") { if !keys.contains(key) { keys.push(key.clone()) }; break }
+        }
+    }
+    if keys.is_empty() && now.files != was.files { keys.push("state") }
+    std.text.join(keys, "+")
+}
+
+/// Presses the control and returns what is not as it should be, `.None` when the sheet says what it said before.
+priv fn stt_press(mut app: BtApp, tab: BtSettingsTab, c: StControl, mut key: str, mux: view BtMux) -> Option<str> needs { BtHost } {
+    let was: StNow = stt_now(mut app, tab, c.id)
+    bt_handle_msg(mut app, 1u64, c.msg, mux, 0u64)
+    lk_share(mut app)
+    let now: StNow = stt_now(mut app, tab, c.id)
+    if now.said == was.said { return .None }
+    key = stt_changed(was, now)
+    if now.files == was.files { return .Some("no file has it") }
+    if c.label == "+" || c.label == "−" {
+        let (before, after): (f64, f64) = (stt_number(was.text, key), stt_number(now.text, key))
+        if before == after || (after > before) != (c.label == "+") { return .Some("${key} goes from ${before} to ${after}") }
+    } else if now.own == was.own && !(c.msg is .ResetStatusLook) { return .Some("something else on the sheet changes") }
+    if !now.text.starts_with("# mine\n") { return .Some("the user's own line is gone") }
+    .Some(match cfg_parse_toml(now.text) {
+        .Ok(load) if !load.warnings.is_empty() => "the file has mistakes",
+        .Ok(load) if load.config != app.cfg => "the file says something else",
+        .Ok(_) => "",
+        .Err(_) => "the file cannot be read",
+    })
+}
+
+/// Presses every control of the tab, one after the other, and returns what was not as it should be: the sheet shows the new
+/// value, a file has it, and that file says what is in force. `keys` are the settings that they change, from the first control to
+/// the last, each once for all controls in a row that change it. In the end the other window and the next start say the same.
+priv fn stt_tab(tab: BtSettingsTab, count: u64, keys: str, mux: view BtMux) -> str needs { BtHost, std.r#test.Asserts } {
+    let .Some(app) = stt_app(mux) else { return "no app" }
+    defer ts_end(move app)
+    let all: Vec<StControl> = stt_controls(mut app.wins[0u64].model, tab)
+    let bad: Vec<str> = Vec.new<str>()
+    if all.len() != count {
+        let names: Vec<str> = Vec.new<str>()
+        for c in all { names.push(c.label.clone()) }
+        bad.push("${all.len()} controls: ${std.text.join(names, ", ")}")
+    }
+    let (hit, key, unused): (Vec<str>, str, str) = (Vec.new<str>(), "", "")
+    for i in 0..all.len() {
+        let why: Option<str> = stt_press(mut app, tab, all[i], mut key, mux)
+        // What was chosen already changes nothing, but has to once the one beside it is chosen.
+        for beside in [i + 1u64, i.saturating_sub(1u64)] {
+            if why is .Some(_) || beside >= all.len() { continue }
+            let _ = stt_press(mut app, tab, all[beside], mut unused, mux)
+            why = stt_press(mut app, tab, all[i], mut key, mux)
+        }
+        let said: str = why ?? "the sheet does not show it"
+        if !said.is_empty() { bad.push("${all[i].label}: ${said}") }
+        if hit.is_empty() || hit[hit.len() - 1u64] != key { hit.push(key.clone()) }
+    }
+    let hits: str = std.text.join(hit, " ")
+    if hits != keys { bad.push("they change ${hits}") }
+    let now: str = stt_said(stt_look(mut app.wins[0u64].model, tab))
+    let .Some(next) = ts_app(["a", "b"]) else { return "no app" }
+    defer ts_end(move next)
+    stt_start(mut next, mux)
+    stt_offers(mut next)
+    if stt_said(stt_look(mut app.wins[1u64].model, tab)) != now { bad.push("the other window differs") }
+    if stt_said(stt_look(mut next.wins[0u64].model, tab)) != now { bad.push("the next start differs") }
+    std.text.join(bad, "; ")
+}
+
+test "each control of Appearance and Interface sets what it says, in the file and both windows" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let all: str = "theme cursor_shape cursor_blink toolbar background_opacity glass background_blur ignore_reduce_transparency sidebar_tint sidebar_font_size state interface_font_size unfocused_split_opacity"
+        assert stt_tab(.Appearance, 23u64, all, mux) == ""
+        let more: str = "${"shown_elements hidden_elements ".repeat(5u64)}sidebar_active_window_only session_info"
+        assert stt_tab(.Interface, 26u64, more, mux) == ""
+    }
+}
+
+test "each control of Text and Terminal sets what it says, in the file and both windows" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let all: str = "font_family padding_x padding_y font_size line_height cell_width"
+        assert stt_tab(.Typography, 13u64, all, mux) == ""
+        let more: str = "scrollback_lines shell_integration option_as_alt scroll_speed copy_on_select right_click_paste state clipboard_write"
+        assert stt_tab(.Terminal, 10u64, more, mux) == ""
+    }
+}
+
+test "each control of Behavior and Key Mapping sets what it says, in the file and both windows" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let all: str = "new_session_directory new_session_placement state confirm_quit+confirm_close confirm_quit close_undo use_ghostty_config workspace_click_folds state bell_visual bell_haptic quick_terminal_size quick_terminal_hotkey"
+        assert stt_tab(.Behavior, 17u64, all, mux) == ""
+        let more: str = "keyboard_layout keyboard_layout_mode"
+        assert stt_tab(.Keybindings, 4u64, more, mux) == ""
+    }
+}
+
+test "each control of Notifications sets what it says, in the file and both windows" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let all: str = "notification_banners notification_badges attention_button badge_reset dock_bounce snooze_wake notification_sound"
+        assert stt_tab(.Notifications, 27u64, all, mux) == ""
+    }
+}
+
+test "each control of Status sets what it says, in the file and both windows" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let all: str = "status_active_color status_active_shape status_blocked_color status_blocked_shape status_completed_color status_completed_shape blocked_sound status_reset attention_includes_active attention_across_windows auto_follow_seconds auto_follow_from_active status_active_color+status_active_shape+status_blocked_color+status_blocked_shape+status_completed_color+status_completed_shape+blocked_sound+status_reset"
+        assert stt_tab(.Status, 103u64, all, mux) == ""
+    }
+}
+
+// ---- In force at once
+
+/// What the settings make of a terminal, one text for each thing.
+priv fn stt_terminal(p: BtPaneEntry) -> Vec<str> {
+    let m: ui.terminal.CellMetrics = p.state.metrics
+    [
+        "${m.cell_w}", "${m.cell_h}", "${m.pad_x}", "${m.pad_y}", "${p.state.bg_alpha}", "${p.state.cursor_blink_enabled}", "${p.state.copy_on_select}",
+        std.text.show(p.state.option_as_alt), std.text.show(p.state.theme.bg),
+    ]
+}
+
+test "what the sheet changes about terminals is in force in all there are, and in the next one" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = stt_app(mux) else { assert false; return }
+        defer ts_end(move app)
+        // The place in `stt_terminal` of what has to change with each.
+        for (msg, part) in [
+            (BtMsg.StepFontSize(1), 0u64), (BtMsg.StepFontSize(-1), 1u64), (BtMsg.StepCellWidth(1), 0u64), (BtMsg.StepLineHeight(1), 1u64), (BtMsg.StepPadX(1), 2u64),
+            (BtMsg.StepPadY(-1), 3u64), (BtMsg.StepOpacity(1), 4u64), (BtMsg.ToggleCursorBlink, 5u64), (BtMsg.ToggleCopyOnSelect, 6u64), (BtMsg.CycleOptionAsAlt, 7u64),
+            (BtMsg.PickTheme(1u64), 8u64),
+        ] {
+            let was: str = stt_terminal(app.wins[1u64].model.panes[0u64])[part].clone()
+            bt_handle_msg(mut app, 1u64, msg, mux, 0u64)
+            let made: str = ts_field(agt_run(mut app, "{\"cmd\":\"session.new\",\"args\":{\"window\":\"win\"}}", mux), "id")
+            let want: Vec<str> = stt_terminal(app.wins[0u64].model.panes[ts_pane(app, made, 0u64)])
+            assert want[part] != was
+            for w in app.wins { for p in w.model.panes { assert stt_terminal(p) == want } }
+        }
+    }
+}
+
+test "a shorter history, the bell and the question before closing go by the sheet" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = stt_app(mux) else { assert false; return }
+        defer ts_end(move app)
+        let kept: Vec<u64> = Vec.new<u64>()
+        for _ in 0..2 {
+            let id: str = ts_field(agt_run(mut app, "{\"cmd\":\"session.new\"}", mux), "id")
+            let pi: u64 = ts_pane(app, id, 0u64)
+            app.wins[0u64].model.panes[pi].state.term.feed_str("x\r\n".repeat(12_000u64))
+            kept.push(ts_field(agt_run(mut app, "{\"cmd\":\"session.text\",\"target\":\"${id}\",\"args\":{\"all\":true}}", mux), "text").split("\n").len())
+            bt_handle_msg(mut app, 1u64, .StepScrollback(-1), mux, 0u64)
+        }
+        assert kept[0u64] >= 10_000u64 && kept[1u64] < kept[0u64]
+
+        for _ in 0..2 {
+            bt_handle_msg(mut app, 1u64, .ToggleBellVisual, mux, 0u64)
+            app.wins[0u64].model.bell_flash = false
+            let rung: Vec<ui.terminal.PaneAction> = [ui.terminal.PaneAction.Bell]
+            let pane: PaneId = app.wins[0u64].model.panes[0u64].id
+            bt_dispatch_pane_actions(mut app, 1u64, pane, mut rung, mux, 0u64, false, false)
+            assert app.wins[0u64].model.bell_flash == app.cfg.bell_visual
+        }
+        // With it a window of sessions asks first, without it goes at once.
+        assert app.cfg.confirm_close
+        bt_request_close_window(mut app, 2u64, mux, 0u64)
+        assert app.wins.len() == 2u64 && app.wins[1u64].model.overlay is BtOverlay.Confirm { .. }
+        app.wins[1u64].model.overlay = BtOverlay.None
+        bt_handle_msg(mut app, 1u64, .ToggleConfirmClose, mux, 0u64)
+        bt_request_close_window(mut app, 2u64, mux, 0u64)
+        assert app.wins.len() == 1u64
+    }
+}
