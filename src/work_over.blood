@@ -100,6 +100,7 @@ priv fn wv_own(mut app: BtApp, win_id: u64) {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     app.wins[wi].model.follow.find = .None
     app.wins[wi].model.follow.last_paged = false
+    app.wins[wi].model.follow.robbed_ns = 0u64
 }
 
 priv fn wv_find(m: BtWinModel) -> Option<(str, PaneId)> {
@@ -146,6 +147,85 @@ priv fn wv_window_gone(mut app: BtApp, wi: u64) {
     app.agent.remote.lost_ns = std.num.max(app.agent.remote.lost_ns, f.left_ns)
 }
 
+/// The windows in which a page has the keyboard, and its place there. Not a page whose session the user closes, unless they
+/// went on using it: only its Mac can close that, and its news of it is the user's own act.
+priv fn wv_all_paged(mut app: BtApp, now_ns: u64) -> Vec<(u64, PaneId)> needs { BtPaneHost, NvSys } {
+    fw_pages(mut app, now_ns)
+    let out: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
+    for wi in 0..app.wins.len() {
+        let .Some(pane) = wv_paged(app, wi) else { continue }
+        let id: str = match tr_find_cover(app.wins[wi].model.tree, pane) { .Some((si, _)) => app.wins[wi].model.tree.sessions[si].id.clone(), .None => "" }
+        let used: u64 = app.wins[wi].model.follow.paged_ns
+        if app.agent.remote.jobs.any(|j| j.closes && j.paged_ns == used && j.rows.any(|r| tr_same_id(r, id))) { continue }
+        out.push((app.wins[wi].model.win_id, pane))
+    }
+    out
+}
+
+/// Another Mac has just done something, and `had` is `wv_all_paged` from before. It closed the page, or a pane or a session,
+/// which took the page over it along. When the whole window went, its keys go to any other one.
+priv fn wv_rob(mut app: BtApp, had: [(u64, PaneId)], now_ns: u64) {
+    for (win_id, pane) in had {
+        let at: Option<u64> = bt_find_win_idx(app.wins.view_of(), win_id)
+        if at is .Some(wi) && ly_find_pane(app.wins[wi].model.ws, pane) is .Some(_) { continue }
+        for wi in 0..app.wins.len() { if at is .None || at == .Some(wi) { app.wins[wi].model.follow.robbed_ns = std.num.max(now_ns, 1u64) } }
+    }
+}
+
+/// Whether a session that the user asked another Mac for comes in front now that it is there. Not over a page that they went to
+/// since: that Mac chooses when it answers, and its terminal would get the keys. `asked` is `follow.paged_ns` of then.
+priv fn wv_takes(mut app: BtApp, win_id: u64, asked: u64, now_ns: u64) -> bool needs { BtPaneHost, NvSys } {
+    fw_pages(mut app, now_ns)
+    wv_note(mut app, now_ns)
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let m: view BtWinModel = app.wins[wi].model
+    m.follow.paged_ns == asked || !(m.follow.in_page || wv_for_page(m, now_ns))
+}
+
+/// When the user last used a page, in whatever window.
+priv fn wv_used(app: BtApp) -> u64 {
+    let last: u64 = 0u64
+    for w in app.wins { last = std.num.max(last, w.model.follow.paged_ns) }
+    last
+}
+
+/// Whether what is typed now is for a page that the user went to after `asked`, a `wv_used`, or for one that another Mac has
+/// just taken away, with its window perhaps.
+priv fn wv_typing(mut app: BtApp, asked: u64, now_ns: u64) -> bool needs { BtPaneHost, NvSys } {
+    fw_pages(mut app, now_ns)
+    wv_note(mut app, now_ns)
+    let lost: u64 = app.agent.remote.lost_ns
+    if lost > 0u64 && dm_elapsed_ns(lost, now_ns) < WO_QUIET_NS { return true }
+    app.wins.any(|w| wv_robbed(w.model, now_ns) || (w.model.follow.paged_ns > asked && (w.model.follow.in_page || wv_for_page(w.model, now_ns))))
+}
+
+/// The window `uuid` comes in front while the user types for a page: it takes no keys at first.
+priv fn wv_came(mut app: BtApp, uuid: str, now_ns: u64) {
+    for wi in 0..app.wins.len() { if tr_same_id(app.wins[wi].model.uuid, uuid) { app.wins[wi].model.follow.robbed_ns = std.num.max(now_ns, 1u64) } }
+}
+
+/// How long after a page went a press can still be one that was meant for it.
+priv const WV_PRESS_NS: u64 = 500_000_000u64
+
+/// Whether what is typed in the window now was meant for a page that another Mac took away a moment ago. No terminal gets it, on
+/// whatever Mac: that one chose the moment, and perhaps what the user was led to type. A click after `WV_PRESS_NS`, or at once a key that
+/// does something in the app, ends this, save the keys that also edit a page. One that the user closes leaves the keyboard to the
+/// terminal under it, as in agterm.
+priv fn wv_robbed(m: BtWinModel, now_ns: u64) -> bool { m.follow.robbed_ns > 0u64 && dm_elapsed_ns(m.follow.robbed_ns, now_ns) < WO_QUIET_NS }
+
+/// Whether the key of `action` does something in a page too, or puts text into a terminal.
+priv fn wv_page_key(action: BtAction) -> bool {
+    match action { .Copy | .Paste | .SendText(_) => true, _ => kf_request_name(action) == "undo_close" }
+}
+
+/// Whether `action`, by a key, the mouse or a menu, was meant for a page that has just gone: see `wv_robbed`. A field or a
+/// question of the app takes it all the same.
+priv fn wv_bars(app: BtApp, win_id: u64, action: BtAction, now_ns: u64) -> bool {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let m: view BtWinModel = app.wins[wi].model
+    wv_page_key(action) && wv_robbed(m, now_ns) && !bt_field_shown(m) && m.rename is .None && ak_shown(m) is .None
+}
+
 /// Whether a page had the keyboard of the window a moment ago.
 priv fn wv_left(f: FwState, now_ns: u64) -> bool { f.left_ns > 0u64 && dm_elapsed_ns(f.left_ns, now_ns) < WO_QUIET_NS }
 
@@ -187,7 +267,7 @@ priv fn wv_for_page(m: BtWinModel, now_ns: u64) -> bool { wv_page_until(m, now_n
 /// Until when something that another Mac does to its row `si` waits, `.None` when it need not. A terminal of that Mac would get
 /// keys that are for a page, and that Mac would choose the moment.
 /// - Its page in the cover `goes` goes away: that waits for a pause in the typing.
-/// - Without `goes` a terminal moves or comes in front: that waits as long as a page has the keyboard.
+/// - Without `goes` a terminal moves or comes in front: that waits as long as a page or Find has the keyboard.
 /// - `asked` is `follow.paged_ns` as the user asked for it here: it waits only when a page was used since.
 priv fn wv_waits(m: BtWinModel, si: u64, goes: Option<u64>, asked: Option<u64>, now_ns: u64) -> Option<u64> {
     if asked == .Some(m.follow.paged_ns) { return .None }
@@ -196,7 +276,7 @@ priv fn wv_waits(m: BtWinModel, si: u64, goes: Option<u64>, asked: Option<u64>, 
         .None => tr_active_session(m.tree, m.ws) == .Some(si),
     }
     if !keys { return .None }
-    if (goes is .None) && m.follow.in_page { return .Some(std.u64.MAX) }
+    if (goes is .None) && (m.follow.in_page || m.follow.find is .Some(_)) { return .Some(std.u64.MAX) }
     let until: u64 = wv_page_until(m, now_ns)
     if until > 0u64 { .Some(until) } else { .None }
 }
