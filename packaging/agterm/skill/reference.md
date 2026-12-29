@@ -2686,7 +2686,8 @@ Custom-command tokens. `{AGT_X}` becomes `"${AGT_X}"` in the `/bin/sh -c` line, 
 inside `$(…)`, `((…))`, backticks or `$'…'` is refused with a diagnostic: use `"$AGT_X"` there. A remote host can set the
 session title (OSC) and working directory (OSC 7), so `AGT_SESSION_NAME`, `AGT_SESSION_PWD` and `AGT_SELECTION`
 are untrusted: a line that hands one on to another shell (`eval`, `sh -c`, `ssh`) has to quote it for that one,
-and arithmetic (`[[ … -gt … ]]`, `((…))`, `let`) runs what is in a value even when quoted, so compare with `[ … -gt … ]`.
+and arithmetic of any kind (`[[ … -gt … ]]`, `let`, an array index, the offset in `${V:…}`) runs what is in a value even
+when quoted, so compare with `[ … -gt … ]`.
 For a selection as several words use `$AGT_SELECTION` without quotes. The tokens:
 
 - `{AGT_SESSION_NAME}` / `$AGT_SESSION_NAME` — the session's display name (the focused pane's terminal title, remote-settable via OSC).
