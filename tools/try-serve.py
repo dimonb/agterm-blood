@@ -79,17 +79,19 @@ def main():
     for name, check, threads in [("a shell over the socket", use_a_shell, None), ("one thread", one_thread, "1")]:
         # Not in $TMPDIR: the path of a socket has to be short.
         home = tempfile.mkdtemp(prefix="serve-", dir="/tmp")
-        server = Server(exe, home, threads)
         try:
-            check(server)
-            print("ok:", name)
-        except Exception as err:
-            sys.exit(f"failed: {name}: {err or type(err).__name__}\n-- the server said:\n{server.said()}")
+            server = Server(exe, home, threads)
+            try:
+                check(server)
+                print("ok:", name)
+            except Exception as err:
+                sys.exit(f"failed: {name}: {err or type(err).__name__}\n-- the server said:\n{server.said()}")
+            finally:
+                if server.process.poll() is None:
+                    server.process.kill()
+                    server.process.wait()
+                server.log.close()
         finally:
-            if server.process.poll() is None:
-                server.process.kill()
-                server.process.wait()
-            server.log.close()
             shutil.rmtree(home, ignore_errors=True)
 
 
