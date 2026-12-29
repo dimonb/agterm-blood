@@ -161,9 +161,9 @@ around the socket; `window.screenshot` with an absolute `path`; `palette.open`, 
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
 the Dock's menu, gives the app folders and an appearance, answers its folder dialog, stands in for an input method with
-`compose` and `commit`, and reads the dialog of an install or of the first launch (`picked` answers that one: 1 for the skill, 2 for the hooks, 3 for both, 0
-for Later) or what went to the browser or Finder, which such an instance
-leaves out.
+`compose` and `commit`, and reads the dialog of an install or of the first launch
+(`picked` answers that one: 1 for the skill, 2 for the hooks, 3 for both, 0 for Later) or what went to the browser or Finder,
+which such an instance leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -753,16 +753,18 @@ another layout inside the app is undone at once; with `"switch-on-focus"` it sta
 hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the
 session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
 
-A command from `keymap.conf` that is chosen in the palette or in the list of the title bar is about the session's own pane, the one
-that has or last had the focus, whatever covers it. One started by a key is about the terminal the key was typed in: in the
-scratch terminal it gets that one's directory, id and selection, and `scratch` in `AGT_PANE`. In an overlay it gets the
+A command from `keymap.conf` that is chosen in the palette or in the list of the title bar is about the session's own pane,
+the one that has or last had the focus, whatever covers it. One started by a key is about the terminal the key was typed in:
+in the scratch terminal it gets that one's directory, id and selection, and `scratch` in `AGT_PANE`. In an overlay it gets the
 directory, id and name of the terminal under it, which is the pane it is over, or for one over the whole session the scratch
-terminal while that shows and else the pane with the focus; the selection is that of the overlay.
+terminal while that shows and else the pane with the focus; the selection is that of the overlay. From the quick terminal,
+which has no session, it is about the session of the window in front, as if chosen in the palette there.
 
-`AGT_SESSION_PWD` is the pane's directory, and the command starts there when that is a directory on this Mac, else in the home
-folder. For a session of another Mac it is a path there, at first the one which that Mac lists for the session.
-`AGT_SESSION_HOST` is the host of a session from another Mac. It is empty for one of this Mac, and also in a scratch terminal
-and in a split of your own over there that run on this Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
+`AGT_SESSION_PWD` is the pane's directory, and the command starts there when that is a directory on this Mac, else in the
+home folder. For a session of another Mac it is a path there, at first the one which that Mac lists for the session.
+`AGT_SESSION_HOST` is the host of a session of another Mac. It is empty for a session of this Mac, and for a scratch terminal
+or a split that runs on this Mac in the row of another Mac's session. `AGT_EVENT_HOST` is the host in the hooks of
+`remote.opened` and `remote.closed`, and empty in all others.
 
 The event `pane.focused` tells of a session whose focus went to its other pane and stayed there for a tenth of a second.
 `progress` tells when the bar of a terminal starts, pauses, fails, resumes or goes away, and why it went; not of each

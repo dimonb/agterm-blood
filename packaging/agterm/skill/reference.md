@@ -3173,7 +3173,8 @@ HOME. Those launches are a custom command (its `$AGT_SESSION_PWD` keeps the repo
 empty host), the scratch terminal, an overlay opened without `--cwd`,
 the quick terminal, a local split (the first one on a remote session that arrived without a split, or
 one opened after the attach-time split is closed), Duplicate Session, and New Session when it is set
-to open in the current session's directory. An explicit overlay `--cwd` is used as given. Quote both
+to open in the current session's directory. An explicit overlay `--cwd` may begin with `~`; one that is
+relative, missing or no directory is refused with `cannot start in …`. Quote both
 variables; an existing local path is not checked to be the same repository as the remote one.
 
 Each pane has ONE leading Mac, whose window size the program inside sees. `zmx attach` takes the lead in
