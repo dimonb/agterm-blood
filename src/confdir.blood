@@ -6,13 +6,45 @@ namespace bterm
 priv const CD_FILES: [str; 5] = ["keymap.conf", "hooks.conf", "ghostty.conf", "remotes.conf", "restore-denylist.conf"]
 
 /// Where the app keeps its settings, `config.toml` among them: `config` inside a state directory of one's own, so that a second
-/// instance never changes the settings of the first, else `agterm-blood` in `XDG_CONFIG_HOME`, else in `~/.config`. "" when
-/// none of them is known.
+/// instance never changes the settings of the first, else `agterm-blood` in `XDG_CONFIG_HOME`, else in `~/.config`, else, on
+/// Windows, in `APPDATA`. "" when none of them is known.
 priv fn cd_home() -> str needs { std.sys.Env } {
     for (name, rest) in [("AGTERM_BLOOD_STATE_DIR", "config"), ("XDG_CONFIG_HOME", "agterm-blood"), ("HOME", ".config/agterm-blood")] {
         if std.sys.Env.var_non_empty(name) is .Some(dir) { return cio_join_rel(dir, rest, '/') }
     }
+    if std.os.target() is .Windows && std.sys.Env.var_non_empty("APPDATA") is .Some(dir) { return cio_join_rel(dir, "agterm-blood", '\\') }
     ""
+}
+
+/// `config.toml` itself, "" when `cd_home` is.
+priv fn cd_toml() -> str needs { std.sys.Env } {
+    let home: str = cd_home()
+    if home.is_empty() { "" } else { cio_join_rel(home, "config.toml", if std.os.target() is .Windows { '\\' } else { '/' }) }
+}
+
+/// Where a config of Ghostty can be, below the user's directory `home`. The first is the one that agterm reads, then come the
+/// others that Ghostty has.
+priv fn cd_ghostty_places(home: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new<str>()
+    if !home.is_empty() {
+        out.push(cio_join_rel(home, ".config/ghostty/config", '/'))
+        if std.os.target() is .MacOs { out.push(cio_join_rel(home, "Library/Application Support/com.mitchellh.ghostty/config", '/')) }
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) { out.push(cio_join_rel(xdg, "ghostty/config", '/')) }
+    out
+}
+
+/// The user's own Ghostty config: what an import takes, and what lies below `ghostty.conf` when the settings say so. "" when
+/// there is none. One that cannot be read counts: what it kept programs from is not known then, see `gy_load`.
+priv fn cd_ghostty(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    for path in cd_ghostty_places(home) { if !gy_absent(path) { return path.clone() } }
+    ""
+}
+
+/// The same before there is an app that knows the user's directory.
+priv fn cd_ghostty_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = cd_ghostty(std.sys.Env.var_non_empty("HOME") ?? "")
+    if path.is_empty() { .None } else { .Some(path) }
 }
 
 /// Where they are without the setting: `cd_home`. Runs before this one read them from `~/.config/agterm-blood` whatever
@@ -65,12 +97,10 @@ priv fn cd_away(app: BtApp) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// The same for what asks while the app runs: when the directory is another one now, what its files say is on screen too.
 priv fn cd_find(mut app: BtApp, mux: view BtMux, now_ns: u64) -> str needs { BtHost } {
-    let (dir, was): (str, BtConfig) = (cd_dir(app.agent), cfg_clone(app.cfg))
+    let (dir, was): (str, BtConfig) = (cd_dir(app.agent), app.cfg.clone())
     let gone: str = cd_look(mut app)
     if cd_dir(app.agent) != dir {
-        cp_forget(mut app, was)
-        fz_clear(mut app)
-        bt_apply_config_all(mut app, mux, now_ns, true)
+        bt_settings_changed(mut app, was, true, mux, now_ns)
     }
     gone
 }
@@ -117,22 +147,19 @@ priv fn cd_choose(mut app: BtApp, win_id: u64, path: str, mux: view BtMux, now_n
         if !why.is_empty() { bt_set_toast(mut app, win_id, why, now_ns); return }
         cd_start(app, to)
     }
-    let was: BtConfig = cfg_clone(app.cfg)
+    let was: BtConfig = app.cfg.clone()
     app.cfg.config_dir = if to == own { "" } else { to.clone() }
-    bt_keep_setting(mut app, win_id, "config_directory", app.cfg.config_dir.clone(), true, false, mux, now_ns)
+    bt_persist_field(mut app, win_id, "config_directory", app.cfg.config_dir.clone(), true, now_ns)
     cd_reload(mut app)
-    cp_forget(mut app, was)
-    fz_clear(mut app)
-    bt_apply_config_all(mut app, mux, now_ns, true)
+    bt_settings_changed(mut app, was, true, mux, now_ns)
 }
 
 /// Reads all files of the directory again. The caller shows the settings that come from there.
 priv fn cd_reload(mut app: BtApp) needs { NvSys, ui.WindowHost, ui.desktop.Host, std.Log, std.sys.Env, std.sys.Fs } {
     // Which directory it is comes first. What `config.toml` says of it counts, also when a new one could not be saved there.
-    let title: str = app.cfg.term.title.clone()
     let _ = cd_settle(mut app)
     let (dir, away): (str, bool) = (cd_dir(app.agent), cd_away(app))
-    let (base, at, known): (BtConfig, str, bool) = (cfg_clone(app.cfg_store.ghostty.base), app.cfg_store.ghostty.dir.clone(), app.cfg_store.known)
+    let (base, at, known): (BtConfig, str, bool) = (app.cfg_store.ghostty.base.clone(), app.cfg_store.ghostty.dir.clone(), app.cfg_store.known)
     gy_load(mut app)
     let _ = cd_settle(mut app)
     if cd_dir(app.agent) != dir || cd_away(app) != away {
@@ -142,7 +169,6 @@ priv fn cd_reload(mut app: BtApp) needs { NvSys, ui.WindowHost, ui.desktop.Host,
         app.cfg_store.known = known
         gy_load(mut app)
     }
-    gy_titles(mut app, title)
     bt_load_keymap(mut app)
     bt_load_hooks(mut app)
     // The menus look for hosts again.
