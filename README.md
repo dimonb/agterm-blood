@@ -122,7 +122,7 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 | `foreground` `foregroundShell`, and with `split` in front | The arguments of the program in front of a pane, or the name of the shell when that is a shell. Neither when macOS does not let them be read, as with `top` and `sudo`, nor while the app has no connection to the shell: for a moment after a start, and when the shell is gone until the session is shown. A program that gave itself a title shows that instead. An attached session shows its `ssh` |
 | `lead` | `leader` or `follower`, for a pane that a holder keeps: whether [this Mac's window sizes it](#sessions-on-other-macs). Missing for a shell started by a version without it |
 | `reconnect` `attachWaiting` `attachEnded` | Of a pane of another Mac that has no connection: `failures` in a row and the `reason`; it waits for its host to start it; it ended there |
-| `originPaneID` | The id that pane has on its Mac. In a remote window the session and pane ids are the host's already |
+| `originPaneID` | The id that pane has on its Mac. In a remote window the session ids are the host's already |
 | `operations` of a window's `remote`, `pending` of its sessions | Actions on their way to the host, `pending`, or with an `unknown` outcome |
 | `backedByZmx` | Whether a holder keeps the shell, so that it [outlives the app](#shells-outlive-the-app): for a session, all its panes |
 | `commandWait` `splitCommandWait` | The pane was made for a command with `--wait`, and stays when that ends |
@@ -449,8 +449,9 @@ shells of one that you close in the app keep running for 15 seconds, and `sessio
 after that a reopened session starts new ones. As in agterm, a script has to ask for this: `session close` and `session
 terminate` end the shells at once, with `--undoable` they wait and the answer has an `undoID`. Several sessions that one
 command closes always wait and come back together: `session.undo` takes the id of any of a window and shows the one that
-was on screen, `recent.open` opens one. A companion that closed with its parent comes back by the parent's id. A final close of the last session ends its
-shell although the app quits with it, and the next start does not open that session.
+was on screen, `recent.open` brings them all back and shows the one it names; later it opens that one alone. A companion
+that closed with its parent comes back by the parent's id. A final close of the last session ends its shell although the
+app quits with it, and the next start does not open that session.
 
 A deleted workspace, an empty one too, is one entry of kind `workspace` with all its sessions; rows of other Macs keep
 entries of their own. Reopened it brings back its name, tint and place in the focus filter, stands last, and shows the
@@ -804,7 +805,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
-  there. It refuses `session lead`, `--op-id` and `--attach-pending`.
+  there. It refuses `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.

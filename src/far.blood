@@ -145,7 +145,7 @@ priv struct FrTyped {
 
 /// How long the start of a claim waits for its rest, where it may be a key.
 priv const FR_CLAIM_NS: u64 = 100_000_000u64
-/// For how long after a change of the role a claim can still come.
+/// For how long after it got the lead a claim of this terminal can still come.
 priv const FR_LATE_NS: u64 = 10_000_000_000u64
 
 /// Passes on what was typed, and `claim` as what it means: the program must never see it. It may come in pieces. Three bytes
@@ -175,9 +175,10 @@ priv fn fr_typed(mut t: FrTyped, mut tx: std.bytes.Bytes, data: [u8], claim: str
     if n > from { hd_put(mut tx, HD_INPUT, all.view_of()[from..n]) }
 }
 
-/// What waited in vain for the rest of a claim was typed. While this terminal follows, nobody types here.
+/// What waited in vain for the rest of a claim was typed. While this terminal follows, nobody types here, and while a claim
+/// can still come, three bytes of one are taken for one.
 priv fn fr_typed_late(mut t: FrTyped, mut tx: std.bytes.Bytes, now_ns: u64) {
-    if t.tail.len() == 0u64 || t.follows || dm_elapsed_ns(t.since_ns, now_ns) < FR_CLAIM_NS { return }
+    if t.tail.len() == 0u64 || t.follows || (t.tail.len() >= 3u64 && now_ns < t.until_ns) || dm_elapsed_ns(t.since_ns, now_ns) < FR_CLAIM_NS { return }
     hd_put(mut tx, HD_INPUT, t.tail.view_of())
     t.tail.clear()
 }
@@ -210,24 +211,58 @@ priv fn fr_heard(mut h: FrHeard, data: [u8]) -> Vec<u64> {
         else if c < 0x20u8 || c == 0x7Fu8 {}
         else if h.state == 1u8 { h = FrHeard { state: if c == ']' { 2u8 } else { 0u8 } } }
         else {
-            // Neither mark has its first letter a second time, so no other start can hide in a broken one.
-            h.role = if c == role[h.role] { h.role + 1u64 } else if c == role[0u64] { 1u64 } else { 0u64 }
-            h.noted = if c == noted[h.noted] { h.noted + 1u64 } else if c == noted[0u64] { 1u64 } else { 0u64 }
-            if h.role == role.len() || h.noted == noted.len() { out.push(at); h.role = 0u64; h.noted = 0u64 }
+            // The start of either mark comes only once in it, so no other one can hide in a broken one.
+            let now: FrHeard = FrHeard {
+                role: if c == role[h.role] { h.role + 1u64 } else if c == role[0u64] { 1u64 } else { 0u64 },
+                noted: if c == noted[h.noted] { h.noted + 1u64 } else if c == noted[0u64] { 1u64 } else { 0u64 }, ..h
+            }
+            // The terminal still has the letters before this one, so a second last letter would complete the mark as well.
+            if now.role == role.len() || now.noted == noted.len() { out.push(at) } else { h = now }
         }
         at += 1u64
     }
     out
 }
 
-/// The program's output, with no private mark in it.
-priv fn fr_show(mut h: FrHeard, data: [u8]) -> bool needs { std.os.Libc, std.sys.Clock } {
-    let from: u64 = 0u64
-    for at in fr_heard(mut h, data) {
-        if !fr_write(1i32, data[from..at]) { return false }
-        from = at + 1u64
+/// One `__attach`: what it knows of the shell and of the terminal it runs in.
+priv struct FrAttach {
+    /// The pane it is there for.
+    priv who: str,
+    priv typed: FrTyped = FrTyped {},
+    priv heard: FrHeard = FrHeard {},
+    /// The program ended.
+    priv ended: bool = false,
+    /// Another holder takes the place of this one.
+    priv again: bool = false,
+    priv numbered: bool = false,
+}
+
+/// What a frame of the holder puts on the terminal here. The program's output has no private mark in it, those are ours.
+priv fn fr_frame(mut a: FrAttach, kind: u8, data: [u8], now_ns: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match kind {
+        HD_OUTPUT => {
+            let from: u64 = 0u64
+            for at in fr_heard(mut a.heard, data) { out.push_bytes(data[from..at]); from = at + 1u64 }
+            out.push_bytes(data[from..data.len()])
+        }
+        HD_COPIED => out.push_str(cp_osc("c", data, "\x07")),
+        HD_NOTED => {
+            a.numbered = true
+            if ta_parse(std.text.from_utf8_lossy(data)) is .Some((born, last)) { out.push_str(ta_mark(born, last)) }
+        }
+        HD_ROLE => if data.len() > 0u64 {
+            let leads: bool = data[0u64] == HD_LEADS
+            // Only a terminal that followed can have sent a claim that is still on its way.
+            if leads && a.typed.follows { a.typed.until_ns = now_ns + FR_LATE_NS }
+            a.typed.follows = !leads
+            out.push_str(le_mark(a.who, leads))
+        },
+        HD_EXIT => { a.ended = true }
+        HD_AGAIN => { a.again = true }
+        _ => {}
     }
-    fr_write(1i32, data[from..data.len()])
+    out
 }
 
 /// `__attach NAME back|claim WHO`: this terminal becomes a window onto the kept shell, as the pane `WHO`. 0 when the shell
@@ -245,14 +280,13 @@ priv fn fr_attach_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.U
     let (who, claims): (str, bool) = (words[2u64].clone(), words[1u64] == "claim")
     let first: std.bytes.Bytes = hd_hello_payload(move hello, HD_TAKES_OSC, if claims { 0u8 } else { HD_LIVING })
     hd_put(mut wire.tx, HD_HELLO, hd_wish_payload(move first, if claims { HD_CLAIMS } else { HD_BACK }, who).view_of())
-    let typed: FrTyped = FrTyped {}
-    let heard: FrHeard = FrHeard {}
+    let a: FrAttach = FrAttach { who }
     let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
-    let (done, ended, again, numbered): (bool, bool, bool, bool) = (false, false, false, false)
+    let done: bool = false
     while !done && !wire.gone {
         hd_flush(mut wire)
-        let ready: u64 = NvSys.wait_two(wire.raw, if hd_backlog(wire) > 0u64 { 1u64 } else { 0u64 }, if typed.tail.len() > 0u64 && !typed.follows { 50i32 } else { 1_000i32 })
-        fr_typed_late(mut typed, mut wire.tx, std.sys.Clock.now())
+        let ready: u64 = NvSys.wait_two(wire.raw, if hd_backlog(wire) > 0u64 { 1u64 } else { 0u64 }, if a.typed.tail.len() > 0u64 && !a.typed.follows { 50i32 } else { 1_000i32 })
+        fr_typed_late(mut a.typed, mut wire.tx, std.sys.Clock.now())
         let size: u64 = NvSys.tty_size()
         if size != seen {
             seen = size
@@ -261,37 +295,25 @@ priv fn fr_attach_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.U
         if ready & 1u64 != 0u64 {
             let got: Result<i64, std.os.Errno> = try std.os.Libc.read(0i32, mut std.buf.slice_u8_mut(mut chunk, 0u64, HD_CHUNK))
             match got {
-                .Ok(n) => { if n <= 0i64 { done = true } else { fr_typed(mut typed, mut wire.tx, std.buf.slice_u8(chunk, 0u64, n.to_u64()), le_claim(who), std.sys.Clock.now()) } }
+                .Ok(n) => { if n <= 0i64 { done = true } else { fr_typed(mut a.typed, mut wire.tx, std.buf.slice_u8(chunk, 0u64, n.to_u64()), le_claim(a.who), std.sys.Clock.now()) } }
                 .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { done = true } }
             }
         }
         if ready & 2u64 != 0u64 { let _ = hd_recv(mut wire) }
         while hd_frame(wire.rx.view_of(), wire.rx_off) is .Some(f) {
-            match f.kind {
-                0u8 => { wire.gone = true }
-                HD_OUTPUT => { if !fr_show(mut heard, wire.rx.view_of()[f.start..f.end]) { done = true } }
-                HD_COPIED => { if !fr_write(1i32, std.bytes.of_str(cp_osc("c", wire.rx.view_of()[f.start..f.end], "\x07"))) { done = true } }
-                HD_NOTED => { numbered = true; if ta_parse(std.text.from_utf8_lossy(wire.rx.view_of()[f.start..f.end])) is .Some((born, last)) && !fr_write(1i32, std.bytes.of_str(ta_mark(born, last))) { done = true } }
-                HD_ROLE => if f.end > f.start {
-                    let leads: bool = wire.rx.view_of()[f.start] == HD_LEADS
-                    typed.follows = !leads
-                    typed.until_ns = std.sys.Clock.now() + FR_LATE_NS
-                    if !fr_write(1i32, std.bytes.of_str(le_mark(who, leads))) { done = true }
-                }
-                HD_EXIT => { ended = true }
-                HD_AGAIN => { again = true }
-                _ => {}
-            }
+            if f.kind == 0u8 { wire.gone = true }
+            let out: std.bytes.Bytes = fr_frame(mut a, f.kind, wire.rx.view_of()[f.start..f.end], std.sys.Clock.now())
+            if out.len() > 0u64 && !fr_write(1i32, out.view_of()) { done = true }
             hd_take(mut wire, f.end)
             if wire.gone { break }
         }
-        if ended { done = true }
+        if a.ended { done = true }
     }
     let HdWire { fd: open, .. } = move wire
     std.os.close_quiet(move open)
     let _ = NvSys.tty_raw(0u64)
     // A holder from before the numbers cannot say that another one takes its place: the next try finds out.
-    if !done && (again || !numbered || kp_outlives(path, holder)) { RM_EXIT_LET_GO.to_u8() } else { 0u8 }
+    if !done && (a.again || !a.numbered || kp_outlives(path, holder)) { RM_EXIT_LET_GO.to_u8() } else { 0u8 }
 }
 
 priv fn fr_shell(command: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
