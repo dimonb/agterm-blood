@@ -636,7 +636,8 @@ palette, or use the CLI:
   goes away, the next attached one has it, or it is back too; without a place there it ends as cancelled with the reason
   `presentation-lost`. On a Mac with `--serve` it waits until another one can show it. A Mac that says nothing for 30
   seconds counts as gone, one whose ssh ends at once.
-- Such a question does not come up while you type, only a second and a half later. A `gui` one waits until its session
+- Such a question does not come up while you type, only a second and a half later, nor while Find or the name of a session
+  has the keys. A `gui` one waits until its session
   is on screen, a picker until any session of the same Mac is, and both for the end of another dialog and until you
   leave the quick terminal. A message says that something waits, at most every 30 seconds per Mac. A picker that comes
   up by itself takes no answer for half a second, as a question does.
