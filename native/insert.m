@@ -6,6 +6,7 @@
 WKWebView *agb_page_web(uint64_t ident);
 NSWindow *agb_window(uint64_t win);
 BOOL agb_spin(BOOL *done, NSTimeInterval seconds);
+uint64_t agb_answer(NSData *data);
 
 static WKContentWorld *insert_world(void) { return [WKContentWorld worldWithName:@"agterm-insert"]; }
 
@@ -67,9 +68,9 @@ static NSString *lost(uint64_t ident, uint64_t win, BOOL any) {
     return [r isKindOfClass:NSView.class] && [(NSView *)r isDescendantOf:web] ? nil : @"field does not have focus";
 }
 
-/// Writes nothing when the field holds the text, else a letter and why: `r` nothing was typed, `u` nobody knows,
+/// Answers with nothing when the field holds the text, else with a letter and why: `r` nothing was typed, `u` nobody knows,
 /// `s` the text is there but Return was not pressed. Returns the size.
-size_t agb_insert(uint64_t ident, uint64_t win, uint64_t any, uint64_t submit, const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+uint64_t agb_insert(uint64_t ident, uint64_t win, uint64_t any, uint64_t submit, const uint8_t *text, size_t len) {
     @autoreleasepool {
         NSString *what = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] ?: @"";
         NSString *token = NSUUID.UUID.UUIDString, *said = nil, *why = lost(ident, win, any != 0);
@@ -94,9 +95,6 @@ size_t agb_insert(uint64_t ident, uint64_t win, uint64_t any, uint64_t submit, c
                 if (why) said = [@"s" stringByAppendingString:why];
             }
         }
-        NSData *d = [said ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
-        if (d.length > cap) return 0;
-        memcpy(out, d.bytes, d.length);
-        return d.length;
+        return agb_answer([said dataUsingEncoding:NSUTF8StringEncoding]);
     }
 }
