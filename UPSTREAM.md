@@ -6,16 +6,15 @@ is nothing to merge, save the agent skill and status scripts copied into `packag
 
 ## Where we are
 
-**Base: [`4b799194`](https://github.com/umputun/agterm/commit/4b799194cabc7459658e5f584ca3aa2bdcb76530)**
-(2026-12-26, v0.49.1 and 43 commits after it)
+**Base: [`922c52d0`](https://github.com/umputun/agterm/commit/922c52d027ba17efc09d2ba63c730cb1d9819410)**
+(2026-12-29, v0.50.0 and 24 commits after it)
 
 Everything in agterm up to the base has been looked at: it works here, has an issue, or was left out on purpose.
 It does not mean that everything up to the base is done; what is missing is in the open issues.
 
-**No new round for now** (decided 2026-12-27): first catch up on the issues of #302.
-
 | Base | agterm | Moved on | Tracking issue |
 |---|---|---|---|
+| `922c52d0` | v0.50.0 + 24 | 2026-12-29 | [#430](https://github.com/dimonb/agterm-blood/issues/430) |
 | `4b799194` | v0.49.1 + 43 | 2026-12-27 | [#302](https://github.com/dimonb/agterm-blood/issues/302), the first full comparison |
 
 ## A round
@@ -25,7 +24,7 @@ It does not mean that everything up to the base is done; what is missing is in t
 In a clone of agterm, take the head of master as it is now and keep to it until the round ends:
 
     git fetch --tags origin
-    BASE=4b799194 NEW=$(git rev-parse origin/master)
+    BASE=922c52d0 NEW=$(git rev-parse origin/master)
     git describe --tags $NEW
     git log --reverse --oneline $BASE..$NEW
 
