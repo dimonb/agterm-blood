@@ -24,7 +24,7 @@ priv fn lut_back(color: str) -> TrBack { TrBack { kind: "color", colorHex: color
 test "a terminal is found as a pane or a cover of its session, and the page of a page session as its pane" {
     provide { TsApp } {
         let .Some(app) = ts_app(["a", "b", "c"]) else { assert false; return }
-        defer bt_consume_app(move app)
+        defer ts_end(move app)
         let at: Vec<PaneId> = lut_covers(mut app)
         let t: view TrTree = app.wins[0u64].model.tree
         let want: [TrPart; 5] = [.Pane(0u64), .Pane(1u64), .Cover(0u64), .Cover(1u64), .Cover(2u64)]
@@ -57,7 +57,7 @@ test "a terminal is found as a pane or a cover of its session, and the page of a
 test "what belongs to a terminal is kept with it, whether it is a pane or a cover" {
     provide { TsApp } {
         let .Some(app) = ts_app(["a", "b", "c"]) else { assert false; return }
-        defer bt_consume_app(move app)
+        defer ts_end(move app)
         let at: Vec<PaneId> = lut_covers(mut app)
         for i in 0..5u64 {
             fz_put(mut app.wins[0u64].model, at[i], 20.0 + i.to_f32())
@@ -86,7 +86,7 @@ test "what belongs to a terminal is kept with it, whether it is a pane or a cove
 test "the holder on another Mac is known for a pane and a cover of its row, and none for one of this Mac" {
     provide { TsApp } {
         let .Some(app) = ts_app(["b", "a", "c"]) else { assert false; return }
-        defer bt_consume_app(move app)
+        defer ts_end(move app)
         let at: Vec<PaneId> = lut_covers(mut app)
         ts_attach(mut app, .Connected)
         app.wins[0u64].model.tree.sessions[0u64].covers[0u64].far = "00000000000000cc"
@@ -109,7 +109,7 @@ test "the holder on another Mac is known for a pane and a cover of its row, and 
 test "the worker's number leads to the window and the pane, also after another window closed" {
     provide { TsApp } {
         let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
-        defer bt_consume_app(move app)
+        defer ts_end(move app)
         let w: u64 = ts_window(mut app, "win2", ["c", "d"])
         let n: u64 = 100u64
         for wi in 0..app.wins.len() { for pi in 0..app.wins[wi].model.panes.len() { n += 1u64; app.wins[wi].model.panes[pi].mux_id = n } }
@@ -124,5 +124,65 @@ test "the worker's number leads to the window and the pane, also after another w
         assert bt_pane_at(app, win_id, PaneId { raw: 9_999u64 }) is .None
         app.wins.swap(0u64, w)
         assert bt_mux_at(app, mux_id) == .Some((0u64, 1u64)) && bt_pane_at(app, win_id, pane) == .Some((0u64, 1u64))
+    }
+}
+
+test "each pane keeps the exit code of the overlay over it, and starts in the directory it was saved with" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        let right: PaneId = ts_split(mut app, "a")
+        cmt_does(mut app, "session.overlay.open", "a", "{\"command\":\"top\",\"pane\":\"right\"}", "\"id\":\"a\"", mux)
+        let .Some(over) = ly_over(app.wins[0u64].model.ws, right) else { assert false; return }
+        let .Some((_, pi)) = bt_pane_at(app, app.wins[0u64].model.win_id, over) else { assert false; return }
+        app.wins[0u64].model.panes[pi].mux_id = 77u64
+        bt_apply_mux_events(mut app, [BtMuxEvent.Exited { mux_id: 77u64, exit_status: .Exited(7u32), status: "" }], mux, FWT_S)
+        bt_sync_tree(mut app, mux, FWT_S)
+        assert ly_over(app.wins[0u64].model.ws, right) is .None && app.wins[0u64].model.tree.sessions[0u64].covers.is_empty()
+        cmt_does(mut app, "session.overlay.result", "a", "{\"pane\":\"right\"}", "\"exitCode\":7", mux)
+        for args in ["{\"pane\":\"left\"}", "{}"] { cmt_refuses(mut app, "session.overlay.result", "a", args, "no overlay result", mux) }
+
+        // As after a restart: the panes are there, and their terminals are not.
+        for k in 0..2u64 {
+            app.wins[0u64].model.tree.sessions[0u64].panes[k].cwd = ["/left", "/right"][k].clone()
+            let .Some(i) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), app.wins[0u64].model.tree.sessions[0u64].panes[k].pane) else { assert false; return }
+            let _ = app.wins[0u64].model.panes.try_remove(i)
+        }
+        bt_realize_tab(mut app, app.wins[0u64].model.win_id, 0u64, mux, FWT_S)
+        assert app.wins[0u64].model.panes[ts_pane(app, "a", 0u64)].cwd == "/left" && app.wins[0u64].model.panes[ts_pane(app, "a", 1u64)].cwd == "/right"
+    }
+}
+
+test "a completed status comes back to the pane whose shell still runs" {
+    if !(std.os.target() is .MacOs) { std.r#test.skip("only macOS finds the shell of a holder") }
+    provide { TsApp } {
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        let right: PaneId = ts_split(mut app, "a")
+        app.wins[0u64].model.tree.sessions[0u64].panes[1u64].id = "p-right"
+        // The holder of the pane, and in it the shell.
+        let p: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", "sleep 60 & read x"], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        let pi: u64 = ts_pane(app, "a", 1u64)
+        app.wins[0u64].model.panes[pi].holder = pty.Pty.process_id(p).raw().to_u64()
+        app.wins[0u64].model.panes[pi].running = true
+        for _ in 0u64..200u64 { if dn_shell(app, 0u64, right) is .Some(_) { break }; NvSys.nap(10u64) }
+        let found: Option<TrShell> = dn_shell(app, 0u64, right)
+        let seen: Vec<Option<PaneId>> = Vec.new<Option<PaneId>>()
+        if found is .Some(shell) {
+            for other in [0u64, 1u64] {
+                let d: SsDone = SsDone { pane: "p-right", shell: TrShell { pid: shell.pid, start: shell.start + other } }
+                app.wins[0u64].model.tree.sessions[0u64].mark = TrMark {}
+                app.wins[0u64].model.tree.sessions[0u64].done_saved = .Some(d)
+                app.agent.done_settled = false
+                dn_settle(mut app)
+                let mark: TrMark = app.wins[0u64].model.tree.sessions[0u64].mark
+                seen.push(if mark.status is .Completed { mark.pane } else { .None })
+            }
+        }
+        let _ = pty.Pty.kill_and_close(move p)
+        app.wins[0u64].model.panes[pi].holder = 0u64
+        assert seen == [.Some(right), .None]
     }
 }
