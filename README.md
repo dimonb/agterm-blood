@@ -702,7 +702,9 @@ Finder.
 ⌘F opens Find over the focused pane, filled with the text that is selected there, and closes it again. Typing marks and
 counts the matches; ⏎ goes to the oldest one and then down, ⇧⏎ to the newest one and then up. With selected text that
 match is the current one, and both go on from it. The field edits as the other fields do, also with the mouse and an
-input method, and keys with more modifiers, such as ⌘⌥←, still do what they are bound to. `Aa` minds the case. Esc closes.
+input method. An editing key edits also when it is bound to an action, unless it has ⌘⌥, ⌃⌥ or ⌃⇧, such as ⌘⌥← for the
+pane to the left.
+`Aa` minds the case. Esc closes.
 
 A program with a screen of its own, such as `less`, `vim` or Claude Code, keeps its earlier lines to itself. Over one the
 bar says that only the visible screen is searched. `agtermctl session search` goes to the first match at once.
