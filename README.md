@@ -107,8 +107,8 @@ All can be repeated, and should be after the app has moved: the hooks remember w
 take the place of the ones agterm installed. A configuration file they change is kept beside it as `.bak`, save the
 shells' own, which get one marked block at the end; one they cannot parse, or that has other hooks in their place, is
 left alone and named. From the menu the installs see the PATH and the variables of your login shell, `CODEX_HOME` and the
-like. What Codex or you added between the two marks in Codex's `config.toml` stays when the hooks are installed again.
-When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
+like. Tables and hooks that Codex or you added between the two marks in Codex's `config.toml` stay when the hooks are installed again;
+agterm's own hooks there are written anew. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
 
 agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
 internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`, and `sidebar panel attach`,
