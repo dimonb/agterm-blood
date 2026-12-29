@@ -38,11 +38,11 @@ State and the socket live in `~/Library/Application Support/agterm-blood`; setti
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
 another file. A second instance on the same directory refuses to start.
 
-`keymap.conf`, `hooks.conf`, `remotes.conf` and `restore-denylist.conf` are read from `~/.config/agterm-blood`, or `config/`
+`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf` and `restore-denylist.conf` are read from `~/.config/agterm-blood`, or `config/`
 inside `AGTERM_BLOOD_STATE_DIR`. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
 another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
 it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
-is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all four files of the default one are used, and the
+is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all files of the default one are used, and the
 diagnostics say so. While the app runs it looks again at each reload of these files or of `config.toml`, and before it opens one to edit.
 
 ## Linux x86-64 (experimental)
@@ -192,6 +192,36 @@ takes all the room there is, and the next one gives it its size back.
 
 A hidden bar takes the window's own three buttons with it, and they come back in full screen. The three points at the
 top edge still move the window.
+
+## Settings in Ghostty's format
+
+`ghostty.conf` in the config directory has settings of the terminal in Ghostty's format, for this app alone. The first launch
+writes it as comments, with the keys that work. A setting is taken from the first of these that has it:
+
+1. `config.toml`, which Settings writes. Delete a key there to leave it to the files below.
+2. What the two files below include with `config-file`, the last one first.
+3. `ghostty.conf`.
+4. `~/.config/ghostty/config`, with Settings ▸ Behavior ▸ Use my global Ghostty config, or `use_ghostty_config = true`.
+
+| Settings | Keys |
+|---|---|
+| Colors, which win over the theme | `theme` `background` `foreground` `cursor-color` `cursor-text` `selection-background` `palette` (0 to 15) `split-divider-color` |
+| Look | `background-opacity` `background-blur` `unfocused-split-opacity` `window-padding-x` `window-padding-y` `cursor-style` `cursor-style-blink` |
+| Text | `font-family` (the first one) `font-size` `font-feature` `adjust-cell-width` `adjust-cell-height` (as a share, such as `10%`) |
+| Input and clipboard | `keybind` (for the actions this app has) `macos-option-as-alt` `mouse-scroll-multiplier` `copy-on-select` `right-click-action` (`paste` or `ignore`) `clipboard-read` `clipboard-write` |
+| Shells, for new terminals | `command` (the path of a shell) `env` `term` `shell-integration` `scrollback-limit` |
+| Other | `title` `confirm-close-surface` |
+
+An empty value brings the default back. `palette` and `env` add up over their lines. No `env` line changes `TERM_PROGRAM` or a
+variable that begins with `AGTERM_`. A line with a mistake changes nothing, and the others count.
+
+**File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
+`agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included. Then
+also a notification says so, and Settings ▸ Key Mapping lists them. After them it lists what Ghostty knows and this app
+does nothing with; that is not counted, as a config written for Ghostty is full of it. A reload gives every terminal the font
+size of the settings again.
+
+Import from Ghostty in Settings ▸ Behavior is another thing: it copies the settings into `config.toml` once.
 
 ## What the window shows
 
@@ -595,8 +625,10 @@ or go to the browser.
 
 A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
 `ask` or `deny`. A program that wants to read the clipboard always gets a question first, and an empty answer after a
-no; any other selection than the clipboard is answered as empty. The question names the session, also when that is in the background, and waits while something else is open. Only a
-click allows; Esc refuses. "Don’t ask again, in any session, until I quit" keeps the answer for every program, for reads
+no; `clipboard-read` in [`ghostty.conf`](#settings-in-ghosttys-format) can allow or deny that for good. Any other selection than the
+clipboard is answered as empty. The question waits while something else is open. It names the session, a companion after its
+parent, by the names you gave. One without a name goes by its place, such as "session 2 in workspace “Work”": its title in the
+sidebar is set by the very program that asks. Only a click allows; Esc refuses. "Don’t ask again, in any session, until I quit" keeps the answer for every program, for reads
 or for writes; a change of the write setting in Settings forgets the one for writes.
 
 `agbloodctl clipboard set TEXT`, or with the text on stdin, puts it on the clipboard of every window that shows the pane
@@ -621,6 +653,12 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
+
+In a terminal the same keys change the size of its text and of no other. `font inc`, `dec` and `reset` do that for the session
+that `--target` names, in its first terminal, or with `--pane right` or `scratch` in that one; `tree` has the sizes as
+`fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with the session, and a new split,
+scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the settings. A change of that one, and Reload
+Config, give it to every terminal, those of closed windows too.
 
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
@@ -693,7 +731,7 @@ do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.
 sequences such as `ctrl+a>g`, `--repeat`, `--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, `open` for
 clicked files, and `on <kind> <shell line>`. The first launch writes both as comments, with every action and its key and every
 kind of event; a file that is there is never touched.
-**File ▸ Edit Keymap…**, **Edit Hooks…** and **Edit Remotes…**, also in the palette, open the file in `$VISUAL`, `$EDITOR` or
+**File ▸ Edit Keymap…**, **Edit Hooks…**, **Edit ghostty.conf…** and **Edit Remotes…**, also in the palette, open the file in `$VISUAL`, `$EDITOR` or
 `vi`, as your login shell sets them, over the session on screen, and the end of the editor applies it. `agtermctl keymap reload`
 and `hooks reload` apply an edit made elsewhere. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
 was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
@@ -785,8 +823,9 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
   `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
   has no such fonts.
-- Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
-  there. It refuses `session lead`, `--op-id` and `--attach-pending`.
+- The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
+  `command` with arguments.
+- `agbloodctl` refuses `session lead`, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
