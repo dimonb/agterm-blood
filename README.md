@@ -248,9 +248,10 @@ An empty value brings the default back. `palette`, `env`, `keybind` and `font-fe
 value turns that off: `true` or a number blurs instead, `false` and `0` do nothing more. No `env` line changes
 `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` or a variable that begins with `AGTERM_` or `DYLD_`. A line with a mistake
 changes nothing, save that an amount out of range, such as a font size, becomes the nearest one in it, and the others
-count. While `ghostty.conf` cannot be read, a reload leaves what it said before. While any of the files cannot, one
-included without `?` is missing or the config directory is away, a reload makes `clipboard-read` and `clipboard-write`
-no looser, and after a start programs have to ask, unless a `config.toml` that can be read says otherwise.
+count. While `ghostty.conf` cannot be read, a reload leaves what it said before. While any of the files cannot, a link
+to one leads to nowhere, one included without `?` is missing or the config directory is away, a reload makes
+`clipboard-read` and `clipboard-write` no looser, and after a start programs have to ask, unless a `config.toml` that
+can be read says otherwise.
 
 **File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
 `agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included.
