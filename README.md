@@ -261,6 +261,12 @@ Settings ▸ Appearance, or `config.toml`:
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane and backdrop opacity": how much is left of the panes of a split beside the one in focus, and of the whole session behind a floating overlay |
 
+⌘+, ⌘− and ⌘0 change the size of the text in the terminal in focus and in no other. `font inc`, `dec` and `reset` do that for the session
+that `--target` names, in its first terminal, or with `--pane right` or `scratch` in that one; `tree` has the sizes as
+`fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with the session, and a new split,
+scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the settings. A change of that one, and Reload
+Config, give it to every terminal, those of closed windows too.
+
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
 the terminals follow the system, the list changes the theme of the appearance on screen, and `theme set NAME` the light one,
@@ -653,12 +659,6 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
-
-In a terminal the same keys change the size of its text and of no other. `font inc`, `dec` and `reset` do that for the session
-that `--target` names, in its first terminal, or with `--pane right` or `scratch` in that one; `tree` has the sizes as
-`fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with the session, and a new split,
-scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the settings. A change of that one, and Reload
-Config, give it to every terminal, those of closed windows too.
 
 Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
 `--js` and `--accept-files` the page gets the paths, never the contents: an `agterm:files` event whose `detail` has
