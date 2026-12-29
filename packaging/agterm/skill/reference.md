@@ -2681,10 +2681,14 @@ Chords are spelled in Latin. A layout that cannot type ASCII (Russian, Greek) ma
 physical key position; any other layout matches the character it types, and a chord holding `cmd` the
 character it types while Command is held, as the menu does (on Dvorak - QWERTY ⌘, `cmd+d` is the QWERTY D key).
 
-Custom-command tokens (expanded into the `/bin/sh -c` line, raw — prefer the quoted `$AGT_*` env form
-for untrusted content). A remote host can set the session title (OSC) and working directory (OSC 7),
-so `{AGT_SESSION_NAME}` and `{AGT_SESSION_PWD}` are as untrusted as `{AGT_SELECTION}`; use the quoted
-`$AGT_*` form for any of them:
+Custom-command tokens. `{AGT_X}` becomes `"${AGT_X}"` in the `/bin/sh -c` line, bare, inside `"…"` or inside
+`'…'`, so its value is always one word and never read as shell; `${AGT_X}` stays as written. A command with `{AGT_X}`
+inside `$(…)`, `((…))`, backticks or `$'…'` is refused with a diagnostic: use `"$AGT_X"` there. A remote host can set the
+session title (OSC) and working directory (OSC 7), so `AGT_SESSION_NAME`, `AGT_SESSION_PWD` and `AGT_SELECTION`
+are untrusted: a line that hands one on to another shell (`eval`, `sh -c`, `ssh`) has to quote it for that one,
+and arithmetic of any kind (`[[ … -gt … ]]`, `let`, an array index, the offset in `${V:…}`) runs what is in a value even
+when quoted, so compare with `[ … -gt … ]`.
+For a selection as several words use `$AGT_SELECTION` without quotes. The tokens:
 
 - `{AGT_SESSION_NAME}` / `$AGT_SESSION_NAME` — the session's display name (the focused pane's terminal title, remote-settable via OSC).
 - `{AGT_SESSION_PWD}` / `$AGT_SESSION_PWD` — the working directory of the pane the command fired from,
@@ -3173,8 +3177,10 @@ HOME. Those launches are a custom command (its `$AGT_SESSION_PWD` keeps the repo
 empty host), the scratch terminal, an overlay opened without `--cwd`,
 the quick terminal, a local split (the first one on a remote session that arrived without a split, or
 one opened after the attach-time split is closed), Duplicate Session, and New Session when it is set
-to open in the current session's directory. An explicit overlay `--cwd` is used as given. Quote both
-variables; an existing local path is not checked to be the same repository as the remote one.
+to open in the current session's directory. An explicit overlay `--cwd` may begin with `~`, and a
+relative one is taken from the directory `agtermctl` is called in; one that is missing or no directory is
+refused with `cannot start in …`. Quote both variables; an existing local path is not
+checked to be the same repository as the remote one.
 
 Each pane has ONE leading Mac, whose window size the program inside sees. `zmx attach` takes the lead in
 every pane at once; the same panes on the Mac the session runs on are covered ("in use from another Mac").

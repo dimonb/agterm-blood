@@ -73,9 +73,17 @@ finds this app by itself:
 
 In the shells of this app `agtermctl` is a second name of the same program, and first on their PATH, before the one of an
 installed agterm: the agent skill, the status hooks and your scripts call it so. The PATH is put in order after your
-startup files have run, by the shell integration for zsh, bash and fish; with `shell_integration = false`, or in another
-shell, your startup files have the last word. These shells get their own `AGTERM_*` variables, `AGTERM_STATE_DIR`
+startup files have run, by the shell integration for zsh, bash, fish, elvish and nushell; with `shell_integration = false`, or in
+another shell, your startup files have the last word. These shells get their own `AGTERM_*` variables, `AGTERM_STATE_DIR`
 included, so the command never reaches a real agterm running beside this app. agterm itself is not needed.
+`TERM_PROGRAM` is `agterm`, and `TERM_PROGRAM_VERSION` the version of this app that `tree` and `version` give.
+
+The shell integration also marks the prompts and tells the app the directory. Elvish loads it only when asked to: put
+`use ghostty-integration` in your `rc.elv`, the line that agterm takes too. It cannot mark where a prompt ends there. Nushell marks
+its prompts and tells its directory by itself, unless its own `$env.config.shell_integration` turns that off.
+
+The first launch offers the agent skill and the status hooks in a dialog, once, and not where an earlier run left its state, its
+settings or its shells. **Later** leaves both for the Help menu.
 
 The **Help** menu, and the command palette, install three things and say in a dialog what was done or what stood in the
 way. The same from a shell:
@@ -143,7 +151,7 @@ wide and never more than 80% of the session.
 `quick` with `mode: show` holds the quick terminal: it stays when it loses the keyboard, also when it was on screen
 already, until it is hidden, a picker, a `gui` question or the dashboard comes up, or the last window closes.
 `surface.zoom` with the target `quick` has it fill its screen. A new one starts in the directory of the session in front, or
-at home when that is on a network disk or, for a session of another Mac, no folder here.
+at home when that is a session of another Mac and the directory is no folder here or on a network disk.
 
 `pick.open` takes rows as agterm does: `search` is text a query finds and nobody sees, and `status`, `statusColor` and
 `statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever
@@ -170,8 +178,9 @@ around the socket; `window.screenshot` with an absolute `path`; `palette.open`, 
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
 the Dock's menu, gives the app folders and an appearance, answers its folder dialog, stands in for an input method with
-`compose` and `commit`, and reads the dialog of an install or what went to the browser or Finder, which such an instance
-leaves out.
+`compose` and `commit`, and reads the dialog of an install or of the first launch
+(`picked` answers that one: 1 for the skill, 2 for the hooks, 3 for both, 0 for Later) or what went to the browser or Finder,
+which such an instance leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
@@ -354,7 +363,9 @@ Settings ▸ Behavior, for the scroll speed Settings ▸ Terminal, for `session_
 The page has two more, which their commands set too: what a start restores (`restore mode`) and how the flagged view
 lists sessions (`sidebar flagged-layout`). A request to the control socket keeps to what it says: without a directory
 `session new` starts in that of the terminal in focus, and it goes to the end. Its `--cwd` may begin with `~`,
-and `agbloodctl` takes a relative one from the directory it is called in, save with `--remote`.
+and `agbloodctl` takes a relative one from the directory it is called in, save with `--remote`. The program of `session overlay
+open` starts in the directory of the session's left pane, or in that of `--cwd`, read in the same way. Both refuse a directory
+that cannot be used, `session new` only with a `--command`.
 
 ## Notifications
 
@@ -458,6 +469,15 @@ stay. Another Mac that shows the session connects to the new shell. A fresh one 
 session with its companions; Open Recent has them. Without companions the session closes, and of a split the other pane
 stays.
 
+A new shell starts where the program in the terminal says it is (`OSC 7`). On a disk of another machine, and in a folder that is
+mounted or fetched on demand, that counts only when macOS says too that a program of this terminal is there: text alone, such as
+from a program on another host, sends no shell to a server. The programs in tmux, screen and zellij count for the terminals
+that show one of these. macOS does not say where a root shell is, so a network disk counts only from the user's own programs.
+On Linux the word of the program is enough.
+
+With `quick_terminal_hotkey` set the app stays without a window, and keeps a shell for the hotkey. When that shell ends within two
+seconds of its start and no window is open, the app quits.
+
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, the
 shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
 after that a reopened session starts new ones. As in agterm, a script has to ask for this: `session close` and `session
@@ -506,8 +526,7 @@ palette, or use the CLI:
   terminal of this Mac it always has its frame.
 - One window at a time leads in a pane: the terminal has its size, and only it types. The others show a cover, "In use
   from another Mac" or "In use on the Mac it runs on". Any key or a click there takes the lead, and that key does not
-  reach the program; the next one does. `session lead` does the same. While a lost connection to
-  another Mac is made again the cover says "Reconnecting…", and a key there takes the lead once it is back. Attaching a session, opening a remote window, and
+  reach the program; the next one does. `session lead` does the same. Attaching a session, opening a remote window, and
   what you create, reopen, split or restart from here take the lead at once. A connection that comes back, a restarted app
   and a reopened window take back only a lead they had, if nobody used the pane since. Who leaves gives the lead to
   whoever still watches. A Mac that sleeps or drops off the net keeps it until its ssh connection ends or somebody else
@@ -624,8 +643,8 @@ without a line only the end is read, so it may have any length. Any other file i
 HTML file shows only what is in it: no scripts, no other files, no network.
 
 A path in plain text ends at a space; one with spaces can be linked with OSC 8. A link under the find bar cannot be
-clicked, nor a plain path right beside a narrow one. Links in an overlay's program or in the quick terminal only select a file in Finder
-or go to the browser.
+clicked, nor a plain path right beside a narrow one. Links in an overlay's
+program or in the quick terminal only select a file in Finder or go to the browser.
 
 In a session of another Mac a file is looked for there, as a click in that pane would there, and copied here for the page: a
 picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once more,
@@ -637,6 +656,16 @@ An address with `localhost`, a name under it, `127.0.0.1` or `[::1]` means that 
 sessions: ssh forwards a free port of this Mac to it, and the address opens with that port. All rows from one Mac share a forward,
 a remote window has its own, and it ends with the last row that used it, the window or the app. While it is open, every program on
 this Mac can use the port. Any other address opens as it is.
+
+## Camera, microphone and other permissions
+
+A program in a terminal may ask macOS for the camera, the microphone, automation of other apps, contacts, calendars, reminders,
+photos, the location, Bluetooth, the local network, speech recognition or the sound of the system. macOS takes the app for the one that
+asks, so the question names AgtermBlood, and without the texts and entitlements that the app carries for this there would be no question,
+only a refusal. They grant nothing by themselves: each is still yours to allow.
+
+The answer is about the app, not about the program that asked. Once you allow the camera, every program in every session can use
+it without another question. To change an answer, also one you only dismissed, open System Settings ▸ Privacy & Security.
 
 ## Programs and the clipboard
 
@@ -808,9 +837,27 @@ another layout inside the app is undone at once; with `"switch-on-focus"` it sta
 hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the
 session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
 
-A command starts in the directory of its pane. When that is on another Mac, or gone, it starts in the home folder, and
-`AGT_SESSION_PWD` still has the path. `AGT_SESSION_HOST` is the host of a session from another Mac, and empty for one of this
-Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
+A command from `keymap.conf` that is chosen in the palette or in the list of the title bar is about the session's own pane,
+the one that has or last had the focus, whatever covers it. One started by a key is about the terminal the key was typed in:
+in the scratch terminal it gets that one's directory, id and selection, and `scratch` in `AGT_PANE`. In an overlay it gets the
+directory, id and name of the terminal under it, which is the pane it is over, or for one over the whole session the scratch
+terminal while that shows and else the pane with the focus; the selection is that of the overlay. From the quick terminal,
+which has no session, it is about the session of the window in front, as if chosen in the palette there.
+
+`{AGT_X}` in the line of a command is `"${AGT_X}"` for the shell, whether it stands bare, inside `"…"` or inside `'…'`: always
+one word, and never read as shell, since a title, a directory or a selection can hold anything. agterm puts the value itself
+there. A command with `{AGT_X}` inside `$(…)`, `((…))`, backticks or `$'…'` is refused, and `keymap list` says so: write
+`"$AGT_X"` there. A line that hands a value on to another shell, with `eval`, `sh -c` or `ssh`, has to quote it for that one.
+Arithmetic of any kind runs what is in a value even inside quotes, for example `[[ … -gt … ]]`, `let`, the index of an array
+or the offset in `${V:…}`: compare with `[ … -gt … ]`.
+
+What another Mac lists is taken only with proper ids for its windows, workspaces and sessions; any other listing is refused.
+
+`AGT_SESSION_PWD` is the pane's directory, and the command starts there when that is a directory on this Mac, else in the
+home folder. For a session of another Mac it is a path there, at first the one which that Mac lists for the session.
+`AGT_SESSION_HOST` is the host of a session of another Mac. It is empty for a session of this Mac, and for a scratch terminal
+or a split that runs on this Mac in the row of another Mac's session. `AGT_EVENT_HOST` is the host in the hooks of
+`remote.opened` and `remote.closed`, and empty in all others.
 
 The event `pane.focused` tells of a session whose focus went to its other pane and stayed there for a tenth of a second.
 `progress` tells when the bar of a terminal starts, pauses, fails, resumes or goes away, and why it went; not of each
@@ -871,6 +918,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 - The action `attach_remote_attention`.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
+- What runs again after a start is typed as zsh, bash and fish read it, also in elvish and nushell, so there an argument
+  with a quotation mark in it may not come out the same.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - At most 512 sessions a window, scratch terminals and overlays included.
