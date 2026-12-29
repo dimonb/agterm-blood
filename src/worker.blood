@@ -109,7 +109,8 @@ priv enum BtMuxEvent {
 }
 
 priv struct BtMuxShared {
-    poller_init: Option<std.sys.Poller>,
+    /// Until the worker takes it.
+    wait: Option<BtWait>,
     cmds: Vec<BtMuxCmd>,
     events: Vec<BtMuxEvent>,
     queued_rx_bytes: Vec<(u64, u64)>,
@@ -148,9 +149,9 @@ priv struct BtMuxSlot {
 /// What the app and the worker share. The threads that hold it each have a handle of their own, and the last to let go cleans up.
 priv struct BtMuxHub { shared: std.sync.Shared<std.sync.Mutex<BtMuxShared>> }
 
-priv fn bt_hub_new(move poller: std.sys.Poller) -> BtMuxHub {
+priv fn bt_hub_new(move wait: BtWait) -> BtMuxHub {
     BtMuxHub { shared: std.sync.Shared.new_mutex<BtMuxShared>(BtMuxShared {
-        poller_init: .Some(move poller),
+        wait: .Some(move wait),
         cmds: Vec.new<BtMuxCmd>(),
         events: Vec.new<BtMuxEvent>(),
         queued_rx_bytes: Vec.new<(u64, u64)>(),
@@ -171,12 +172,12 @@ priv fn bt_hub_with<R: ?Discard>(hub: view BtMuxHub, f: (mut BtMuxShared) -> R f
 /// Another handle, for another thread.
 priv fn bt_hub_share(hub: view BtMuxHub) -> BtMuxHub { BtMuxHub { shared: hub.shared.share() } }
 
-/// Lets go of a handle. With the last one go the poller and the terminals that no worker took.
+/// Lets go of a handle. With the last one goes what no worker took: what it was to wait with, and terminals.
 priv fn bt_hub_release(move hub: BtMuxHub) needs { pty.PtySys, std.sys.Poll, std.os.Libc, std.Log } {
     let BtMuxHub { shared } = move hub
     std.sync.Shared.release_mutex_with<BtMuxShared>(move shared, |move st| {
-        let BtMuxShared { poller_init, cmds, .. } = move st
-        if move poller_init is .Some(poller) { dm_close_poller(mut poller) }
+        let BtMuxShared { wait, cmds, .. } = move st
+        if move wait is .Some(untaken) { bt_wait_close(move untaken) }
         for cmd in move cmds {
             match move cmd {
                 .Add { local, .. } => io_release(move local),
@@ -370,23 +371,19 @@ priv fn bt_mux_queue_tx_bytes(
     slot.tx_buf.push_bytes(data)
 }
 
-priv fn bt_mux_flush_tx_parts(
-    mut local: PaneIo,
-    mut tx_buf: std.bytes.Bytes,
-    mut tx_off: u64,
-) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if io_has_pending_tx(local) {
-        let flush_err: bool = io_flush(mut local)
+priv fn bt_mux_flush_tx_slot(mut slot: BtMuxSlot) needs { pty.PtySys, std.os.Libc, std.Log } {
+    if io_has_pending_tx(slot.local) {
+        let flush_err: bool = io_flush(mut slot.local)
         if flush_err {
-            io_clear_tx(mut local)
+            io_clear_tx(mut slot.local)
             // The next connection to a holder takes it.
-            if !io_is_kept(local) { dm_shrink_tx_out(mut tx_buf, mut tx_off) }
+            if !io_is_kept(slot.local) { dm_shrink_tx_out(mut slot.tx_buf, mut slot.tx_off) }
             return
         }
     }
-    while tx_off < tx_buf.len() {
-        let pending: u64 = tx_buf.len() - tx_off
-        let used_now: u64 = io_pending_tx_len(local)
+    while slot.tx_off < slot.tx_buf.len() {
+        let pending: u64 = slot.tx_buf.len() - slot.tx_off
+        let used_now: u64 = io_pending_tx_len(slot.local)
         let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES {
             ui.terminal.TX_QUEUE_CAP_BYTES - used_now
         } else {
@@ -397,27 +394,21 @@ priv fn bt_mux_flush_tx_parts(
             break
         }
         let hard_err: bool = false
-        let off: u64 = tx_off
+        let off: u64 = slot.tx_off
         let sent_ok: bool = {
-            let sl: [u8] = tx_buf.view_of()[off..(off + take_now)]
-            io_try_send(mut local, sl, mut hard_err)
+            let sl: [u8] = slot.tx_buf.view_of()[off..(off + take_now)]
+            io_try_send(mut slot.local, sl, mut hard_err)
         }
         if sent_ok {
-            dm_tx_out_consume(mut tx_buf, mut tx_off, take_now)
+            dm_tx_out_consume(mut slot.tx_buf, mut slot.tx_off, take_now)
         } else {
             if hard_err {
-                io_clear_tx(mut local)
-                if !io_is_kept(local) { dm_shrink_tx_out(mut tx_buf, mut tx_off) }
+                io_clear_tx(mut slot.local)
+                if !io_is_kept(slot.local) { dm_shrink_tx_out(mut slot.tx_buf, mut slot.tx_off) }
             }
             break
         }
     }
-}
-
-priv fn bt_mux_flush_tx_slot(
-    mut slot: BtMuxSlot,
-) needs { pty.PtySys, std.os.Libc, std.Log } {
-    bt_mux_flush_tx_parts(mut slot.local, mut slot.tx_buf, mut slot.tx_off)
 }
 
 priv fn bt_mux_send_tx_slot(
@@ -758,7 +749,7 @@ priv fn bt_mux_rest_ns(slots: Vec<BtMuxSlot>, reaps: bool, waiting_ns: u64, now_
 
 /// Entry point for the single-thread multiplexed PTY worker.
 ///
-/// A fork runs on the UI thread when no other can be started. There it would never end, so it only says so (`no_thread`) and leaves the poller.
+/// A fork runs on the UI thread when no other can be started. There it would never end, so it only says so (`no_thread`) and leaves.
 priv fn bt_mux_worker_main(
     parent_tid: u64, move hub: BtMuxHub,
 ) needs { pty.PtySys, DmHostPostSys, std.sys.Poll, std.os.Libc, std.Log, std.sys.Clock } {
@@ -767,12 +758,11 @@ priv fn bt_mux_worker_main(
         bt_hub_release(move hub)
         return
     }
-    let taken: Option<std.sys.Poller> = bt_hub_with(hub) { mut st => std.mem.replace(mut st.poller_init, .None) }
-    let .Some(poller) = move taken else {
+    let taken: Option<BtWait> = bt_hub_with(hub) { mut st => std.mem.replace(mut st.wait, .None) }
+    let .Some(wait) = move taken else {
         bt_hub_release(move hub)
         return
     }
-    let wait: BtWait = bt_wait_new(move poller)
     let slots: Vec<BtMuxSlot> = Vec.new<BtMuxSlot>()
     let adrift: Vec<BtMuxAdrift> = Vec.new<BtMuxAdrift>()
     let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bt_MUX_READ_CAP)

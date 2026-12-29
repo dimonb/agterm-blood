@@ -55,7 +55,7 @@ test "a pane that always has more to read does not keep the others waiting" {
         let poller: std.sys.Poller = std.sys.Poll.open()?
         let waker: std.sys.Waker = poller.waker(bt_MUX_WAKER_TOKEN)?
         defer std.sys.Waker.release(move waker)
-        let shared: BtMuxHub = bt_hub_new(move poller)
+        let shared: BtMuxHub = bt_hub_new(bt_wait_new(move poller))
         defer bt_hub_release(move shared)
         let .Some(file) = wkt_file("${dir}/flood", 64u64) else { assert false; return }
         bt_mux_push_cmd(shared, waker, BtMuxCmd.Add { mux_id: 1u64, local: io_of_link(HdLink { wire: hd_wire(move file), secret: false, exit: .None }) })
@@ -199,25 +199,97 @@ test "a pane is not read while the app has too much of it, and one whose holder 
     }
 }
 
+test "the worker rests until the first thing that is due" {
+    let none: Vec<BtMuxSlot> = Vec.new<BtMuxSlot>()
+    let ms: u64 = 1_000_000u64
+    assert bt_mux_rest_ns(none, false, 0u64, 500u64 * ms) == .None
+    assert bt_mux_rest_ns(none, true, 0u64, 500u64 * ms) == .Some(dm_EXIT_REAP_POLL_NS)
+    assert bt_mux_rest_ns(none, false, 470u64 * ms, 500u64 * ms) == .Some(bt_MUX_QUIET_NS - 30u64 * ms)
+    assert bt_mux_rest_ns(none, false, 100u64 * ms, 500u64 * ms) == .Some(0u64)
+    let both: Option<u64> = bt_mux_rest_ns(none, true, 401u64 * ms, 500u64 * ms)
+    assert both == .Some(std.num.min(dm_EXIT_REAP_POLL_NS, ms))
+    provide { TsReal } {
+        for slot in move none {
+            let BtMuxSlot { local, .. } = move slot
+            io_release(move local)
+        }
+    }
+}
+
 /// A system that lets the app run one thread at a time.
 priv layer WktOneThread: std.tasks.Tasks needs { std.tasks.Tasks } {
     fn width() -> u64 { 1u64 }
     ..
 }
 
-test "without a thread for its terminals the app says so and ends with 1" {
-    provide { TsApp } { provide { DmHostPostSys, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let .Some(app) = ts_app(["a"]) else { assert false; return }
-        defer ts_end(move app)
-        let rc: u8 = provide { WktOneThread } { bt_run_with_worker(mut app, dm_parse_args(["--serve"])) }
-        assert rc == 1u8 && app.wins.len() == 1u64
-        let said: str = std.sys.Stdio.Capture.stderr_text()?
-        assert said.starts_with("agterm-blood: ") && said.contains("BLOOD_THREADS=2") && std.text.lines(said).len() == 1u64 && said.ends_with("\n")
-        // A fork that runs right here would never come back from the worker's loop.
-        let hub: BtMuxHub = bt_hub_new(std.sys.Poll.open()?)
-        assert !bt_mux_no_thread(hub)
-        bt_mux_worker_main(std.perf.thread_id(), bt_hub_share(hub))
-        assert bt_mux_no_thread(hub)
+/// A system that has threads and starts none: a fork runs on the thread that made it.
+priv layer WktNoThread: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 2u64 }
+    ..
+}
+
+/// A system that opens no poller.
+priv layer WktNoPoller: std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EMFILE }, "poller") }
+    ..
+}
+
+/// Hands over what there is at `ms`, and tells whether the app was woken for it and did not come yet, and since when output waits.
+priv fn wkt_tell(hub: view BtMuxHub, mut out: Vec<BtMuxEvent>, mut waiting_ns: u64, ms: u64) -> (bool, u64) needs { DmHostPostSys } {
+    let queued: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    bt_mux_tell(hub, mut out, [(1u64, out.len())], mut queued, mut waiting_ns, ms * 1_000_000u64)
+    (bt_hub_with(hub) { mut st => st.wake_posted }, waiting_ns / 1_000_000u64)
+}
+
+test "the app is woken once for what came, later when nobody sees it, and again when it did not hear" {
+    provide { TsReal, DmHostPostSys } {
+        let hub: BtMuxHub = bt_hub_new(bt_wait_new(std.sys.Poll.open()?))
+        let waiting_ns: u64 = 0u64
+        let out: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+        bt_mux_set_hosts(hub, [dm_NO_WINDOW])
+        bt_hub_with(hub) { mut st => st.quiet.push(1u64) }
+        assert wkt_tell(hub, mut out, mut waiting_ns, 1000u64) == (false, 0u64)
+        // Nobody sees pane 1.
+        out.push(wkt_out(1u64, "a"))
+        assert wkt_tell(hub, mut out, mut waiting_ns, 1000u64) == (false, 1000u64) && out.is_empty()
+        out.push(wkt_out(1u64, "b"))
+        assert wkt_tell(hub, mut out, mut waiting_ns, 1099u64) == (false, 1000u64)
+        assert wkt_tell(hub, mut out, mut waiting_ns, 1100u64) == (true, 0u64)
+        // It was woken and did not come yet, so nothing waits for another time.
+        out.push(wkt_out(2u64, "c"))
+        assert wkt_tell(hub, mut out, mut waiting_ns, 1101u64) == (true, 0u64)
+        // It came, and pane 2 is seen. No window has the handle 5.
+        bt_hub_with(hub) { mut st => st.wake_posted = false }
+        bt_mux_set_hosts(hub, [5u64])
+        out.push(wkt_out(2u64, "d"))
+        assert wkt_tell(hub, mut out, mut waiting_ns, 1200u64) == (false, 0u64)
+        bt_mux_set_hosts(hub, [5u64, dm_NO_WINDOW])
+        out.push(wkt_out(2u64, "e"))
+        assert wkt_tell(hub, mut out, mut waiting_ns, 1201u64) == (true, 0u64)
+        assert bt_hub_with(hub) { mut st => wkt_told(st.events.view_of()) } == "1:ab, 2:cde"
         bt_hub_release(move hub)
+    }
+}
+
+/// How a server started here ends that has no worker, and what it says.
+priv fn wkt_unstarted() -> u8 needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll } {
+    let .Some(app) = ts_app(["a"]) else { return 0u8 }
+    let rc: u8 = bt_run_with_worker(mut app, dm_parse_args(["--serve"]))
+    bt_consume_app(move app)
+    rc
+}
+
+test "without a worker for its terminals the app says why and ends with 1" {
+    provide { TsApp } { provide { DmHostPostSys, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        provide { WktOneThread } { assert wkt_unstarted() == 1u8 }
+        provide { WktNoThread } {
+            assert wkt_unstarted() == 1u8
+            provide { WktNoPoller } { assert wkt_unstarted() == 1u8 }
+        }
+        assert std.text.lines(std.sys.Stdio.Capture.stderr_text()?) == [
+            "agterm-blood: the terminals need a second thread, and this system allows one; BLOOD_THREADS=2 asks for it",
+            "agterm-blood: cannot start a thread for the terminals",
+            "agterm-blood: cannot open the poller of the terminals",
+        ]
     } }
 }

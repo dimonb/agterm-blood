@@ -60,7 +60,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
 | `transport.blood` | `dm_` / `bt_` | Local PTY launch, `OSC 7` CWD decoding, and shell-integration setup |
 | `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
-| `worker.blood` | `bt_` | The worker that has every terminal (`bt_mux_worker_main`), and the step of one pane (`bt_mux_step`) |
+| `worker.blood` | `dm_` / `bt_` | The worker that has every terminal (`bt_mux_worker_main`), and the step of one pane (`bt_mux_step`) |
 | `wait.blood` | `dm_` / `bt_` | How the worker waits for its panes: a poller on macOS and Linux |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, app state (`BtApp`, `BtWin`) and main loop (`bt_run_app`) |
 | `input.blood` | `bt_` | Keys, mouse, overlays and control messages: `bt_handle_host_event`, `bt_exec_action`, `bt_handle_msg` |
