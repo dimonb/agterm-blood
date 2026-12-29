@@ -136,7 +136,7 @@ priv fn rm_is_self(host: str, own: str) -> bool {
 }
 
 priv fn rm_hosts(agent: BtAgent) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
-    let dir: str = jb_config_dir(agent)
+    let dir: str = cd_dir(agent)
     if dir.is_empty() { return Vec.new<(str, str)>() }
     let notes: Vec<KfNote> = Vec.new<KfNote>()
     rm_parse_hosts(jb_read("${dir}/remotes.conf", mut notes))
@@ -173,6 +173,7 @@ priv fn rm_own_tree(app: BtApp) -> str {
             w.begin_object()
             w.field_str("id", p.id)
             w.field_str("name", p.name)
+            if p.root { w.field_bool("root", true) }
             if !p.tint.is_empty() {
                 w.field_str("tint", p.tint)
                 w.field_u64("tintOn", p.tint_on.to_u64())
@@ -203,7 +204,9 @@ priv fn rm_own_tree(app: BtApp) -> str {
             w.field_str("windowID", m.uuid)
             w.field_str("windowName", m.tree.title)
             w.field_str("workspaceID", s.workspace)
-            w.field_str("workspaceName", match tr_find_workspace(m.tree, s.workspace) { .Some(k) => m.tree.workspaces[k].name.clone(), .None => "" })
+            let place: Option<u64> = tr_find_workspace(m.tree, s.workspace)
+            w.field_str("workspaceName", match place { .Some(k) => m.tree.workspaces[k].name.clone(), .None => "" })
+            if place is .Some(_) && place == tr_root(m.tree) { w.field_bool("workspaceRoot", true) }
             if !s.context.is_empty() { w.field_str("context", s.context) }
             w.field_str("cwd", if s.panes.len() > 0u64 { s.panes[0u64].cwd.clone() } else { "" })
             if panes.len() > 1u64 { w.field_str("splitAxis", if rm_stacked(m.ws.tabs[ti]) { "horizontal" } else { "vertical" }) }
@@ -262,6 +265,10 @@ priv fn rm_own_tree(app: BtApp) -> str {
         }
     }
     w.end_array()
+    // Those of closed windows cannot be attached, but have not ended.
+    let held: Vec<str> = Vec.new<str>()
+    for c in app.agent.closed { for s in c.sessions { if s.host.is_empty() { held.push(s.id.clone()) } } }
+    ms_write_strings(mut w, "held", held.view_of())
     w.end_object()
     w.end_object()
     std.json.Writer.finish(move w)
@@ -334,7 +341,10 @@ priv fn rm_command(
         let job: RmJob = rm_job(mut app.agent, .New, win_id, host, "")
         job.select = !ca_bool(args, "noSelect")
         job.workspace = place.clone()
-        let name: str = ca_str(args, "workspaceName") ?? (match tr_find_workspace(app.wins[wi].model.tree, place) { .Some(k) => app.wins[wi].model.tree.workspaces[k].name.clone(), .None => "" })
+        // From among the top-level sessions here it goes among those there.
+        let (name, root): (str, bool) = if ca_str(args, "workspaceName") is .Some(n) { (n, false) } else {
+            match tr_find_workspace(app.wins[wi].model.tree, place) { .Some(k) => (app.wins[wi].model.tree.workspaces[k].name.clone(), app.wins[wi].model.tree.workspaces[k].root), .None => ("", false) }
+        }
         let w: std.json.Writer = std.json.Writer.new()
         w.begin_object()
         w.field_str("cmd", "session.new")
@@ -345,6 +355,8 @@ priv fn rm_command(
         if ca_str(args, "originWindow") is .Some(o) { w.field_str("window", o) }
         if ca_str(args, "workspace") is .Some(o) {
             w.field_str("workspace", o)
+        } else if root {
+            w.field_str("workspace", TR_ROOT)
         } else if !name.is_empty() {
             w.field_str("workspaceName", name)
             w.field_bool("createWorkspace", true)
@@ -361,6 +373,7 @@ priv fn rm_command(
             .Err(e) => return .Fail(e),
         }
     } else if ca_str(args, "workspaceName") is .Some(name) {
+        if name.trim().is_empty() { return .Fail("workspace name must not be blank") }
         let found: str = ""
         for o in app.wins[wi].model.tree.workspaces { if o.name == name && found.is_empty() { found = o.id.clone() } }
         if found.is_empty() {
@@ -386,7 +399,7 @@ priv fn rm_menu(
         let own: str = bt_local_hostname()
         let items: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
         for h in rm_hosts(app.agent) { if !rm_is_self(h.0, own) { items.push((h.0.clone(), h.1.clone(), if h.0 == h.1 { "" } else { h.0.clone() })) } }
-        if items.is_empty() { return .Fail("no hosts in ${jb_config_dir(app.agent)}/remotes.conf") }
+        if items.is_empty() { return .Fail("no hosts in ${cd_dir(app.agent)}/remotes.conf") }
         if items.len() > 1u64 { return rm_offer(mut app, win_id, "${RM_PICK_HOST}${mode}", if mode == "new" { "New session on" } else if mode == "window" { "Open a window of" } else { "Attach from" }, items.view_of(), mux, now_ns) }
         one = items[0u64].0.clone()
     }
@@ -813,6 +826,7 @@ priv fn rm_mirror(
     let result: Option<std.json.DocNode> = root.get("result")
     let remote: Option<std.json.DocNode> = if result is .Some(r) { r.get("remote") } else { .None }
     let list: Option<std.json.DocNode> = if remote is .Some(r) && up { r.get("sessions") } else { .None }
+    let held: Vec<str> = if remote is .Some(r) && up { ca_strings(r, "held") } else { Vec.new<str>() }
     let why: str = ""
     for h in app.agent.remote.hosts { if h.host == host { why = h.error.clone() } }
     let mirrors: Vec<u64> = Vec.new<u64>()
@@ -821,7 +835,7 @@ priv fn rm_mirror(
     if list is .Some(l) {
         ec_follow(mut app, host, l)
         ec_close_gone(mut app, host, l, mux, now_ns)
-        ec_close_ended(mut app, host, l, mux, now_ns)
+        ec_close_ended(mut app, host, l, held.view_of(), mux, now_ns)
     }
     let clock: u64 = ca_u64(root, "now") ?? 0u64
     for wi in 0..app.wins.len() {
@@ -832,7 +846,7 @@ priv fn rm_mirror(
             // A row made just now is told of before its status.
             bt_announce(mut app, wi, si)
             let entry: Option<std.json.DocNode> = if list is .Some(l) { rm_entry(l, far.session) } else { .None }
-            if entry is .Some(_) || list is .None { far.gone_ns = .None } else if far.gone_ns is .None { far.gone_ns = .Some(now_ns) }
+            if entry is .Some(_) || list is .None || held.contains(far.session) { far.gone_ns = .None } else if far.gone_ns is .None { far.gone_ns = .Some(now_ns) }
             let look: TrMark = if entry is .Some(e) { ec_mark(e) } else { TrMark {} }
             let status: TrStatus = look.status
             let context: str = if entry is .Some(e) { ca_str(e, "context") ?? "" } else { "" }

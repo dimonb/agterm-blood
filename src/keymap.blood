@@ -8,6 +8,8 @@ namespace bterm
 priv enum BtAction {
     Unbound,
     NewTab,
+    /// A session outside any workspace.
+    NewTopLevel,
     CloseTab,
     ClosePane,
     CloseWindow,
@@ -105,6 +107,7 @@ priv struct BtKeymap {
     bindings: Vec<BtBinding>,
     send_texts: Vec<str>,
     commands: Vec<KfCommand> = Vec.new<KfCommand>(),
+    openers: Vec<KfOpener> = Vec.new<KfOpener>(),
     seqs: Vec<KfSeq> = Vec.new<KfSeq>(),
     bound: Vec<KfBound> = Vec.new<KfBound>(),
     notes: Vec<KfNote> = Vec.new<KfNote>(),
@@ -148,6 +151,8 @@ priv enum BtRowAsk {
     Focus(str),
     /// Moves the selected session to this workspace.
     Move(str),
+    /// Opens this closed window.
+    Window(str),
     /// Tints the selected session, or with "" takes its color away.
     Tint(str),
 }
@@ -171,7 +176,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 62] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 63] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -225,6 +230,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 62] = [
     (BtAction.ClearScrollback, "clear_screen"),
     (BtAction.NewWorkspace, "new_workspace"),
     (BtAction.NewCompanion, "new_companion"),
+    (BtAction.NewTopLevel, "new_root_session"),
     (BtAction.RenameSession, "rename_session"),
     (BtAction.RenameWorkspace, "rename_workspace"),
     (BtAction.ToggleScratch, "toggle_scratch"),
@@ -737,6 +743,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         .Request(_) => KM_REPEATING.contains(" ${kf_request_name(action)} "),
         .Unbound
         | .NewTab
+        | .NewTopLevel
         | .CloseTab
         | .ClosePane
         | .CloseWindow
@@ -1019,6 +1026,7 @@ priv fn km_palette_entries_for(
     let out: Vec<BtPaletteEntry> = Vec.with_capacity(100u64)
 
     km_push_palette_cmd(mut out, km, platform, "New Session", "Sessions", .NewTab)
+    km_push_palette_cmd(mut out, km, platform, "New Top-Level Session", "Sessions", .NewTopLevel)
     km_push_palette_cmd(mut out, km, platform, "Open Directory…", "Sessions", .OpenDirectory)
     km_push_palette_cmd(mut out, km, platform, "Close Session", "Sessions", .CloseTab)
     km_push_palette_cmd(mut out, km, platform, "Next Session", "Sessions", .NextTab)
@@ -1117,8 +1125,11 @@ priv fn km_palette_entries_for(
 
     km_push_palette_cmd(mut out, km, platform, "Open Settings", "Config", .OpenSettings)
     km_push_palette_cmd(mut out, km, platform, "Reload Config", "Config", .ReloadConfig)
+    km_push_palette_cmd(mut out, km, platform, "Edit Keymap", "Config", kf_by_name("editKeymap"))
     km_push_palette_cmd(mut out, km, platform, "Reload Keymap", "Config", kf_by_name("reloadKeymap"))
+    km_push_palette_cmd(mut out, km, platform, "Edit Hooks", "Config", kf_by_name("editHooks"))
     km_push_palette_cmd(mut out, km, platform, "Reload Hooks", "Config", kf_by_name("reloadHooks"))
+    km_push_palette_cmd(mut out, km, platform, "Edit Remotes", "Config", kf_by_name("editRemotes"))
 
     for row in mb_help() { if !row.0.is_empty() { km_push_palette_cmd(mut out, km, platform, row.0, "Help", row.1) } }
 
@@ -1151,7 +1162,7 @@ priv fn km_row_shown(m: BtWinModel, closed: RcClosed, action: BtAction) -> bool 
         "closeSplit" => split && !m.is_quick,
         "swapPanes" | "toggle_fullscreen" | "rename_window" => !m.is_quick,
         // One window is always kept.
-        "delete_window" => !m.is_quick && m.around.windows > 1u64,
+        "delete_window" => !m.is_quick && m.around.library > 1u64,
         "undo_close" => closed.undo,
         "reopen_recent" => closed.any,
         "toggle_flagged_view" => flagged || t.flagged_only || !t.projection.is_empty(),
@@ -1174,7 +1185,7 @@ priv fn km_own_window(action: BtAction) -> bool {
 priv fn km_command_of(action: BtAction) -> str {
     match action {
         .Request(i) => kf_request_row(i).1.clone(),
-        .NewTab => "session.new",
+        .NewTab | .NewTopLevel => "session.new",
         .NewWorkspace => "workspace.new",
         .RenameSession => "session.rename",
         .RenameWorkspace => "workspace.rename",
@@ -1207,6 +1218,8 @@ priv fn km_row_ready(m: BtWinModel, out: PlAround, action: BtAction) -> bool {
     }
     let any: bool = !tr_order(t).is_empty()
     let place: bool = tr_find_workspace(t, t.active_workspace) is .Some(_)
+    // The root has no name and no fold, and nothing deletes it.
+    let named: bool = place && !tr_in_root(t)
     match action {
         .NextTab | .PrevTab => any,
         .NextAttention | .PrevAttention => any || m.cfg.attention_windows,
@@ -1216,7 +1229,8 @@ priv fn km_row_ready(m: BtWinModel, out: PlAround, action: BtAction) -> bool {
         .FocusLeft | .FocusRight | .FocusUp | .FocusDown => split,
         .EqualizeSplits | .ResizeLeft | .ResizeRight | .ResizeUp | .ResizeDown => open,
         .OpenFind => at is .Some(_) && vw_finds(m),
-        .RenameWorkspace => place,
+        .RenameWorkspace => named,
+        .NewTopLevel => tr_root(t) is .Some(_),
         // Its sessions run on the other Mac, whose directories no dialog here can show.
         .OpenDirectory => place && t.mirror is .None,
         .ToggleDashboard => m.dash is .Some(_) || !ds_recent(t).is_empty(),
@@ -1227,13 +1241,14 @@ priv fn km_row_ready(m: BtWinModel, out: PlAround, action: BtAction) -> bool {
             "first_session" | "last_session" | "previous_visible_session" | "next_visible_session" => any,
             "session_back" | "session_forward" => xt_step_back(m, kf_request_name(action) == "session_back") is .Some(_),
             "duplicate_session" | "clear_status" | "snooze_1h" | "snooze_4h" | "snooze_8h" | "snooze_1d" | "snooze_2d" | "snooze_1w" => at is .Some(_),
-            "duplicate_companion" => term,
+            "duplicate_companion" | "editKeymap" | "editHooks" | "editRemotes" => term,
             "convert_companion" => at is .Some(_) && !nested,
             "closeSplit" | "swapPanes" => split,
             "toggle_overlay" => match at { .Some(i) => tr_has_overlay(t.sessions[i]), .None => false },
             "reload_page" => bt_shown_page(m) is .Some(_),
-            "toggle_workspace_collapse" => place && !tr_flat(t),
-            "focus_workspace" | "addWorkspaceToFocus" | "delete_workspace" => place,
+            "toggle_workspace_collapse" => named && !tr_flat(t),
+            "delete_workspace" => named,
+            "focus_workspace" | "addWorkspaceToFocus" => place,
             "next_workspace" | "previous_workspace" => place && tr_step_workspace(t, at, false) is .Some(_),
             "next_window" | "previous_window" => out.windows > 1u64,
             "attach_remote" | "new_remote_session" => place && out.remotes && t.mirror is .None,
@@ -1251,9 +1266,18 @@ priv fn km_row_title(m: BtWinModel, entry: BtPaletteEntry) -> str {
     if entry.action == .ToggleFlag && tr_active_session(t, m.ws) is .Some(i) && t.sessions[i].flagged { return "Unflag Session" }
     match kf_request_name(entry.action) {
         "toggle_flagged_view" if t.flagged_only || !t.projection.is_empty() => "Show All Sessions",
+        "focus_workspace" if tr_in_root(t) => "Focus ${TR_ROOT_LABEL}",
+        "addWorkspaceToFocus" if tr_in_root(t) => "Add ${TR_ROOT_LABEL} to Focus",
         "toggle_workspace_collapse" if tr_find_workspace(t, t.active_workspace) is .Some(w) && tr_seems_folded(t, w) => "Expand Workspace",
         _ => entry.title.clone(),
     }
+}
+
+/// The rows that open the closed windows.
+priv fn km_window_rows(m: BtWinModel) -> Vec<BtPaletteEntry> {
+    let out: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
+    for w in m.shut { out.push(BtPaletteEntry { title: "Open Window: ${ch_sanitize_title(w.name)}", category: "Window", shortcut: "", action: .Unbound, theme_idx: .None, asks: .Window(w.id.clone()) }) }
+    out
 }
 
 /// The rows that move the selected session to another workspace or tint it.
@@ -1264,7 +1288,7 @@ priv fn km_session_rows(m: BtWinModel) -> Vec<BtPaletteEntry> {
     if m.is_quick { return out }
     for w in t.workspaces {
         if w.id == t.sessions[i].workspace { continue }
-        out.push(BtPaletteEntry { title: "Move Session to ${ch_sanitize_title(w.name)}", category: "Move Session", shortcut: "", action: .Unbound, theme_idx: .None, asks: .Move(w.id.clone()) })
+        out.push(BtPaletteEntry { title: "Move Session to ${ch_sanitize_title(tr_label(w))}", category: "Move Session", shortcut: "", action: .Unbound, theme_idx: .None, asks: .Move(w.id.clone()) })
     }
     for c in SB_TINTS {
         out.push(BtPaletteEntry { title: "Tint Session: ${c.0[0u64..1u64].upper()}${c.0[1u64..c.0.len()]}", category: "Tint Session", shortcut: "", action: .Unbound, theme_idx: .None, asks: .Tint(c.0.clone()) })
@@ -1276,17 +1300,19 @@ priv fn km_session_rows(m: BtWinModel) -> Vec<BtPaletteEntry> {
 /// The rows of the command palette over the window as it is now.
 priv fn km_palette_rows(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> {
     let out: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
-    // Rows about the selected session stand after the actions, before the user's commands.
+    // Rows about closed windows and the selected session stand after the actions, before the user's commands.
     let about: bool = false
     for e in km_palette_entries_for(m.platform, km) {
         if !about && e.action is .Command(_) {
             about = true
+            for row in move km_window_rows(m) { out.push(move row) }
             for row in move km_session_rows(m) { out.push(move row) }
         }
         if km_row_shown(m, m.closed, e.action) {
             out.push(BtPaletteEntry { title: km_row_title(m, e), category: e.category.clone(), shortcut: e.shortcut.clone(), action: e.action, theme_idx: e.theme_idx })
         }
     }
+    if !about { for row in move km_window_rows(m) { out.push(move row) } }
     if !about { for row in move km_session_rows(m) { out.push(move row) } }
     out
 }

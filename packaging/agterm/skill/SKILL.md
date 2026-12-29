@@ -40,16 +40,17 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   run at once there; tabs go through, and other control characters become spaces.
 > - Outside its shells there is only the name `agbloodctl`, once **Help ▸ Install Command Line Tool…** has linked it into
 >   `~/.local/bin`. The installers of the Help menu are commands too: `agbloodctl install cli|skill|hooks|all`.
-> - `keymap.conf`, `hooks.conf` and `remotes.conf` are in `~/.config/agterm-blood`, beside `config.toml`; it reads no
->   ghostty config.
+> - `keymap.conf`, `hooks.conf` and `remotes.conf` are in `~/.config/agterm-blood`, beside `config.toml`, unless a config
+>   directory is chosen: `keymap list` tells the path in use. It reads no ghostty config.
 > - `config reload` re-reads that `config.toml`. State is in `~/Library/Application Support/agterm-blood`, or where
 >   `AGTERM_STATE_DIR` says; the log query and the `agterm` directories named in troubleshooting.md are agterm's.
 > - The default theme is `Blood Dark`, and `default ghostty` in `theme list` stands for the same colors.
 > - Italic text and bold code in `session info --markdown` look like the rest: there are no such fonts.
 > - A window always has a session: `workspace delete` of the workspace that holds all of them, or of the last one, first
->   starts a new session in the workspace used last of those that stay, else in a new `workspace 1`.
-> - Accepted but not acted on yet: `font` with a target, window or pane. Refused: `session lead`, `root` as a workspace,
->   `--op-id` and `--attach-pending`.
+>   starts a new session in the workspace used last of those that stay, else a top-level one. A window whose last session
+>   ends is gone, not kept closed.
+> - Accepted but not acted on yet: `font` with a target, window or pane. Refused: `session lead`, `--op-id` and
+>   `--attach-pending`.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another

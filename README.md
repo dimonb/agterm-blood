@@ -38,6 +38,13 @@ State and the socket live in `~/Library/Application Support/agterm-blood`; setti
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
 another file. A second instance on the same directory refuses to start.
 
+`keymap.conf`, `hooks.conf`, `remotes.conf` and `restore-denylist.conf` are read from `~/.config/agterm-blood`, or `config/`
+inside `AGTERM_BLOOD_STATE_DIR`. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
+another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
+it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
+is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all four files of the default one are used, and the
+diagnostics say so. While the app runs it looks again at each reload of these files or of `config.toml`, and before it opens one to edit.
+
 ## Linux x86-64 (experimental)
 
 With the pinned Blood compiler and matching standard library described above:
@@ -268,9 +275,17 @@ session outside of them, by a key, a command, or because the one on screen close
 `workspace go`, ⌘1-9 and the steps between sessions stay inside. `workspace go` and `workspace select` go to the first
 session of a workspace.
 
+Sessions need no workspace. **New Top-Level Session** in the File menu and the palette, `new_root_session` in
+`keymap.conf`, starts one outside of all: these stand above the workspaces, without a heading. **Move to ▸ Top-Level
+Sessions** in a session's menu, or a drop on the upper edge of the first workspace, takes a session there. For commands
+they are the workspace `root`: `session new --workspace root`, `session move root`, `workspace focus --target
+root`; selecting, renaming, moving, folding, tinting or deleting it is refused. `tree` lists it last, with `root` set and
+an empty name. `workspace go` passes it by. A window opened from one whose selected session is a top-level one starts with
+such a session, else in `workspace 1`.
+
 Any workspace can be deleted. A window never stays without a session, so with the workspace that holds all of them a new
-session starts first, in the workspace used last of those that stay, else in a new `workspace 1`. In agterm the window
-stays empty. Undo brings the deleted workspace back beside that session.
+session starts first, in the workspace used last of those that stay, else outside of any. In agterm the window stays
+empty. Undo brings the deleted workspace back beside that session.
 
 A ⌘-click adds a session to the selected ones or takes it out, a ⇧-click selects all rows up to it, and a plain click,
 a key or a command that goes to another session selects that one alone. The last one clicked is on screen. A right click
@@ -493,9 +508,9 @@ palette, or use the CLI:
   When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
   here, nor of a split hidden or shown, until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, at once or when its undo time is
-  over.
-  `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be undone
-  only there, with `--undoable` and within its undo time.
+  over. `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be
+  undone only there, with `--undoable` and within its undo time. When a whole window is closed there, the rows of its
+  sessions stay, and so do their shells.
 - `session new --remote` takes `--cwd`, `--command`, `--no-select`, `--origin-window` and a workspace there. It refuses
   `--name`, `--wait`, a tint and a place.
 - What is made from such a row is made on its Mac: a duplicate, which comes right after it here, a new companion, a
@@ -698,11 +713,13 @@ nothing to act on, such as Close Split without a split, and dims the others: pic
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
 
-`keymap.conf` and `hooks.conf` in `~/.config/agterm-blood` (`config/` inside `AGTERM_BLOOD_STATE_DIR` when that is
-set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
-`--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. The first launch writes
-a `keymap.conf` of comments, with every action and its key; a file that is there is never touched. `agtermctl keymap reload`
-and `hooks reload` apply an edit. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
+`keymap.conf` and `hooks.conf` in the config directory use agterm's formats: `map`, `command`, alternatives with `|`,
+sequences such as `ctrl+a>g`, `--repeat`, `--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, `open` for
+clicked files, and `on <kind> <shell line>`. The first launch writes both as comments, with every action and its key and every
+kind of event; a file that is there is never touched.
+**File ▸ Edit Keymap…**, **Edit Hooks…** and **Edit Remotes…**, also in the palette, open the file in `$VISUAL`, `$EDITOR` or
+`vi`, as your login shell sets them, over the session on screen, and the end of the editor applies it. `agtermctl keymap reload`
+and `hooks reload` apply an edit made elsewhere. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
 was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
@@ -719,6 +736,19 @@ do not.
 the second pane, and the other one turns it. Over the scratch terminal both only hide that, and an overlay over the whole
 session stops them, with a message; `session.split` acts under either. A double click on the divider makes both panes the same size. `session.swap` and
 **Swap Panes** leave the divider where it is and, while one pane is hidden, the other one on screen.
+
+`open *.md,Makefile [--error-hud …] <shell line>` runs a command of your own on ⌘-click in place of the page that the app
+would show for the file: an image, markdown, HTML, a PDF or text. A selector is an extension, in any case, or a whole file name,
+which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
+with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
+a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
+overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line, and so does a file on another Mac. Each run is the event
+`opener.run`, also for hooks, and `keymap list` has the lines.
+
+Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
+`com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other
+apps and when the app quits; after a crash the app's layout stays. With `keyboard_layout_mode = "lock"`, as at first, a switch to
+another layout inside the app is undone at once; with `"switch-on-focus"` it stays until you leave the app.
 
 ⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
 
@@ -747,8 +777,18 @@ or a zoomed terminal open. In a remote window both are about what its host close
 **File ▸ Rename Window…** and **Delete Window**, the same rows of the palette and the actions `rename_window` and
 `delete_window` in `keymap.conf`, which have no key at first, are about the window in front, and do nothing from the quick
 terminal. A window without a name goes by what it shows. An empty name leaves the one it has, and `window rename` and
-`workspace rename` refuse one, while an empty `session rename` brings the session's automatic name back. Deleting a window
-closes it for good, as closing it does, except that the last window cannot be deleted.
+`workspace rename` refuse one, while an empty `session rename` brings the session's automatic name back.
+
+A window that you close, or `window close`, is kept with its sessions, whose shells run on. **File ▸ Open Window** lists all
+windows, with a mark at the open ones, and the palette has a row **Open Window: …** for each closed one. `window select`
+opens it too, connects it to its shells, and where one has ended starts a new one, with its pinned command or the one the
+session was made with, but not with what else ran in it. With `AGTERM_BLOOD_HOLD=0` the shells end with the window. A click
+on a notification of a closed window opens it again. `window list` has closed windows with `open: false`, `window rename`,
+`window delete` and `zmx kill` take them, `window close` leaves one as it is, and any other command about one says to select
+it first. Overlays and closed sessions that could still be undone end with the close. After a start the windows that were
+open open again; when all were closed, the one closed last. **Delete Window** ends a window for good, with its shells. The
+last one, open or closed, cannot be deleted. A window whose last session ends is gone as well, as here none is ever empty,
+unlike in agterm; but when it was the only one open, the next start opens it and not a closed one.
 
 `window new --minimized` opens a window in the Dock. After that, and after `window minimize`, commands without a target go
 to a window that is not in the Dock, if there is one.
@@ -770,17 +810,15 @@ remote window takes no folders, as its sessions run on the other Mac.
 - `--width` and `--height` of a page; `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold
   code in an info line look like the rest: `ui` has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
-  there. It refuses `session lead`, `root` as a workspace, `--op-id` and `--attach-pending`.
+  there. It refuses `session lead`, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
-- `open` lines in `keymap.conf`; zooming the quick terminal. The action `attach_remote_attention`. The hook
-  kind `opener.run`.
+- Zooming the quick terminal. The action `attach_remote_attention`. `open` lines for a file on another Mac.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
-- A closed window is not kept in `recent.list`.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
