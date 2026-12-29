@@ -588,12 +588,13 @@ palette, or use the CLI:
   reach the program; the next one does. `session lead` does the same. A pane whose connection is made again stays
   covered, "Reconnecting…", until the host says who leads, and a key there takes the lead then. A scratch terminal, and
   a pane whose host never said so, show themselves at once. Attaching a session, opening a remote window, and what you
-  create, reopen, split or restart from here take the lead at once. A connection that comes back, a restarted app and a
-  reopened window take back only a lead they had, if nobody used the pane since. Who leaves gives the lead to whoever
-  still watches. A Mac that sleeps or drops off the net keeps it until its ssh connection ends or somebody else takes
-  it, whichever is first. On the Mac the session runs on `session type`, `session text` and `surface cursor` work under
-  the cover as well, elsewhere they are refused. A shell started by a version without this knows no lead: there the
-  terminal has the size of whoever typed last, until it is restarted.
+  create, reopen, split or restart from here take the lead at once. A connection that comes back, also after one that
+  was lost while it asked for the lead, a restarted app and a reopened window take back only a lead they had, if nobody
+  used the pane since. Who leaves gives the lead to whoever still watches. A Mac that sleeps or drops off the net keeps
+  it until its ssh connection ends or somebody else takes it, whichever is first. On the Mac the session runs on
+  `session type`, `session text` and `surface cursor` work under the cover as well, elsewhere they are refused. A shell
+  started by a version without this knows no lead: there the terminal has the size of whoever typed last, until it is
+  restarted.
 - Each notification of the session counts here once: through the pane, or by that Mac's next report when the pane was
   not connected, still logging in or has ended. Those sent before the row was attached, or while the whole link was down, do
   not count. A row closed here and brought back counts what came meanwhile, as long as the link stayed up: the
