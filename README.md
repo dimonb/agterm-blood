@@ -38,11 +38,11 @@ State and the socket live in `~/Library/Application Support/agterm-blood`; setti
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
 another file. A second instance on the same directory refuses to start.
 
-`keymap.conf`, `hooks.conf`, `remotes.conf` and `restore-denylist.conf` are read from `~/.config/agterm-blood`, or `config/`
+`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf` and `restore-denylist.conf` are read from `~/.config/agterm-blood`, or `config/`
 inside `AGTERM_BLOOD_STATE_DIR`. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
 another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
 it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
-is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all four files of the default one are used, and the
+is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all files of the default one are used, and the
 diagnostics say so. While the app runs it looks again at each reload of these files or of `config.toml`, and before it opens one to edit.
 
 ## Linux x86-64 (experimental)
@@ -220,6 +220,49 @@ takes all the room there is, and the next one gives it its size back.
 A hidden bar takes the window's own three buttons with it, and they come back in full screen. The three points at the
 top edge still move the window.
 
+## Settings in Ghostty's format
+
+`ghostty.conf` in the config directory has settings of the terminal in Ghostty's format, for this app alone. The first launch
+writes it as comments, with the keys that work. A setting is taken from the first of these that has it:
+
+1. `config.toml`, which Settings writes. Delete a key there to leave it to the files below.
+2. What the two files below include with `config-file`, the last one first.
+3. `ghostty.conf`.
+4. `~/.config/ghostty/config`, with Settings ▸ Behavior ▸ Use my global Ghostty config, or `use_ghostty_config = true`.
+
+`font-family` is the exception, as in Ghostty, where more lines of it name fonts to fall back on: of the files in 2 to 4
+the first line that is read counts, and they are read from 4 up to 2. An empty `font-family =` before yours clears what
+came earlier.
+
+| Settings | Keys |
+|---|---|
+| Colors, which win over the theme | `theme` `background` `foreground` `cursor-color` `cursor-text` `selection-background` `palette` (0 to 15) `split-divider-color` |
+| Look | `background-opacity` `background-blur` `unfocused-split-opacity` `window-padding-x` `window-padding-y` `cursor-style` `cursor-style-blink` |
+| Text | `font-family` (the first one) `font-size` `font-feature` `adjust-cell-width` `adjust-cell-height` (as a share, such as `10%`) |
+| Input and clipboard | `keybind` (for the actions this app has) `macos-option-as-alt` `mouse-scroll-multiplier` `copy-on-select` `right-click-action` (`paste` or `ignore`) `clipboard-read` `clipboard-write` |
+| Shells, for new terminals | `command` (the path of a shell) `env` `term` `shell-integration` `scrollback-limit` |
+| Other | `title` `confirm-close-surface` |
+
+An empty value brings the default back. `palette`, `env`, `keybind` and `font-feature` add up over their lines. A
+`background-blur` of `macos-glass-regular` or `macos-glass-clear` is the translucent window of Settings, and any other
+value turns that off: `true` or a number blurs instead, `false` and `0` do nothing more. No `env` line changes
+`TERM_PROGRAM`, `TERM_PROGRAM_VERSION` or a variable that begins with `AGTERM_` or `DYLD_`. A line with a mistake
+changes nothing, save that an amount out of range, such as a font size, becomes the nearest one in it, and the others
+count. While `ghostty.conf` cannot be read, a reload leaves what it said before. While any of the files cannot, a link
+to one leads to nowhere, one included without `?` is missing or the config directory is away, a reload makes
+`clipboard-read` and `clipboard-write` no looser, and after a start programs have to ask, unless a `config.toml` that
+can be read says otherwise.
+
+**File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
+`agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included.
+Then, and when the app starts, a notification says so, and Settings ▸ Key Mapping lists them. After them it lists what
+Ghostty knows and this app does nothing with; that is not counted, as a config written for Ghostty is full of it. A
+reload gives every terminal the font size of the settings again.
+
+Import from Ghostty in Settings ▸ Behavior is another thing: it copies the settings that `config.toml` knows into that
+file once. That file then has every key, so what `ghostty.conf` says of the same settings counts no more. Without a line
+for `clipboard-write` in what it copies, that setting stays as it is.
+
 ## What the window shows
 
 Settings ▸ Interface has a switch for each part of the title bar and the sidebar, and Settings ▸ Notifications one for the
@@ -257,6 +300,13 @@ Settings ▸ Appearance, or `config.toml`:
 | `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane and backdrop opacity": how much is left of the panes of a split beside the one in focus, and of the whole session behind a floating overlay |
+
+⌘+, ⌘− and ⌘0 change the size of the text in the terminal in focus and in no other. `font inc`, `dec` and `reset` do
+that for the session that `--target` names, in its first terminal, or with `--pane right` or `scratch` in that one;
+`tree` has the sizes as `fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with
+the session, and a new split, scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the
+settings. A change of that one, and Reload Config, give it to every terminal, those of closed windows too. In a
+dashboard with a size of its own the new size shows when that closes.
 
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
@@ -666,9 +716,15 @@ it without another question. To change an answer, also one you only dismissed, o
 
 A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
 `ask` or `deny`. A program that wants to read the clipboard always gets a question first, and an empty answer after a
-no; any other selection than the clipboard is answered as empty. The question names the session, also when that is in the background, and waits while something else is open. Only a
-click allows; Esc refuses. "Don’t ask again, in any session, until I quit" keeps the answer for every program, for reads
-or for writes; a change of the write setting in Settings forgets the one for writes.
+no; `clipboard-read` in [`ghostty.conf`](#settings-in-ghosttys-format) can allow or deny that for good. Any other
+selection than the clipboard is answered as empty. The question waits while something else is open. It names the
+session, a companion after its parent, by the names you gave. One without a name goes by its place, such as "session 2
+in workspace “Work”", counted over the rows of the sidebar when nothing is folded: its title there is set by the very
+program that asks. A session without a row, which is snoozed or left out by the view on show, is a "hidden session". A
+session of another Mac goes by its place too, unless it has a name that only this Mac knows, as that Mac reports names
+and titles alike. The place also follows a name that two sessions have. Only a click allows; Esc refuses. "Don’t ask
+again, in any session, until I quit" keeps the answer for every program, for reads or for writes; a change of the
+setting forgets it.
 
 `agbloodctl clipboard set TEXT`, or with the text on stdin, puts it on the clipboard of every window that shows the pane
 it runs in, here and on other Macs, each by its own setting; one over ssh that denies it still counts as done. The limit is
@@ -793,7 +849,7 @@ do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.
 sequences such as `ctrl+a>g`, `--repeat`, `--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, `open` for
 clicked files, and `on <kind> <shell line>`. The first launch writes both as comments, with every action and its key and every
 kind of event; a file that is there is never touched.
-**File ▸ Edit Keymap…**, **Edit Hooks…** and **Edit Remotes…**, also in the palette, open the file in `$VISUAL`, `$EDITOR` or
+**File ▸ Edit Keymap…**, **Edit Hooks…**, **Edit ghostty.conf…** and **Edit Remotes…**, also in the palette, open the file in `$VISUAL`, `$EDITOR` or
 `vi`, as your login shell sets them, over the session on screen, and the end of the editor applies it. `agtermctl keymap reload`
 and `hooks reload` apply an edit made elsewhere. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
 was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
@@ -903,8 +959,9 @@ remote window takes no folders, as its sessions run on the other Mac.
   another Mac, links to other files do nothing.
 - `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
-- Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
-  there. It refuses `--op-id` and `--attach-pending`.
+- The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
+  `command` with arguments.
+- `agbloodctl` refuses `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
@@ -916,6 +973,6 @@ remote window takes no folders, as its sessions run on the other Mac.
 - What runs again after a start is typed as zsh, bash and fish read it, also in elvish and nushell, so there an argument
   with a quotation mark in it may not come out the same.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
-- The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
+- The captions of the dashboard do not pulse, and ⌘+ and ⌘− do not change its cells while it has a font size of its own.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
