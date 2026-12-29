@@ -8,6 +8,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+uint64_t agb_answer(NSData *data);
+
 /// The process serving the unix socket `fd` is connected to, 0 when unknown.
 uint64_t agb_peer_pid(int32_t fd) {
     pid_t pid = 0;
@@ -165,41 +167,34 @@ static NSData *args_of_group(pid_t leader) {
 }
 
 /// The arguments of the program in the foreground of `shell`'s terminal, each ended by a NUL. `parent`, 0 for this
-/// process, is whose child the shell must be, so a pid used again names nothing. Returns their length, also when they
-/// do not fit and nothing is written; 0 when they cannot be read.
-uint64_t agb_running(uint64_t parent, uint64_t shell, uint8_t *out, size_t cap) {
+/// process, is whose child the shell must be, so a pid used again names nothing. Nothing when they cannot be read.
+uint64_t agb_running(uint64_t parent, uint64_t shell) {
     @autoreleasepool {
         struct proc_bsdinfo b;
-        if (shell < 2 || !info_of((pid_t)shell, &b) || b.pbi_ppid != (parent ? parent : (uint64_t)getpid()) || b.e_tpgid < 2) return 0;
-        NSData *args = args_of((pid_t)b.e_tpgid, NULL) ?: args_of_group((pid_t)b.e_tpgid);
-        if (args.length <= cap) memcpy(out, args.bytes, args.length);
-        return args.length;
+        if (shell < 2 || !info_of((pid_t)shell, &b) || b.pbi_ppid != (parent ? parent : (uint64_t)getpid()) || b.e_tpgid < 2) return agb_answer(nil);
+        return agb_answer(args_of((pid_t)b.e_tpgid, NULL) ?: args_of_group((pid_t)b.e_tpgid));
     }
 }
 
 /// The version and the commit in the bundle this program runs from, with a line break between them, as its file has them
-/// now: an update may have put another build there. Returns the length, 0 without a bundle.
-uint64_t agb_build(uint8_t *out, size_t cap) {
+/// now: an update may have put another build there. Nothing without a bundle.
+uint64_t agb_build(void) {
     @autoreleasepool {
         NSURL *at = [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:@"Contents/Info.plist"];
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:at error:nil];
         NSString *version = info[@"CFBundleShortVersionString"], *commit = info[@"GitCommit"];
-        if (![version isKindOfClass:NSString.class] || !version.length) return 0;
+        if (![version isKindOfClass:NSString.class] || !version.length) return agb_answer(nil);
         if (![commit isKindOfClass:NSString.class]) commit = @"";
-        NSData *said = [[NSString stringWithFormat:@"%@\n%@", version, commit] dataUsingEncoding:NSUTF8StringEncoding];
-        if (said.length > cap) return 0;
-        memcpy(out, said.bytes, said.length);
-        return said.length;
+        return agb_answer([[NSString stringWithFormat:@"%@\n%@", version, commit] dataUsingEncoding:NSUTF8StringEncoding]);
     }
 }
 
 /// The program in the foreground of `shell`'s terminal, as JSON: pid, start, argv, whether some of those may be missing
-/// (`cut`), exe, cwd.
-/// Returns the length, 0 when it cannot be read.
-uint64_t agb_front(uint64_t shell, uint8_t *out, size_t cap) {
+/// (`cut`), exe, cwd. Nothing when it cannot be read.
+uint64_t agb_front(uint64_t shell) {
     @autoreleasepool {
         struct proc_bsdinfo b;
-        if (shell < 2 || !info_of((pid_t)shell, &b) || b.e_tpgid < 2) return 0;
+        if (shell < 2 || !info_of((pid_t)shell, &b) || b.e_tpgid < 2) return agb_answer(nil);
         pid_t pid = (pid_t)b.e_tpgid;
         bool cut = false;
         NSArray *argv = argv_of(pid, &cut);
@@ -214,14 +209,11 @@ uint64_t agb_front(uint64_t shell, uint8_t *out, size_t cap) {
                 if (group[i] > 1 && group[i] != leader && (!pid || group[i] < pid) && argv_of(group[i], NULL)) pid = group[i];
             argv = pid ? argv_of(pid, &cut) : nil;
         }
-        if (!argv || !info_of(pid, &b)) return 0;
+        if (!argv || !info_of(pid, &b)) return agb_answer(nil);
         char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
         proc_pidpath(pid, exe, sizeof exe);
         NSString *cwd = cwd_of(pid);
         NSDictionary *said = @{ @"pid" : @(pid), @"start" : @(started(&b)), @"argv" : argv, @"exe" : @(exe) ?: @"", @"cut" : @(cut), @"cwd" : cwd ?: @"" };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:said options:0 error:nil];
-        if (!json || json.length > cap) return 0;
-        memcpy(out, json.bytes, json.length);
-        return json.length;
+        return agb_answer([NSJSONSerialization dataWithJSONObject:said options:0 error:nil]);
     }
 }
