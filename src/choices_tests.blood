@@ -1,0 +1,207 @@
+/// The list that Attach Remote and Attach Remote Attention pick from, and the listing of the Mac on the other side.
+namespace bterm
+
+priv fn cot_id(n: u64) -> str { "5e550000-0000-4000-8000-0000000000${if n < 10u64 { "0" } else { "" }}${n}" }
+
+priv fn cot_entry(n: u64, name: str, more: str) -> str { "{\"id\":\"${cot_id(n)}\",\"name\":\"${name}\",\"windowName\":\"Main\",\"workspaceName\":\"dev\"${more}}" }
+
+/// A line of each row: its id, label, status and detail.
+priv fn cot_rows(entries: str, attention: bool) -> Vec<str> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse("[${entries}]")
+    let .Ok(doc) = move parsed else { return ["unread"] }
+    let out: Vec<str> = Vec.new<str>()
+    for r in rm_choices(doc.root(), attention) { out.push("${r.id[0u64..1u64]}${r.id[r.id.len() - 1u64..r.id.len()]} ${r.label} ${tr_status_name(r.mark.status)} ${r.detail}") }
+    out
+}
+
+test "the picker says where a session is, its context, its folder and what runs in it" {
+    let panes: str = ",\"cwd\":\"/src\",\"context\":\"review\",\"panes\":[{\"pane\":\"left\",\"foreground\":[\"/usr/bin/vim\",\"a b\"]},{\"pane\":\"right\",\"foreground\":[\"top\"]}]"
+    let all: str = std.text.join([
+        cot_entry(1u64, "build", panes),
+        cot_entry(2u64, "tests", ",\"parent\":\"${cot_id(1u64)}\",\"cwd\":\"\""),
+        cot_entry(3u64, "docs", ",\"parent\":\"${cot_id(1u64)}\",\"content\":\"page\""),
+        cot_entry(4u64, "lost", ",\"parent\":\"${cot_id(9u64)}\""),
+        cot_entry(5u64, "top", ",\"workspaceRoot\":true,\"content\":\"page\",\"panes\":[]"),
+        "{\"id\":\"${cot_id(6u64)}\",\"name\":\"bare\",\"windowName\":\"\",\"workspaceName\":\"dev\"}",
+    ], ",")
+    // A page under a session comes with that one; a companion whose parent is not listed has only its own name.
+    assert cot_rows(all, false) == [
+        "g1 build idle Main/dev  ·  review  ·  /src  ·  vim | top", "s2 build › tests idle Main/dev", "s4 lost idle Main/dev", "g5 top idle Main", "g6 bare idle dev",
+    ]
+}
+
+test "the sessions that need attention come with the most urgent first, and each named by its parent" {
+    let all: str = std.text.join([
+        cot_entry(1u64, "one", ""), cot_entry(2u64, "two", ",\"status\":\"completed\""), cot_entry(3u64, "three", ",\"status\":\"active\""),
+        cot_entry(4u64, "four", ",\"status\":\"blocked\",\"parent\":\"${cot_id(1u64)}\""), cot_entry(5u64, "five", ",\"status\":\"idle\""),
+        cot_entry(6u64, "six", ",\"status\":\"blocked\""), cot_entry(7u64, "seven", ",\"status\":\"shouting\""),
+    ], ",")
+    assert cot_rows(all, true) == ["s4 one › four blocked Main/dev", "g6 six blocked Main/dev", "g3 three active Main/dev", "g2 two completed Main/dev"]
+    assert cot_rows(all, false).len() == 7u64 && cot_rows(cot_entry(1u64, "one", ""), true).is_empty()
+}
+
+test "what another Mac says of itself is a line of limited length in the picker" {
+    let long: str = "y".repeat(5_000u64)
+    let bad: str = cot_entry(1u64, "a\\u001b[31m\\nb\\u202ec", ",\"cwd\":\"${long}\",\"context\":7,\"status\":\"blocked\",\"statusColor\":\"red\",\"statusShape\":\"\\u0007\",\"panes\":[{\"foreground\":[\"/x/\\u001b]0;t\"]},{\"foreground\":[\"\"]},{\"foreground\":\"z\"}]")
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse("[${bad},${bad},${cot_entry(2u64, " \\n ", "")}]")
+    let .Ok(doc) = move parsed else { assert false; return }
+    let rows: Vec<RmItem> = rm_choices(doc.root(), false)
+    // The second one has the id of the first, and one without a name shows its id.
+    assert rows.len() == 2u64 && rows[1u64].label == "5e55000…"
+    assert rows[0u64].mark == TrMark { status: .Blocked }
+    for text in [rows[0u64].label.clone(), rows[0u64].detail.clone()] {
+        assert !ak_controls(text, false) && !text.contains("\u{202e}") && text.len() < 1_024u64
+    }
+    assert rows[0u64].detail.ends_with("]0;t")
+}
+
+/// The answer of the host to a list that the menu asked for.
+priv fn cot_choose(mut app: BtApp, attention: bool, entries: str, mux: view BtMux) -> str needs { BtHost } {
+    app.agent.remote.jobs.push(RmJob {
+        id: 95u64, conn: 0u64, win_id: 1u64, kind: .Choose, host: "studio", session: "", workspace: "", select: true, group: false, attention,
+    })
+    app.wins[0u64].model.toast = ""
+    let _ = rht_answer(mut app, 95u64, "ok", "{\"ok\":true,\"result\":{\"remote\":{\"sessions\":[${entries}]}}}", mux)
+    app.wins[0u64].model.toast.clone()
+}
+
+test "Attach Remote Attention opens the picker with the marks and attaches a companion alone" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = plt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        assert cot_choose(mut app, true, cot_entry(1u64, "one", ""), mux).contains("no attachable session on studio reports a status")
+        assert cot_choose(mut app, false, "", mux).contains("nothing to attach on studio")
+        let many: Vec<str> = Vec.new<str>()
+        for i in 0..PK_MAX_ITEMS + 1u64 { many.push("{\"id\":\"5e550000-0000-4000-8000-00000000${i + 1_000u64}\",\"name\":\"n\"}") }
+        assert cot_choose(mut app, false, std.text.join(many, ","), mux).contains("studio offers too many sessions") && app.wins[0u64].model.pick is .None
+
+        let two: str = "${cot_entry(1u64, "one", ",\"status\":\"active\"")},${cot_entry(2u64, "two", ",\"parent\":\"${cot_id(1u64)}\",\"status\":\"blocked\",\"statusColor\":\"#102030\",\"statusShape\":\"${TR_SHAPES[2u64].0}\"")}"
+        let enter: ui.engine.HostEvent = dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0i32)
+        assert cot_choose(mut app, true, two, mux) == ""
+        assert app.wins[0u64].model.pick is .Some(p) && p.prompt == "Attention on studio"
+        assert app.wins[0u64].model.palette_entries[0u64].title == "one › two" && app.wins[0u64].model.palette_entries[0u64].mark == TrMark { status: .Blocked, color: .Some(0x102030u32), shape: .Some(2u64) }
+        // Whoever has the window's picker by now keeps it.
+        assert cot_choose(mut app, false, two, mux).contains("another picker or dialog is open in this window")
+        app.agent.todo.clear()
+        let _ = bt_handle_host_event(mut app, 1u64, enter, "", mux, 0u64)
+        assert app.agent.todo.len() == 1u64 && app.agent.todo[0u64].1.contains("\"cmd\":\"zmx.attach\"") && app.agent.todo[0u64].1.contains("\"target\":\"${cot_id(2u64)}\"")
+        app.agent.todo.clear()
+        let _ = cot_choose(mut app, false, two, mux)
+        assert app.wins[0u64].model.pick is .Some(p) && p.prompt == "Attach from studio"
+        let _ = bt_handle_host_event(mut app, 1u64, enter, "", mux, 0u64)
+        assert app.agent.todo.len() == 1u64 && app.agent.todo[0u64].1.contains("\"cmd\":\"zmx.attach.group\"") && app.agent.todo[0u64].1.contains("\"target\":\"${cot_id(1u64)}\"")
+    }
+}
+
+test "a page companion of another Mac is attached only under a row of its parent" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ect_attach(mut app)
+        let list: str = "${FPT_LIST}${fpt_page("html", "/a/b.html")}]}}}"
+        let far: Option<TrFar> = app.wins[0u64].model.tree.sessions[0u64].far.clone()
+        for (id, attached) in [(96u64, false), (97u64, true)] {
+            app.wins[0u64].model.tree.sessions[0u64].far = if attached { far.clone() } else { .None }
+            app.agent.remote.jobs.push(RmJob { id, conn: 5u64, win_id: 1u64, kind: .Attach, host: "studio", session: "5e550000-0000-4000-8000-0000000000a1", workspace: "", select: false, group: false })
+            let _ = rht_answer(mut app, id, "ok", list, mux)
+            assert app.wins[0u64].model.tree.sessions.len() == (if attached { 2u64 } else { 1u64 })
+            assert ogt_said(app).contains("attach the page's parent session from studio first") != attached
+        }
+        assert app.wins[0u64].model.tree.sessions[1u64].parent == app.wins[0u64].model.tree.sessions[0u64].id
+    }
+}
+
+/// The names in the listing of this Mac, with the programs in front.
+priv fn cot_told(mut app: BtApp) -> str needs { NvSys } {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(rm_own_tree(mut app, "zsh"))
+    let .Ok(doc) = move parsed else { return "unread" }
+    let out: Vec<str> = Vec.new<str>()
+    if doc.root().get("remote") is .Some(r) && r.get("sessions") is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(s) { out.push(ca_str(s, "id") ?? "") } }
+    }
+    std.text.join(out, " ")
+}
+
+test "the listing goes by the sidebar, and has a page companion only with its parent" {
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a", "b", "c"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0u64].model.tree.sessions[0u64].workspace = "two"
+        app.wins[0u64].model.tree.sessions[1u64].workspace = "one"
+        app.wins[0u64].model.tree.sessions[2u64].workspace = "one"
+        assert cot_told(mut app) == ""
+        // The app of the tests starts with a split.
+        app.agent.kept.push(kp_name(app.wins[0u64].model.tree.sessions[0u64].panes[1u64].id))
+        let other: str = app.agent.kept[0u64].clone()
+        for i in 0..3u64 {
+            app.wins[0u64].model.tree.sessions[i].panes[0u64].id = "0123456789abcde${i}"
+            app.agent.kept.push(kp_name("0123456789abcde${i}"))
+        }
+        assert cot_told(mut app) == "b c a"
+        // A page of `b` needs no holder of its own, but `b` does.
+        let (tab, pane): (TabId, PaneId) = (app.wins[0u64].model.tree.sessions[2u64].tab, app.wins[0u64].model.tree.sessions[2u64].panes[0u64].pane)
+        app.wins[0u64].model.tree.sessions[2u64].covers.push(TrCover {
+            kind: .Page, tab, pane, id: "p", hold: false, percent: 0u64, hidden: false, base: .None,
+            page: .Some(PgPage { view: 1u64, kind: .Text, source: "/a.txt", grant: "", flags: NV_ROW, state: "loaded" }),
+        })
+        assert pr_is_page(app.wins[0u64].model.tree.sessions[2u64])
+        app.wins[0u64].model.tree.sessions[2u64].parent = "b"
+        app.agent.kept = [other.clone(), kp_name("0123456789abcde0"), kp_name("0123456789abcde1")]
+        assert cot_told(mut app) == "b c a"
+        app.agent.kept = [other.clone(), kp_name("0123456789abcde0")]
+        assert cot_told(mut app) == "a"
+        app.wins[0u64].model.tree.sessions[2u64].parent = ""
+        assert cot_told(mut app) == "c a"
+        app.agent.kept.clear()
+    }
+}
+
+test "the listing names the program in front, with no more arguments than another Mac can take" {
+    assert rm_argv(["a", "b c", ""]) == ["a", "b c", ""] && rm_argv([]).is_empty()
+    let long: str = "x".repeat(RM_ARGV_MAX)
+    assert rm_argv(["cc", long.clone(), "z"]) == ["cc"] && rm_argv(["${long}y", "z"]).len() == 1u64 && rm_argv(["${long}y"])[0u64].len() <= RM_ARGV_MAX
+    if std.os.target_os() != 1u8 { return () }
+    provide {
+        NvSys, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Net.Live, std.sys.Unix.Live,
+        std.sys.Poll.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].id = "0123456789abcdef"
+        app.agent.kept = [kp_name("0123456789abcdef"), kp_name(app.wins[0u64].model.tree.sessions[0u64].panes[1u64].id)]
+        let p: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", "x=1; read x; :", "n"], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        app.wins[0u64].model.panes[0u64].running = true
+        app.wins[0u64].model.panes[0u64].shell = pty.Pty.process_id(p).raw().to_u64()
+        let told: bool = false
+        for _ in 0u64..200u64 {
+            if rm_own_tree(mut app, "zsh").contains("\"foreground\":[\"/bin/sh\",\"-c\",\"x=1; read x; :\",\"n\"]") { told = true; break }
+            NvSys.nap(10u64)
+        }
+        app.wins[0u64].model.panes[0u64].shell = 0u64
+        app.wins[0u64].model.panes[0u64].running = false
+        let _ = pty.Pty.kill_and_close(move p)
+        app.agent.kept.clear()
+        assert told
+    }
+}
