@@ -613,10 +613,10 @@ palette, or use the CLI:
   30, and after eight failures about every five minutes; when the display wakes or the network changes, at once. So does
   any key, a click on the panel or right-click ▸ Retry Connection. A pane that alone lost its connection comes back at
   that Mac's next report, some ten seconds later. `tree` has the same under `presentation`.
-- When the ssh agent refuses to sign, as after a declined Touch ID prompt or one it gave up waiting for, nothing is tried
-  again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the schedule.
-  When only one pane's own login was refused, the others go on, but that Mac is not told of badges and statuses seen
-  here, nor of a split hidden or shown, until you ask or the connection is made anew.
+- When the ssh agent refuses to sign, as after a declined Touch ID prompt or one it gave up waiting for, nothing is
+  tried again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the
+  schedule. When only the own login of one pane or overlay was refused, the others go on, but that Mac is not told of
+  badges and statuses seen here, nor of a split hidden or shown, until you ask or the connection is made anew.
 - Closing the row here ends nothing there; closing the session there closes the row, at once or when its undo time is
   over. `agtermctl session close --terminate` closes it there too, and the row goes when that Mac confirms. It can be
   undone only there, with `--undoable` and within its undo time. When a whole window is closed there, the rows of its
@@ -663,10 +663,11 @@ palette, or use the CLI:
   ended: canceled`; `launch-failed` means that it did not start, and `unknown` that nobody can say. It goes on while
   only the link between the two apps is made again.
 - An overlay from another Mac opens over terminals of that same Mac only, and when you have not typed for a second and a
-  half. Over a page, another overlay, or a split of this Mac beside it, it waits. When nobody has shown it for 30 seconds, or
-  its ssh failed, it opens on the session's own Mac. With `--serve` it ends there as `launch-failed`, but waits as long as no
-  Mac is attached, or the one that has it waits for a place. One Mac has at most 16 here, and they open half a second apart,
-  later each time when its ssh fails. `--follow` neither selects the row on another Mac nor raises a window there.
+  half. Over a page, another overlay, or a split of this Mac beside it, it waits. When nobody has shown it for 30
+  seconds, or its ssh failed, it opens on the session's own Mac. With `--serve` it ends there as `launch-failed`, but
+  waits as long as no Mac is attached, or the one that has it waits for a place. One Mac has at most 16 here, and they
+  open half a second apart, later each time when its ssh fails. After a login that you declined none opens here until
+  you ask. `--follow` neither selects the row on another Mac nor raises a window there.
 - In `tree` such an overlay is in the list `remoteOverlays`, with its `pane` and `sizePercent`: on its own Mac as long as it
   has its place, and with `replica` on the other one while it waits. `waiting` means that it is not open yet.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
