@@ -130,7 +130,9 @@ percent `.resize` starts over from that, alone the two change only their own axi
 wide and never more than 80% of the session.
 
 `quick` with `mode: show` holds the quick terminal: it stays when it loses the keyboard, also when it was on screen
-already, until it is hidden. `surface.zoom` with the target `quick` has it fill its screen.
+already, until it is hidden, a picker or a `gui` question comes up, or the last window closes. `surface.zoom` with the
+target `quick` has it fill its screen. A new one starts in the directory of the session in front, or at home when that is on
+a network disk.
 
 `pick.open` takes rows as agterm does: `search` is text a query finds and nobody sees, and `status`, `statusColor` and
 `statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever
@@ -163,8 +165,8 @@ Such an instance keeps web logins apart from the normal ones, and has a clipboar
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
-`session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `sidebar.panel.attach`
-`debug.appearance`.
+`session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`. So is
+`sidebar.panel.attach`, which is for the iPhone app.
 
 ## Title bar
 
@@ -627,8 +629,9 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
-Web views lie above all that the app draws, so a page gets holes where a HUD or a floating overlay is over it. Behind a
-floating overlay it is dimmed, and keys, clicks and drops do not reach it.
+Web views lie above all that the app draws, so a page gets holes where a HUD or a floating overlay is over it. A click on
+the HUD goes to the page, and with ⌘ to the link there. Behind a floating overlay a page is dimmed, and keys, clicks and
+drops do not reach it.
 
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
@@ -783,6 +786,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 - A picker of a session that another Mac shows opens on this Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
+- With no window open and a global hotkey set, the quick terminal starts its shell at once, at home, and keeps it for its next
+  show.
 - `open` lines in `keymap.conf`. The action `attach_remote_attention`. The hook
   kind `opener.run`.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not

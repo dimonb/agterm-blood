@@ -298,6 +298,11 @@ static NSArray<NSPasteboardType> *dragged_types(void);
 - (size_t)count { return self.holes.length / (5 * sizeof(float)); }
 - (NSView *)hitTest:(NSPoint)point {
     if (self.lid) return nil;
+    // Without a lid the holes are those of a HUD. Its links take ⌘ and ⌘⌥, `hl_chord`, and all else goes to what is below it.
+    // Moves always go to the app, which has to know the link under a resting pointer when ⌘ comes down.
+    NSEventModifierFlags held = NSEvent.modifierFlags;
+    BOOL chord = (held & NSEventModifierFlagCommand) && !(held & (NSEventModifierFlagShift | NSEventModifierFlagControl));
+    if (!chord && NSApp.currentEvent.type != NSEventTypeMouseMoved) return [super hitTest:point];
     NSPoint p = [self convertPoint:point fromView:self.superview];
     for (size_t i = 0; i < self.count; i++) if (NSPointInRect(p, [self hole:i])) return nil;
     return [super hitTest:point];
