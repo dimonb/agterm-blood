@@ -1,0 +1,374 @@
+/// Tests of what a turn of the main loop leaves out: after text alone nothing but the picture of a pane may be another one, so
+/// going over the whole state then has to find nothing to do.
+namespace bterm
+
+priv const PCT_BEAT: u64 = 100_000_000u64
+
+/// An app with a terminal for each of `ids`, whose numbers for the reader count from 71, after its first turns.
+priv fn pct_app(ids: [str], mut pace: BtPace, mux: view BtMux) -> Option<BtApp> needs { BtHost, std.sys.Poll } {
+    let .Some(app) = ts_app(ids) else { return .None }
+    for i in 0..ids.len() {
+        let pi: u64 = ts_pane(app, ids[i], 0u64)
+        app.wins[0u64].model.panes[pi].mux_id = 71u64 + i
+    }
+    for _ in 0..3u64 { let _ = pct_settle(mut app, mut pace, mux, 1u64) }
+    assert !pct_settle(mut app, mut pace, mux, 1u64)
+    .Some(move app)
+}
+
+/// The end of a turn and the frame after it. Returns whether the app went over its whole state.
+priv fn pct_settle(mut app: BtApp, mut pace: BtPace, mux: view BtMux, now_ns: u64) -> bool needs { BtHost, std.sys.Poll } {
+    let ctl: BtCtl = BtCtl.None
+    let whole: bool = bt_settle_turn(mut app, mut pace, mux, ctl, now_ns)
+    bt_ctl_release(move ctl)
+    for w in mut app.wins { w.model.dirty = false; w.input_dirty = false; w.first_frame = false; w.pending_show = false }
+    pace.turn = .Calm
+    whole
+}
+
+/// A turn that `ev` begins.
+priv fn pct_turn(mut app: BtApp, mut pace: BtPace, move ev: BtMuxEvent, mux: view BtMux, now_ns: u64) -> bool needs { BtHost, ui.terminal.KittyTransferSys, std.sys.Poll } {
+    pace.turn = .Text
+    bt_apply_mux_events(mut app, [move ev], mux, now_ns)
+    if bt_tick_windows(mut app, mux, now_ns, .None) { pace.turn = .Busy }
+    pct_settle(mut app, mut pace, mux, now_ns)
+}
+
+priv fn pct_says(mux_id: u64, text: str) -> BtMuxEvent { BtMuxEvent.Output { mux_id, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(text)) } }
+
+/// All that shows outside the panes, and what scripts and the menus are told.
+priv fn pct_state(mut app: BtApp, now_ns: u64) -> str needs { NvSys, std.sys.Env } {
+    let out: str = ca_tree(mut app, 0u64, now_ns)
+    for title in MB_TITLES { out = "${out}\n${mb_write(mb_rows(app, title, 0u64).view_of())}" }
+    let m: view BtWinModel = app.wins[0u64].model
+    for s in m.tree.sessions { out = "${out}\n${s.id} ${s.label} ${s.seen_pane} ${s.unseen}"; for p in s.panes { out = "${out} ${p.cwd}" } }
+    "${out}\n${m.dirty} ${m.mark_dim} ${m.tree.rev} ${app.agent.seq} ${app.agent.bars.len()} ${app.agent.bar_log.len()} ${m.native_title}"
+}
+
+/// What a pass over the whole state finds that the turn left undone, "" for nothing.
+priv fn pct_missed(mut app: BtApp, mux: view BtMux, now_ns: u64) -> str needs { BtHost } {
+    let was: str = pct_state(mut app, now_ns)
+    bt_sync_tree(mut app, mux, now_ns)
+    let now: str = pct_state(mut app, now_ns)
+    if was == now { "" } else { "${was}\n---- became\n${now}" }
+}
+
+test "text of a pane does not lead over the whole state, and all else a program says does" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let pace: BtPace = BtPace {}
+        let .Some(app) = pct_app(["a", "b", "c"], mut pace, mux) else { assert false; return }
+        defer ts_end(move app)
+        let now: u64 = PCT_BEAT
+        for (text, whole) in [
+            ("a line\r\n", false), ("\r| Working 7", false), ("\x1b[31mred\x1b[0m\x1b[2K", false), ("\x1b[6n", false), ("\x1b[?1049h\x1b[?1049l", false),
+            ("\x1b]0;build\x07", true), ("\x1b]0;build\x07", false), ("\x1b]0;tests\x07more", true), ("\x1b]9;4;1;30\x07", true), ("\x1b]9;4;0\x07", true),
+            ("\x1b]9;look here\x07", true), ("\x1b]7;file:///tmp\x07", true), ("text again", false),
+            // The flash of a bell ends in the second beat after it.
+            ("\x07", true), ("one", false), ("two", app.cfg.bell_visual), ("three", false),
+        ] {
+            now += PCT_BEAT
+            let went: bool = pct_turn(mut app, mut pace, pct_says(71u64, text), mux, now)
+            assert "${text} ${went}" == "${text} ${whole}"
+            assert pct_missed(mut app, mux, now) == ""
+        }
+        // The first text of a session nobody looks at marks it as unread, and what follows changes nothing.
+        for whole in [true, false, false] {
+            now += PCT_BEAT
+            assert pct_turn(mut app, mut pace, pct_says(72u64, "x"), mux, now) == whole && pct_missed(mut app, mux, now) == ""
+        }
+        now += PCT_BEAT
+        assert pct_turn(mut app, mut pace, BtMuxEvent.Exited { mux_id: 73u64, exit_status: .Exited(1), status: "exit 1" }, mux, now)
+        assert pct_missed(mut app, mux, now) == ""
+
+        // Whatever was forgotten is found after a while, also under a flood of text. What the events above left to end ends first.
+        let whole: u64 = 0u64
+        for k in 1u64..305u64 { if pct_turn(mut app, mut pace, pct_says(71u64, "x"), mux, now + k * PCT_BEAT) && k > 103u64 { whole += 1u64 } }
+        assert whole == 2u64
+    }
+}
+
+test "text in every beat does not hold up what comes with time" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let pace: BtPace = BtPace {}
+        let .Some(app) = pct_app(["a", "b"], mut pace, mux) else { assert false; return }
+        defer ts_end(move app)
+        app.wins[0u64].model.tree.sidebar_visible = true
+        app.wins[0u64].model.tree.sessions[1u64].mark.status = .Active
+        app.wins[0u64].model.tree.sessions[1u64].mark.blink = true
+        app.wins[0u64].model.tree.sessions[0u64].hud = .Some(TrHud { until_ns: 20u64 * PCT_BEAT, ..hut_hud("m") })
+        assert sb_pulses(app.wins[0u64].model)
+        // Under Reduce Motion, which this Mac may have, the marks stand still.
+        let moves: bool = NvSys.still() == 0u64
+        let turns: u64 = 0u64
+        for k in 1u64..40u64 {
+            let was: bool = app.wins[0u64].model.mark_dim
+            let whole: bool = pct_turn(mut app, mut pace, pct_says(71u64, "x"), mux, k * PCT_BEAT)
+            assert app.wins[0u64].model.mark_dim == (moves && (k * PCT_BEAT / BT_PULSE_NS) % 2u64 == 1u64)
+            if was != app.wins[0u64].model.mark_dim { turns += 1u64; assert whole }
+            assert (app.wins[0u64].model.tree.sessions[0u64].hud is .Some(_)) == (k < 20u64)
+        }
+        assert turns == (if moves { 7u64 } else { 0u64 })
+    }
+}
+
+test "a question of another Mac comes up when the typing has paused, also while a program writes" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let pace: BtPace = BtPace {}
+        let .Some(app) = wvt_app() else { assert false; return }
+        defer ts_end(move app)
+        // The terminal of this Mac, in the row beside that of the other one.
+        app.wins[0u64].model.panes[app.wins[0u64].model.panes.len() - 1u64].mux_id = 71u64
+        for _ in 0..4u64 { let _ = pct_settle(mut app, mut pace, mux, 1u64) }
+        let typed: u64 = 10u64 * PCT_BEAT
+        app.wins[0u64].model.follow.acted_ns = typed
+        wvt_ask(mut app, WKT_MAC, 0u64, "d1")
+        // As the request that brought it.
+        app.news = true
+        // No turn is at the very moment. Near it they are less than the millisecond apart that a wait counts in.
+        let due: u64 = typed + WO_QUIET_NS
+        let at: Vec<u64> = Vec.new<u64>()
+        for k in 0..14u64 { at.push(typed + k * PCT_BEAT + PCT_BEAT / 3u64) }
+        for k in 0..12u64 { at.push(due - 1_000_000u64 + k * 190_000u64) }
+        for k in 1u64..14u64 { at.push(due + k * PCT_BEAT) }
+        let whole: u64 = 0u64
+        for now in at {
+            if pct_turn(mut app, mut pace, pct_says(71u64, "x"), mux, now) { whole += 1u64 }
+            assert "${now} ${app.agent.remote.hosts[0u64].tasks[0u64].shown}" == "${now} ${now >= due}"
+        }
+        // The one that brought it, the one at that moment, and what opening it leads to.
+        assert whole <= 4u64
+    }
+}
+
+test "the place where nothing can be dropped follows the bar of Find, which text can make higher" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let pace: BtPace = BtPace {}
+        let .Some(app) = pct_app(["a"], mut pace, mux) else { assert false; return }
+        defer ts_end(move app)
+        if ui.host_capabilities().is_empty() { std.r#test.skip("this build has no windows") }
+        app.wins[0u64].sh = ui.Window.open(800.0, 600.0, "drops", .Dark, .Headless)
+        app.wins[0u64].claimed = true
+        let pi: u64 = ts_pane(app, "a", 0u64)
+        app.wins[0u64].model.panes[pi].state.overlay = dmtm_find_overlay("x", 1u64, 0u64)
+        for text in ["x", "\x1b[?1049h", "y", "\x1b[?1049l"] {
+            let _ = pct_turn(mut app, mut pace, pct_says(71u64, text), mux, 5u64 * PCT_BEAT)
+            let now: Vec<DrArea> = dr_areas(app.wins[0u64].model)
+            assert app.wins[0u64].drops is .Some(told) && told == now
+        }
+    }
+}
+
+test "whatever programs write, however it is cut, a turn leaves nothing undone" (seed: u64) {
+    provide { TsApp } {
+        verify.property(name: "pace", seed: seed + 1u64, trials: 6u64, shrink_replays: 60u64) { mut t =>
+            let mux: BtMux = BtMux.None
+            let pace: BtPace = BtPace {}
+            let why: str = "no window"
+            if pct_app(["a", "b", "c"], mut pace, mux) is .Some(app) {
+                why = ""
+                let words: [str; 14] = [
+                    "line\r\n", "\r| 7", "\x1b[2J", "\x1b]0;one\x07", "\x1b]2;two\x1b\\", "\x1b]7;file:///tmp\x07", "\x1b]7;file:///usr\x07", "\x1b]9;4;1;5\x07",
+                    "\x1b]9;4;3\x07", "\x1b]9;4;0\x07", "\x1b]777;notify;t;b\x07", "\x07", "\x1bc", "\x1b[6n",
+                ]
+                let now: u64 = PCT_BEAT
+                for _ in 0..t.pick(60u64) {
+                    if !why.is_empty() { break }
+                    let text: str = ""
+                    for _ in 0..1u64 + t.pick(3u64) { text = "${text}${words[t.pick(14u64)]}" }
+                    let id: u64 = 71u64 + t.pick(3u64)
+                    let cut: u64 = t.pick(text.len() + 1u64)
+                    t.show("to ${id}, cut at ${cut}", text)
+                    for piece in [text[0u64..cut].clone(), text[cut..text.len()].clone()] {
+                        now += 1u64 + t.pick(8u64) * PCT_BEAT
+                        let _ = pct_turn(mut app, mut pace, pct_says(id, piece), mux, now)
+                        if why.is_empty() { why = pct_missed(mut app, mux, now) }
+                    }
+                }
+                if why.is_empty() { why = ctt_broken(app) }
+                bt_consume_app(move app)
+            }
+            bt_mux_release(move mux)
+            t.show("why", why)
+            why.is_empty()
+        }
+    }
+}
+
+test "the wait tells text from all else that ends it" {
+    provide { TsApp } {
+        if ui.host_capabilities().is_empty() { std.r#test.skip("this build has no windows") }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for (kinds, turn) in [([dm_EV_PTY_WAKE, dm_EV_PTY_WAKE], BtTurn.Text), ([dm_EV_PTY_WAKE, ui.engine.EV_SCROLL], .Busy), ([ui.engine.EV_SCROLL, dm_EV_PTY_WAKE], .Busy)] {
+            let .Some(app) = ctt_app(["a"]) else { assert false; return }
+            defer ts_end(move app)
+            app.wins[0u64].sh = ui.Window.open(800.0, 600.0, "pace", .Dark, .Headless)
+            app.wins[0u64].hidden = true
+            let now: u64 = std.sys.Clock.now()
+            for i in 0..3u64 { app.wins[0u64].model.dirty = true; bt_step_present_window(mut app.wins[0u64], now + i * 20_000_000u64, false, false) }
+            for kind in kinds { assert app.wins[0u64].sh.post_event(kind, 0u32, 0, 160) }
+            let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
+            assert bt_wait_turn(mut app, mux, false, mut polled) == turn
+            assert polled.len() == 1u64 && polled[0u64].1.len() == kinds.len()
+        }
+    }
+}
+
+test "a window nobody can see is drawn once it can be seen, and has its title before" {
+    provide { TsApp } {
+        if ui.host_capabilities().is_empty() { std.r#test.skip("this build has no windows") }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.wins[0u64].sh = ui.Window.open(800.0, 600.0, "covered", .Dark, .Headless)
+        let now: u64 = 1_000_000_000u64
+        // Its first frame does not wait: the window is shown with it.
+        bt_step_present_window(mut app.wins[0u64], now, false, false)
+        assert app.wins[0u64].has_presented && !app.wins[0u64].owed
+        let seen: Vec<u64> = bt_seen_panes(app.wins[0u64].model)
+        let pi: u64 = seen[0u64]
+        app.wins[0u64].away = true
+        for (k, chrome) in [(1u64, false), (2u64, true), (3u64, false)] {
+            app.wins[0u64].model.panes[pi].state.dirty = true
+            if chrome { app.wins[0u64].model.dirty = true; app.wins[0u64].model.tree.sessions[0u64].name = "Renamed" }
+            bt_step_window(mut app.wins[0u64], now + k * PCT_BEAT, false, false)
+            assert app.wins[0u64].last_present_ns == now && app.wins[0u64].owed && app.wins[0u64].away
+            // Nothing left that would keep the loop awake.
+            assert !app.wins[0u64].model.dirty && !app.wins[0u64].model.panes[pi].state.dirty
+            assert bt_win_due_ms(app.wins[0u64], now + k * PCT_BEAT, 1_000u64) == 1_000u64
+            assert bt_win_wait_ms(app.wins[0u64], [], now + k * PCT_BEAT, 1_000u64) == 1_000u64
+            assert !bl_only(mut app.wins[0u64], seen.view_of(), now + k * PCT_BEAT)
+        }
+        assert app.wins[0u64].model.native_title.contains("Renamed")
+        app.wins[0u64].model.panes[pi].state.dirty = true
+        bl_step(mut app.wins[0u64], seen.view_of(), now + 4u64 * PCT_BEAT)
+        assert app.wins[0u64].last_present_ns == now && !app.wins[0u64].model.panes[pi].state.dirty
+        bt_look_away(mut app.wins[0u64])
+        assert !app.wins[0u64].away && bt_win_wait_ms(app.wins[0u64], [], now, 1_000u64) == 0u64
+        let rev: u64 = app.wins[0u64].model.look_rev
+        bt_step_present_window(mut app.wins[0u64], now + 5u64 * PCT_BEAT, false, false)
+        assert app.wins[0u64].last_present_ns == now + 5u64 * PCT_BEAT && !app.wins[0u64].owed && app.wins[0u64].model.look_rev == rev + 1u64
+    }
+}
+
+test "in doubt a window counts as seen" {
+    provide { TsApp } {
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        for w in mut app.wins { w.has_presented = true; w.first_frame = false; w.pending_show = false; w.met = false }
+        // 0 is what macOS also says of a window whose state it has not looked at, and 2 is for one that is not known.
+        for (told, away) in [(0u64, false), (2u64, false), (0u64, false), (1u64, false), (0u64, true), (2u64, false), (0u64, true), (1u64, false), (0u64, true)] {
+            assert bt_is_away(mut app.wins[0u64], told) == away
+        }
+        // Shown anew, as the quick terminal each time, it waits for word again.
+        bt_show_window(mut app.wins[0u64])
+        assert !bt_is_away(mut app.wins[0u64], 0u64) && !bt_is_away(mut app.wins[0u64], 1u64) && bt_is_away(mut app.wins[0u64], 0u64)
+        // So does one that somebody goes to.
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        bht_focus(mut app, mux, app.wins[0u64].model.win_id, 0u64)
+        assert !bt_is_away(mut app.wins[0u64], 0u64) && !bt_is_away(mut app.wins[0u64], 1u64) && bt_is_away(mut app.wins[0u64], 0u64)
+        for k in 0..4u64 {
+            app.wins[0u64].hidden = k == 0u64
+            app.wins[0u64].first_frame = k == 1u64
+            app.wins[0u64].pending_show = k == 2u64
+            app.wins[0u64].has_presented = k != 3u64
+            assert !bt_is_away(mut app.wins[0u64], 0u64)
+        }
+        app.wins[0u64].has_presented = true
+    }
+}
+
+test "a change that nobody told is found by the wait, and a picture of a covered window is a new one" {
+    provide { TsApp } {
+        if ui.host_capabilities().is_empty() { std.r#test.skip("this build has no windows") }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.wins[0u64].sh = ui.Window.open(800.0, 600.0, "covered", .Dark, .Headless)
+        let now: u64 = std.sys.Clock.now()
+        bt_step_present_window(mut app.wins[0u64], now, false, false)
+        app.wins[0u64].away = true
+        app.wins[0u64].model.tree.sessions[0u64].name = "Renamed"
+        app.wins[0u64].model.dirty = true
+        bt_step_window(mut app.wins[0u64], now + 1u64, false, false)
+        assert app.wins[0u64].owed && app.wins[0u64].last_present_ns == now
+        // The wait it is in ends in time without any event.
+        assert bt_compute_due_ms(app, true, now).0 <= bt_CALM_POLL_MS
+
+        let rev: u64 = app.wins[0u64].model.look_rev
+        // No file comes of it here.
+        let _ = ca_run(mut app, "{\"cmd\":\"window.screenshot\",\"args\":{\"path\":\"/none/a.png\"}}", mux, now + 2u64)
+        app.wins[0u64].away = true
+        assert app.wins[0u64].model.look_rev > rev && app.wins[0u64].last_present_ns == now + 2u64 && app.wins[0u64].owed
+        // The picture leaves a frame that was not submitted to the screen, which is not to go there while nobody can see it.
+        assert app.wins[0u64].sh.has_pending_submit() && bt_win_wait_ms(app.wins[0u64], [], now + 3u64, 1_000u64) == 1_000u64
+        bt_step_window(mut app.wins[0u64], now + 3u64, false, false)
+        assert app.wins[0u64].last_present_ns == now + 2u64 && app.wins[0u64].owed
+
+        // Nothing is new since that picture, and still the window gets its frame, in the wait itself.
+        app.wins[0u64].last_present_ns = 0u64
+        // Ends the wait after its first pass.
+        app.wins[0u64].model.pending_msgs.push(BtMsg.SideFlag)
+        let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
+        let _ = bt_wait_turn(mut app, mux, false, mut polled)
+        assert !app.wins[0u64].away && !app.wins[0u64].owed && app.wins[0u64].last_present_ns == now
+    }
+}
+
+test "a window that a drag of another one brings into sight is drawn before the drag ends" {
+    provide { TsApp } {
+        if ui.host_capabilities().is_empty() { std.r#test.skip("this build has no windows") }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        let _ = ts_window(mut app, "win2", ["b"])
+        for wi in 0..2u64 {
+            app.wins[wi].sh = ui.Window.open(800.0, 600.0, "drag ${wi}", .Dark, .Headless)
+            bt_step_present_window(mut app.wins[wi], 1u64, false, false)
+        }
+        app.wins[1u64].away = true
+        app.wins[1u64].model.dirty = true
+        bt_step_window(mut app.wins[1u64], 2u64, false, false)
+        assert app.wins[1u64].owed
+        let size: ui.engine.HostEvent = dmtm_host_event(ui.engine.EV_RESIZE, 0u32, 640i32 * 16i32, 420i32 * 16i32)
+        assert lv_step(mut app, mux, app.wins[0u64].sh.host_handle(), size)
+        assert !app.wins[1u64].owed && !app.wins[1u64].model.dirty
+        app.wins[0u64].live = false
+        for w in mut app.wins { w.pending_show = false }
+    }
+}
+
+test "the title bar is declared anew only for a new look" {
+    let m = cht_model()
+    let _ = tr_add_workspace(mut m.tree, "w", "misc", false)
+    let _ = tr_adopt(mut m.tree, m.ws.tabs[0u64].id, "a", TrPlace { workspace: "", parent: "", name: "Notes" })
+    m.top_inset = BT_TABBAR_H_PT
+    m.look_rev = 1u64
+    let scene = ui.Scene.open<BtMsg>(256, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let name: ui.Id = ui.Id.root().child("bt_root").child("bt_columns").child("bt_main").child("bt_bar_wrap").child("bt_bar").child("bt_title").child("line").child("name")
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert node_text_equals(scene, name, tb_title(m).name)
+    m.tree.sessions[0u64].name = "Renamed"
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert !node_text_equals(scene, name, tb_title(m).name)
+    m.look_rev += 1u64
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert node_text_equals(scene, name, tb_title(m).name)
+}
