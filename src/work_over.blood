@@ -1,0 +1,279 @@
+/// Questions and pickers of another Mac over a page. What is typed in a page can be for anyone, a site or a frame of one, so
+/// no key of it may end up in the answer to another Mac.
+///
+/// The one rule: such a dialog is on screen together with a page only as the direct result of a click on Show, for just what
+/// is drawn at that moment, and it goes as soon as that is something else. `wv_show` is the only way to open one, and nothing
+/// remembers a click that opened none. `wv_sweep` ends one: it runs before everything the user does and in every turn of the
+/// app, so a dialog never comes back from under something else either. It does the same for program overlays.
+namespace bterm
+
+/// What a window shows of its terminals and pages, as far as a dialog lies over it. Which pane has the focus is left out, and
+/// so are the sizes and what a page itself loads: all that changes nothing about what the dialog covers.
+@derive(Eq, Show)
+priv struct WvGround {
+    priv session: str,
+    priv zoomed: bool,
+    /// The terminals on screen, each with the cover and the web view in its place.
+    priv places: Vec<str>,
+}
+
+/// The dialog that a click on Show opened, and what it lies over.
+@derive(Eq, Show)
+priv struct WvOver {
+    priv host: str,
+    priv id: str,
+    priv ground: WvGround,
+}
+
+/// The strip over a page: which Mac asks, the first of its questions, how many more wait there, and what it was drawn over.
+@derive(Eq, Show)
+priv struct WoCard {
+    priv host: str,
+    priv id: str,
+    priv offer: u64,
+    priv title: str,
+    priv ground: WvGround,
+    priv more: u64 = 0u64,
+    /// Where the strip stands, which moves the button too.
+    priv at: LyRect = LyRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    /// Another number for each other strip, which its button says: a click counts for the one that was drawn.
+    priv no: u64 = 0u64,
+    priv since_ns: u64 = 0u64,
+}
+
+priv fn wo_words(c: WoCard) -> str {
+    let what: str = if c.title.is_empty() { " something" } else { ": ${c.title}" }
+    "${ch_truncate_utf8(c.host, 60u64)} asks${what}${if c.more > 0u64 { " (and ${c.more} more)" } else { "" }}"
+}
+
+/// The place of the strip in the window, which a click on its button goes by.
+priv fn wv_strip_at(m: BtWinModel) -> LyRect {
+    let strips: Vec<MkStrip> = mk_strips(m)
+    let rects: Vec<LyRect> = mk_rects(m, strips.view_of())
+    for i in 0..strips.len() { if strips[i].key == "remote-asks" { return rects[i] } }
+    LyRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// What the window shows now, `.None` while something else than the dialog `id` of `host` lies over it.
+priv fn wv_ground(m: BtWinModel, host: str, id: str) -> Option<WvGround> {
+    let own: bool = m.pick is .Some(p) && p.id == id && p.note.from == host && pk_shown(m)
+    if m.dash is .Some(_) || m.switcher is .Some(_) || (!(m.overlay is BtOverlay.None) && !own) { return .None }
+    if m.ask is .Some(a) && (a.id != id || a.note.from != host) { return .None }
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return .None }
+    let places: Vec<str> = Vec.new<str>()
+    for r in bt_under_places(m) { places.push(wv_place(m, r.pane)) }
+    for r in ly_compute_rects(m.ws, bt_ws_bounds(m), BT_DIVIDER_PT).panes { places.push(wv_place(m, r.pane)) }
+    .Some(WvGround { session: m.tree.sessions[si].id.clone(), zoomed: m.zoom is .Some(_), places: move places })
+}
+
+priv fn wv_place(m: BtWinModel, pane: PaneId) -> str {
+    let .Some((i, k)) = tr_find_cover(m.tree, pane) else { return "${ly_pane_raw(pane)}" }
+    let c: view TrCover = m.tree.sessions[i].covers[k]
+    "${ly_pane_raw(pane)} ${c.id} ${match c.page { .Some(p) => p.view, .None => 0u64 }}"
+}
+
+/// Notes in which windows a page has the keyboard now. Runs before each change that is not the user's in this app, too: one
+/// that another Mac or a script makes.
+priv fn wv_note(mut app: BtApp, now_ns: u64) {
+    if app.agent.remote.page_lost { app.agent.remote.lost_ns = std.num.max(now_ns, 1u64) }
+    for wi in 0..app.wins.len() {
+        let page: Option<PaneId> = wv_paged(app, wi)
+        if app.wins[wi].model.follow.in_page && page is .None { app.wins[wi].model.follow.left_ns = std.num.max(now_ns, 1u64) }
+        app.wins[wi].model.follow.in_page = page is .Some(_)
+        if page is .Some(_) {
+            app.wins[wi].model.follow.page = page
+            // What the user did before now led away from no page.
+            if app.wins[wi].model.follow.acted_ns < now_ns { app.wins[wi].model.follow.last_paged = true }
+        }
+    }
+}
+
+/// The place of the page of the window that has the keyboard. One that something came over since the last `pg_place` has it
+/// no more. The page in the sidebar never has it.
+priv fn wv_paged(app: BtApp, wi: u64) -> Option<PaneId> {
+    let m: view BtWinModel = app.wins[wi].model
+    for i in 0..m.tree.sessions.len() {
+        for k in 0..m.tree.sessions[i].covers.len() {
+            if m.tree.sessions[i].covers[k].page is .Some(p) && p.keys && pg_look(app, .Cover { wi, i, k }, p).keys { return .Some(m.tree.sessions[i].covers[k].pane) }
+        }
+    }
+    .None
+}
+
+/// Whether a page that lost the keyboard a moment ago is still open. When it is not, no act of the user led away from it.
+priv fn wv_page_open(m: BtWinModel, now_ns: u64) -> bool {
+    let .Some(pane) = m.follow.page else { return true }
+    if !wv_left(m.follow, now_ns) { return true }
+    m.tree.sessions.any(|s| s.covers.any(|c| c.pane == pane && c.page is .Some(_)))
+}
+
+/// The window `wi` closes. The keys that were for a page in it go to another window then.
+priv fn wv_window_gone(mut app: BtApp, wi: u64) {
+    let (f, focused): (FwState, bool) = (app.wins[wi].model.follow.clone(), app.wins[wi].model.is_focused)
+    if !focused { return }
+    app.agent.remote.front_gone = true
+    if f.in_page { app.agent.remote.page_lost = true }
+    app.agent.remote.lost_ns = std.num.max(app.agent.remote.lost_ns, f.left_ns)
+}
+
+/// Whether a page had the keyboard of the window a moment ago.
+priv fn wv_left(f: FwState, now_ns: u64) -> bool { f.left_ns > 0u64 && dm_elapsed_ns(f.left_ns, now_ns) < WO_QUIET_NS }
+
+/// The dialog of another Mac that a key would go to now, as `wv_key` names it, "" for none.
+priv fn wv_keyed(m: BtWinModel) -> str {
+    if m.pick is .Some(p) && pk_shown(m) { return if p.note.from.is_empty() { "" } else { wv_key(p.note.from, p.id) } }
+    let .Some(at) = ak_shown(m) else { return "" }
+    match ak_of(m, at) { .Some(a) if !a.note.from.is_empty() => wv_key(a.note.from, a.id), _ => "" }
+}
+
+/// Two Macs can ask with one id.
+priv fn wv_key(host: str, id: str) -> str { "${host} ${id}" }
+
+/// Whether a dialog of `host` that is open at `place` may stay.
+priv fn wv_stays(m: BtWinModel, place: Option<AkAt>, host: str, id: str, now_ns: u64) -> bool {
+    if m.over is .Some(o) && o.host == host && o.id == id {
+        // One about a pane can also be hidden by what lies under the page, and would be back when that goes.
+        if wv_ground(m, host, id) != .Some(o.ground.clone()) || (place is .Some(.Session(_)) && ak_drawn(m) is .None) { return false }
+    }
+    else if !wo_stays(m, place, host) { return false }
+    // It would get the keys now, and did not before. When a page had them until now and the user did nothing since to change
+    // that, the next ones are still meant for the page.
+    let key: str = wv_key(host, id)
+    let new: bool = wv_keyed(m) == key && m.keyed != key
+    !(new && wv_for_page(m, now_ns))
+}
+
+/// Whether the next key is still meant for a page: one had the keyboard a moment ago, and the user did not go elsewhere.
+priv fn wv_for_page(m: BtWinModel, now_ns: u64) -> bool {
+    let f: view FwState = m.follow
+    let own: bool = !f.last_paged && wv_page_open(m, now_ns) && dm_elapsed_ns(f.acted_ns, now_ns) < WO_QUIET_NS
+    !own && (wv_left(f, now_ns) || (f.paged_ns > 0u64 && dm_elapsed_ns(f.paged_ns, now_ns) < WO_QUIET_NS))
+}
+
+/// Whether the user is in a page of session `si`, or was until a moment ago. What its Mac does to the terminals there waits
+/// then: one that came in front would get the next keys, and that Mac would choose the moment.
+priv fn wv_busy(m: BtWinModel, si: u64, now_ns: u64) -> bool { tr_active_session(m.tree, m.ws) == .Some(si) && (m.follow.in_page || wv_for_page(m, now_ns)) }
+
+/// The same rule for a program overlay of another Mac: one that would get the keyboard in place of a page goes out of sight.
+/// `ah_may` keeps one from opening then, but an open one can also come back from under another or be left by a pane that went.
+priv fn wv_overlays(mut app: BtApp, lost: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    for wi in 0..app.wins.len() {
+        // Under one there can be the next.
+        for _ in 0u64..4u64 {
+            let m: view BtWinModel = app.wins[wi].model
+            let at: Option<(u64, u64)> = match ly_active_pane(m.ws) { .Some(pane) => tr_find_cover(m.tree, pane), .None => .None }
+            let id: str = match at { .Some((i, k)) if m.tree.sessions[i].covers[k].run is .Some(_) => m.tree.sessions[i].covers[k].id.clone(), _ => "" }
+            let goes: bool = !id.is_empty() && (lost || (m.ran != id && wv_for_page(m, now_ns)))
+            app.wins[wi].model.ran = if goes { "" } else { id }
+            if !goes { break }
+            let .Some((i, k)) = at else { break }
+            let _ = zm_end(mut app.wins[wi].model, true)
+            bt_hide_cover(mut app.wins[wi].model, i, k, true)
+            app.wins[wi].model.tree.sessions[i].covers[k].held = .Some(!lost)
+            if tr_tab_index(app.wins[wi].model.ws, tr_front_tab(app.wins[wi].model.tree.sessions[i])) is .Some(ti) { let _ = ly_select_tab(mut app.wins[wi].model.ws, ti) }
+            bt_sync_window_layout(mut app, app.wins[wi].model.win_id, mux, now_ns, false)
+        }
+    }
+}
+
+/// Takes the dialogs and overlays of other Macs off the screen that may not stay there. They wait for their next place.
+priv fn wv_sweep(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtPaneHost, NvSys } {
+    if !app.agent.remote.hosts.is_empty() { wv_note(mut app, now_ns) }
+    // Of a page that closed with its window, a dialog in another window would get the next keys.
+    let lost: bool = app.agent.remote.front_gone && app.agent.remote.lost_ns > 0u64 && dm_elapsed_ns(app.agent.remote.lost_ns, now_ns) < WO_QUIET_NS
+    app.agent.remote.front_gone = false
+    app.agent.remote.page_lost = false
+    // What was typed in a page before this event comes before it.
+    if !app.agent.remote.views.is_empty() { fw_pages(mut app, now_ns); wv_overlays(mut app, lost, mux, now_ns) }
+    if !app.agent.remote.hosts.any(|h| h.tasks.any(|t| t.shown)) {
+        for w in mut app.wins {
+            w.model.over = .None
+            w.model.keyed = ""
+        }
+        return
+    }
+    fw_pages(mut app, now_ns)
+    for h in 0..app.agent.remote.hosts.len() {
+        let host: str = app.agent.remote.hosts[h].host.clone()
+        for k in 0..app.agent.remote.hosts[h].tasks.len() {
+            if !app.agent.remote.hosts[h].tasks[k].shown { continue }
+            let id: str = app.agent.remote.hosts[h].tasks[k].id.clone()
+            if wo_find(app, host, id) is .Some((wi, place)) {
+                if !lost && wv_stays(app.wins[wi].model, place, host, id, now_ns) { continue }
+                wo_down(mut app, host, id)
+            }
+            app.agent.remote.hosts[h].tasks[k].shown = false
+        }
+    }
+    for wi in 0..app.wins.len() {
+        let gone: bool = match app.wins[wi].model.over { .Some(o) => wo_find(app, o.host, o.id) is .None, .None => false }
+        if gone { app.wins[wi].model.over = .None }
+        let keyed: str = wv_keyed(app.wins[wi].model)
+        app.wins[wi].model.keyed = keyed
+    }
+}
+
+/// Puts the task `k` of the host `h` on the strip of the window `wi`, unless Show would open nothing there. One about a pane is
+/// not offered while something hides that pane, nor any while a dialog that was opened this way is up.
+priv fn wv_offer(mut app: BtApp, h: u64, k: u64, wi: u64, si: u64, pane: PaneId) -> bool {
+    let m: view BtWinModel = app.wins[wi].model
+    if m.over is .Some(_) { return true }
+    let t: view WoTask = app.agent.remote.hosts[h].tasks[k]
+    if !t.daemon.is_empty() && ak_hidden(m, m.tree.sessions[si], pane) { return false }
+    let .Some(ground) = wv_ground(m, "", "") else { return false }
+    let card: WoCard = match m.card.clone() {
+        .Some(c) => WoCard { more: c.more + 1u64, ..c },
+        .None => WoCard { host: app.agent.remote.hosts[h].host.clone(), id: t.id.clone(), offer: t.offer, title: t.title.clone(), ground },
+    }
+    app.wins[wi].model.card = .Some(move card)
+    true
+}
+
+/// Settles the strips after a pass over all tasks: one that says the same as before in the same place keeps its number.
+/// Any other is a new one: its button can have come under the pointer just now.
+priv fn wv_strips(mut app: BtApp, was: Vec<Option<WoCard>>, now_ns: u64) {
+    for wi in 0..app.wins.len() {
+        let old: Option<WoCard> = if wi < was.len() { was[wi].clone() } else { .None }
+        if app.wins[wi].model.card.clone() is .Some(c) {
+            c.at = wv_strip_at(app.wins[wi].model)
+            let same: bool = old is .Some(o) && WoCard { no: 0u64, since_ns: 0u64, ..o.clone() } == c
+            if old is .Some(o) && same { app.wins[wi].model.card = .Some(WoCard { no: o.no, since_ns: o.since_ns, ..c }) }
+            else {
+                app.wins[wi].model.card_no += 1u64
+                app.wins[wi].model.card = .Some(WoCard { no: app.wins[wi].model.card_no, since_ns: now_ns, ..c })
+            }
+        }
+        if app.wins[wi].model.card != old { app.wins[wi].model.dirty = true }
+    }
+}
+
+/// The user pressed Show on the strip `no`: its question opens now and has the keys, or never by this click.
+priv fn wv_show(mut app: BtApp, win_id: u64, no: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(card) = app.wins[wi].model.card.clone() else { return }
+    // A strip that came up under the pointer was not meant.
+    if card.no != no || dm_elapsed_ns(card.since_ns, now_ns) < CP_SETTLE_NS || app.wins[wi].model.over is .Some(_) { return }
+    // The window can have another size since, or another strip above this one.
+    if wv_ground(app.wins[wi].model, "", "") != .Some(card.ground.clone()) || wv_strip_at(app.wins[wi].model) != card.at { return }
+    let .Some(h) = wo_host(app, card.host) else { return }
+    let .Some(k) = app.agent.remote.hosts[h].tasks.find_index(|t| t.id == card.id && t.offer == card.offer && !t.shown && t.given.is_empty()) else { return }
+    let .Page(at, si, pane) = wo_spot(app, h, k) else { return }
+    if at != wi { return }
+    rn_end(mut app, win_id, true)
+    if !wo_put(mut app, h, k, wi, si, pane, mux, now_ns) {
+        app.agent.remote.hosts[h].tasks[k].given = wo_refusal(app.agent.remote.hosts[h].tasks[k])
+        app.wins[wi].model.card = .None
+        app.wins[wi].model.dirty = true
+        return
+    }
+    av_focus(mut app, wi, mux, now_ns)
+    let key: str = wv_key(card.host, card.id)
+    if wv_keyed(app.wins[wi].model) != key || wv_ground(app.wins[wi].model, card.host, card.id) != .Some(card.ground.clone()) {
+        wo_down(mut app, card.host, card.id)
+        return
+    }
+    app.agent.remote.hosts[h].tasks[k].shown = true
+    app.wins[wi].model.keyed = key.clone()
+    app.wins[wi].model.over = .Some(WvOver { host: card.host.clone(), id: card.id.clone(), ground: card.ground.clone() })
+    app.wins[wi].model.card = .None
+}

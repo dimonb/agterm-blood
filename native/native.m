@@ -520,7 +520,7 @@ static const size_t kHole = 6;
 - (size_t)count { return self.holes.length / (kHole * sizeof(float)); }
 - (NSView *)hitTest:(NSPoint)point {
     if (self.lid) return nil;
-    // Without a lid the holes are those of a strip, which has buttons and takes everything, and of a HUD. The links of that
+    // Without a lid the holes are those of a strip, which has buttons and takes everything, a message and a HUD. The links of that
     // take ⌘ and ⌘⌥, `hl_chord`, and all else goes to what is below it.
     // Moves always go to the app, which has to know the link under a resting pointer when ⌘ comes down.
     NSEventModifierFlags held = NSEvent.modifierFlags;
