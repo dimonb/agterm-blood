@@ -55,8 +55,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - An overlay, program or page, of a session that another Mac shows opens on the session's own Mac only. A `--sound` plays
 >   there too, and `--follow` raises no window on another Mac. A picker for another Mac waits there until its user works in
->   a session of this one. No question or picker for another Mac opens over a page
->   there: it waits, and `tree` there has it with `waiting`. A host with `--serve` refuses `ask open` for a page session.
+>   a session of this one. No question or picker for another Mac opens over a page there by itself: a strip offers it, a click
+>   on Show opens it, and until then `tree` there has it with `waiting`.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another
 >   Mac follows no links between markdown files and takes no dropped files. A log clicked in a session of another Mac shows its end
 >   as it was then: `session overlay follow on` is refused for it, and `session overlay reload` reads it again.

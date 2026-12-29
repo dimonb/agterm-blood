@@ -642,11 +642,13 @@ palette, or use the CLI:
   up by itself takes no answer for half a second, as a question does.
 - What you type for one Mac does not go to another: no question comes up over a program that runs on this Mac, such as
   an overlay over a session of the other one. One that is out of sight there goes down again, with what was typed in it.
-- None comes up over a page either, and one that is open goes down when a page opens under it. A question waits until no
-  page lies over its session or in a pane of it, a picker until a session of that Mac without a page is in front. A question
-  of the terminal style about one pane minds only a page over that pane. A strip over the other Mac's page says who asks and
-  what, and all you type goes to the page. Where a page of this Mac has the keyboard there is no strip. A host with
-  `--serve` refuses a question for a session that is a page.
+- None comes up by itself while a page is on screen with its session, over all of it or in one pane, nor for a second and a
+  half after the page has gone. A strip over the other Mac's page says who asks and what, and all you type goes to the page,
+  until you click **Show** there: then the question lies over the page and has the keys. A click counts only for the strip as
+  it is drawn, and not in its first half second. When something else comes on screen under the question, as when the page
+  closes, a pane is zoomed or the scratch terminal opens, it goes down with what was typed in it, and the strip is back. A
+  question about one pane has no strip while the scratch terminal or a zoom hides that pane. Where a page of this Mac has
+  the keyboard there is no strip either, and the message that something waits shows over the page.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
   no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
