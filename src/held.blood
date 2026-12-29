@@ -3,31 +3,11 @@
 /// physical press that it claimed. The one place that says so, for every part of the app.
 namespace bterm
 
-/// What has the keyboard of a window.
-@derive(Eq, Show)
-priv enum HkFront {
-    Terminal,
-    /// The list or the prompt with this field, see `BtWinModel.field_no`.
-    List(u64),
-    /// The actions of a row of that list.
-    Actions(u64),
-    /// The menu of a row, or its submenu.
-    Menu(bool),
-    Pop,
-    Settings,
-    Confirm,
-    Dash,
-    /// The name typed in a row of the sidebar.
-    Row,
-    Ask(str),
-    Find(PaneId),
-}
-
 /// Who took a press.
 @derive(Eq, Show)
 priv enum HkBy {
     /// The app, with this in front.
-    App(HkFront),
+    App(FrKeys),
     /// A sequence of `keymap.conf`.
     Sequence,
     /// The list of ⌃Tab.
@@ -54,7 +34,7 @@ priv struct HkHold {
 @derive(Eq)
 priv struct HkWrote {
     priv win: u64,
-    priv front: HkFront,
+    priv front: FrKeys,
     priv at: Option<PaneId>,
 }
 
@@ -63,9 +43,12 @@ priv struct HkState {
     priv keys: Vec<HkHold> = Vec.new<HkHold>(),
     /// Whether the event on its way is the press of that last one.
     priv fresh: bool = false,
-    /// Where an input method wrote last, until another key is known to go down or up, or the keyboard goes elsewhere. It
-    /// keeps the presses it uses to itself, and the repeats of one that ends the writing come as those of a key that nobody pressed.
+    /// Where an input method wrote last, until another key is known to go down, or the keyboard goes elsewhere, also when the
+    /// app itself gives it to a page. It keeps the presses it uses to itself, and the repeats of one that ends the writing come
+    /// as those of a key that nobody pressed.
     priv ime: Option<HkWrote> = .None,
+    /// The key that repeats there. Its release ends that, and the one of a letter typed before it does not.
+    priv ime_key: Option<LdKey> = .None,
 }
 
 /// More keys than fingers: some releases got lost.
@@ -83,27 +66,7 @@ priv enum HkGo {
     Nowhere,
 }
 
-/// In the order in which `bt_host_event` asks them.
-priv fn hk_front(m: BtWinModel) -> HkFront {
-    match m.overlay {
-        .None => if m.dash is .Some(_) && m.ask is .None { return .Dash },
-        .Palette { .. } => return if pl_menu_shown(m) { .Actions(m.field_no) } else { .List(m.field_no) },
-        .Prompt { .. } => return .List(m.field_no),
-        .Menu(open) => return .Menu(match open.under { .Some(u) => u.picked is .Some(_), .None => false }),
-        .Pop { .. } => return .Pop,
-        .Settings { .. } => return .Settings,
-        .Confirm { .. } => return .Confirm,
-    }
-    if m.rename is .Some(_) { return .Row }
-    if ak_shown(m) is .Some(at) { return .Ask(match ak_of(m, at) { .Some(a) => a.id.clone(), .None => "" }) }
-    if fi_typed(m) is .Some(pi) { return .Find(m.panes[pi].id) }
-    .Terminal
-}
-
-priv fn hk_wrote(m: BtWinModel) -> HkWrote { HkWrote { win: m.win_id, front: hk_front(m), at: ly_active_pane(m.ws) } }
-
-/// Whether it lies over the window, so that no action of a key held since before belongs there.
-priv fn hk_sheet(f: HkFront) -> bool { !(f is .Terminal) && !(f is .Row) && !(f is .Ask(_)) && !(f is .Find(_)) }
+priv fn hk_wrote(m: BtWinModel) -> HkWrote { HkWrote { win: m.win_id, front: fr_keys(m), at: ly_active_pane(m.ws) } }
 
 priv fn hk_find(h: HkState, key: LdKey) -> Option<u64> {
     for i in 0..h.keys.len() { if ld_same(h.keys[i].key, key) { return .Some(i) } }
@@ -144,33 +107,34 @@ priv fn hk_event(
     let up: bool = ev.kind == ui.engine.EV_KEY_UP
     if !up && ev.kind != ui.engine.EV_KEY && !ld_types(ev) {
         let writes: bool = ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT
-        if writes && bt_find_win_idx(app.wins.view_of(), win_id) is .Some(at) { app.down.ime = .Some(hk_wrote(app.wins[at].model)) }
+        if writes && bt_find_win_idx(app.wins.view_of(), win_id) is .Some(at) { app.down.ime = .Some(hk_wrote(app.wins[at].model)); app.down.ime_key = .None }
         return .On
     }
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Nowhere }
     let (key, chord) = ld_key(ev, app.platform)
     if up {
-        app.down.ime = .None
+        if app.down.ime_key is .Some(k) && ld_same(k, key) { app.down.ime = .None }
         let .Some(i) = hk_ended(app.down, key) else { ld_let_go(mut app.leader, key, now_ns); return .Nowhere }
         let .Some(hold) = app.down.keys.try_remove(i) else { return .Nowhere }
         ld_let_go(mut app.leader, hold.key, now_ns)
         if hold.by is .Pane { pane, saw } && saw { bt_forward_ev_to_pane(mut app, hold.win, pane, ev, 0.0, 0.0, "", mux, now_ns) }
         return .Nowhere
     }
-    let front: HkFront = hk_front(app.wins[wi].model)
+    let front: FrKeys = fr_keys(app.wins[wi].model)
     let at: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
     let again: bool = ev.mods & ui.engine.MOD_REPEAT != 0u32
-    let wrote: bool = app.down.ime == .Some(hk_wrote(app.wins[wi].model))
+    let wrote: bool = app.down.ime == .Some(hk_wrote(app.wins[wi].model)) && (match app.down.ime_key { .Some(k) => ld_same(k, key), .None => true })
     // Something else had its press: a page that closed, or another app.
-    if again && !wrote && hk_find(app.down, key) is .None { return if hk_sheet(front) { .Nowhere } else { .Act { types: false } } }
+    if again && !wrote && hk_find(app.down, key) is .None { return if fr_sheet(front) { .Nowhere } else { .Act { types: false } } }
+    if again && wrote { app.down.ime_key = .Some(key) }
     if hk_find(app.down, key) is .Some(i) {
         if again {
             return match app.down.keys[i].by {
                 .Sequence => { ld_held(mut app, win_id, key, chord, mux, now_ns); .Nowhere }
                 .Switcher => { let _ = sw_event(mut app, win_id, ev, mux, now_ns); .Nowhere }
                 .Page => .Nowhere,
-                .Pane { pane, .. } => if app.down.keys[i].win == win_id && front is .Terminal && at == .Some(pane) { .Shell } else { .Nowhere },
-                .App(was) => if was is .Terminal && front is .Terminal { .Act { types: app.down.keys[i].win == win_id && app.down.keys[i].at == at } } else if was == front { .On } else if hk_sheet(was) || hk_sheet(front) { .Nowhere } else { .Act { types: false } },
+                .Pane { pane, .. } => if app.down.keys[i].win == win_id && front is .Pane && at == .Some(pane) { .Shell } else { .Nowhere },
+                .App(was) => if was is .Pane && front is .Pane { .Act { types: app.down.keys[i].win == win_id && app.down.keys[i].at == at } } else if was == front { .On } else if fr_sheet(was) || fr_sheet(front) { .Nowhere } else { .Act { types: false } },
             }
         }
         // Its release got lost.
@@ -207,7 +171,7 @@ priv fn hk_away(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs
         if app.down.keys[i].win != win_id { continue }
         let .Pane { pane, saw } = app.down.keys[i].by else { continue }
         let key: LdKey = app.down.keys[i].key
-        app.down.keys[i].by = .App(.Terminal)
+        app.down.keys[i].by = .App(.Pane)
         if saw { bt_forward_ev_to_pane(mut app, win_id, pane, ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, mods: 0u32, a: key.key, b: key.code, t_ns: now_ns }, 0.0, 0.0, "", mux, now_ns) }
     }
 }

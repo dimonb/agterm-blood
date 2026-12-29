@@ -759,6 +759,10 @@ pane to the left.
 `Aa` minds the case. Esc closes. A strip on top, such as that of a lost connection, moves
 below an open bar that it would cover.
 
+Over a question of the session or the pane ⌘F opens Find too, as in agterm: it lies above the question and has the keys
+until it closes or the question is clicked. ⌘W still dismisses the question. Under a question of the window, a picker, or
+a question that covers a page, ⌘F does nothing.
+
 A program with a screen of its own, such as `less`, `vim` or Claude Code, keeps its earlier lines to itself. Over one the
 bar says that only the visible screen is searched. `agtermctl session search` goes to the first match at once.
 
