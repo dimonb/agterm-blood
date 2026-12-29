@@ -962,8 +962,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
-- Files and pictures dropped on a page that another Mac shows. In a markdown page of another Mac, links to other files do
-  nothing.
+- Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
+  other files do nothing.
 - `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
