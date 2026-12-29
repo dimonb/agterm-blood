@@ -1,0 +1,293 @@
+/// Files clicked in a session of another Mac. The click goes there as it was written: `remote.file` finds the file as a click in
+/// that pane would there, and `__file` reads it under the rules for a clicked one and sends it. `__getfile` takes it here, into
+/// a folder of its own, and it is shown over the session as a file of this Mac would be, or given to the user's `open` line.
+///
+/// Nothing happens on the other Mac but the reading. Here the file is one that a stranger chose, as any clicked file: it is
+/// checked again by its contents, it can load nothing, and what is said when there is none are the words of this Mac.
+namespace bterm
+
+/// A click that waits for its file.
+priv struct FfClick { priv job: u64, priv click: LiClick, priv host: str, priv daemon: str, priv since_ns: u64 = 0u64 }
+
+/// How long the copy that an `open` line got is kept, as in agterm.
+priv const FF_KEEP_NS: i64 = 3_600_000_000_000i64
+/// After which time the helper of a click counts as gone, and the same click asks again.
+priv const FF_GONE_NS: u64 = 240_000_000_000u64
+/// The most that comes with one click: the file, and the pictures beside a markdown file.
+priv const FF_LIMITS: BuLimits = BuLimits { bytes: 100_663_296u64, parts: 257u64 }
+
+/// Why there is no page, in agterm's words. The other Mac names the reason only, so no text of its own gets on screen.
+priv fn ff_says(why: str, host: str) -> str {
+    match why {
+        "reveal" => "The file is on ${host}; only a file on this Mac can be revealed in Finder",
+        "notAttached" => "This pane is not attached to ${host}",
+        "hidden" => "The page from ${host} would be hidden here",
+        "notFound" => "No such file on ${host}",
+        "notAPage" => "${host} cannot show this file as a page",
+        "notCopied" => "The file from ${host} could not be copied here",
+        _ => "${host} could not open the file here",
+    }
+}
+
+/// The helper that gets a clicked file into `folder`, and how it asks. `whole`: an `open` line may get it, so a log is not
+/// cut to its end.
+priv fn ff_words(agent: BtAgent, job: u64, folder: str, host: str, daemon: str, line: u64, whole: bool, text: str) -> Vec<str> needs { std.sys.Env } {
+    [agent.jobs.exe.clone(), "__getfile", ct_socket_path(agent.state_dir), "${job}", folder.clone(), fr_ssh(host, false, ["__file", daemon.clone(), "${line}", if whole { "1" } else { "0" }, text.clone()])]
+}
+
+/// Whether an `open` line may take the file of this click. Its Mac alone knows which file that is, so every name counts that
+/// the text can mean.
+priv fn ff_ruled(km: BtKeymap, c: LiClick) -> bool {
+    if !c.read || c.how != .Plain || c.hud { return false }
+    for p in li_places("/${pg_file_name(c.text)}", c.line) { if op_for(km, pg_file_name(p.path)) is .Some(_) { return true } }
+    false
+}
+
+/// Follows a click on a file in pane `daemon` of `host`.
+priv fn ff_click(mut app: BtApp, wi: u64, c: LiClick, host: str, daemon: str, now_ns: u64) needs { BtHost } {
+    let why: str = ff_ask(mut app, wi, c, host, daemon, now_ns)
+    if !why.is_empty() { bt_set_toast(mut app, c.win, why, now_ns) }
+}
+
+/// Asks for the file. Returns what the user is told.
+priv fn ff_ask(mut app: BtApp, wi: u64, c: LiClick, host: str, daemon: str, now_ns: u64) -> str needs { BtHost } {
+    if c.how == .Reveal { return ff_says("reveal", host) }
+    if li_masked(c.text) || c.text.len() > LI_MAX_LINK { return "Not opened: the path is too long or has characters that do not show" }
+    let on: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), c.pane) { .Some(pi) => app.wins[wi].model.panes[pi].running && app.wins[wi].model.panes[pi].far_end is .None, .None => false }
+    if !on { return ff_says("notAttached", host) }
+    // An `open` line shows nothing over the session.
+    let ruled: bool = ff_ruled(app.keymap, c)
+    if !ruled && (c.hud || !lk_free(app.wins[wi].model, c.pane)) { return ff_says("hidden", host) }
+    for f in app.agent.fetches { if f.click.pane == c.pane && f.click.text == c.text && f.click.line == c.line && now_ns < f.since_ns + FF_GONE_NS { return "" } }
+    if app.agent.jobs.exe.is_empty() || !fr_host_ok(host) { return "remote sessions are not available" }
+    let job: RmJob = rm_job(mut app.agent, .Click, c.win, host, daemon)
+    job.conn = 0u64
+    let (id, folder): (u64, str) = (job.id, "${fp_folder(app.agent.state_dir)}/${bt_fresh_id()}")
+    let words: Vec<str> = ff_words(app.agent, id, folder, host, daemon, c.line, ruled, c.text)
+    if !kp_detach([], words.view_of(), "") { return "cannot start ssh" }
+    job.reply = folder.clone()
+    app.agent.remote.jobs.push(move job)
+    app.agent.copies.push((id, folder))
+    app.agent.fetches.push(FfClick { job: id, click: c.clone(), host: host.clone(), daemon: daemon.clone(), since_ns: now_ns })
+    ff_getting(host)
+}
+
+priv fn ff_getting(host: str) -> str { "Getting the file from ${host}…" }
+
+/// The helper has the file, or knows why not. `heard`: that Mac itself said so.
+priv fn ff_done(mut app: BtApp, job: RmJob, root: std.json.DocNode, why: str, heard: bool, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let at: Option<u64> = .None
+    for i in 0..app.agent.fetches.len() { if app.agent.fetches[i].job == job.id { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let .Some(f) = app.agent.fetches.try_remove(i) else { return }
+    // Nobody waits for the file of a pane that is gone, and `fp_tick` removes it.
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), f.click.win) else { return }
+    if rm_pane(app.wins[wi].model.tree, f.click.pane) is .None { return }
+    if app.wins[wi].model.toast == ff_getting(f.host) { app.wins[wi].model.toast = ""; app.wins[wi].model.dirty = true }
+    let said: str = if !why.is_empty() { if heard { ff_says(why, f.host) } else { "${f.host}: ${why}" } } else { ff_show(mut app, wi, f, job.reply, root, mux, now_ns) }
+    if !said.is_empty() { bt_set_toast(mut app, f.click.win, said, now_ns) }
+}
+
+/// Shows the copy in `folder`, or gives it to the `open` line for it. Returns why not.
+priv fn ff_show(mut app: BtApp, wi: u64, f: FfClick, folder: str, root: std.json.DocNode, mux: view BtMux, now_ns: u64) -> str needs { BtHost } {
+    let .Some(r) = root.get("result") else { return ff_says("", f.host) }
+    let (path, file, line): (str, str, u64) = (ca_str(r, "path") ?? "", ca_str(r, "file") ?? "", li_number(ca_str(r, "line") ?? "") ?? 0u64)
+    // It goes into titles, the tree and the environment of a command.
+    if li_guard(path) != .Some(path.clone()) || file != pg_file_name(path) || !bu_safe(file) { return ff_says("", f.host) }
+    let c: view LiClick = f.click
+    if c.read && c.how == .Plain && !c.hud && op_for(app.keymap, file) is .Some(at) && li_kind(file) is .Some(_) { return ff_run(mut app, wi, f, at, folder, file, line) }
+    let .Some(kind) = li_kind(path) else { return ff_says("notAPage", f.host) }
+    if !lk_free(app.wins[wi].model, c.pane) { return ff_says("hidden", f.host) }
+    let page: PgPage = li_page(kind, LiPlace { path, line })
+    // Links between its files and the end of a growing log would need more of them.
+    page.flags &= ~NV_NAVIGATION
+    page.look.following = false
+    page.far = .Some(PgFar { host: f.host.clone(), folder: folder.clone(), file: "${folder}/${file}", wanted: false, daemon: f.daemon.clone(), fresh: true })
+    let (form, most): (u64, u64) = li_form(page)
+    // By its contents too, before a page that was left hidden gives way for it.
+    if li_code(NvSys.path_open(nv(fp_here(page).source).view_of(), form, most)) != LI_FILE { return ff_says("notAPage", f.host) }
+    if lk_show(mut app, wi, c.pane, page, li_percent(kind, app.agent.look.links, c.how), mux, now_ns) { "" } else { ff_says("", f.host) }
+}
+
+/// Runs the `open` line `at` on the copy, which goes to a folder that outlives this run of the app: what the line started
+/// may still read it.
+priv fn ff_run(mut app: BtApp, wi: u64, f: FfClick, at: u64, folder: str, file: str, line: u64) -> str needs { BtHost } {
+    let root: str = "${app.agent.state_dir}/far-open"
+    let to: str = "${root}/${bt_fresh_id()}"
+    let kept: bool = bu_root(root)
+    if kept {
+        try { ff_sweep(root, std.sys.Clock.wall())? } catch { e => dm_report_io("old copies of opened files were not removed", e) }
+        kept = try { std.sys.Fs.rename(folder, to)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if !kept { return ff_says("notCopied", f.host) }
+    if !bt_run_opener(mut app, wi, f.click.pane, at, "${to}/${file}", line, f.host) { fp_remove(to) }
+    ""
+}
+
+/// Removes the copies made more than an hour ago.
+priv fn ff_sweep(root: str, now: std.time.Timestamp) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(root)? {
+        let folder: str = "${root}/${e.name}"
+        if ms_is_uuid(e.name) && now.ns - std.sys.Fs.stat(folder)?.modified.ns > FF_KEEP_NS { std.sys.Fs.remove_tree(folder)? }
+    }
+}
+
+/// The same at the start and the end of a run.
+priv fn ff_clear(state_dir: str) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let root: str = "${state_dir}/far-open"
+    if state_dir.is_empty() { return }
+    try { if std.sys.Fs.exists(root)? { ff_sweep(root, std.sys.Clock.wall())? } } catch { e => dm_report_io("old copies of opened files were not removed", e) }
+}
+
+/// `remote.file`, on the Mac of the session: the file that a click on `text` in the pane of holder `daemon` means. The disk is
+/// asked as for a click here, and nothing opens.
+priv fn ff_command(app: BtApp, daemon: str, args: std.json.DocNode) -> CaRes needs { NvSys, std.sys.Fs } {
+    let .Some((wi, pi)) = ff_pane(app, daemon) else { return .Fail("notAttached") }
+    let c: LiClick = LiClick {
+        win: app.wins[wi].model.win_id, pane: app.wins[wi].model.panes[pi].id, text: ca_str(args, "text") ?? "",
+        line: li_number(ca_str(args, "line") ?? "") ?? 0u64, cwd: li_cwd(app, wi, pi),
+    }
+    let .Files(places) = li_route(c, app.home, app.local_host) else { return .Fail("notAPage") }
+    for place in places {
+        match ff_look(place.path) {
+            LI_MISSING => {}
+            LI_FILE => {
+                if li_kind(place.path) is .None { return .Fail("notAPage") }
+                return .Result(ff_result([("path", place.path.clone()), ("line", "${place.line}")]))
+            }
+            LI_AWAY => return .Fail("notOpened"),
+            _ => return .Fail("notAPage"),
+        }
+    }
+    .Fail("notFound")
+}
+
+priv fn ff_result(fields: [(str, str)]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    for f in fields { w.field_str(f.0, f.1) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// The pane of this Mac whose shell the holder `daemon` keeps.
+priv fn ff_pane(app: BtApp, daemon: str) -> Option<(u64, u64)> {
+    if !rm_name_ok(daemon) { return .None }
+    for wi in 0..app.wins.len() {
+        let m: view BtWinModel = app.wins[wi].model
+        for pi in 0..m.panes.len() { if kp_name(tr_pane_id(m.tree, m.panes[pi].id)) == daemon && (rm_pane(m.tree, m.panes[pi].id) is .None) { return .Some((wi, pi)) } }
+    }
+    .None
+}
+
+/// `NvSys.path_look`, and on Linux, which mounts nothing for a look, what the system says.
+priv fn ff_look(path: str) -> u64 needs { NvSys, std.sys.Fs } {
+    if std.os.target_os() == 1u8 { return NvSys.path_look(nv(path).view_of()) }
+    try { match cio_stat_follow(path)?.kind { .File => LI_FILE, .Dir => LI_FOLDER, _ => LI_OTHER } } catch { std.sys.IoError { .. } => LI_MISSING }
+}
+
+/// The file at `path` as it is sent: whole, or the end of a log. `.Err` names the reason.
+priv fn ff_read(path: str, line: u64, whole: bool) -> Result<Vec<u8>, str> needs { NvSys, std.sys.Fs } {
+    let .Some(kind) = li_kind(path) else { return .Err("notAPage") }
+    let page: PgPage = li_page(kind, LiPlace { path: path.clone(), line })
+    let most: u64 = li_form(PgPage { log: false, ..page.clone() }).1
+    if std.os.target_os() != 1u8 {
+        let left: u64 = most
+        return match fp_take(path, mut left) { .Some(data) => .Ok(move data), .None => .Err("notAPage") }
+    }
+    let (form, cap): (u64, u64) = if whole { (4u64, most) } else { li_form(page) }
+    let code: u64 = NvSys.path_open(nv(path).view_of(), form, cap)
+    match li_code(code) {
+        LI_FILE => .Ok(ff_taken(code >> 8u64)),
+        LI_MISSING => .Err("notFound"),
+        LI_AWAY => .Err("notOpened"),
+        _ => .Err("notAPage"),
+    }
+}
+
+/// What the last native read left behind, `size` bytes of it.
+priv fn ff_taken(size: u64) -> Vec<u8> needs { NvSys } {
+    let room: buf<u8> = std.buf.filled<u8>(size, 0u8)
+    {
+        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, size)
+        let _ = NvSys.page_take(mut into)
+    }
+    std.buf.slice_u8(room, 0u64, size).to_vec()
+}
+
+/// The pictures beside the markdown file `path` that a page of it would show.
+priv fn ff_pictures(path: str, text: [u8]) -> Vec<(str, Vec<u8>)> needs { NvSys } {
+    let out: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    if std.os.target_os() != 1u8 { return move out }
+    let folder: str = path[0u64..path.rfind("/") ?? 0u64].clone()
+    let (seen, bytes): (Set<str>, u64) = (Set.new<str>(), 0u64)
+    for src in vw_sources(md.to_html_with(std.text.from_utf8_lossy(text), md.Options { flavor: .Gfm })) {
+        let at: str = ""
+        std.enc.push_percent_decode_lossy(mut at, src)
+        if !bu_safe(at) || at == pg_file_name(path) || seen.contains(at) { continue }
+        if seen.len() >= VW_PICTURES || bytes >= VW_PICTURE_BYTES { break }
+        seen.insert(at.clone())
+        // As a `data:` address, checked as the page would check it here.
+        let data: str = vw_take(NvSys.picture(nv(folder).view_of(), nv(at).view_of(), 1u64, VW_PICTURE_BYTES - bytes))
+        let comma: u64 = data.find(",") ?? data.len()
+        if comma == data.len() { continue }
+        bytes += data.len()
+        let coded: Vec<u8> = std.bytes.of_str(data[comma + 1u64..].clone())
+        let raw: Vec<u8> = try { std.enc.base64_decode_vec(coded.view_of(), .Standard)? } catch { std.Malformed { .. } => continue }
+        out.push((at, move raw))
+    }
+    move out
+}
+
+/// `__file DAEMON LINE WHOLE TEXT`: the file that a click on TEXT means in the pane of that holder here, on stdout.
+priv fn ff_file_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if words.len() < 4u64 { return 2u8 }
+    // Without the app nothing goes to stdout, as in `__page`.
+    let .Some(line) = fr_ask(ct_socket_path(fr_state_dir()), mn_request("remote.file", words[0u64], [("text", words[3u64].clone()), ("line", words[1u64].clone())])) else { dm_write_stderr("agterm-blood is not running on this host\n"); return 1u8 }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { dm_write_stderr("the app gave no answer\n"); return 1u8 }
+    let (path, at): (str, u64) = match doc.root().get("result") { .Some(r) => (ca_str(r, "path") ?? "", li_number(ca_str(r, "line") ?? "") ?? 0u64), .None => ("", 0u64) }
+    if path.is_empty() { let _ = fr_print("${ct_error_line(ca_str(doc.root(), "error") ?? "notOpened")}\n"); return 1u8 }
+    let files: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    match ff_read(path, at, words[2u64] == "1") {
+        .Ok(data) => files.push((pg_file_name(path), data.clone())),
+        .Err(why) => { let _ = fr_print("${ct_error_line(why)}\n"); return 1u8 }
+    }
+    if words[2u64] != "1" && li_kind(path) == .Some(.Markdown) { for p in ff_pictures(path, files[0u64].1.view_of()) { files.push(p.clone()) } }
+    if ff_send(files.view_of(), [("path", path), ("line", "${at}")]) { 0u8 } else { 1u8 }
+}
+
+/// Prints files as a bundle.
+priv fn ff_send(files: [(str, Vec<u8>)], more: [(str, str)]) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let parts: Vec<BuPart> = Vec.new<BuPart>()
+    for f in files { parts.push(BuPart { path: f.0.clone(), size: f.1.len() }) }
+    if !fr_print(bu_head(parts.view_of(), more)) { return false }
+    for i in 0..files.len() { if !fr_print(bu_line(parts[i])) || !fr_write(1i32, files[i].1.view_of()) { return false } }
+    true
+}
+
+/// `__getfile SOCKET ID FOLDER COMMAND`: runs the ssh command, a `__file` on a host, puts the file into FOLDER and reports it.
+priv fn ff_getfile_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Fs, std.Log } {
+    if words.len() < 4u64 { return 2u8 }
+    let t: BuTaker = BuTaker { folder: words[2u64].clone(), most: FF_LIMITS }
+    let (why, heard) = bu_fetch(words[3u64], mut t)
+    let text: str = why.clone()
+    if why.is_empty() {
+        let said: str = ff_taken_in(t)
+        text = if said.is_empty() { heard = true; ct_error_line(BU_BAD) } else { said }
+    } else if heard { text = ct_error_line(why) }
+    let good: bool = text.starts_with("{\"ok\":true")
+    if !good { fp_remove(words[2u64]) }
+    if fr_report(words[0u64], "remote.done", words[1u64], if good || heard { .Ok } else { .Failed }, text) { return 0u8 }
+    // Nobody waits for it any more.
+    fp_remove(words[2u64])
+    1u8
+}
+
+/// The answer about a clicked file that is here, "" for one that makes no sense. The file itself comes first.
+priv fn ff_taken_in(t: BuTaker) -> str {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(t.head)
+    let .Ok(doc) = move parsed else { return "" }
+    if t.got.is_empty() || t.got[0u64].folder || t.got[0u64].path.contains("/") { return "" }
+    "{\"ok\":true,\"result\":${ff_result([("path", ca_str(doc.root(), "path") ?? ""), ("line", ca_str(doc.root(), "line") ?? ""), ("file", t.got[0u64].path.clone())])}}"
+}

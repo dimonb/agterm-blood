@@ -1,0 +1,279 @@
+/// Files on their way from one Mac to another, as one stream through ssh: a line of JSON about the whole, then for each file
+/// and folder a line of JSON with its place, and after that of a file its bytes. Nobody trusts the other end: who takes a
+/// bundle keeps to the limits by itself, writes to new files in a new folder only, and leaves nothing of one that is not whole.
+namespace bterm
+
+/// The most that is read as one line, and at once.
+priv const BU_LINE: u64 = 65_536u64
+priv const BU_PIECE: u64 = 262_144u64
+/// A connection that takes longer than a login may, and a second for each megabyte, is given up.
+priv const BU_MEGABYTE: u64 = 1_000_000u64
+
+/// A file or a folder of a bundle: its place there, and for a file its length and where it is on this Mac.
+priv struct BuPart { priv path: str, priv folder: bool = false, priv size: u64 = 0u64, priv from: str = "" }
+
+@derive(Copy)
+priv struct BuLimits { priv bytes: u64, priv parts: u64 }
+
+priv const BU_CUT: str = "the files did not arrive whole"
+priv const BU_BAD: str = "the files cannot be read"
+
+/// The first line. `more` is what else the reader has to know, by names of its own.
+priv fn bu_head(parts: [BuPart], more: [(str, str)]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("parts", parts.len())
+    w.field_u64("bytes", bu_bytes(parts))
+    for m in more { w.field_str(m.0, m.1) }
+    w.end_object()
+    "${std.json.Writer.finish(move w)}\n"
+}
+
+priv fn bu_bytes(parts: [BuPart]) -> u64 {
+    let n: u64 = 0u64
+    for p in parts { n = n.saturating_add(p.size) }
+    n
+}
+
+priv fn bu_line(p: BuPart) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", p.path)
+    if p.folder { w.field_bool("folder", true) } else { w.field_u64("size", p.size) }
+    w.end_object()
+    "${std.json.Writer.finish(move w)}\n"
+}
+
+/// Whether a place in a bundle stays in its folder, and has a name that nothing reads as more than a name.
+priv fn bu_safe(path: str) -> bool { fp_safe(path) && !dr_controls(path) }
+
+/// What takes a bundle in, piece by piece, into `folder`, which it makes.
+priv struct BuTaker {
+    priv folder: str,
+    priv most: BuLimits,
+    /// The first line, once it is here.
+    priv head: str = "",
+    /// What the first line promised.
+    priv parts: u64 = 0u64,
+    priv bytes: u64 = 0u64,
+    /// The files and folders that came, in their order.
+    priv got: Vec<BuPart> = Vec.new<BuPart>(),
+    priv sum: u64 = 0u64,
+    priv places: Set<str> = Set.new<str>(),
+    /// How much of the last file is still to come.
+    priv left: u64 = 0u64,
+    /// The start of a line that is not whole yet.
+    priv held: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Takes the next piece. Returns why there will be no files, "" as long as all is well.
+priv fn bu_take(mut t: BuTaker, data: [u8]) -> str needs { std.sys.Fs } {
+    let at: u64 = 0u64
+    while at < data.len() {
+        if t.left > 0u64 {
+            let n: u64 = std.num.min(t.left, data.len() - at)
+            let last: view BuPart = t.got[t.got.len() - 1u64]
+            let (path, from): (str, u64) = ("${t.folder}/${last.path}", last.size - t.left)
+            if !bu_put(path, from, data[at..at + n]) { return "the files cannot be written" }
+            t.left -= n
+            at += n
+            continue
+        }
+        let end: u64 = at
+        while end < data.len() && data[end] != 0x0Au8 { end += 1u64 }
+        t.held.push_bytes(data[at..end])
+        if t.held.len() > BU_LINE { return BU_BAD }
+        at = end + 1u64
+        if end == data.len() { return "" }
+        let line: str = std.text.from_utf8_lossy(t.held.view_of())
+        t.held.clear()
+        let why: str = if t.head.is_empty() { bu_open(mut t, line) } else { bu_next(mut t, line) }
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// The first line: the other end's own refusal, or how much there is to come.
+priv fn bu_open(mut t: BuTaker, line: str) -> str needs { std.sys.Fs } {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { return BU_BAD }
+    let root: std.json.DocNode = doc.root()
+    if !ca_bool(root, "ok") { return dm_sanitize_line_bounded(ca_str(root, "error") ?? BU_BAD, 500u64, true) }
+    let (.Some(parts), .Some(bytes)) = (ca_u64(root, "parts"), ca_u64(root, "bytes")) else { return BU_BAD }
+    if parts > t.most.parts || bytes > t.most.bytes { return "too large" }
+    t.head = line.clone()
+    t.parts = parts
+    t.bytes = bytes
+    if bu_folder(t.folder) { "" } else { "the files cannot be written" }
+}
+
+/// Whether `root` is a folder that only this user can look into. One that is not there is made.
+priv fn bu_root(root: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            std.sys.Fs.make_dir_all(root[0u64..root.rfind("/") ?? 0u64].clone())?
+            std.sys.Fs.create_dir_mode(root, 0o700u32)?
+        }
+        let st: std.sys.Stat = std.sys.Fs.lstat(root)?
+        (st.kind is .Dir) && (st.mode & 0o777u16) == 0o700u16
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A new folder in one of `bu_root`.
+priv fn bu_folder(folder: str) -> bool needs { std.sys.Fs } {
+    if !bu_root(folder[0u64..folder.rfind("/") ?? 0u64].clone()) { return false }
+    try { std.sys.Fs.create_dir_mode(folder, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// A line about one file or folder.
+priv fn bu_next(mut t: BuTaker, line: str) -> str needs { std.sys.Fs } {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { return BU_BAD }
+    let (path, folder): (str, bool) = (ca_str(doc.root(), "path") ?? "", ca_bool(doc.root(), "folder"))
+    let size: u64 = if folder { 0u64 } else { ca_u64(doc.root(), "size") ?? std.u64.MAX }
+    if t.got.len() >= t.parts || !bu_safe(path) || size > t.bytes - t.sum { return BU_BAD }
+    // Two names that are one to the disk end at the second, since every file and folder is made anew.
+    if !t.places.insert(path.clone()) { return BU_BAD }
+    let up: u64 = path.rfind("/") ?? 0u64
+    try {
+        // The folder of its own is new, so nothing in it can lead out of it.
+        if up > 0u64 { std.sys.Fs.make_dir_all("${t.folder}/${path[0u64..up]}")? }
+        if folder {
+            if !std.sys.Fs.exists("${t.folder}/${path}")? { std.sys.Fs.create_dir_mode("${t.folder}/${path}", 0o700u32)? }
+        } else {
+            let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${t.folder}/${path}"), .CreateNew, 0o600u32)?
+            std.sys.Fs.close(move fd)?
+        }
+    } catch { std.sys.IoError { .. } => return "the files cannot be written" }
+    t.left = size
+    t.sum += size
+    t.got.push(BuPart { path, folder, size })
+    ""
+}
+
+/// Writes a piece into the file at `path`, which `bu_next` made.
+priv fn bu_put(path: str, from: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let at: u64 = 0u64
+        while at < data.len() {
+            let n: u64 = std.sys.Fs.write_at(fd, from + at, data[at..])?
+            if n == 0u64 { return false }
+            at += n
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The stream is over. Why the files are not whole, "" when they are.
+priv fn bu_whole(t: BuTaker) -> str {
+    if t.head.is_empty() || t.left > 0u64 || !t.held.is_empty() || t.got.len() != t.parts || t.sum != t.bytes { BU_CUT } else { "" }
+}
+
+/// Writes the bytes of `p` to `fd`, as many as its line said. `false` when the file is not as it was then.
+priv fn bu_pour(p: BuPart, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        let file: std.os.Fd = std.sys.Fs.open(p.from, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(file)?
+        if !(st.kind is .File) || st.len != p.size { return false }
+        let at: u64 = 0u64
+        let room: std.bytes.Bytes = std.bytes.Bytes.new()
+        while at < p.size {
+            room.clear()
+            let n: u64 = std.sys.Fs.read_at(file, at, std.num.min(BU_PIECE, p.size - at), mut room)?
+            if n == 0u64 { return false }
+            std.sys.Fs.write_all(fd, room.view_of())?
+            at += n
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes a bundle of files of this Mac to a new file that only this user can read. Returns why it could not.
+priv fn bu_write(to: str, parts: [BuPart]) -> str needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(bu_head(parts, [])).view_of())?
+        for p in parts {
+            std.sys.Fs.write_all(fd, std.bytes.of_str(bu_line(p)).view_of())?
+            if !p.folder && !bu_pour(p, fd) { return "cannot read ${pg_file_name(p.from)}" }
+        }
+        ""
+    } catch { std.sys.IoError { .. } => "the files cannot be copied: the disk may be full" }
+}
+
+/// The files `paths` of this Mac and all that is in the folders among them, each under the number of its path. A link or a
+/// device in a folder is left out; one that was itself given is refused, as in agterm.
+priv fn bu_parts(paths: [str], most: BuLimits) -> Result<Vec<BuPart>, str> needs { std.sys.Fs } {
+    let out: Vec<BuPart> = Vec.new<BuPart>()
+    let bytes: u64 = 0u64
+    let large: str = "too large to paste (limit ${most.bytes / BU_MEGABYTE} MB)"
+    let many: str = "too many files to paste (limit ${most.parts})"
+    for i in 0..paths.len() {
+        // A folder dropped from Finder ends with a slash.
+        let from: str = if paths[i].len() > 1u64 && paths[i].ends_with("/") { paths[i][0u64..paths[i].len() - 1u64].clone() } else { paths[i].clone() }
+        let name: str = pg_file_name(from)
+        let first: u64 = out.len()
+        let waiting: Vec<(str, str)> = [("${i}/${name}", from)]
+        let at: u64 = 0u64
+        while at < waiting.len() {
+            let (place, file): (str, str) = waiting[at].clone()
+            at += 1u64
+            let st: std.sys.Stat = try { std.sys.Fs.lstat(file)? } catch { std.sys.IoError { .. } => return .Err("cannot read ${pg_file_name(file)}") }
+            let folder: bool = st.kind is .Dir
+            if !folder && !(st.kind is .File) {
+                if out.len() == first { return .Err("${name} is not a regular file or folder") }
+                continue
+            }
+            if !bu_safe(place) { return .Err("a file name is too long, or has a line end or another control character in it") }
+            if out.len() >= most.parts { return .Err(many) }
+            if !folder {
+                bytes = bytes.saturating_add(st.len)
+                if bytes > most.bytes { return .Err(large) }
+            }
+            out.push(BuPart { path: place.clone(), folder, size: if folder { 0u64 } else { st.len }, from: file.clone() })
+            if !folder { continue }
+            let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(file)? } catch { std.sys.IoError { .. } => return .Err("cannot read ${pg_file_name(file)}") }
+            if waiting.len() + list.len() > most.parts * 2u64 { return .Err(many) }
+            for e in list { waiting.push(("${place}/${e.name}", "${file}/${e.name}")) }
+        }
+    }
+    .Ok(move out)
+}
+
+/// What an ssh that has closed its output wrote as an error. One that does not end then is stopped.
+priv fn bu_stderr(move child: std.sys.IoChild) -> str needs { std.sys.Process } {
+    let over: bool = try { child.wait_within(5_000_000_000u64)? is .Some(_) } catch { std.sys.IoError { .. } => false }
+    if !over { child.abort(); return "" }
+    try { child.close()?.stderr.clone() } catch { e => "${e}" }
+}
+
+/// Runs an ssh command that sends a bundle, and takes that into `t`, `most_ns` long at the most. Returns why there are no files
+/// and whether the host itself said so; "" when all of them are there.
+priv fn bu_fetch(command: str, mut t: BuTaker) -> (str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let until: u64 = std.sys.Clock.now() + FR_LOGIN_NS + (t.most.bytes / BU_MEGABYTE) * 1_000_000_000u64
+    try {
+        let child: std.sys.IoChild = fr_shell(command)?
+        let room: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (why, late): (str, bool) = ("", false)
+        loop {
+            room.clear()
+            let now: u64 = std.sys.Clock.now()
+            if now >= until { late = true; break }
+            let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut room, std.num.min(until - now, FR_LOGIN_NS))
+            match n { .Ok(count) => { if count == 0u64 { break } }, .Err(_) => { late = true; break } }
+            why = bu_take(mut t, room.view_of())
+            if !why.is_empty() { break }
+        }
+        if late || !why.is_empty() {
+            child.abort()
+            return if late { ("no answer", false) } else { (why, true) }
+        }
+        let stderr: str = bu_stderr(move child)
+        (if t.head.is_empty() { fr_reason(stderr) } else { bu_whole(t) }, false)
+    } catch { std.sys.IoError { .. } => ("cannot start ssh", false) }
+}

@@ -598,7 +598,10 @@ The pointer on a link in the terminal shows where it leads, at the bottom of the
 that follows every move of the mouse, as Claude Code does, shows links in its own way: there this comes only with ⌘ or
 Shift held. A path without a line number and a link to a session are links too, and show it only with ⌘.
 
-A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
+Files, folders and pictures for a session of another Mac are copied there first, with a panel over the session meanwhile, and
+the pane gets the paths of the copies. Those are in the same folder of that Mac and go a day later too. One paste takes up to
+100 MB and 10,000 files and folders, one at a time for each pane; links and devices inside a folder stay behind. The copies are
+plain files, also of a script. `session.paste` answers once the paths are in the pane, or with what went wrong.
 
 ## Links
 
@@ -621,9 +624,19 @@ without a line only the end is read, so it may have any length. Any other file i
 HTML file shows only what is in it: no scripts, no other files, no network.
 
 A path in plain text ends at a space; one with spaces can be linked with OSC 8. A link under the find bar cannot be
-clicked, nor a plain path right beside a narrow one. A file link in a session of another Mac opens nothing yet: the file
-is there. Links in an overlay's program or in the quick terminal only select a file in Finder
+clicked, nor a plain path right beside a narrow one. Links in an overlay's program or in the quick terminal only select a file in Finder
 or go to the browser.
+
+In a session of another Mac a file is looked for there, as a click in that pane would there, and copied here for the page: a
+picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once more,
+in a folder that only you can read, and goes with its page. ⌘R fetches the file again; a log shows its end as it was then and does
+not follow, and links between markdown files do nothing. No other file opens, and none is selected in Finder. When there is no
+page, a message says why; it is never the other Mac's own text.
+
+An address with `localhost`, a name under it, `127.0.0.1` or `[::1]` means that other Mac when it is clicked in one of its
+sessions: ssh forwards a free port of this Mac to it, and the address opens with that port. All rows from one Mac share a forward,
+a remote window has its own, and it ends with the last row that used it, the window or the app. While it is open, every program on
+this Mac can use the port. Any other address opens as it is.
 
 ## Programs and the clipboard
 
@@ -780,8 +793,9 @@ would show for the file: an image, markdown, HTML, a PDF or text. A selector is 
 which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
 with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
 a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
-overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line, and so does a file on another Mac. Each run is the event
-`opener.run`, also for hooks, and `keymap list` has the lines.
+overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. A file on another Mac is copied here whole, whatever is
+in it, and the line gets the copy, with that Mac in `$AGT_SESSION_HOST`; a change to the copy stays here, and it is removed when it
+is over an hour old. Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
 
 Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
 `com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other
@@ -843,8 +857,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
-- Files and pictures pasted into or dropped on a session of another Mac, or on a page that it shows. In a markdown page of
-  another Mac, links to other files do nothing.
+- Files and pictures dropped on a page that another Mac shows. In a markdown page of another Mac, links to other files do
+  nothing.
 - `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
@@ -854,7 +868,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   length of the text of a HUD.
 - With no window open and a hotkey for the quick terminal in the settings, that one starts its shell at once, at home, and
   keeps it for its next show.
-- The action `attach_remote_attention`. `open` lines for a file on another Mac.
+- The action `attach_remote_attention`.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.

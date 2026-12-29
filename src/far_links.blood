@@ -1,0 +1,175 @@
+/// Links to `localhost` that were clicked in a session of another Mac: they mean that Mac. ssh forwards a free port of this one
+/// there, and the address opens with that port instead. As in agterm there is one way for all rows of a host to the same
+/// address, those of one remote window apart from the rest, and it ends with the last row that used it, with that window, or
+/// with the app. Only this Mac can connect to the port.
+namespace bterm
+
+/// A click that waits until the way is open.
+priv struct FlWait { priv click: LiClick, priv url: str }
+
+priv struct FlForward {
+    priv id: u64,
+    /// The remote window it is for, 0 for rows attached to other windows.
+    priv win: u64,
+    priv host: str,
+    /// Where it leads, there: the name as ssh takes it, and the port.
+    priv name: str,
+    priv port: u64,
+    /// The port here, 0 until it is open.
+    priv local: u64 = 0u64,
+    /// The sessions it was used from.
+    priv rows: Vec<str> = Vec.new<str>(),
+    priv waits: Vec<FlWait> = Vec.new<FlWait>(),
+    /// When its helper last said that it is there.
+    priv heard_ns: u64,
+}
+
+/// How long ssh may take to open the way, as in agterm, and how often the helper looks.
+priv const FL_OPEN_NS: u64 = 15_000_000_000u64
+priv const FL_LOOK_NS: u64 = 100_000_000u64
+/// How often the helper asks whether the way is still wanted, and after which silence it counts as gone.
+priv const FL_BEAT_NS: u64 = 2_000_000_000u64
+priv const FL_GONE_NS: u64 = 60_000_000_000u64
+
+/// Where a web address leads when that is the loopback of the Mac it was printed on: the name for ssh, and the port. The names
+/// are agterm's; other addresses open as they are.
+priv fn fl_page(url: str) -> Option<(str, u64)> {
+    let .Some(u) = pg_parse(url) else { return .None }
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    let port: u64 = match u.port { .Some(n) => n.to_u64(), .None => if u.scheme == "https" { 443u64 } else { 80u64 } }
+    if port == 0u64 { return .None }
+    if u.host == "127.0.0.1" || u.host == "[::1]" { return .Some((u.host.clone(), port)) }
+    if u.host == "localhost" || u.host.ends_with(".localhost") { return .Some(("localhost", port)) }
+    .None
+}
+
+/// The address with another port. A name such as `a.localhost` stays, for the server to see.
+priv fn fl_moved(url: str, port: u64) -> str {
+    let .Some(u) = pg_parse(url) else { return "" }
+    let login: str = if u.userinfo.is_empty() { "" } else { "${u.userinfo}@" }
+    let query: str = match u.query { .Some(q) => "?${q}", .None => "" }
+    let fragment: str = match u.fragment { .Some(f) => "#${f}", .None => "" }
+    "${u.scheme}://${login}${u.host}:${port}${u.path}${query}${fragment}"
+}
+
+/// The ssh command that leads port `local` of this Mac to `port` of `name` on `host`. Its login is its own: a shared one would
+/// keep the way open after it.
+priv fn fl_ssh(host: str, name: str, local: u64, port: u64) -> str needs { std.sys.Env } {
+    let ssh: str = std.sys.Env.var_non_empty("AGTERM_BLOOD_SSH") ?? "ssh"
+    let how: str = "-T -N -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
+    "exec ${fr_quote(ssh)} ${how} -L ${fr_quote("${name}:${local}:${name}:${port}")} -- ${fr_quote(host)}"
+}
+
+/// Follows a click on such an address in a pane of `host`.
+priv fn fl_click(mut app: BtApp, wi: u64, c: LiClick, host: str, url: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some((name, port)) = fl_page(url) else { return }
+    let .Some(si) = li_under_pane(app.wins[wi].model.tree, c.pane) else { return }
+    let row: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    let win: u64 = match app.wins[wi].model.tree.mirror { .Some(m) if m.host == host => c.win, _ => 0u64 }
+    for i in 0..app.agent.forwards.len() {
+        let f: view FlForward = app.agent.forwards[i]
+        if f.win != win || f.host != host || f.name != name || f.port != port { continue }
+        let local: u64 = f.local
+        if !f.rows.contains(row) { app.agent.forwards[i].rows.push(row) }
+        if local == 0u64 { app.agent.forwards[i].waits.push(FlWait { click: c.clone(), url: url.clone() }) } else { li_web(mut app, c, fl_moved(url, local), mux, now_ns) }
+        return
+    }
+    if app.agent.jobs.exe.is_empty() || !fr_host_ok(host) { bt_set_toast(mut app, c.win, "remote sessions are not available", now_ns); return }
+    let id: u64 = app.agent.remote.next
+    app.agent.remote.next += 1u64
+    let words: Vec<str> = [app.agent.jobs.exe.clone(), "__forward", ct_socket_path(app.agent.state_dir), "${id}", name.clone(), "${port}", host.clone()]
+    if !kp_detach([], words.view_of(), "") { bt_set_toast(mut app, c.win, fl_failed(host, "cannot start ssh"), now_ns); return }
+    app.agent.forwards.push(FlForward { id, win, host: host.clone(), name, port, rows: [row], waits: [FlWait { click: c.clone(), url: url.clone() }], heard_ns: now_ns })
+}
+
+priv fn fl_failed(host: str, why: str) -> str { "The port forward to ${host} failed: ${why}" }
+
+/// `remote.forward`: the helper of a way has opened it, still has it, or has lost it. It ends when it is told that nobody wants
+/// the way any more.
+priv fn fl_report(mut app: BtApp, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } {
+    let id: u64 = li_number(ca_str(args, "id") ?? "") ?? 0u64
+    let text: str = ca_str(args, "text") ?? ""
+    let at: Option<u64> = .None
+    for i in 0..app.agent.forwards.len() { if app.agent.forwards[i].id == id { at = .Some(i) } }
+    let .Some(i) = at else { return .Fail("no such forward") }
+    if ca_str(args, "state") != .Some("ok") { fl_drop(mut app, i, ch_truncate_utf8(ch_sanitize_title(text), 200u64), now_ns); return .Done }
+    let local: u64 = li_number(text) ?? 0u64
+    if local == 0u64 || local > 65_535u64 { return .Fail("invalid report") }
+    app.agent.forwards[i].heard_ns = now_ns
+    app.agent.forwards[i].local = local
+    for w in std.mem.replace(mut app.agent.forwards[i].waits, Vec.new<FlWait>()) {
+        // Nobody waits in a row that is gone.
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), w.click.win) else { continue }
+        if rm_pane(app.wins[wi].model.tree, w.click.pane) is .Some(_) { li_web(mut app, w.click, fl_moved(w.url, local), mux, now_ns) }
+    }
+    .Done
+}
+
+/// Forgets a way, and says so where a click still waits for it.
+priv fn fl_drop(mut app: BtApp, i: u64, why: str, now_ns: u64) {
+    let .Some(f) = app.agent.forwards.try_remove(i) else { return }
+    for w in f.waits { bt_set_toast(mut app, w.click.win, fl_failed(f.host, why), now_ns) }
+}
+
+/// Forgets the ways that no row or window uses any more. Their helpers hear of it when they next report.
+priv fn fl_tick(mut app: BtApp, now_ns: u64) {
+    let i: u64 = 0u64
+    while i < app.agent.forwards.len() {
+        if now_ns > app.agent.forwards[i].heard_ns + FL_GONE_NS { fl_drop(mut app, i, "no answer", now_ns); continue }
+        let f: view FlForward = app.agent.forwards[i]
+        let used: bool = false
+        for w in app.wins {
+            if f.win != 0u64 {
+                if w.model.win_id == f.win && w.model.tree.mirror is .Some(m) && m.host == f.host { used = true }
+                continue
+            }
+            for s in w.model.tree.sessions { if s.far is .Some(o) && o.host == f.host && f.rows.contains(s.id) { used = true } }
+        }
+        if used { i += 1u64 } else { let _ = app.agent.forwards.try_remove(i) }
+    }
+}
+
+/// A port of this Mac that nothing uses just now.
+priv fn fl_free(name: str) -> u64 needs { std.sys.Net } {
+    try {
+        let fd: std.os.Fd = std.sys.Net.listen(if name == "[::1]" { std.sys.SocketAddr.localhost_v6(0u16) } else { std.sys.SocketAddr.localhost(0u16) }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.local_port(fd)?.to_u64()
+    } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+/// Whether something takes connections there.
+priv fn fl_open(name: str, port: u64) -> bool needs { std.sys.Net } {
+    let to: std.sys.SocketAddr = if name == "[::1]" { std.sys.SocketAddr.localhost_v6(port.to_u16()) } else { std.sys.SocketAddr.localhost(port.to_u16()) }
+    try {
+        let fd: std.os.Fd = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `__forward SOCKET ID NAME PORT HOST`: keeps the ssh that forwards a port, for as long as the app at SOCKET wants it.
+priv fn fl_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.len() < 5u64 { return 2u8 }
+    let (socket, id, name): (str, str, str) = (words[0u64].clone(), words[1u64].clone(), words[2u64].clone())
+    let (local, port): (u64, u64) = (fl_free(name), li_number(words[3u64]) ?? 0u64)
+    if local == 0u64 || port == 0u64 { let _ = fr_report(socket, "remote.forward", id, .Failed, "no free port"); return 1u8 }
+    let why: str = try {
+        let child: std.sys.IoChild = fr_shell(fl_ssh(words[4u64], name, local, port))?
+        let until: u64 = std.sys.Clock.now() + FL_OPEN_NS
+        let (ready, wanted, ended): (bool, bool, bool) = (false, true, false)
+        while wanted && !ended {
+            ended = try { child.wait_within(if ready { FL_BEAT_NS } else { FL_LOOK_NS })? is .Some(_) } catch { std.sys.IoError { .. } => true }
+            if ended { continue }
+            if !ready {
+                ready = fl_open(name, local)
+                if !ready { if std.sys.Clock.now() > until { break }; continue }
+            }
+            wanted = fr_report(socket, "remote.forward", id, .Ok, "${local}")
+        }
+        if ended { fr_reason(bu_stderr(move child)) } else { child.abort(); if wanted { "no answer" } else { "" } }
+    } catch { std.sys.IoError { .. } => "cannot start ssh" }
+    if why.is_empty() { return 0u8 }
+    let _ = fr_report(socket, "remote.forward", id, .Failed, why)
+    1u8
+}

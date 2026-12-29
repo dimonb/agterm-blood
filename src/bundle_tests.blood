@@ -1,0 +1,88 @@
+namespace bterm
+
+/// Why nothing can be sent.
+priv fn but_no(paths: [str], most: BuLimits) -> str needs { std.sys.Fs } { match bu_parts(paths, most) { .Err(why) => why, .Ok(_) => "" } }
+
+priv const BUT_MOST: BuLimits = BuLimits { bytes: 1_000u64, parts: 4u64 }
+
+/// Takes `data` in pieces of `step` bytes. Returns the reason, and what came.
+priv fn but_take(folder: str, data: [u8], step: u64) -> (str, u64) needs { std.sys.Fs } {
+    let t: BuTaker = BuTaker { folder: folder.clone(), most: BUT_MOST }
+    let at: u64 = 0u64
+    while at < data.len() {
+        let n: u64 = std.num.min(step, data.len() - at)
+        let why: str = bu_take(mut t, data[at..at + n])
+        if !why.is_empty() { return (why, t.got.len()) }
+        at += n
+    }
+    (bu_whole(t), t.got.len())
+}
+
+test "files get through whole however the stream is cut" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Random.Live, std.sys.Clock.Live, std.Log.Null } {
+        let dir: str = std.sys.Fs.resolve("/tmp")?
+        dir.push("/agb-bu-${bt_fresh_id()}")
+        defer fp_remove(dir)
+        std.sys.Fs.make_dir_all("${dir}/in/my dir/deep")?
+        std.sys.Fs.write("${dir}/in/a b.txt", [0u8, 10u8, 123u8, 10u8, 255u8])?
+        std.sys.Fs.write("${dir}/in/my dir/deep/empty", [])?
+        std.sys.Fs.symlink("/etc/passwd", "${dir}/in/my dir/link")?
+        let .Ok(parts) = bu_parts(["${dir}/in/a b.txt", "${dir}/in/my dir/"], BUT_MOST) else { assert false; return }
+        let places: str = ""
+        for p in parts { places.push("${p.path}${if p.folder { "/" } else { "" }} ") }
+        // The link stays behind.
+        assert places == "0/a b.txt 1/my dir/ 1/my dir/deep/ 1/my dir/deep/empty "
+        assert bu_write("${dir}/bundle", parts.view_of()) == ""
+        assert (std.sys.Fs.stat("${dir}/bundle")?.mode & 0o777u16) == 0o600u16
+        let sent: Vec<u8> = std.sys.Fs.read("${dir}/bundle")?
+        for step in [1u64, 7u64, 100_000u64] {
+            let to: str = "${dir}/far/${step}"
+            assert but_take(to, sent.view_of(), step) == ("", 4u64)
+            assert std.sys.Fs.read("${to}/0/a b.txt")? == [0u8, 10u8, 123u8, 10u8, 255u8] && std.sys.Fs.read("${to}/1/my dir/deep/empty")?.is_empty()
+            assert (std.sys.Fs.stat(to)?.mode & 0o777u16) == 0o700u16 && (std.sys.Fs.stat("${to}/0/a b.txt")?.mode & 0o777u16) == 0o600u16
+        }
+        // One that ends early is not whole, wherever it ends.
+        for end in [0u64, 5u64, sent.len() - 1u64] { assert but_take("${dir}/far/cut${end}", sent[0u64..end], 64u64).0 == BU_CUT }
+        // What does not fit, and what is no file.
+        let few: BuLimits = BuLimits { bytes: 4u64, parts: 2u64 }
+        assert but_no(["${dir}/in/a b.txt"], few) == "too large to paste (limit 0 MB)" && but_no(["${dir}/in/my dir"], few) == "too many files to paste (limit 2)"
+        assert but_no(["${dir}/in/my dir/link"], BUT_MOST) == "link is not a regular file or folder" && but_no(["${dir}/gone"], BUT_MOST) == "cannot read gone"
+        // A file that is not as long as it was then.
+        std.sys.Fs.write("${dir}/in/a b.txt", [1u8])?
+        assert bu_write("${dir}/bundle2", parts.view_of()) == "cannot read a b.txt"
+    }
+}
+
+test "a bundle writes nothing outside its folder, and no more than it said and may" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Random.Live, std.Log.Null } {
+        let dir: str = std.sys.Fs.resolve("/tmp")?
+        dir.push("/agb-bv-${bt_fresh_id()}")
+        defer fp_remove(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let n: u64 = 0u64
+        for (sent, want) in [
+            ("{\"ok\":false,\"error\":\"notFound\"}\n", "notFound"), ("no json\n", BU_BAD), ("{\"ok\":true}\n", BU_BAD),
+            ("{\"ok\":true,\"parts\":5,\"bytes\":0}\n", "too large"), ("{\"ok\":true,\"parts\":1,\"bytes\":1001}\n", "too large"),
+            ("{\"ok\":true,\"parts\":1,\"bytes\":1}\n{\"path\":\"../x\",\"size\":1}\n", BU_BAD), ("{\"ok\":true,\"parts\":1,\"bytes\":1}\n{\"path\":\"/tmp/x\",\"size\":1}\n", BU_BAD),
+            ("{\"ok\":true,\"parts\":1,\"bytes\":1}\n{\"path\":\"x\"}\n", BU_BAD), ("{\"ok\":true,\"parts\":1,\"bytes\":1}\n{\"path\":\"x\",\"size\":2}\n", BU_BAD),
+            ("{\"ok\":true,\"parts\":1,\"bytes\":0}\n{\"path\":\"a\\u009bb\",\"size\":0}\n", BU_BAD),
+            ("{\"ok\":true,\"parts\":2,\"bytes\":0}\n{\"path\":\"x\",\"size\":0}\n{\"path\":\"x\",\"size\":0}\n", BU_BAD),
+            ("{\"ok\":true,\"parts\":2,\"bytes\":0}\n{\"path\":\"x\",\"size\":0}\n{\"path\":\"x/y\",\"size\":0}\n", "the files cannot be written"),
+            ("{\"ok\":true,\"parts\":1,\"bytes\":0}\n{\"path\":\"x\",\"size\":0}\n{\"path\":\"y\",\"size\":0}\n", BU_BAD),
+            ("{\"ok\":true,\"parts\":1,\"bytes\":2}\n{\"path\":\"x\",\"size\":1}\na", BU_CUT),
+        ] {
+            n += 1u64
+            assert but_take("${dir}/far/${n}", std.bytes.of_str(sent).view_of(), 1_000u64).0 == want
+        }
+        assert !std.sys.Fs.exists("${dir}/far/x")? && !std.sys.Fs.exists("${dir}/x")?
+        // A line without an end is given up, not kept.
+        let long: Vec<u8> = Vec.new<u8>()
+        for _ in 0u64..BU_LINE + 1u64 { long.push(97u8) }
+        assert but_take("${dir}/far/long", long.view_of(), 4_096u64).0 == BU_BAD
+        // A folder that others can look into takes nothing.
+        std.sys.Fs.create_dir_mode("${dir}/open", 0o755u32)?
+        assert !bu_folder("${dir}/open/a") && !std.sys.Fs.exists("${dir}/open/a")?
+        std.sys.Fs.symlink("${dir}/far", "${dir}/led")?
+        assert !bu_folder("${dir}/led/a")
+    }
+}
