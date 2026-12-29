@@ -670,6 +670,21 @@ palette, or use the CLI:
   you ask. `--follow` neither selects the row on another Mac nor raises a window there.
 - In `tree` such an overlay is in the list `remoteOverlays`, with its `pane` and `sizePercent`: on its own Mac as long as it
   has its place, and with `replica` on the other one while it waits. `waiting` means that it is not open yet.
+- The page of `overlay open --html`, `--url`, `--markdown`, `--text`, `--image` and `--pdf` for such a session shows on the
+  same Mac. Unlike a program it follows the lead: when another Mac takes the pane, or you do, the page goes there and loads
+  again. Its id stays, so `overlay result --page` and a caller that blocks get the answer wherever it was given. A page
+  with `--accept-files` or `--file-drops`, and one from a clicked link, stays on the Mac it was opened on. When the
+  connection is gone for 30 seconds the page comes back to the session's own Mac; with `--serve` it waits for the next one.
+- That Mac gets the files over ssh as for a page session, and asks again on a reload. A web address loads there; one on the
+  loopback of the session's Mac goes through a port that ssh forwards for this page alone, closed with it, at most 8 per Mac.
+  Such a page keeps no storage, not even with `--persistent`: it would share cookies with the `localhost` pages of that Mac.
+- `submit` and `agterm.request` of such an HTML page go to the session's own Mac and run there; nothing of them runs on the
+  Mac that shows the page, and a web address has neither. Only the document that was opened can ask: one it leads to, or a
+  frame in it, cannot. It may have 16 requests open, 20 in a second, each request and each answer up to 64 KB.
+- On the session's own Mac `overlay hide`, `show`, `resize`, `reload`, `navigate back`, `forward`, `search`, `files`, `changes`,
+  `wrap`, `expand` and `close` work for it. A page that is to come back waits as a new one does. `navigate browser` and `finder`
+  answer `page is shown on another Mac`, `page` answers that only the Mac that shows it can read it. In `tree` the page
+  is in `htmlOverlays` on both Macs, with `remote` on its own and `replica` on the other, and `remoteOverlays` has its `pageID`.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
