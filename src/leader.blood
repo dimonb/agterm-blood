@@ -9,7 +9,8 @@ priv const LD_REPEAT_NS: u64 = 500_000_000u64
 /// A window that gets the keyboard this soon after another lost it got it from there; the app never lost it.
 priv const LD_AWAY_NS: u64 = 200_000_000u64
 
-/// A key of the keyboard: its macOS code, 0 when it is not known, and what it types without Shift.
+/// A key of the keyboard: its macOS code, and what it types without Shift. A typed one that is not known has the code -1, for
+/// 0 is one of the codes; elsewhere it is always 0.
 @derive(Copy, Eq, Show)
 priv struct LdKey {
     priv code: i32,
@@ -25,8 +26,6 @@ priv struct LdState {
     priv until_ns: u64 = 0u64,
     /// That key.
     priv tail: Option<LdKey> = .None,
-    /// Keys that are down and were never the terminal's: their repeats and their releases are not either.
-    priv taken: Vec<LdKey> = Vec.new<LdKey>(),
     /// When a window lost the keyboard, 0 with one that has it.
     priv away_ns: u64 = 0u64,
     /// When a window last got the keyboard, by the clock of the events.
@@ -45,21 +44,6 @@ priv fn ld_open(l: LdState) -> bool { !l.typed.is_empty() }
 
 /// A digit of the keypad typed as text has the code of the one in the main row, and its release its own.
 priv fn ld_same(a: LdKey, b: LdKey) -> bool { (a.code > 0i32 && a.code == b.code) || (a.key != 0i32 && a.key == b.key) }
-
-/// Whether the key was taken when it went down. `up` forgets it.
-priv fn ld_taken(mut l: LdState, key: LdKey, up: bool) -> bool {
-    for i in 0..l.taken.len() {
-        if !ld_same(l.taken[i], key) { continue }
-        if up { let _ = l.taken.try_remove(i) }
-        return true
-    }
-    false
-}
-
-/// A key press comes as a key or as the text it types, never as both, so nothing of it is still to come.
-priv fn ld_take(mut l: LdState, key: LdKey) {
-    if !ld_taken(mut l, key, false) { l.taken.push(key) }
-}
 
 /// Takes one more key. With `.Other` nothing is left of what was typed before it.
 priv fn ld_advance(mut l: LdState, km: BtKeymap, chord: BtChord) -> KfStep {
@@ -102,8 +86,8 @@ priv fn ld_types(ev: ui.engine.HostEvent) -> bool {
 }
 
 /// The key of a press or a release, and the chord it spells. A key without Ctrl, Option and Cmd arrives as what it
-/// typed: `code` is the key that types this in the layout in use, and `base` what that key types without Shift, 0 when
-/// they are not known.
+/// typed: `code` is the key that types this in the layout in use, and `base` what that key types without Shift, -1 and
+/// 0 when they are not known.
 priv fn ld_read(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform, code: i32, base: i32) -> (LdKey, Option<BtChord>) {
     let chord: Option<BtChord> = km_event_chord(ev, platform)
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
@@ -124,55 +108,61 @@ priv fn ld_key(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> (
     ld_read(ev, platform, code, if code >= 0i32 && mac { NvSys.key_base(code.to_u64()).to_i32() } else { 0i32 })
 }
 
-/// Feeds an event to the sequences of `keymap.conf`. `true` when it is not to go on: a key of a sequence, or the
-/// repeats and the release of one. `field` says that a text field over the terminals has the keyboard.
+/// The key came up: the last one of a repeating sequence fires for a while yet.
+priv fn ld_let_go(mut l: LdState, key: LdKey, now_ns: u64) {
+    if !(l.tail is .Some(t) && ld_same(t, key)) { return }
+    l.tail = .None
+    l.until_ns = now_ns + LD_REPEAT_NS
+}
+
+/// A key of a sequence repeats, which says something only for the last one of a repeating sequence.
+priv fn ld_held(mut app: BtApp, win_id: u64, key: LdKey, chord: Option<BtChord>, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    ld_expire(mut app, now_ns)
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) && ld_field(app.wins[wi].model) { ld_end(mut app) }
+    if !(app.leader.tail is .Some(t) && ld_same(t, key)) { return }
+    if chord is .Some(c) && kf_step(app.keymap, app.leader.typed.view_of(), c) is .Fire { action, repeat } && repeat {
+        bt_exec_action(mut app, win_id, action, mux, now_ns)
+    }
+}
+
+/// Whether a text field over the terminals has the keyboard, or something with keys of its own.
+priv fn ld_field(m: BtWinModel) -> bool {
+    m.rename is .Some(_) || !(m.overlay is BtOverlay.None) || m.dash is .Some(_) || ak_types(m) || fi_typed(m) is .Some(_)
+}
+
+/// Feeds a press to the sequences of `keymap.conf`. `true` when it is one of a sequence and not to go on, see `HkBy.Sequence`
+/// for its repeats and its release. `field` as `ld_field`.
 priv fn ld_step(
     mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, field: bool, mux: view BtMux, now_ns: u64,
 ) -> bool needs { BtHost } {
-    let up: bool = ev.kind == ui.engine.EV_KEY_UP
     let types: bool = ld_types(ev)
-    if !up && !types && ev.kind != ui.engine.EV_KEY { return false }
+    if !types && ev.kind != ui.engine.EV_KEY { return false }
     // Most typing ends here.
-    if types && app.leader.taken.is_empty() && !ld_open(app.leader) { return false }
+    if types && !ld_open(app.leader) { return false }
     let (key, chord) = ld_key(ev, app.platform)
-    if up {
-        if app.leader.tail is .Some(t) && ld_same(t, key) {
-            app.leader.tail = .None
-            app.leader.until_ns = now_ns + LD_REPEAT_NS
-        }
-        return ld_taken(mut app.leader, key, true)
-    }
     ld_expire(mut app, now_ns)
     if field { ld_end(mut app) }
-    if ev.mods & ui.engine.MOD_REPEAT != 0u32 {
-        if !ld_taken(mut app.leader, key, false) { return false }
-        let held: bool = match app.leader.tail { .Some(t) => ld_same(t, key), .None => false }
-        if held && chord is .Some(c) && kf_step(app.keymap, app.leader.typed.view_of(), c) is .Fire { action, repeat } && repeat {
-            bt_exec_action(mut app, win_id, action, mux, now_ns)
-        }
-        return true
-    }
+    if ev.mods & ui.engine.MOD_REPEAT != 0u32 { return false }
     // Its release got lost.
-    let _ = ld_taken(mut app.leader, key, true)
     if app.leader.tail is .Some(t) && ld_same(t, key) { ld_end(mut app) }
     if field { return false }
     if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE {
         let begun: bool = ld_open(app.leader) && !app.leader.repeats
         ld_end(mut app)
-        if begun { ld_take(mut app.leader, key) }
+        if begun { hk_sequence(mut app.down) }
         return begun
     }
     let .Some(c) = chord else { return false }
     // Text alone starts nothing: a sequence starts with a modifier or a function key.
     match ld_advance(mut app.leader, app.keymap, c) {
         .More => {
-            ld_take(mut app.leader, key)
+            hk_sequence(mut app.down)
             app.leader.until_ns = now_ns + LD_WAIT_NS
             ld_ime(mut app)
             true
         }
         .Fire { action, repeat } => {
-            ld_take(mut app.leader, key)
+            hk_sequence(mut app.down)
             if repeat { app.leader.tail = .Some(key) }
             ld_ime(mut app)
             bt_exec_action(mut app, win_id, action, mux, now_ns)
@@ -215,8 +205,9 @@ priv fn ld_back(mut app: BtApp, at_ns: u64, now_ns: u64) needs { ui.WindowHost, 
     app.leader.here_ns = std.num.max(app.leader.here_ns, at_ns)
     let away: u64 = app.leader.away_ns
     app.leader.away_ns = 0u64
+    app.down.ime = .None
     if away == 0u64 || dm_elapsed_ns(away, now_ns) <= LD_AWAY_NS { return }
-    app.leader.taken = Vec.new<LdKey>()
+    app.down.keys.clear()
     ld_end(mut app)
 }
 
@@ -238,10 +229,8 @@ priv fn ld_pane_of(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) 
 priv fn ld_pane_key(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64) -> bool needs { BtPaneHost } {
     let .Some(k) = ld_pane_of(ev, app.platform) else { return false }
     if ev.mods & ui.engine.MOD_REPEAT != 0u32 { return false }
-    let (key, chord) = ld_read(ev, app.platform, 0i32, 0i32)
-    if chord is .Some(c) && ld_begins(app.keymap, c) { return false }
+    if ld_read(ev, app.platform, 0i32, 0i32).1 is .Some(c) && ld_begins(app.keymap, c) { return false }
     ld_end(mut app)
-    ld_take(mut app.leader, key)
     rn_end(mut app, win_id, true)
     ld_focus_pane(mut app, win_id, k, mux, now_ns)
     true
