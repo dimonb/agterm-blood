@@ -34,6 +34,10 @@ priv struct GyRead {
     priv notes: Vec<str> = [],
     /// What Ghostty knows and this app cannot do. A config written for Ghostty is full of that, so it is only listed.
     priv idle: Vec<str> = [],
+    /// The directory of `ghostty.conf`.
+    priv dir: str = "",
+    /// Whether `ghostty.conf` or the user's own config is there and could not be read.
+    priv lost: bool = false,
 }
 
 /// Keys of Ghostty that do nothing here.
@@ -47,11 +51,11 @@ priv fn gy_none() -> GyRead { GyRead { base: cfg_default() } }
 /// Reads `ghostty.conf` in `dir`, "" for none, over the user's own Ghostty config with `global`. What they include comes
 /// after both, each file once, and what an included file includes after that, as in Ghostty.
 priv fn gy_read(dir: str, home: str, global: bool) -> GyRead needs { std.sys.Fs } {
-    let out: GyRead = gy_none()
+    let out: GyRead = GyRead { dir: dir.clone(), ..gy_none() }
     let next: Vec<(str, bool)> = Vec.new<(str, bool)>()
     if global && !home.is_empty() { gy_file(mut out, "${home}/.config/ghostty/config", true, "~/.config/ghostty/config", home, mut next) }
     if !dir.is_empty() { gy_file(mut out, "${dir}/ghostty.conf", true, "ghostty.conf", home, mut next) }
-    let seen: Vec<str> = Vec.new<str>()
+    let (seen, lost): (Vec<str>, bool) = (Vec.new<str>(), out.lost)
     while next.try_remove(0u64) is .Some((path, may_miss)) {
         let real: str = gy_real(path)
         if seen.contains(real) { continue }
@@ -59,6 +63,8 @@ priv fn gy_read(dir: str, home: str, global: bool) -> GyRead needs { std.sys.Fs 
         seen.push(real)
         gy_file(mut out, path, may_miss, if !home.is_empty() && path.starts_with("${home}/") { "~${path[home.len()..path.len()]}" } else { path.clone() }, home, mut next)
     }
+    // An include that cannot be read is one mistake, and what the others say counts.
+    out.lost = lost
     out
 }
 
@@ -69,7 +75,7 @@ priv fn gy_file(mut out: GyRead, path: str, may_miss: bool, called: str, home: s
     }
     let text: str = match cio_read_text_bounded(path, "") {
         .Ok(t) => t,
-        .TransientErr(why) | .PermanentErr(why) => { out.notes.push("${called}: ${why}"); return }
+        .TransientErr(why) | .PermanentErr(why) => { out.notes.push("${called}: ${why}"); out.lost = true; return }
     }
     let lines: Vec<str> = std.text.lines(text)
     for i in 0..lines.len() {
@@ -132,10 +138,6 @@ priv fn gy_take(mut cfg: BtConfig, key: str, value: str, mut bad: Vec<str>, mut 
             .Some(p) => cfg.term.read = p,
             .None => bad.push("clipboard-read is ask, allow or deny"),
         },
-        "clipboard-write" => match cfg_parse_clipboard_policy(if value.is_empty() { cfg_clipboard_policy_str(cfg_default().clipboard_write) } else { value }) {
-            .Some(p) => cfg.clipboard_write = p,
-            .None => bad.push("clipboard-write is ask, allow or deny"),
-        },
         "adjust-cell-height" => gy_share(mut cfg.line_height, key, value, CFG_MIN_LINE_HEIGHT, CFG_MAX_LINE_HEIGHT, mut bad, mut idle),
         "adjust-cell-width" => gy_share(mut cfg.cell_width, key, value, 0.7f64, 1.8f64, mut bad, mut idle),
         "mouse-scroll-multiplier" => {
@@ -146,7 +148,14 @@ priv fn gy_take(mut cfg: BtConfig, key: str, value: str, mut bad: Vec<str>, mut 
         }
         "theme" if !value.is_empty() && (th_index(value, true) is .None || th_index(value, false) is .None) => bad.push("there is no theme ${value}"),
         "confirm-close-surface" if value == "always" => cfg.confirm_close = true,
-        "background-blur" if value.starts_with("macos-glass-") => cfg.glass = true,
+        // The glass is instead of a blur here, so each takes the place of the other.
+        "background-blur" if value.starts_with("macos-glass-") => { cfg.glass = true; cfg.background_blur = 0u64 }
+        "background-blur" => {
+            let number: bool = match cfg_parse_f64_opt(value) { .Some(n) => std.f64.is_finite(n), .None => false }
+            if value.is_empty() || number || (cfg_parse_bool_str(value) is .Some(_)) { cfg.glass = cfg_default().glass }
+            gy_shared(mut cfg, key, value, mut bad, mut idle)
+        }
+        "cursor-style" if value == "block_hollow" => idle.push("cursor-style = block_hollow does nothing here"),
         "window-padding-x" | "window-padding-y" if value.contains(",") => {
             let sides: Vec<str> = std.text.split(value, ",")
             if sides.len() != 2u64 { bad.push("${key} is one number, or two with a comma"); return }
@@ -163,7 +172,7 @@ priv fn gy_shared(mut cfg: BtConfig, key: str, value: str, mut bad: Vec<str>, mu
         let texts: Vec<str> = Vec.new<str>()
         if km_parse_chord(chord, ui.terminal.HostPlatform.current()) is .None || km_parse_action(action, mut texts) is .None { idle.push("keybind ${value} does nothing here"); return }
     }
-    let (said, capped): (Vec<str>, bool) = (Vec.new<str>(), cfg.font_features.len() >= CFG_MAX_FONT_FEATURES)
+    let (said, capped): (Vec<str>, bool) = (Vec.new<str>(), false)
     cfg_apply_ghostty_entry(mut cfg, mut said, mut capped, key, value.clone())
     for why in said {
         if why.starts_with("ignored Ghostty option") { bad.push("unknown key ${key}") }
@@ -214,6 +223,7 @@ priv fn gy_env(mut env: Vec<(str, str)>, value: str, mut bad: Vec<str>, mut idle
     if at == 0u64 || at >= value.len() { bad.push("env is NAME=value"); return }
     let (name, text): (str, str) = (value[0u64..at].trim(), value[at + 1u64..value.len()].trim())
     if gy_reserved(name) { idle.push("the app sets ${name} itself"); return }
+    if name.starts_with("DYLD_") { idle.push("macOS takes ${name} away from its own shells"); return }
     let _ = env.retain(|e| e.0 != name)
     if !text.is_empty() { env.push((name, text)) }
 }
@@ -233,10 +243,13 @@ priv fn gy_settled(store: BtConfigStore) -> Option<BtConfig> {
     match cfg_parse_toml_over(store.raw, cfg_clone(store.ghostty.base)) { .Ok(load) => { let BtConfigLoad { config, .. } = move load; .Some(move config) }, .Err(_) => .None }
 }
 
-/// Reads the files again and puts `config.toml` over them. The caller shows the result.
+/// Reads the files again and puts `config.toml` over them. While `ghostty.conf` cannot be read, what was read before counts.
+/// The caller shows the result.
 priv fn gy_load(mut app: BtApp) needs { std.sys.Env, std.sys.Fs } {
     if app.cfg_store.path.is_empty() { return }
-    app.cfg_store.ghostty = gy_read(cd_dir(app.agent), app.home, app.cfg.use_ghostty)
+    let next: GyRead = gy_read(cd_dir(app.agent), app.home, app.cfg.use_ghostty)
+    if next.lost && next.dir == app.cfg_store.ghostty.dir { next.base = cfg_clone(app.cfg_store.ghostty.base) }
+    app.cfg_store.ghostty = move next
     if gy_settled(app.cfg_store) is .Some(cfg) { app.cfg = move cfg }
 }
 
@@ -279,11 +292,15 @@ priv fn gy_shell_env(t: GyTerm, bin: str, mut env: Vec<(str, str)>) {
     }
 }
 
-/// Gives every terminal the title of the files, if they have one.
-priv fn gy_titles(mut app: BtApp) {
-    if app.cfg.term.title.is_empty() { return }
+/// Gives every terminal the title of the files. When they have none any more, after `was`, it has that of its program again.
+priv fn gy_titles(mut app: BtApp, was: str) needs { ui.WindowHost } {
+    let title: str = app.cfg.term.title.clone()
+    if title.is_empty() && was.is_empty() { return }
     for wi in 0..app.wins.len() {
-        for pi in 0..app.wins[wi].model.panes.len() { app.wins[wi].model.panes[pi].title = app.cfg.term.title.clone() }
+        for pi in 0..app.wins[wi].model.panes.len() {
+            app.wins[wi].model.panes[pi].title = if title.is_empty() { dm_sanitize_title(app.wins[wi].model.panes[pi].state.term.title()) } else { title.clone() }
+        }
         app.wins[wi].model.dirty = true
+        bt_sync_native_title(mut app.wins[wi])
     }
 }

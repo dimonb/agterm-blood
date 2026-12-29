@@ -203,6 +203,10 @@ writes it as comments, with the keys that work. A setting is taken from the firs
 3. `ghostty.conf`.
 4. `~/.config/ghostty/config`, with Settings ▸ Behavior ▸ Use my global Ghostty config, or `use_ghostty_config = true`.
 
+`font-family` is the exception, as in Ghostty, where more lines of it name fonts to fall back on: of the files in 2 to 4
+the first line that is read counts, and they are read from 4 up to 2. An empty `font-family =` before yours clears what
+came earlier.
+
 | Settings | Keys |
 |---|---|
 | Colors, which win over the theme | `theme` `background` `foreground` `cursor-color` `cursor-text` `selection-background` `palette` (0 to 15) `split-divider-color` |
@@ -212,16 +216,20 @@ writes it as comments, with the keys that work. A setting is taken from the firs
 | Shells, for new terminals | `command` (the path of a shell) `env` `term` `shell-integration` `scrollback-limit` |
 | Other | `title` `confirm-close-surface` |
 
-An empty value brings the default back. `palette` and `env` add up over their lines. No `env` line changes `TERM_PROGRAM` or a
-variable that begins with `AGTERM_`. A line with a mistake changes nothing, and the others count.
+An empty value brings the default back. `palette`, `env`, `keybind` and `font-feature` add up over their lines. A
+`background-blur` of `macos-glass-regular` or `macos-glass-clear` is the translucent window of Settings, and any other
+value blurs without that glass. No `env` line changes `TERM_PROGRAM` or a variable that begins with `AGTERM_` or
+`DYLD_`. A line with a mistake changes nothing, save that a number out of range becomes the nearest one in it, and the
+others count. While `ghostty.conf` cannot be read, a reload leaves what it said before.
 
 **File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
-`agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included. Then
-also a notification says so, and Settings ▸ Key Mapping lists them. After them it lists what Ghostty knows and this app
-does nothing with; that is not counted, as a config written for Ghostty is full of it. A reload gives every terminal the font
-size of the settings again.
+`agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included.
+Then, and when the app starts, a notification says so, and Settings ▸ Key Mapping lists them. After them it lists what
+Ghostty knows and this app does nothing with; that is not counted, as a config written for Ghostty is full of it. A
+reload gives every terminal the font size of the settings again.
 
-Import from Ghostty in Settings ▸ Behavior is another thing: it copies the settings into `config.toml` once.
+Import from Ghostty in Settings ▸ Behavior is another thing: it copies the settings that `config.toml` knows into that
+file once. That file then has every key, so what `ghostty.conf` says of the same settings counts no more.
 
 ## What the window shows
 
@@ -631,11 +639,15 @@ or go to the browser.
 
 A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
 `ask` or `deny`. A program that wants to read the clipboard always gets a question first, and an empty answer after a
-no; `clipboard-read` in [`ghostty.conf`](#settings-in-ghosttys-format) can allow or deny that for good. Any other selection than the
-clipboard is answered as empty. The question waits while something else is open. It names the session, a companion after its
-parent, by the names you gave. One without a name goes by its place, such as "session 2 in workspace “Work”": its title in the
-sidebar is set by the very program that asks. Only a click allows; Esc refuses. "Don’t ask again, in any session, until I quit" keeps the answer for every program, for reads
-or for writes; a change of the write setting in Settings forgets the one for writes.
+no; `clipboard-read` in [`ghostty.conf`](#settings-in-ghosttys-format) can allow or deny that for good. Any other
+selection than the clipboard is answered as empty. The question waits while something else is open. It names the
+session, a companion after its parent, by the names you gave. One without a name goes by its place, such as "session 2
+in workspace “Work”", counted over the rows of the sidebar when nothing is folded: its title there is set by the very
+program that asks. A session without a row, which is snoozed or left out by the view on show, is a "hidden session". A
+session of another Mac goes by its place too, unless it has a name that only this Mac knows, as that Mac reports names
+and titles alike. The place also follows a name that two sessions have. Only a click allows; Esc refuses. "Don’t ask
+again, in any session, until I quit" keeps the answer for every program, for reads or for writes; a change of the
+setting forgets it.
 
 `agbloodctl clipboard set TEXT`, or with the text on stdin, puts it on the clipboard of every window that shows the pane
 it runs in, here and on other Macs, each by its own setting; one over ssh that denies it still counts as done. The limit is
