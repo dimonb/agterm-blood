@@ -652,7 +652,8 @@ palette, or use the CLI:
   has the keyboard: there the message that something waits shows over the page.
 - While you are in a page over such a session, or were until a second and a half ago, what its Mac does to the scratch
   terminal and the split waits for a later report, so that no terminal comes in front and gets keys meant for the page. A
-  page of that Mac that you type in closes after a pause too.
+  scratch terminal that you ask for there comes at once, unless you used the page since. A page of that Mac that you type in
+  is hidden or closed by it only after a pause of as long.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
   no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
