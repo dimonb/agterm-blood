@@ -641,9 +641,8 @@ palette, or use the CLI:
   up by itself takes no answer for half a second, as a question does.
 - What you type for one Mac does not go to another: no question comes up over a program that runs on this Mac, such as
   an overlay over a session of the other one. One that is out of sight there goes down again, with what was typed in it.
-  A web address that the other Mac opened as a session counts the same way. Only a `gui` question about that page comes
-  up over it, and only one without a text field. For such a session a host with `--serve` refuses a picker or a question
-  with a field.
+- Over a page that the other Mac opened, a question or picker is first only a strip: who asks, its title, and Show. The
+  page keeps the keyboard, and all you type goes to it, until you press Show. Over a page of this Mac there is no strip.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, a pane has `remote` when the
   next one goes elsewhere, and a session has `presenters`, the rows on other Macs that show it. The sound for a new blocked
@@ -788,8 +787,8 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
-Web views lie above all that the app draws, so a page gets holes where a HUD, a floating overlay or a strip of a remote
-window is over it. A click on the HUD goes to the page, and with ⌘ to the link there. One on a strip is for the strip.
+Web views lie above all that the app draws, so a page gets holes where a HUD, a floating overlay or a strip of another
+Mac is over it. A click on the HUD goes to the page, and with ⌘ to the link there. One on a strip is for the strip.
 Behind a floating overlay a page is dimmed, and keys, clicks and drops do not reach it.
 
 Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
