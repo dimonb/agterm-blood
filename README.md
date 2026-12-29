@@ -34,12 +34,13 @@ pull request. The macOS parts, `native/*.m` and `make app`, are not built there.
     make test
 
 State and the socket live in `~/Library/Application Support/agterm-blood`; settings in
-`~/.config/agterm-blood/config.toml`. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
+`~/.config/agterm-blood/config.toml`, or `agterm-blood/config.toml` in `XDG_CONFIG_HOME` when that is set. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
 another file. A second instance on the same directory refuses to start.
 
-`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf` and `restore-denylist.conf` are read from `~/.config/agterm-blood`, or `config/`
-inside `AGTERM_BLOOD_STATE_DIR`. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
+`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf` and `restore-denylist.conf` are read from the directory of
+`config.toml` named above, whatever `--config` says. When `XDG_CONFIG_HOME` is set and its directory has none of them, but `~/.config/agterm-blood` has,
+they are read there. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
 another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
 it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
 is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all files of the default one are used, and the
@@ -228,7 +229,9 @@ writes it as comments, with the keys that work. A setting is taken from the firs
 1. `config.toml`, which Settings writes. Delete a key there to leave it to the files below.
 2. What the two files below include with `config-file`, the last one first.
 3. `ghostty.conf`.
-4. `~/.config/ghostty/config`, with Settings ▸ Behavior ▸ Use my global Ghostty config, or `use_ghostty_config = true`.
+4. Your own Ghostty config, with Settings ▸ Behavior ▸ Use my global Ghostty config, or `use_ghostty_config = true`. It is
+   the first of these that is there: `~/.config/ghostty/config`, `~/Library/Application Support/com.mitchellh.ghostty/config`
+   (macOS) and `ghostty/config` in `XDG_CONFIG_HOME`.
 
 `font-family` is the exception, as in Ghostty, where more lines of it name fonts to fall back on: of the files in 2 to 4
 the first line that is read counts, and they are read from 4 up to 2. An empty `font-family =` before yours clears what
@@ -260,8 +263,9 @@ Ghostty knows and this app does nothing with; that is not counted, as a config w
 reload gives every terminal the font size of the settings again.
 
 Import from Ghostty in Settings ▸ Behavior is another thing: it copies the settings that `config.toml` knows into that
-file once. That file then has every key, so what `ghostty.conf` says of the same settings counts no more. Without a line
-for `clipboard-write` in what it copies, that setting stays as it is.
+file once, from the same Ghostty config and what it includes, by the same rules as above. That file then has every key, so
+what `ghostty.conf` says of the same settings counts no more. What Ghostty has no setting for stays as it is, and so does
+`clipboard-write` without a line for it. Settings lists what could not be copied.
 
 ## What the window shows
 

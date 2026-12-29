@@ -179,8 +179,8 @@ priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode, bare: CaBare) ->
         return .Err("no pane ${name} in this session")
     }
     if ca_str(args, "paneID") is .Some(id) {
-        for c in s.covers { if c.id == id && c.kind != .Page { return .Ok(c.pane) } }
-        for p in s.panes { if p.id == id { return .Ok(p.pane) } }
+        for c in s.covers { if tr_same_id(c.id, id) && c.kind != .Page { return .Ok(c.pane) } }
+        for p in s.panes { if tr_same_id(p.id, id) { return .Ok(p.pane) } }
         if ca_str(args, "pane") is .None { return .Err("no pane ${id} in this session") }
     }
     if ca_str(args, "pane") == .Some("scratch") {
@@ -395,7 +395,7 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
     mk_row_node(mut w, m, s.id, around.sent)
     if !(s.mark.status is .Idle) {
         w.field_str("status", tr_status_name(s.mark.status))
-        if s.mark.pane is .Some(p) { w.field_str("statusPane", ca_role(m, i, p)) }
+        if s.mark.pane is .Some(p) && !s.mark.stray { w.field_str("statusPane", ca_role(m, i, p)) }
         if s.mark.blink { w.field_bool("statusBlink", true) }
         if s.mark.color is .Some(c) { w.field_str("statusColor", sb_hex(c)) }
         if s.mark.shape is .Some(k) { w.field_str("statusShape", TR_SHAPES[k].0) }
@@ -670,12 +670,14 @@ priv fn ca_enter(
 }
 
 /// The pane that reports a status: the one named, else the main one. A program outlives the pane it was started
-/// in, so an id or a role nobody has any more means the main one too.
-priv fn ca_status_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<Option<PaneId>, str> {
+/// in, so an id or a role nobody has any more means the main one too. As in agterm, whose status is then of no pane, an id
+/// that nobody knows and that has no side beside it is not told as the main one: that is the second value.
+priv fn ca_status_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<(Option<PaneId>, bool), str> {
     let named: str = ca_str(args, "pane") ?? "left"
     match named { "left" | "top" | "primary" | "right" | "bottom" | "split" | "scratch" => {}, _ => return .Err("invalid pane: ${named}") }
-    if ca_pane(m, si, args, .Main) is .Ok(p) { return .Ok(.Some(p)) }
-    match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => .Ok(.Some(ly_tab_panes(m.ws.tabs[ti])[0u64])), .None => .Ok(.None) }
+    if ca_pane(m, si, args, .Main) is .Ok(p) { return .Ok((.Some(p), false)) }
+    let stray: bool = ca_str(args, "pane") is .None && ca_str(args, "paneID") is .Some(_)
+    match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => .Ok((.Some(ly_tab_panes(m.ws.tabs[ti])[0u64]), stray)), .None => .Ok((.None, stray)) }
 }
 
 /// What a status plays: the sound its call names, or the user's own for a wait that begins, unless another Mac plays that.
@@ -698,7 +700,7 @@ priv fn ca_status(mut app: BtApp, at: CaAt, args: std.json.DocNode) -> CaRes nee
         mark.shape = tr_shape_parse(shape)
         if mark.shape is .None { return .Fail("invalid shape: ${shape} (${tr_shape_names()})") }
     }
-    match ca_status_pane(app.wins[at.wi].model, at.i, args) { .Ok(p) => { mark.pane = p }, .Err(e) => return .Fail(e.clone()) }
+    match ca_status_pane(app.wins[at.wi].model, at.i, args) { .Ok((p, stray)) => { mark.pane = p; mark.stray = stray }, .Err(e) => return .Fail(e.clone()) }
     let sound: str = ca_str(args, "sound") ?? ""
     if !sound.is_empty() && NvSys.sound(nv(sound).view_of(), 0u64) == 0u64 { return .Fail("unknown sound: ${sound}") }
     let was: TrStatus = app.wins[at.wi].model.tree.sessions[at.i].mark.status
@@ -730,7 +732,7 @@ priv fn ca_session_new(
     mut app: BtApp, args: std.json.DocNode, parent: Option<CaAt>, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     let place: TrPlace = tr_place_default()
-    place.name = ca_str(args, "name") ?? ""
+    place.name = rn_clean(ca_str(args, "name") ?? "")
     let wi: u64 = 0u64
     let cwd: str = ca_str(args, "cwd") ?? ""
     let (tint, tint_on): (str, u8) = match nt_new_tint(args) { .Ok(t) => t, .Err(e) => return .Fail(e) }
@@ -759,9 +761,9 @@ priv fn ca_session_new(
                 .Err(e) => return .Fail(e),
             }
         } else if ca_str(args, "workspaceName") is .Some(name) {
-            if name.trim().is_empty() { return .Fail("workspace name must not be blank") }
-            for w in app.wins[wi].model.tree.workspaces { if w.name == name && place.workspace.is_empty() { place.workspace = w.id.clone() } }
-            if place.workspace.is_empty() {
+            name = rn_clean(name)
+            if name.is_empty() { return .Fail("workspace name must not be blank") }
+            if tr_workspace_named(app.wins[wi].model.tree, name) is .Some(w) { place.workspace = app.wins[wi].model.tree.workspaces[w].id.clone() } else {
                 if !ca_bool(args, "createWorkspace") { return .Fail("no workspace named \"${name}\" (pass --create-workspace to add it)") }
                 adds = name.clone()
             }
@@ -1336,7 +1338,7 @@ priv fn ca_workspace(
             wi = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
         }
         let id: str = bt_fresh_id()
-        let name: str = (ca_str(args, "name") ?? "").trim()
+        let name: str = rn_clean(ca_str(args, "name") ?? "")
         if name.is_empty() { name = "workspace ${tr_named_len(app.wins[wi].model.tree) + 1u64}" }
         let k: u64 = tr_add_workspace(mut app.wins[wi].model.tree, id, name, ca_bool(args, "collapsed"))
         app.wins[wi].model.tree.workspaces[k].tint = tint
@@ -1499,7 +1501,7 @@ priv fn ca_session(
         }
         "session.rename" if app.wins[wi].model.tree.sessions[at.i].far is .Some(_) => rh_rename(mut app, at, ca_str(args, "name") ?? ""),
         "session.rename" => {
-            app.wins[wi].model.tree.sessions[at.i].name = ca_str(args, "name") ?? ""
+            app.wins[wi].model.tree.sessions[at.i].name = rn_clean(ca_str(args, "name") ?? "")
             tr_touch(mut app.wins[wi].model.tree)
             .Id(id)
         }
@@ -1971,9 +1973,9 @@ priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, asks: bool, 
     let at: Option<u64> = match named { .Some(name) => ca_pane_index(name), .None => .None }
     let token: str = ca_str(args, "paneID") ?? ""
     if !token.is_empty() {
-        for c in s.covers { if c.kind == .Scratch && c.id == token { return .Err("${what} pane must be left or right") } }
+        for c in s.covers { if c.kind == .Scratch && tr_same_id(c.id, token) { return .Err("${what} pane must be left or right") } }
         let hit: Option<u64> = .None
-        for k in 0..s.panes.len() { if s.panes[k].id == token { hit = .Some(k) } }
+        for k in 0..s.panes.len() { if tr_same_id(s.panes[k].id, token) { hit = .Some(k) } }
         if hit is .None && at is .None { return .Err("unknown pane id: ${token}") }
         if hit is .Some(_) { at = hit }
     }
