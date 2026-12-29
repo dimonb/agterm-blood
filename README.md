@@ -697,6 +697,15 @@ folder, up to 1000 files and 32 MB, without links and names that start with a do
 closes and when the app quits. Such a page has no `agterm` object, and cannot be opened in the browser or shown in
 Finder.
 
+## Find in a terminal
+
+⌘F opens Find over the focused pane, filled with the text that is selected there, and closes it again. Typing marks and
+counts the matches; ⏎ goes to the oldest one and then down, ⇧⏎ to the newest one and then up. The field edits as the
+other fields do, also with the mouse and an input method. `Aa` minds the case. Esc closes.
+
+A program with a screen of its own, such as `less`, `vim` or Claude Code, keeps its earlier lines to itself. Over one the
+bar says that only the visible screen is searched. `agtermctl session search` goes to the first match at once.
+
 ## Paste and drop
 
 Files copied in Finder and pasted with ⌘V or `agtermctl session paste`, or dropped on a terminal, arrive as their paths,

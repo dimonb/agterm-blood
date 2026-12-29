@@ -27,3 +27,11 @@ a cell breaks both. From reading the code only, not tried:
   and saves the size of the cell as that of the session.
 
 Fix: run `reset_font_size` on the surface before the override is cleared, and drop the reports until the size is back.
+
+## 3. The counter of Find starts at 0, at the newest match
+
+From reading the code only, not tried. `GhosttyCallbacks` and `Session.searchSelected` take the number of
+`SEARCH_SELECTED` as 1-based. libghostty 1.4.0 reports it 0-based and counted from the newest match, so
+`Session.searchDisplayText` says "0 of 5" at the newest of five matches and "4 of 5" at the oldest, and never "5 of 5".
+
+Fix: show `total - selected`, which is 1 at the oldest match and `total` at the newest.
