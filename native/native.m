@@ -534,7 +534,8 @@ static void number_load(WKNavigation *n, uint64_t number) {
     if (n) objc_setAssociatedObject(n, kLoad, @(number), OBJC_ASSOCIATION_RETAIN);
 }
 
-/// Of which load a navigation is: WebKit can still report the end of one after the app has asked for the next.
+/// Of which load a navigation is: WebKit can still report the end of one after the app has asked for the next. One without a
+/// mark counts for the last load, and so does one that is refused, since WebKit does not say which it is.
 static NSNumber *load_of(AgbPage *page, WKNavigation *n) { return (n ? objc_getAssociatedObject(n, kLoad) : nil) ?: @(page.load); }
 
 static BOOL same_site(NSURL *a, NSURL *b) {
@@ -1092,15 +1093,19 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
 }
 
 /// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
+/// Loads what the page shows now once more, as the load `number`. 0 when there is none, until a first load has got through.
+uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p.web.backForwardList.currentItem) return 0;
+    p.load = number;
+    number_load([p.web reload], number);
+    return 1;
+}
+
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     switch (op) {
-        case 0:
-            // There is nothing to reload until a first load has got through.
-            if (!p.web.backForwardList.currentItem) return 0;
-            [p.web reload];
-            return 1;
         case 1: return [p.web goBack] != nil;
         case 2: return [p.web goForward] != nil;
         case 3: {
@@ -1374,10 +1379,18 @@ static int halted(Halt *halt, int why, NSString *top, NSArray<NSString *> *rest)
     return why;
 }
 
+/// The names in a path, the last one first. The slash is found as a character of its own: for `componentsSeparatedByString:` one
+/// with a combining character behind it is another letter, and a mounted disk and the first name on it would be one name.
+static NSArray<NSString *> *names_in(NSString *path) {
+    return [path componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]].reverseObjectEnumerator.allObjects;
+}
+
+static BOOL rooted(NSString *path) { return path.length && [path characterAtIndex:0] == '/'; }
+
 /// What is at `path`, behind its links. `real` is where that is, with no link left in it. Under `OFFLINE` only.
 static int walk_to(NSString *path, const Mounts *m, NSString **real, struct stat *st, Halt *halt) {
-    if (![path hasPrefix:@"/"] || path.length > PATH_MAX) return kNothing;
-    NSMutableArray<NSString *> *rest = [[path componentsSeparatedByString:@"/"].reverseObjectEnumerator.allObjects mutableCopy];
+    if (!rooted(path) || path.length > PATH_MAX) return kNothing;
+    NSMutableArray<NSString *> *rest = [names_in(path) mutableCopy];
     NSString *at = @"";
     int links = 0;
     // The folder `at` is, for `foreign_mount`.
@@ -1388,7 +1401,7 @@ static int walk_to(NSString *path, const Mounts *m, NSString **real, struct stat
         [rest removeLastObject];
         if (!name.length || [name isEqualToString:@"."]) continue;
         if ([name isEqualToString:@".."]) {
-            at = at.length ? [at substringToIndex:[at rangeOfString:@"/" options:NSBackwardsSearch].location] : @"";
+            at = at.length ? [at substringToIndex:[at rangeOfString:@"/" options:NSBackwardsSearch | NSLiteralSearch].location] : @"";
             known = NO;
             continue;
         }
@@ -1396,7 +1409,7 @@ static int walk_to(NSString *path, const Mounts *m, NSString **real, struct stat
         NSString *next = [NSString stringWithFormat:@"%@/%@", at, name];
         const char *file = next.UTF8String;
         if (!file || strlen(file) >= PATH_MAX) return kNothing;
-        if (!known && lstat(at.length ? at.fileSystemRepresentation : "/", &here) != 0) return kNothing;
+        if (!known && lstat(at.length ? at.UTF8String : "/", &here) != 0) return kNothing;
         known = YES;
         if (foreign_mount(m, &here, name)) return halted(halt, kBarred, next, rest);
         if (lstat(file, st) != 0) return errno == EDEADLK ? halted(halt, kAway, next, rest) : kNothing;
@@ -1408,8 +1421,8 @@ static int walk_to(NSString *path, const Mounts *m, NSString **real, struct stat
             to[n] = 0;
             NSString *target = [NSString stringWithUTF8String:to];
             if (!target) return kNothing;
-            [rest addObjectsFromArray:[target componentsSeparatedByString:@"/"].reverseObjectEnumerator.allObjects];
-            if ([target hasPrefix:@"/"]) { at = @""; known = NO; }
+            [rest addObjectsFromArray:names_in(target)];
+            if (rooted(target)) { at = @""; known = NO; }
             continue;
         }
         // The system would refuse the next step, but `..` is taken here.
