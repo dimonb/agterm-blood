@@ -566,6 +566,19 @@ palette, or use the CLI:
   `session restart` ends and starts the shell there and wants the pane named, with `--pane left|right` or `--pane-id`; the
   pane here connects again at once and takes the lead. All of this needs the connection: nothing starts here instead, and
   when that Mac gave no answer a message says that nobody knows whether it was done. Nothing is asked twice.
+- A question (`ask open`) or a picker (`pick open`) for a session shows on the attached Mac that leads the pane it is about,
+  or the main pane when it is about the session, and says "Asked by HOST" there. Where no attached Mac leads, the first one
+  that attached the session has it, and when the pane is used on its own Mac it stays there. An open one follows the lead,
+  and what was typed or chosen in it so far does not come along. The answer goes back to the caller as always; Escape is an
+  answer too. When that Mac has another question there already, or a `gui` one is for a session not on its screen, or the
+  Mac goes away, the question is back where it was asked; without a place there either it ends as cancelled with the
+  reason `presentation-lost`. A Mac that says nothing for 30 seconds counts as gone, one whose ssh ends at once.
+- Such a question does not come up while you type, only a second and a half later, and one Mac has at most 16 of them open
+  here. One whose request is over 128 KB stays on its Mac.
+- In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, a pane has `remote` when the
+  next one goes elsewhere, and a session has `presenters`, the rows on other Macs that show it. The sound for a new blocked
+  status plays on the same Mac as a question about the pane would show; a sound named with `--sound` always plays on the
+  session's own Mac.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
@@ -838,6 +851,9 @@ Arithmetic of any kind runs what is in a value even inside quotes, for example `
 or the offset in `${V:…}`: compare with `[ … -gt … ]`.
 
 What another Mac lists is taken only with proper ids for its windows, workspaces and sessions; any other listing is refused.
+Its questions are read by the rules for those of a script here, their text is shown plain, and an answer goes to that Mac
+only. In the same way a host takes from an attached Mac only an answer that its question can have, for a question that Mac
+has at that moment.
 
 `AGT_SESSION_PWD` is the pane's directory, and the command starts there when that is a directory on this Mac, else in the
 home folder. For a session of another Mac it is a path there, at first the one which that Mac lists for the session.
@@ -896,7 +912,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   `ui` has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
   there. It refuses `--op-id` and `--attach-pending`.
-- A picker of a session that another Mac shows opens on this Mac only.
+- An overlay, a program or a page, over a session that another Mac shows opens on the session's own Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
 - With no window open and a hotkey for the quick terminal in the settings, that one starts its shell at once, at home, and
