@@ -1,6 +1,7 @@
 // The parts of AppKit that Blood's window library has no call for: web pages over a session, and window
 // placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
 #include <sys/stat.h>
+#import <QuartzCore/QuartzCore.h>
 #import <AppKit/AppKit.h>
 #import <dlfcn.h>
 #import <Carbon/Carbon.h>
@@ -17,6 +18,7 @@
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
+/// Change it with `OV_STRIP_PT` in sizes.blood.
 static const CGFloat kStripHeight = 28;
 static NSMutableArray<NSData *> *g_events;
 static NSMapTable<NSNumber *, NSWindow *> *g_windows;
@@ -283,6 +285,7 @@ static NSString *const kFilesScript = @"(()=>{const h=webkit.messageHandlers.agt
 
 @interface WKWebView (AgbPrivate)
 - (void)_setShouldSuppressFirstResponderChanges:(BOOL)on;
+- (void)_setIgnoresMouseMoveEvents:(BOOL)on;
 - (void)paste:(id)sender;
 - (void)pasteAsPlainText:(id)sender;
 - (BOOL)readSelectionFromPasteboard:(NSPasteboard *)board;
@@ -485,6 +488,66 @@ static __weak NSWindow *g_used;
 }
 @end
 
+static NSArray<NSPasteboardType> *dragged_types(void);
+
+/// The ground of a page. What the app draws over a page shows through a hole in it, since views lie above all of its drawing.
+@interface AgbBox : NSView
+/// Each hole: x, y, width, height and radius, from the top left of the box.
+@property(nonatomic, strong) NSData *holes;
+/// Dims a page that lies behind a floating overlay and leaves every click and drop to the app's own view.
+@property(nonatomic, strong) NSView *lid;
+@end
+
+@interface AgbLid : NSView <NSDraggingDestination>
+@property(nonatomic, weak) NSView<NSDraggingDestination> *shell;
+@end
+
+@implementation AgbLid
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)drag { return [self.shell draggingEntered:drag]; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)drag { return [self.shell draggingUpdated:drag]; }
+- (void)draggingExited:(id<NSDraggingInfo>)drag { [self.shell draggingExited:drag]; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)drag { return [self.shell performDragOperation:drag]; }
+@end
+
+@implementation AgbBox
+- (NSRect)hole:(size_t)i {
+    const float *f = (const float *)self.holes.bytes + i * 5;
+    return NSMakeRect(f[0], self.bounds.size.height - f[1] - f[3], f[2], f[3]);
+}
+- (size_t)count { return self.holes.length / (5 * sizeof(float)); }
+- (NSView *)hitTest:(NSPoint)point {
+    if (self.lid) return nil;
+    // Without a lid the holes are those of a HUD. Its links take ⌘ and ⌘⌥, `hl_chord`, and all else goes to what is below it.
+    // Moves always go to the app, which has to know the link under a resting pointer when ⌘ comes down.
+    NSEventModifierFlags held = NSEvent.modifierFlags;
+    BOOL chord = (held & NSEventModifierFlagCommand) && !(held & (NSEventModifierFlagShift | NSEventModifierFlagControl));
+    if (!chord && NSApp.currentEvent.type != NSEventTypeMouseMoved) return [super hitTest:point];
+    NSPoint p = [self convertPoint:point fromView:self.superview];
+    for (size_t i = 0; i < self.count; i++) if (NSPointInRect(p, [self hole:i])) return nil;
+    return [super hitTest:point];
+}
+/// Cuts the holes out of what is drawn.
+- (void)cut {
+    if (!self.count) { self.layer.mask = nil; return; }
+    CGPathRef path = CGPathCreateWithRect(NSRectToCGRect(self.bounds), NULL);
+    for (size_t i = 0; i < self.count; i++) {
+        CGRect at = NSRectToCGRect([self hole:i]);
+        CGFloat radius = MIN(((const float *)self.holes.bytes)[i * 5 + 4], MIN(at.size.width, at.size.height) / 2);
+        CGPathRef hole = CGPathCreateWithRoundedRect(at, radius, radius, NULL);
+        // Holes may overlap, so each is taken out of what is left.
+        CGPathRef rest = CGPathCreateCopyBySubtractingPath(path, hole, false);
+        CGPathRelease(hole);
+        CGPathRelease(path);
+        path = rest;
+    }
+    CAShapeLayer *mask = [CAShapeLayer layer];
+    mask.frame = NSRectToCGRect(self.bounds);
+    mask.path = path;
+    CGPathRelease(path);
+    self.layer.mask = mask;
+}
+@end
+
 @implementation AgbMenuPaste
 - (void)pasteFrom:(NSMenuItem *)item {
     if (![self.web keepsPaste:NSPasteboard.generalPasteboard]) [NSApp sendAction:self.action to:self.target from:item];
@@ -495,7 +558,8 @@ static __weak NSWindow *g_used;
 @interface AgbPage : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply>
 @property uint64_t ident, host, wake;
 @property AgbFlags flags;
-@property(strong) NSView *box, *strip;
+@property(strong) AgbBox *box;
+@property(strong) NSView *strip;
 @property(strong) NSTextField *label, *source;
 @property(strong) AgbWebView *web;
 // `file` is the one the page was opened with, none for a web address.
@@ -879,7 +943,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             [ucc addUserScript:[[WKUserScript alloc] initWithSource:kFilesScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
         }
         NSColor *ground = ns_color(str(bg, bg_len), NSColor.windowBackgroundColor), *ink = ns_color(str(fg, fg_len), NSColor.labelColor);
-        p.box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 640, 480)];
+        p.box = [[AgbBox alloc] initWithFrame:NSMakeRect(0, 0, 640, 480)];
         p.box.wantsLayer = YES;
         p.box.layer.backgroundColor = ground.CGColor;
         p.box.layer.masksToBounds = YES;
@@ -1038,8 +1102,8 @@ uint64_t agb_page_load(uint64_t ident, uint64_t kind, const uint8_t *source, siz
             load_sealed(p, ^(WKWebView *web) { [web loadData:d MIMEType:@"application/pdf" characterEncodingName:@"utf-8" baseURL:[NSURL URLWithString:@"about:blank"]]; });
         } else if (kind) {
             // WebKit shows nothing of a picture loaded as a page of its own from memory.
-            NSString *html = [NSString stringWithFormat:@"<!doctype html><style>:root{color-scheme:light dark}body{margin:0;display:grid;place-items:center;height:100vh}"
-                                                        @"img{max-width:100%%;max-height:100vh}</style><img src=\"data:image/%@;base64,%@\">",
+            NSString *html = [NSString stringWithFormat:@"<!doctype html><style>:root{color-scheme:light dark}body{margin:0;height:100vh;overflow:hidden}"
+                                                        @"img{display:block;width:100%%;height:100%%;object-fit:contain}</style><img src=\"data:image/%@;base64,%@\">",
                                                         kind, [d base64EncodedStringWithOptions:0]];
             load_sealed(p, ^(WKWebView *web) { [web loadHTMLString:html baseURL:nil]; });
         } else return 0;
@@ -1072,6 +1136,33 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.web.placing = YES;
     if (shown && focus == 1 && !had) [root.window makeFirstResponder:p.web];
     p.web.placing = NO;
+}
+
+/// After `agb_page_place`: `under` 1 when the page lies behind a floating overlay, which dims it by `dim`; `holes` as in
+/// `AgbBox`, from the top left of the page.
+void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *holes, size_t count) {
+    AgbPage *p = g_pages[@(ident)];
+    if (!p) return;
+    p.box.holes = [NSData dataWithBytes:holes length:count * sizeof(float)];
+    [p.box cut];
+    if (!under && !p.box.lid) return;
+    // The pointer moves over a page wherever it lies, and would change its look there.
+    if ([p.web respondsToSelector:@selector(_setIgnoresMouseMoveEvents:)]) [p.web _setIgnoresMouseMoveEvents:under != 0];
+    if (!under) {
+        [p.box.lid removeFromSuperview];
+        p.box.lid = nil;
+        return;
+    }
+    if (!p.box.lid) {
+        AgbLid *lid = [[AgbLid alloc] initWithFrame:p.box.bounds];
+        lid.shell = (NSView<NSDraggingDestination> *)p.web.shell;
+        lid.wantsLayer = YES;
+        [lid registerForDraggedTypes:dragged_types()];
+        [p.box addSubview:lid];
+        p.box.lid = lid;
+    }
+    p.box.lid.frame = p.box.bounds;
+    p.box.lid.layer.backgroundColor = [[NSColor colorWithCGColor:p.box.layer.backgroundColor] colorWithAlphaComponent:dim].CGColor;
 }
 
 /// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
@@ -1630,6 +1721,30 @@ size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path
         if (!kind) return 0;
         g_read = [[NSString stringWithFormat:@"data:image/%@;base64,%@", kind, [d base64EncodedStringWithOptions:0]] dataUsingEncoding:NSUTF8StringEncoding];
         return g_read.length;
+    }
+}
+
+uint64_t agb_picture_size(const uint8_t *path, size_t path_len, uint64_t read) {
+    @autoreleasepool {
+        CGImageSourceRef from = NULL;
+        // Only what pages show gets to the decoder, whatever the name says.
+        if (read) {
+            if (g_read && picture_kind(g_read)) from = CGImageSourceCreateWithData((__bridge CFDataRef)g_read, NULL);
+        } else {
+            OFFLINE;
+            NSString *file = str(path, path_len);
+            int fd = open(file.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) return 0;
+            NSData *head = read_from(fd, 0, 12);
+            close(fd);
+            if (picture_kind(head)) from = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:file], NULL);
+        }
+        if (!from) return 0;
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(from, 0, NULL));
+        CFRelease(from);
+        uint64_t w = [props[(id)kCGImagePropertyPixelWidth] unsignedIntValue], h = [props[(id)kCGImagePropertyPixelHeight] unsignedIntValue];
+        int turned = [props[(id)kCGImagePropertyOrientation] intValue];
+        return turned >= 5 && turned <= 8 ? h << 32 | w : w << 32 | h;
     }
 }
 
@@ -2211,9 +2326,9 @@ uint64_t agb_drop_test(uint64_t win, double x, double y, uint64_t hold, const ui
     drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
     put_things(drag.draggingPasteboard, str(things, things_len));
     drag.draggingLocation = [view convertPoint:NSMakePoint(x, view.isFlipped ? y : view.bounds.size.height - y) toView:nil];
-    // A page in front gets it, as from AppKit.
+    // A page in front gets it, as from AppKit. One behind a floating overlay leaves it to the app's view.
     for (AgbPage *p in g_pages.objectEnumerator) {
-        if (p.box.window == w && !p.box.hidden && NSPointInRect([p.web convertPoint:drag.draggingLocation fromView:nil], p.web.bounds)) view = (id)p.web;
+        if (p.box.window == w && !p.box.hidden && !p.box.lid && NSPointInRect([p.web convertPoint:drag.draggingLocation fromView:nil], p.web.bounds)) view = (id)p.web;
     }
     id<NSDraggingInfo> info = (id)drag;
     BOOL took = [view draggingEntered:info] == NSDragOperationCopy;
