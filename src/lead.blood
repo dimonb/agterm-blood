@@ -8,10 +8,14 @@ namespace bterm
 
 @derive(Copy, Eq, Show)
 priv enum LeRole {
-    /// No holder said a word: there is none, or it is of an app before this. The pane is used as if it led.
+    /// No holder said a word: there is none, or it is of an app before this. The pane is used as if it led. So is a scratch
+    /// terminal of another Mac while it connects again.
     Unknown,
     Leads,
     Follows,
+    /// The connection to a holder that did say one was lost. A new one is covered until the holder says it again, for what is
+    /// typed before that may go to nobody.
+    Awaited,
 }
 
 /// What an input method began to write under a cover: that took the lead, and what comes of it is not for the program.
@@ -64,11 +68,12 @@ priv fn le_said(mut app: BtApp, wi: u64, pi: u64, leads: bool, mux: view BtMux, 
     app.wins[wi].model.panes[pi].cut = false
     app.wins[wi].model.dirty = true
     let retry: RhRetry = rh_retry_of(app.wins[wi].model.tree, pane)
-    if retry.lead {
-        // What was asked for before the pane was connected.
-        rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { lead: false, ..retry })
-        if !leads { le_take(mut app, wi, pi, mux, now_ns) }
-    }
+    // What was asked for before the holder said a word. A lead it has may be lent to it, and what was pressed here never
+    // reached the holder, so that is asked for in any case. The connection made for `retry.lead` said so itself.
+    let asked: bool = app.wins[wi].model.panes[pi].claims || (retry.lead && !leads)
+    app.wins[wi].model.panes[pi].claims = false
+    if retry.lead { rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { lead: false, ..retry }) }
+    if asked { le_take(mut app, wi, pi, mux, now_ns) }
     if was == role { return }
     tr_touch(mut app.wins[wi].model.tree)
     if leads { return }
@@ -78,14 +83,20 @@ priv fn le_said(mut app: BtApp, wi: u64, pi: u64, leads: bool, mux: view BtMux, 
 }
 
 /// Whether a cover hides the pane.
-priv fn le_covered(p: BtPaneEntry) -> bool { p.role == .Follows && p.running && p.far_end is .None }
+priv fn le_covered(p: BtPaneEntry) -> bool { (p.role == .Follows || p.role == .Awaited) && p.running && p.far_end is .None }
 
 priv fn le_covers(m: BtWinModel, pane: PaneId) -> bool {
     match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => le_covered(m.panes[pi]), .None => false }
 }
 
-/// Asks for the lead of a pane that follows. Its holder answers with the role.
+/// Asks for the lead of a pane that follows, or that may have it only lent. Its holder answers with the role. One that has
+/// yet to say it is asked then.
 priv fn le_take(mut app: BtApp, wi: u64, pi: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    if app.wins[wi].model.panes[pi].role == .Awaited {
+        // A connection made for the lead asks for it by itself.
+        if !rh_retry_of(app.wins[wi].model.tree, app.wins[wi].model.panes[pi].id).lead { app.wins[wi].model.panes[pi].claims = true }
+        return
+    }
     let since: u64 = app.wins[wi].model.panes[pi].taking_ns
     if since != 0u64 && dm_elapsed_ns(since, now_ns) < LE_CLAIM_NS { return }
     app.wins[wi].model.panes[pi].taking_ns = std.num.max(now_ns, 1u64)
@@ -102,7 +113,7 @@ priv fn le_take(mut app: BtApp, wi: u64, pi: u64, mux: view BtMux, now_ns: u64) 
 priv fn le_want(mut app: BtApp, wi: u64, pane: PaneId, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
     if rm_pane(app.wins[wi].model.tree, pane) is .None { return }
     if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) && app.wins[wi].model.panes[pi].running {
-        match app.wins[wi].model.panes[pi].role { .Leads => return, .Follows => { le_take(mut app, wi, pi, mux, now_ns); return }, .Unknown => {} }
+        match app.wins[wi].model.panes[pi].role { .Leads => return, .Follows => { le_take(mut app, wi, pi, mux, now_ns); return }, .Unknown | .Awaited => {} }
     }
     rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { lead: true, ..rh_retry_of(app.wins[wi].model.tree, pane) })
 }
@@ -179,9 +190,11 @@ priv struct LeCover { priv title: str, priv hint: str }
 priv fn le_cover(m: BtWinModel, pi: u64, keys: bool) -> Option<LeCover> {
     let p: view BtPaneEntry = m.panes[pi]
     if !le_covered(p) { return .None }
-    let title: str = if p.taking_ns != 0u64 { "Taking over…" } else if p.cut { "Reconnecting…" }
+    // As in agterm, a key pressed before the holder says a word changes nothing here.
+    let taking: bool = p.taking_ns != 0u64 || (p.role == .Awaited && rh_retry_of(m.tree, p.id).lead)
+    let title: str = if taking { "Taking over…" } else if p.cut || p.role == .Awaited { "Reconnecting…" }
         else if rm_pane(m.tree, p.id) is .Some(_) { "In use on the Mac it runs on" } else { "In use from another Mac" }
-    .Some(LeCover { title, hint: if keys && p.taking_ns == 0u64 { "Press any key or click to use it here" } else { "" } })
+    .Some(LeCover { title, hint: if keys && !taking { "Press any key or click to use it here" } else { "" } })
 }
 
 priv fn le_draw(m: BtWinModel, pal: ChPalette, pi: u64, width: f32, keys: bool, mut v: ui.View<BtMsg>) {
@@ -201,7 +214,7 @@ priv fn le_draw(m: BtWinModel, pal: ChPalette, pi: u64, width: f32, keys: bool, 
 /// The pane's role in `tree`, once its holder said one.
 priv fn le_node(mut w: std.json.Writer, m: BtWinModel, pane: PaneId) {
     let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pane) else { return }
-    match m.panes[pi].role { .Unknown => {}, .Leads => w.field_str("lead", "leader"), .Follows => w.field_str("lead", "follower") }
+    match m.panes[pi].role { .Unknown | .Awaited => {}, .Leads => w.field_str("lead", "leader"), .Follows => w.field_str("lead", "follower") }
 }
 
 /// The pane `session.lead` is about.
@@ -224,9 +237,10 @@ priv fn le_command(mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view B
     let scratch: bool = ca_str(args, "pane") == .Some("scratch") && (ca_str(args, "paneID") is .None)
     let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
     match app.wins[at.wi].model.panes[pi].role {
-        .Unknown => return .Fail(if scratch { "the scratch terminal has no lead" } else { "pane has no lead to take" }),
         .Leads => {}
+        .Awaited if le_covered(app.wins[at.wi].model.panes[pi]) => le_take(mut app, at.wi, pi, mux, now_ns),
         .Follows => le_take(mut app, at.wi, pi, mux, now_ns),
+        .Unknown | .Awaited => return .Fail(if scratch { "the scratch terminal has no lead" } else { "pane has no lead to take" }),
     }
     .Id(id)
 }

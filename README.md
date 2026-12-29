@@ -306,7 +306,7 @@ that for the session that `--target` names, in its first terminal, or with `--pa
 `tree` has the sizes as `fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with
 the session, and a new split, scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the
 settings. A change of that one, and Reload Config, give it to every terminal, those of closed windows too. In a
-dashboard with a size of its own the new size shows when that closes.
+dashboard with a size of its own the keys and `font` change the size of the cell, see [Dashboard](#dashboard).
 
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
@@ -568,20 +568,31 @@ palette, or use the CLI:
     agtermctl zmx attach studio.local SESSION --companions
     agtermctl session new --remote studio.local
 
-- ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
-  `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
+- The list to pick from says where each session is, its context, folder and programs, and has its status mark. A session
+  brings its companions along; a companion picked by itself comes alone, or under its parent if that has one row here. A
+  page that is a companion is not in the list: it comes with its parent.
+- ⌥⇧⌘R, **File ▸ Attach Remote Attention…** or `attach_remote_attention` in `keymap.conf` lists only the sessions there
+  that have a status: first the blocked ones, then the active, then the completed.
+- `zmx tree` lists the sessions in the order of the sidebar, with pages (`content`), scratch terminals (`scratch`), the
+  look of a status (`statusColor`, `statusShape`) and the program in front of each pane (`foreground`, up to 4 KB of its
+  arguments; none while a shell waits for a command).
+- ssh has to log in without asking: a login that needs a password, a passphrase or a word about a host key fails, and
+  the pane shows ssh's message. The same goes for a jump host. The host needs `agterm-blood` in `~/.local/bin`,
+  `/usr/local/bin` or `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too. An info line
   or a HUD of this Mac goes before the host's, and a HUD leaves when its time is over there. One over a pane lies over
   the same terminal here, on whichever side that stands, or over the whole session when it is not on screen; over a
   terminal of this Mac it always has its frame.
 - One window at a time leads in a pane: the terminal has its size, and only it types. The others show a cover, "In use
   from another Mac" or "In use on the Mac it runs on". Any key or a click there takes the lead, and that key does not
-  reach the program; the next one does. `session lead` does the same. Attaching a session, opening a remote window, and
-  what you create, reopen, split or restart from here take the lead at once. A connection that comes back, a restarted app
-  and a reopened window take back only a lead they had, if nobody used the pane since. Who leaves gives the lead to
-  whoever still watches. A Mac that sleeps or drops off the net keeps it until its ssh connection ends or somebody else
-  takes it, whichever is first. On the Mac the session runs on `session type`, `session text` and `surface cursor` work
-  under the cover as well, elsewhere they are refused. A shell started by a version without this knows no lead: there the
+  reach the program; the next one does. `session lead` does the same. A pane whose connection is made again stays
+  covered, "Reconnecting…", until the host says who leads, and a key there takes the lead then. A scratch terminal, and
+  a pane whose host never said so, show themselves at once. Attaching a session, opening a remote window, and what you
+  create, reopen, split or restart from here take the lead at once. A connection that comes back, a restarted app and a
+  reopened window take back only a lead they had, if nobody used the pane since. Who leaves gives the lead to whoever
+  still watches. A Mac that sleeps or drops off the net keeps it until its ssh connection ends or somebody else takes
+  it, whichever is first. On the Mac the session runs on `session type`, `session text` and `surface cursor` work under
+  the cover as well, elsewhere they are refused. A shell started by a version without this knows no lead: there the
   terminal has the size of whoever typed last, until it is restarted.
 - Each notification of the session counts here once: through the pane, or by that Mac's next report when the pane was
   not connected, still logging in or has ended. Those sent before the row was attached, or while the whole link was down, do
@@ -646,10 +657,10 @@ up here. ⌘W and Detach only hide a session here and leave it running; Detached
 back, and Terminate ends it. Detached ones also show while the window over there has no others. What an undo or Recently
 Closed brings back shows up in the sidebar and is not selected.
 
-While the Mac can't be reached the last sidebar stays, with the reason on top and in a strip over the terminals. After a
-login that the ssh agent refused that strip has Retry, as `window remote reconnect`. When the answer to an action is lost,
-nobody knows whether it was done: a strip counts those, and the host is asked about each as soon as it answers. One it
-never got is given up and will not run later. Dismiss, or `window remote dismiss`, drops the count.
+While the Mac can't be reached the last sidebar stays, with the reason on top and in a strip over terminals and pages.
+After a login that the ssh agent refused that strip has Retry, as `window remote reconnect`. When the answer to an
+action is lost, nobody knows whether it was done: a strip counts those, and the host is asked about each as soon as it
+answers. One it never got is given up and will not run later. Dismiss, or `window remote dismiss`, drops the count.
 
 A page that is a session there shows in the remote window too, and as a companion under an attached row, in a view of
 its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. In a remote window ⌘W hides
@@ -684,7 +695,10 @@ The pointer on a link in the terminal shows where it leads, at the bottom of the
 that follows every move of the mouse, as Claude Code does, shows links in its own way: there this comes only with ⌘ or
 Shift held. A path without a line number and a link to a session are links too, and show it only with ⌘.
 
-A session of another Mac takes no files and no pictures yet: they are on this one, and a message says so.
+Files, folders and pictures for a session of another Mac are copied there first, with a panel over the session meanwhile, and
+the pane gets the paths of the copies. Those are in the same folder of that Mac and go a day later too. One paste takes up to
+100 MB and 10,000 files and folders, one at a time for each pane; links and devices inside a folder stay behind. The copies are
+plain files, also of a script. `session.paste` answers once the paths are in the pane, or with what went wrong.
 
 ## Links
 
@@ -700,16 +714,27 @@ A session of another Mac takes no files and no pictures yet: they are on this on
   `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
 
 A program in the terminal picks the text of a link, so the app does not trust it (`src/links.blood`). A path that could
-mount a disk of another machine, as in `/net` or `/home`, is not looked at, not even behind a symbolic link; neither is
+mount a disk of another machine, as in `/net` or on a Mac `/home`, is not looked at, not even behind a symbolic link; neither is
 a file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture
 or a PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF; of a log clicked
 without a line only the end is read, so it may have any length. Any other file is only selected in Finder. A clicked
 HTML file shows only what is in it: no scripts, no other files, no network.
 
 A path in plain text ends at a space; one with spaces can be linked with OSC 8. A link under the find bar cannot be
-clicked, nor a plain path right beside a narrow one. A file link in a session of another Mac opens nothing yet: the file
-is there. Links in an overlay's program or in the quick terminal only select a file in Finder
-or go to the browser.
+clicked, nor a plain path right beside a narrow one. Links in an overlay's program or in the quick terminal only select a file
+in Finder or go to the browser.
+
+In a session of another Mac a file is looked for there, as a click in that pane would there, and copied here for the page: a
+picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once more,
+in a folder that only you can read, and goes with its page. ⌘R fetches the file again; a log shows its end as it was then and does
+not follow, and links between markdown files do nothing. No other file opens, and none is selected in Finder. When there is no
+page, a message says why, in this Mac's words; when the connection fails, with the last line of what ssh wrote.
+
+An address with `localhost`, a name under it, `127.0.0.1` or `[::1]` means that other Mac when it is clicked in one of its
+sessions: ssh forwards a free port of this Mac to it, and the address opens with that port. All rows from one Mac share a forward,
+a remote window has its own, and it ends with the last row that used it, the window or the app. While it is open, every program on
+this Mac can use the port, and cookies, which know no ports, are shared with the `localhost` pages of this Mac. Any other address
+opens as it is.
 
 ## Camera, microphone and other permissions
 
@@ -758,9 +783,9 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
-Web views lie above all that the app draws, so a page gets holes where a HUD or a floating overlay is over it. A click on
-the HUD goes to the page, and with ⌘ to the link there. Behind a floating overlay a page is dimmed, and keys, clicks and
-drops do not reach it.
+Web views lie above all that the app draws, so a page gets holes where a HUD, a floating overlay or a strip of a remote
+window is over it. A click on the HUD goes to the page, and with ⌘ to the link there. One on a strip is for the strip.
+Behind a floating overlay a page is dimmed, and keys, clicks and drops do not reach it.
 
 Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
 `--js` and `--accept-files` the page gets the paths, never the contents: an `agterm:files` event whose `detail` has
@@ -817,6 +842,14 @@ Forward are in the strip, and in `session overlay navigate`. `session overlay re
 highlight, Enter or a click goes to that session and pane, Esc leaves. While it is open its terminals have the
 size of their cells.
 
+With `--auto-size`, as ⌘⇧G opens it, or `--font-size` the text of all cells has a size of the grid's own. ⌘+, ⌘− and
+`font` then change one cell, that of the terminal in focus or of the one they name, whichever cell is highlighted, and ⌘0
+and `font reset` bring back the size of the grid. A terminal that is not in the grid changes its own size, as without a
+dashboard. `tree` has the size of the cell while the dashboard is open. A cell keeps its size when others come or go, and
+when `dashboard` is called again with the same font option. Another font size in the settings, and Reload Config, bring all
+cells back to the size of the grid. The terminal has its own size again once the dashboard closes. Without a size of its own
+the dashboard shows the terminals in theirs, and the keys change that.
+
 ## Keys, commands and hooks
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
@@ -841,14 +874,15 @@ neither `map` and `command` lines nor `[keys]` can bind Control with Tab. Only `
 workspaces to put in focus and take out. Return toggles a row and leaves the list open; neither has a key of its own.
 ⇧⌘P also has a row for each workspace the selected session can move to, and one for each color it can be tinted.
 
-The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
-still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
-step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
-screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close, a snooze
-or another view brought on screen is not noted, and one that the sidebar does not show now is passed by. With no close
-to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a close made in a window
-that is gone since. The command palette lists every action with its key. As in agterm, it leaves out some that have
-nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed row does nothing.
+The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells still
+run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓ step
+through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session, ⌥⇧⌘R one that needs
+attention, and ⌃⌘F is full screen. Back and Forward follow where you went yourself: a session that a script, a page,
+auto-follow, a close, a snooze or another view brought on screen is not noted, and one that the sidebar does not show
+now is passed by. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes
+back a close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
+leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
+row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -882,8 +916,10 @@ would show for the file: an image, markdown, HTML, a PDF or text. A selector is 
 which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
 with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
 a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
-overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line, and so does a file on another Mac. Each run is the event
-`opener.run`, also for hooks, and `keymap list` has the lines.
+overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. A file on another Mac is copied here whole, whatever is
+in it, and the line gets the copy, with that Mac in `$AGT_SESSION_HOST`; a change to the copy stays here. Copies over an hour old are
+removed at the next such click and when the app starts or quits. A log over 4 MB shows its end as a page instead.
+Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
 
 Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
 `com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other
@@ -966,8 +1002,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
-- Files and pictures pasted into or dropped on a session of another Mac, or on a page that it shows. In a markdown page of
-  another Mac, links to other files do nothing.
+- Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
+  other files do nothing.
 - `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
@@ -978,12 +1014,11 @@ remote window takes no folders, as its sessions run on the other Mac.
   length of the text of a HUD.
 - With no window open and a hotkey for the quick terminal in the settings, that one starts its shell at once, at home, and
   keeps it for its next show.
-- The action `attach_remote_attention`. `open` lines for a file on another Mac.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
 - What runs again after a start is typed as zsh, bash and fish read it, also in elvish and nushell, so there an argument
   with a quotation mark in it may not come out the same.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
-- The captions of the dashboard do not pulse, and ⌘+ and ⌘− do not change its cells while it has a font size of its own.
+- The captions of the dashboard do not pulse.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.

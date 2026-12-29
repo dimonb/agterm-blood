@@ -492,7 +492,7 @@ static NSArray<NSPasteboardType> *dragged_types(void);
 
 /// The ground of a page. What the app draws over a page shows through a hole in it, since views lie above all of its drawing.
 @interface AgbBox : NSView
-/// Each hole: x, y, width, height and radius, from the top left of the box.
+/// Each hole: x, y, width, height and radius, from the top left of the box, and 1 when it takes every click, else 0.
 @property(nonatomic, strong) NSData *holes;
 /// Dims a page that lies behind a floating overlay and leaves every click and drop to the app's own view.
 @property(nonatomic, strong) NSView *lid;
@@ -509,21 +509,25 @@ static NSArray<NSPasteboardType> *dragged_types(void);
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)drag { return [self.shell performDragOperation:drag]; }
 @end
 
+static const size_t kHole = 6;
+
 @implementation AgbBox
+- (const float *)at:(size_t)i { return (const float *)self.holes.bytes + i * kHole; }
 - (NSRect)hole:(size_t)i {
-    const float *f = (const float *)self.holes.bytes + i * 5;
+    const float *f = [self at:i];
     return NSMakeRect(f[0], self.bounds.size.height - f[1] - f[3], f[2], f[3]);
 }
-- (size_t)count { return self.holes.length / (5 * sizeof(float)); }
+- (size_t)count { return self.holes.length / (kHole * sizeof(float)); }
 - (NSView *)hitTest:(NSPoint)point {
     if (self.lid) return nil;
-    // Without a lid the holes are those of a HUD. Its links take ⌘ and ⌘⌥, `hl_chord`, and all else goes to what is below it.
+    // Without a lid the holes are those of a strip, which has buttons and takes everything, and of a HUD. The links of that
+    // take ⌘ and ⌘⌥, `hl_chord`, and all else goes to what is below it.
     // Moves always go to the app, which has to know the link under a resting pointer when ⌘ comes down.
     NSEventModifierFlags held = NSEvent.modifierFlags;
     BOOL chord = (held & NSEventModifierFlagCommand) && !(held & (NSEventModifierFlagShift | NSEventModifierFlagControl));
-    if (!chord && NSApp.currentEvent.type != NSEventTypeMouseMoved) return [super hitTest:point];
+    BOOL all = chord || NSApp.currentEvent.type == NSEventTypeMouseMoved;
     NSPoint p = [self convertPoint:point fromView:self.superview];
-    for (size_t i = 0; i < self.count; i++) if (NSPointInRect(p, [self hole:i])) return nil;
+    for (size_t i = 0; i < self.count; i++) if ((all || [self at:i][5] != 0) && NSPointInRect(p, [self hole:i])) return nil;
     return [super hitTest:point];
 }
 /// Cuts the holes out of what is drawn.
@@ -532,7 +536,7 @@ static NSArray<NSPasteboardType> *dragged_types(void);
     CGPathRef path = CGPathCreateWithRect(NSRectToCGRect(self.bounds), NULL);
     for (size_t i = 0; i < self.count; i++) {
         CGRect at = NSRectToCGRect([self hole:i]);
-        CGFloat radius = MIN(((const float *)self.holes.bytes)[i * 5 + 4], MIN(at.size.width, at.size.height) / 2);
+        CGFloat radius = MIN([self at:i][4], MIN(at.size.width, at.size.height) / 2);
         CGPathRef hole = CGPathCreateWithRoundedRect(at, radius, radius, NULL);
         // Holes may overlap, so each is taken out of what is left.
         CGPathRef rest = CGPathCreateCopyBySubtractingPath(path, hole, false);
@@ -1648,9 +1652,10 @@ static NSData *log_end(int fd, off_t size, uint64_t most, uint64_t lines, BOOL *
 }
 
 /// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it
-/// read: text for `agb_page_take`, the others for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
-/// of which the last `most` bytes are read. Returns 1 for a good one, else why not, and `kClipped` with it for a log that
-/// `log_end` calls so. The length of a text or a log is in the bits from the eighth on. A clicked log shows `kLogLines` lines.
+/// read, for `agb_page_take`; a picture or a PDF also for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
+/// of which the last `most` bytes are read, 4 whatever is in the file. Returns 1 for a good one, else why not, and `kClipped`
+/// with it for a log that `log_end` calls so. The length of what was read is in the bits from the eighth on. A clicked log shows
+/// `kLogLines` lines.
 uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint64_t most) {
     g_read = nil;
     @autoreleasepool {
@@ -1669,7 +1674,7 @@ uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint
         if (form == 2) good = is_pdf(d);
         if (!good) return kFalse;
         g_read = d;
-        return kFile | (clipped ? kClipped : 0) | (form == 1 || form == 2 ? 0 : (uint64_t)d.length << 8);
+        return kFile | (clipped ? kClipped : 0) | (uint64_t)d.length << 8;
     }
 }
 
