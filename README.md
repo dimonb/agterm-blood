@@ -746,7 +746,8 @@ counts the matches; ⏎ goes to the oldest one and then down, ⇧⏎ to the newe
 match is the current one, and both go on from it. The field edits as the other fields do, also with the mouse and an
 input method. An editing key edits also when it is bound to an action, unless it has ⌘⌥, ⌃⌥ or ⌃⇧, such as ⌘⌥← for the
 pane to the left.
-`Aa` minds the case. Esc closes.
+`Aa` minds the case. Esc closes. A strip on top, such as that of a lost connection, moves
+below an open bar that it would cover.
 
 A program with a screen of its own, such as `less`, `vim` or Claude Code, keeps its earlier lines to itself. Over one the
 bar says that only the visible screen is searched. `agtermctl session search` goes to the first match at once.
@@ -762,6 +763,8 @@ later, at the next such paste.
 
 A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the dashboard, a
 page's title strip and the find bar let no drop through. What a page does with one is under [Pages](#pages).
+
+A field, such as that of a palette or a name, takes several lines as one, with spaces between them.
 
 Text of several lines, or with control characters, is pasted with ⌘V or a right click only after a question. A drop asks
 only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then. Without
@@ -986,6 +989,8 @@ and goes nowhere; another key ends it and goes to the shell. After a `--repeat` 
 held, and until half a second after it is let go. Held down, the keys that go to another session, workspace, window or pane
 repeat, and so do those for the font size, the size of a split, scrolling and text; those that open, close or switch something
 do not.
+A key that is held belongs to what took it: the Esc that closed a palette is no Esc for the shell behind it, and a program
+that asks for key releases gets those of the keys it saw go down.
 
 ⌘D splits a session side by side and ⌘⇧D one above the other. In a split session the key of the way it stands hides or shows
 the second pane, and the other one turns it. Over the scratch terminal both only hide that, and an overlay over the whole
