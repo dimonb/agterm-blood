@@ -821,6 +821,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Zooming the quick terminal. The action `attach_remote_attention`. `open` lines for a file on another Mac.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
+- What runs again after a start is typed as zsh, bash and fish read it, also in elvish and nushell, so there an argument
+  with a quotation mark in it may not come out the same.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
 - A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
