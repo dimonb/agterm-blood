@@ -89,3 +89,10 @@ uint64_t agb_dark(void) { return 1; }
 void agb_dark_test(uint64_t a0) { (void)a0; }
 uint64_t agb_fonts(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_woken(void) { return 0; }
+uint64_t agb_layout(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_layouts(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_layout_pick(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_layout_moved(void) { return 0; }
+uint64_t agb_layout_focus(void) { return 0; }
+void agb_own_layouts(void) {}
+uint64_t agb_layout_test(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }

@@ -1,0 +1,149 @@
+/// The keyboard layout of the app: a setting names one that is selected while a window of the app has the keyboard, and
+/// the layout from before comes back in other apps. macOS has one layout for all apps, so each choice here is one for the
+/// whole system. A run that ends in a crash leaves the layout as it is.
+namespace bterm
+
+/// Decides when to switch, and holds what has to come back.
+@derive(Eq, Show)
+priv struct IkLock {
+    /// The layout to restore once the app loses the keyboard, `.None` while none is owed.
+    priv before: Option<str> = .None,
+    /// The layout already selected, or tried, since the app has the keyboard. Empty without `before`.
+    priv engaged: str = "",
+}
+
+/// The layout to select next, `.None` for no change. One that is not among those that can be selected ends an override
+/// and starts none.
+priv fn ik_reconcile(mut l: IkLock, mode: BtLayoutMode, focused: bool, target: str, known: bool, current: str) -> Option<str> {
+    if !focused || target.is_empty() || !known { return ik_release(mut l, current) }
+    if mode is .SwitchOnFocus && l.engaged == target { return .None }
+    if l.before is .None { l.before = .Some(current.clone()) }
+    l.engaged = target.clone()
+    if current == target { .None } else { .Some(target.clone()) }
+}
+
+/// Ends the override. Returns what to select, `.None` when nothing is owed or it is in use already.
+priv fn ik_release(mut l: IkLock, current: str) -> Option<str> {
+    l.engaged = ""
+    let held: Option<str> = l.before.clone()
+    l.before = .None
+    if held is .Some(h) && h != current { .Some(h.clone()) } else { .None }
+}
+
+/// macOS refused the layout. With the lock on, the next turn starts from the layout in use then.
+priv fn ik_refused(mut l: IkLock, mode: BtLayoutMode) { if mode is .Lock { l = IkLock {} } }
+
+priv struct IkState {
+    priv lock: IkLock = IkLock {},
+    /// The settings as they were carried out last.
+    priv target: str = "",
+    priv mode: BtLayoutMode = .Lock,
+    /// The layouts that can be selected, id and name, as the open page of Settings lists them.
+    priv rows: Vec<(str, str)> = Vec.new<(str, str)>(),
+    priv listed: bool = false,
+}
+
+/// The layout in use, by its id, or with `all` the lines of `NvSys.layouts`.
+priv fn ik_read(all: bool) -> str needs { NvSys } {
+    let room: buf<u8> = std.buf.filled<u8>(8_192u64, 0u8)
+    let size: u64 = {
+        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
+        if all { NvSys.layouts(mut into) } else { NvSys.layout(mut into) }
+    }
+    if size > room.len() { "" } else { pg_str(room, size) }
+}
+
+/// The layouts turned on in System Settings, id and name.
+priv fn ik_sources() -> Vec<(str, str)> needs { NvSys } {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    for line in ik_read(true).split("\n") {
+        let at: u64 = line.find("\t") ?? line.len()
+        if at < line.len() { out.push((line[0u64..at].clone(), line[at + 1u64..line.len()].clone())) }
+    }
+    out
+}
+
+/// Whether the page that lists the layouts is open.
+priv fn ik_listed(app: BtApp) -> bool {
+    for w in app.wins { if w.model.overlay is .Settings { tab } && tab == .Keybindings { return true } }
+    false
+}
+
+/// Follows the focus of the app, the layout in use and the setting. Coming back from System Settings may have added a
+/// layout, so the open list is read again too.
+priv fn ik_follow(mut app: BtApp) needs { NvSys } {
+    let listed: bool = ik_listed(app)
+    let opened: bool = listed && !app.layout.listed
+    app.layout.listed = listed
+    let changed: bool = app.layout.target != app.cfg.layout || app.layout.mode != app.cfg.layout_mode
+    let used: bool = !app.cfg.layout.is_empty() || (app.layout.lock.before is .Some(_))
+    if !used && !listed { app.layout.target = ""; app.layout.mode = app.cfg.layout_mode; return }
+    let moved: bool = NvSys.layout_moved() == 1u64
+    if !moved && !changed && !opened { return }
+    let rows: Vec<(str, str)> = ik_sources()
+    app.layout.target = app.cfg.layout.clone()
+    app.layout.mode = app.cfg.layout_mode
+    let current: str = ik_read(false)
+    if used && !current.is_empty() {
+        let known: bool = rows.any(|r| r.0 == app.cfg.layout)
+        let next: Option<str> = ik_reconcile(mut app.layout.lock, app.cfg.layout_mode, NvSys.layout_focus() == 1u64, app.cfg.layout, known, current)
+        if next is .Some(id) && NvSys.layout_pick(nv(id).view_of()) == 0u64 { ik_refused(mut app.layout.lock, app.cfg.layout_mode) }
+    }
+    app.layout.rows = move rows
+}
+
+/// Gives the layout from before back as the app ends.
+priv fn ik_leave(mut app: BtApp) needs { NvSys } {
+    if app.layout.lock.before is .None { return }
+    if ik_release(mut app.layout.lock, ik_read(false)) is .Some(id) { let _ = NvSys.layout_pick(nv(id).view_of()) }
+}
+
+/// The choices of the list: none, those of macOS, and a saved one that macOS does not have now.
+priv fn ik_choices(m: BtWinModel) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("", "Off")]
+    let there: bool = m.cfg.layout.is_empty()
+    for r in m.problems.layouts { if r.0 == m.cfg.layout { there = true }; out.push((r.0.clone(), ch_sanitize_title(r.1))) }
+    if !there { out.push((m.cfg.layout.clone(), "${ch_sanitize_title(m.cfg.layout)} (unavailable)")) }
+    out
+}
+
+priv fn ik_mode_name(mode: BtLayoutMode) -> str { match mode { .Lock => "Lock", .SwitchOnFocus => "Switch on focus" } }
+priv fn ik_next_mode(mode: BtLayoutMode) -> BtLayoutMode { match mode { .Lock => .SwitchOnFocus, .SwitchOnFocus => .Lock } }
+
+/// Carries out a control of these settings. The main loop does the switching.
+priv fn ik_change(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    match msg {
+        .PickLayout(i) => {
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+            let rows: Vec<(str, str)> = ik_choices(app.wins[wi].model)
+            if i >= rows.len() || rows[i].0 == app.cfg.layout { return }
+            app.cfg.layout = rows[i].0.clone()
+            bt_keep_setting(mut app, win_id, "keyboard_layout", app.cfg.layout.clone(), true, false, mux, now_ns)
+        }
+        .CycleLayoutMode => {
+            app.cfg.layout_mode = ik_next_mode(app.cfg.layout_mode)
+            bt_keep_setting(mut app, win_id, "keyboard_layout_mode", cfg_layout_mode_str(app.cfg.layout_mode), true, false, mux, now_ns)
+        }
+        _ => {}
+    }
+}
+
+priv fn ik_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.col("layout", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Keyboard Layout")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            let sub: str = "Selected whenever the app has the keyboard. Your earlier one returns in other apps."
+            v.row("about", ch_row_box(sub)) { mut v => ch_row_labels(mut v, pal, "Layout in ${dm_DEFAULT_TITLE}", sub) }
+        }
+        let names: Vec<str> = Vec.new<str>()
+        let on: u64 = 0u64
+        for r in ik_choices(m) { if r.0 == m.cfg.layout { on = names.len() }; names.push(r.1.clone()) }
+        st_choices(mut v, pal, names.view_of(), on, |i| BtMsg.PickLayout(i))
+        if !m.cfg.layout.is_empty() {
+            v.col("how", ch_group_box(mut v, pal)) { mut v =>
+                ch_settings_cycle(mut v, "mode", pal, "Mode", ik_mode_name(m.cfg.layout_mode), ik_mode_name(ik_next_mode(m.cfg.layout_mode)), .CycleLayoutMode,
+                    "Lock undoes a layout switch inside the app at once. Switch on focus keeps it until you leave.")
+            }
+        }
+    }
+}

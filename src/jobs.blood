@@ -55,14 +55,6 @@ priv fn jb_new() -> JbState {
     JbState { exe: "", next: 1u64, commands: Vec.new<JbCommand>(), hooks: Vec.new<JbHook>(), notes: Vec.new<KfNote>(), seen: 0u64, launched: false }
 }
 
-/// Where `keymap.conf` and `hooks.conf` live: `~/.config/agterm-blood`, or `config` inside a state
-/// directory of one's own. Empty for a run without a state directory.
-priv fn jb_config_dir(agent: BtAgent) -> str needs { std.sys.Env } {
-    if agent.state_dir.is_empty() { return "" }
-    if std.sys.Env.var_non_empty("AGTERM_BLOOD_STATE_DIR") is .Some(_) { return "${agent.state_dir}/config" }
-    match std.sys.Env.var_non_empty("HOME") { .Some(h) => "${h}/.config/agterm-blood", .None => "" }
-}
-
 /// The file's text, "" when there is none. One that cannot be read is reported like a bad line.
 priv fn jb_read(path: str, mut notes: Vec<KfNote>) -> str needs { std.sys.Fs } {
     if !cio_path_exists(path) { return "" }
@@ -89,7 +81,9 @@ priv fn jb_keymap_main(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 /// Rebuilds the keymap from the config file's bindings and `keymap.conf`.
 priv fn bt_load_keymap(mut app: BtApp) needs { std.sys.Env, std.sys.Fs, ui.WindowHost, NvSys } {
     app.keymap = km_build(app.platform, app.cfg.keys.view_of())
-    let dir: str = jb_config_dir(app.agent)
+    let gone: str = cd_settle(mut app)
+    if !gone.is_empty() { app.keymap.notes.push(KfNote { line: 0u64, message: gone }) }
+    let dir: str = cd_dir(app.agent)
     if !dir.is_empty() {
         let text: str = jb_read("${dir}/keymap.conf", mut app.keymap.notes)
         kf_apply(mut app.keymap, text, app.platform)
@@ -101,13 +95,19 @@ priv fn bt_load_keymap(mut app: BtApp) needs { std.sys.Env, std.sys.Fs, ui.Windo
 
 /// Rereads `hooks.conf`. A hook whose line stayed keeps its script, its queue and its counters.
 priv fn bt_load_hooks(mut app: BtApp) needs { std.sys.Env, std.sys.Fs } {
-    let dir: str = jb_config_dir(app.agent)
+    let gone: str = cd_settle(mut app)
+    let dir: str = cd_dir(app.agent)
     if dir.is_empty() { return }
     let unread: Vec<KfNote> = Vec.new<KfNote>()
     let text: str = jb_read("${dir}/hooks.conf", mut unread)
     let (found, notes) = kf_hooks(text)
+    let failed: bool = unread.len() > 0u64
+    if !gone.is_empty() {
+        let note: KfNote = KfNote { line: 0u64, message: gone }
+        if failed { unread.push(note) } else { notes.push(note) }
+    }
     // Keeps the hooks that run now when their file cannot be read. Their next failure is told again all the same.
-    if unread.len() > 0u64 {
+    if failed {
         for k in 0..app.agent.jobs.hooks.len() { app.agent.jobs.hooks[k].told = false }
         app.agent.jobs.notes = move unread
         return
@@ -302,6 +302,7 @@ priv fn jb_command_vars(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
     let m: view BtWinModel = app.wins[wi].model
     let role: str = "left"
     if bt_find_pane_session(m, pane) is .Some((_, ti)) { role = tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)) }
+    if tr_find_cover(m.tree, pane) is .Some((i, k)) && m.tree.sessions[i].covers[k].kind == .Scratch { role = "scratch" }
     let far: Option<(str, PaneId)> = .None
     let (session, name, workspace, place): (str, str, str, str) = match bt_find_pane_session(m, pane) {
         .Some((si, _)) => {
@@ -345,6 +346,27 @@ priv fn bt_run_command(mut app: BtApp, wi: u64, pane: PaneId, at: u64) -> Result
     po_ran(mut app.agent, name)
     app.agent.jobs.commands.push(JbCommand { job, name, session: vars[0u64].1.clone(), error_hud, position: app.keymap.commands[at].position.clone(), error_pane: app.keymap.commands[at].error_pane.clone() })
     .Ok(())
+}
+
+/// What the `open` line sees of a click in `pane`: the pane, but not what is selected there, and the file.
+priv fn jb_opener_vars(app: BtApp, wi: u64, pane: PaneId, path: str, line: u64) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = jb_command_vars(app, wi, pane)
+    for v in mut vars { if v.0 == "AGT_SELECTION" { v.1 = "" } }
+    vars.push(("AGT_PATH", path.clone()))
+    vars.push(("AGT_LINE", if line > 0u64 { "${line}" } else { "" }))
+    vars
+}
+
+/// Runs the `open` line `at` on a clicked file, for the pane it was clicked in. `line` is 0 when the link named none.
+priv fn bt_run_opener(mut app: BtApp, wi: u64, pane: PaneId, at: u64, path: str, line: u64) needs { NvSys, ui.desktop.Host, std.Log, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let vars: Vec<(str, str)> = jb_opener_vars(app, wi, pane, path, line)
+    let run: view KfCommand = app.keymap.openers[at].run
+    let (name, shell, error_hud): (str, str, bool) = (run.name.clone(), run.shell.clone(), run.error_hud)
+    let (position, error_pane): (str, str) = (run.position.clone(), run.error_pane.clone())
+    let job: u64 = jb_start(mut app.agent, shell, vars.view_of(), app.home, "", error_hud)
+    if job == 0u64 { bn_failed(app, "command-failure:${name}", "Command failed", "${name} (cannot start)"); return }
+    app.agent.jobs.commands.push(JbCommand { job, name: name.clone(), session: vars[0u64].1.clone(), error_hud, position, error_pane })
+    bt_emit(mut app, "opener.run", vars[6u64].1, vars[4u64].1, vars[0u64].1, bt_payload([("name", vars[1u64].1.clone()), ("pane", vars[8u64].1.clone()), ("path", path.clone()), ("selector", name)]))
 }
 
 /// Queues new events for the hooks that listen, and starts every hook that is free.
@@ -484,11 +506,13 @@ priv fn ca_conf(
 ) -> CaRes needs { NvSys, ui.WindowHost, ui.desktop.Host, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process } {
     match cmd {
         "keymap.reload" => {
+            let _ = cd_look(mut app)
             bt_load_keymap(mut app)
             pb_tell(app, "Keymap", app.keymap.notes.len())
             .Result("{\"count\":${app.keymap.notes.len()}}")
         }
         "hooks.reload" => {
+            let _ = cd_look(mut app)
             bt_load_hooks(mut app)
             pb_tell(app, "Hooks", app.agent.jobs.notes.len())
             .Result("{\"count\":${app.agent.jobs.notes.len()}}")
@@ -503,8 +527,8 @@ priv fn ca_conf(
             let pane: PaneId = match ca_pane(app.wins[to.wi].model, to.i, args, .Focused) { .Ok(p) => p, .Err(e) => return .Fail(e) }
             match bt_run_command(mut app, to.wi, pane, i) { .Ok(_) => .Id(id), .Err(e) => .Fail(e.clone()) }
         }
-        "keymap.list" => .Result(jb_keymap_json(app.keymap, "${jb_config_dir(app.agent)}/keymap.conf")),
-        "hooks.list" => .Result(jb_hooks_json(app.agent, "${jb_config_dir(app.agent)}/hooks.conf", now_ns)),
+        "keymap.list" => .Result(jb_keymap_json(app.keymap, "${cd_dir(app.agent)}/keymap.conf")),
+        "hooks.list" => .Result(jb_hooks_json(app.agent, "${cd_dir(app.agent)}/hooks.conf", now_ns)),
         _ => .Fail("unsupported command: ${cmd}"),
     }
 }
@@ -575,6 +599,7 @@ priv fn jb_keymap_json(km: BtKeymap, path: str) -> str {
         w.end_object()
     }
     w.end_array()
+    op_json(mut w, km)
     jb_notes_json(mut w, km.notes.view_of())
     w.end_object()
     w.end_object()
