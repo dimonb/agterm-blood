@@ -1,0 +1,272 @@
+/// Tests of a whole app that is saved, and of the one that starts from what was saved: it shows the same, and saves the same
+/// text again. `saved_tests.json`, a file with everything in it as it is written today, stays readable whatever becomes of the code.
+namespace bterm
+
+/// Whether there is a saved state.
+priv fn svt_there() -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists("/state/state.json")? } catch { std.sys.IoError { .. } => false } }
+
+/// An app that starts with what is in `/state`, without the window it would open first of its own.
+priv fn svt_start(mux: view BtMux) -> Option<BtApp> needs { BtHost } {
+    let .Some(app) = dmtm_bt_app() else { return .None }
+    app.is_demo = true
+    // Out of the way: one like the quick terminal's is not saved.
+    app.wins[0u64].model.is_quick = true
+    bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+    app.is_headless = true
+    app.serving = ui.host_capabilities().is_empty()
+    app.next_win_id = 5u64
+    svt_agent(mut app)
+    bt_agent_load(mut app.agent)
+    // A script that closed every window leaves the last one in the file as open.
+    let n: u64 = std.num.max(app.agent.restore.len(), if svt_there() { 1u64 } else { 0u64 })
+    while !app.agent.restore.is_empty() {
+        if bt_open_window(mut app, mux, false, 80u64, 24u64, "", "", true, 0u64) is .None { break }
+    }
+    // Of a window that did not open, the next save would only repeat what the file says.
+    if !app.agent.restore.is_empty() || app.wins.len() != n + 1u64 {
+        bt_consume_app(move app)
+        return .None
+    }
+    svt_hold(mut app)
+    .Some(move app)
+}
+
+priv fn svt_agent(mut app: BtApp) {
+    app.agent.state_dir = "/state"
+    // Without one no scratch terminal is kept.
+    app.agent.holder = "/bin/false"
+    app.agent.hidden = true
+}
+
+/// What is saved of the app now.
+priv fn svt_saved(mut app: BtApp) -> str needs { BtHost } {
+    bt_save_state(mut app, 0u64, true)
+    svt_plain(try { std.sys.Fs.read_text("/state/state.json")? } catch { std.sys.IoError { .. } => "nothing saved", std.Malformed { .. } => "no text" })
+}
+
+/// The nodes under `at` in one order, whatever order they were saved in, and the new place of `at`.
+priv fn svt_order(nodes: [SsNode], at: u64, mut out: Vec<SsNode>) -> u64 {
+    let here: u64 = out.len()
+    let n: SsNode = nodes[at].clone()
+    out.push(n.clone())
+    if n.pane.is_empty() {
+        out[here].first = svt_order(nodes, n.first, mut out)
+        out[here].second = svt_order(nodes, n.second, mut out)
+    }
+    here
+}
+
+priv fn svt_ordered(sessions: Vec<SsSession>) -> Vec<SsSession> {
+    let all: Vec<SsSession> = Vec.new<SsSession>()
+    for s in sessions {
+        let one: SsSession = s.clone()
+        one.nodes = Vec.new<SsNode>()
+        one.root = svt_order(s.nodes.view_of(), s.root, mut one.nodes)
+        all.push(move one)
+    }
+    all
+}
+
+/// A saved state without what is no part of what it says: the order in which the panes of a session are written, and the name
+/// and turn of a closed window that is saved as open, because no other is.
+priv fn svt_plain(text: str) -> str {
+    let read: Result<SsFile, std.json.Bad> = try std.json.decode<SsFile>(text)
+    let .Ok(file) = move read else { return "unreadable: ${text}" }
+    for k in 0..file.windows.len() {
+        file.windows[k].sessions = svt_ordered(file.windows[k].sessions)
+        if !file.windows[k].closed { file.windows[k].label = ""; file.windows[k].turn = 0u64 }
+    }
+    for k in 0..file.recent.len() { file.recent[k].sessions = svt_ordered(file.recent[k].sessions) }
+    std.json.encode<SsFile>(file)
+}
+
+/// The two texts from a little before where they part, "" for equal ones.
+priv fn svt_parts(a: str, b: str) -> str {
+    if a == b { return "" }
+    let k: u64 = 0u64
+    while k < a.len() && k < b.len() && a.byte(k) == b.byte(k) { k += 1u64 }
+    let from: u64 = k.saturating_sub(60u64)
+    "${a[from..std.num.min(a.len(), k + 60u64)]} <> ${b[from..std.num.min(b.len(), k + 60u64)]}"
+}
+
+/// Gives each pane a terminal. A start does so only when a session is first shown.
+priv fn svt_terminals(mut app: BtApp) { for wi in 0..app.wins.len() { fwt_terminals(mut app, wi) } }
+
+/// What the sidebar and the bars of each window say, those of quick terminals left out.
+priv fn svt_screen(mut app: BtApp) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..app.wins.len() {
+        if app.wins[i].model.is_quick { continue }
+        // Without a screen a window has no place for its bar.
+        app.wins[i].model.top_inset = 32.0
+        app.wins[i].model.win_w = 1_000.0
+        app.wins[i].model.win_h = 700.0
+        let (_, spoken) = cht_render_a11y(app.wins[i].model)
+        out.push("${app.wins[i].model.uuid}: ${spoken}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// The index of the window `uuid`, which must be open.
+priv fn svt_window(app: BtApp, uuid: str) -> u64 {
+    for i in 0..app.wins.len() { if app.wins[i].model.uuid == uuid { return i } }
+    assert false
+    0u64
+}
+
+/// The first value of `was` that `now` does not have in the same place, "" when it has them all. More in `now` is no loss.
+priv fn svt_lost(was: std.json.DocNode, now: std.json.DocNode, at: str) -> str {
+    if was.is_object() {
+        let fields = was.fields()
+        while fields.next(was) is .Some(f) {
+            let there: str = "${at}.${f.key_str()}"
+            let .Some(v) = now.get(f.key_str()) else { return "${there} is gone" }
+            let why: str = svt_lost(f.value, v, there)
+            if !why.is_empty() { return why }
+        }
+        return ""
+    }
+    if was.is_array() {
+        if was.len() != now.len() { return "${at} has ${now.len()}, not ${was.len()}" }
+        for k in 0..was.len() {
+            let (.Some(a), .Some(b)) = (was.at(k), now.at(k)) else { return "${at} is no list" }
+            let why: str = svt_lost(a, b, "${at}.${k}")
+            if !why.is_empty() { return why }
+        }
+        return ""
+    }
+    if was.encode() == now.encode() { "" } else { "${at} is ${now.encode()}, not ${was.encode()}" }
+}
+
+/// The scratch terminals of the app have holders, without which they are not saved.
+priv fn svt_hold(mut app: BtApp) {
+    for w in app.wins { for s in w.model.tree.sessions { for c in s.covers { if c.kind == .Scratch { app.agent.kept.push(kp_name(c.id)) } } } }
+}
+
+/// An app with some of everything that is saved.
+priv fn svt_full(mux: view BtMux) -> Option<BtApp> needs { BtHost, std.r#test.Asserts } {
+    let .Some(app) = ts_app(["a", "b", "c", "d", "e", "f", "g"]) else { return .None }
+    app.is_headless = true
+    app.serving = ui.host_capabilities().is_empty()
+    app.next_win_id = 5u64
+    svt_agent(mut app)
+    let _ = ts_split(mut app, "a")
+    let _ = ts_window(mut app, "shut", ["x", "y"])
+    let _ = ts_window(mut app, "far", ["r"])
+    // As every window of the app has it.
+    for wi in 0u64..2u64 { tr_ensure_root(mut app.wins[wi].model.tree, "top-${wi}") }
+    for (cmd, to, args) in [
+        ("sidebar", "", "{\"window\":\"win\",\"mode\":\"show\"}"), ("sidebar", "", "{\"window\":\"far\",\"mode\":\"show\"}"),
+        ("window.rename", "win", "{\"name\":\"Work\"}"), ("window.rename", "shut", "{\"name\":\"Old\"}"),
+        ("workspace.rename", "one", "{\"name\":\"Main ü\"}"), ("workspace.tint", "one", "{\"mode\":\"set\",\"tint\":\"red\",\"on\":[\"icon\"]}"),
+        ("session.move", "e", "{\"workspace\":\"two\"}"), ("session.move", "f", "{\"workspace\":\"two\"}"), ("workspace.collapse", "two", "{}"),
+        ("session.rename", "a", "{\"name\":\"build\"}"), ("session.context", "a", "{\"mode\":\"set\",\"text\":\"PR 7\"}"),
+        ("session.tint", "a", "{\"mode\":\"set\",\"tint\":\"#102030\"}"), ("session.resize", "a", "{\"ratio\":0.3}"),
+        ("session.background", "a", "{\"mode\":\"text\",\"text\":\"PROD\",\"color\":\"#ff0000\",\"opacity\":0.25}"),
+        ("session.background", "a", "{\"mode\":\"color\",\"color\":\"#000011\",\"pane\":\"right\"}"),
+        ("session.restore", "a", "{\"mode\":\"set\",\"command\":\"make watch\"}"),
+        ("session.companion.move", "b", "{\"parent\":\"a\"}"),
+        ("session.flag", "e", "{\"mode\":\"on\"}"), ("session.flag", "a", "{\"mode\":\"on\"}"),
+        ("session.snooze", "c", "{\"for\":\"1d\",\"wake\":\"never\"}"),
+        ("session.scratch", "e", "{\"mode\":\"on\"}"), ("session.scratch", "e", "{\"mode\":\"off\"}"),
+        ("session.close", "g", "{}"), ("window.close", "shut", "{}"),
+        ("sidebar.width", "", "{\"window\":\"win\",\"sidebarWidth\":321}"), ("sidebar.density", "", "{\"mode\":\"compact\"}"),
+        ("sidebar.workspace-weight", "", "{\"mode\":\"bold\"}"), ("sidebar.flagged-layout", "", "{\"mode\":\"tree\"}"), ("browser.links", "", "{\"mode\":\"overlay95\"}"),
+        ("restore.mode", "", "{\"mode\":\"rerun\"}"), ("session.select", "a", "{}"),
+    ] { cmt_does(mut app, cmd, to, args, "", mux) }
+    let wi: u64 = svt_window(app, "win")
+    app.wins[wi].model.tree.sessions[ts_session(app, "a")].panes[0u64].cwd = "/srv/a b"
+    let d: u64 = ts_session(app, "d")
+    let pane: PaneId = app.wins[wi].model.tree.sessions[d].panes[0u64].pane
+    pr_put(mut app.wins[wi].model.tree, d, pane, "page-1", PgPage { view: 0u64, kind: .Url, source: "https://example.com/", grant: "", flags: NV_BROWSE })
+    app.wins[wi].model.tree.panel = .Some(TrPanel { id: "panel-1", page: PgPage { view: 0u64, kind: .Html, source: "/tmp/a.html", grant: "/tmp", flags: NV_SCRIPT }, height: 240u64, collapsed: true })
+    // A window of another Mac, with a session there that is hidden here.
+    let fi: u64 = svt_window(app, "far")
+    let mirror: TrMirror = ts_mirror("connecting")
+    mirror.sessions = ["s-hidden"]
+    app.wins[fi].model.tree.mirror = .Some(move mirror)
+    app.wins[fi].model.tree.sessions[0u64].panes[0u64].far = TS_DAEMON_A.clone()
+    app.wins[fi].model.tree.sessions[0u64].far = .Some(TrFar { cwd: "/there", ..ts_far(.Connecting) })
+    tr_touch(mut app.wins[fi].model.tree)
+    bt_sync_tree(mut app, mux, 0u64)
+    svt_hold(mut app)
+    .Some(move app)
+}
+
+test "an app that is saved starts again as it was, and what it saves then is the same" {
+    provide { TsMem } {
+        std.sys.Fs.make_dir_all("/state")?
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = svt_full(mux) else { assert false; return }
+        defer ts_end(move app)
+        let saved: str = svt_saved(mut app)
+        for part in ["Main ü", "make watch", "PROD", "https://example.com/", "/tmp/a.html", "s-hidden", "\"Old\"", "/srv/a b", "\"scratch\":{"] { assert part == (if saved.contains(part) { part } else { "" }) }
+        let .Some(next) = svt_start(mux) else { assert false; return }
+        defer ts_end(move next)
+        assert next.agent.closed.len() == 1u64 && next.agent.recent.len() == 1u64 && next.wins.len() == 3u64
+        assert svt_parts(saved, svt_saved(mut next)) == ""
+        svt_terminals(mut next)
+        assert svt_parts(svt_screen(mut app), svt_screen(mut next)) == ""
+        // The closed window opens as it was, and the closed session comes back too.
+        cmt_does(mut next, "window.select", "shut", "{}", "", mux)
+        assert next.wins[svt_window(next, "shut")].model.tree.title == "Old" && next.wins[svt_window(next, "shut")].model.tree.sessions.len() == 2u64
+        cmt_does(mut next, "recent.open", "g", "{}", "\"id\":\"g\"", mux)
+        svt_terminals(mut next)
+    }
+}
+
+test "whatever a script did to the app, it is saved and comes back the same" (seed: u64) {
+    provide { TsMem } {
+        verify.property(name: "saved", seed: seed + 1u64, trials: 4u64, shrink_replays: 200u64) { mut t =>
+            let mux: BtMux = BtMux.None
+            let why: str = "no app"
+            let ready: bool = try { std.sys.Fs.make_dir_all("/state")?; if std.sys.Fs.exists("/state/state.json")? { std.sys.Fs.remove("/state/state.json")? }; true } catch { std.sys.IoError { .. } => false }
+            if ctt_app(["a", "b", "c"]) is .Some(app) {
+                tr_ensure_root(mut app.wins[0u64].model.tree, "top")
+                app.next_win_id = 2u64
+                app.is_headless = true
+                app.serving = ui.host_capabilities().is_empty()
+                svt_agent(mut app)
+                for _ in 0..t.pick(30u64) {
+                    let line: str = ctt_request(mut t, app)
+                    let _ = ca_run(mut app, line, mux, 0u64)
+                    bt_sync_tree(mut app, mux, 0u64)
+                    t.show("request", line)
+                }
+                let saved: str = svt_saved(mut app)
+                if svt_start(mux) is .Some(next) {
+                    // With no window open there is nothing to save, and the last text stays.
+                    let again: str = svt_saved(mut next)
+                    why = if !ready { "no folder" } else { svt_parts(saved, again) }
+                    svt_terminals(mut next)
+                    if why.is_empty() { why = ctt_broken(next) }
+                    bt_consume_app(move next)
+                }
+                bt_consume_app(move app)
+            }
+            bt_mux_release(move mux)
+            t.show("why", why)
+            why.is_empty()
+        }
+    }
+}
+
+test "a file with everything in it, as it is written today, is read whole" {
+    // Nearly every value in it is not the default. A new field does not belong into it: files of today have none.
+    let file: str = ""
+    provide { std.sys.SystemFs } { file = std.sys.Fs.read_text("src/saved_tests.json")? }
+    provide { TsMem } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/state.json", file)?
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = svt_start(mux) else { assert false; return }
+        defer ts_end(move app)
+        let saved: str = svt_saved(mut app)
+        assert !std.sys.Fs.exists("/state/state.json.bad")?
+        let (was, now): (std.json.Doc, std.json.Doc) = (std.json.Doc.parse(file)?, std.json.Doc.parse(saved)?)
+        assert svt_lost(was.root(), now.root(), "") == ""
+        svt_terminals(mut app)
+    }
+}
