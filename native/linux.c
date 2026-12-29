@@ -15,9 +15,10 @@ uint64_t agb_page_open(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint6
 void agb_page_home(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 void agb_page_label(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 void agb_page_zoom(uint64_t a0, float a1) { (void)a0; (void)a1; }
-uint64_t agb_page_load(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+uint64_t agb_page_load(uint64_t a0, uint64_t a1, uint64_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0; }
 void agb_page_under(uint64_t a0, uint64_t a1, float a2, const float *p3, size_t n3) { (void)a0; (void)a1; (void)a2; (void)p3; (void)n3; }
 void agb_page_place(uint64_t a0, float a1, float a2, float a3, float a4, float a5, uint64_t a6, uint64_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }
+uint64_t agb_page_reload(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 void agb_page_close(uint64_t a0) { (void)a0; }
 uint64_t agb_page_read(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
@@ -29,6 +30,7 @@ uint64_t agb_path_real(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void
 uint64_t agb_path_beside(const void *a0, size_t a1, const void *a2, size_t a3, uint64_t a4, uint64_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 void agb_page_files(uint64_t a0, uint64_t a1, uint64_t a2, float a3, float a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 uint64_t agb_path_look(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_dir_told(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
 uint64_t agb_path_mark(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 void agb_mount_test(const void *a0, size_t a1) { (void)a0; (void)a1; }
 uint64_t agb_path_open(const void *a0, size_t a1, uint64_t a2, uint64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }

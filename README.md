@@ -147,7 +147,7 @@ wide and never more than 80% of the session.
 `quick` with `mode: show` holds the quick terminal: it stays when it loses the keyboard, also when it was on screen
 already, until it is hidden, a picker, a `gui` question or the dashboard comes up, or the last window closes.
 `surface.zoom` with the target `quick` has it fill its screen. A new one starts in the directory of the session in front, or
-at home when that is on a network disk or, for a session of another Mac, no folder here.
+at home when that is a session of another Mac and the directory is no folder here or on a network disk.
 
 `pick.open` takes rows as agterm does: `search` is text a query finds and nobody sees, and `status`, `statusColor` and
 `statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever
@@ -244,8 +244,9 @@ An empty value brings the default back. `palette`, `env`, `keybind` and `font-fe
 value turns that off: `true` or a number blurs instead, `false` and `0` do nothing more. No `env` line changes
 `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` or a variable that begins with `AGTERM_` or `DYLD_`. A line with a mistake
 changes nothing, save that an amount out of range, such as a font size, becomes the nearest one in it, and the others
-count. While `ghostty.conf` cannot be read, a reload leaves what it said before, and while any of the files cannot,
-`clipboard-read` and `clipboard-write` get no looser.
+count. While `ghostty.conf` cannot be read, a reload leaves what it said before. While any of the files cannot, one
+included without `?` is missing or the config directory is away, a reload makes `clipboard-read` and `clipboard-write`
+no looser, and after a start programs have to ask, unless a `config.toml` that can be read says otherwise.
 
 **File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
 `agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included.
@@ -512,6 +513,15 @@ When the shell of a session with companions exits, a fresh one starts in the sam
 stay. Another Mac that shows the session connects to the new shell. A fresh one that ends within two seconds closes the
 session with its companions; Open Recent has them. Without companions the session closes, and of a split the other pane
 stays.
+
+A new shell starts where the program in the terminal says it is (`OSC 7`). On a disk of another machine, and in a folder that is
+mounted or fetched on demand, that counts only when macOS says too that a program of this terminal is there: text alone, such as
+from a program on another host, sends no shell to a server. The programs in tmux, screen and zellij count for the terminals
+that show one of these. macOS does not say where a root shell is, so a network disk counts only from the user's own programs.
+On Linux the word of the program is enough.
+
+With `quick_terminal_hotkey` set the app stays without a window, and keeps a shell for the hotkey. When that shell ends within two
+seconds of its start and no window is open, the app quits.
 
 A closed session stays in `recent.list` (the last 20, and any whose shells still run). Unless `close_undo` is off, the
 shells of one that you close in the app keep running for 15 seconds, and `session.undo` or `recent.open` brings them back;
