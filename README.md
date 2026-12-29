@@ -139,7 +139,7 @@ wide and never more than 80% of the session.
 `quick` with `mode: show` holds the quick terminal: it stays when it loses the keyboard, also when it was on screen
 already, until it is hidden, a picker, a `gui` question or the dashboard comes up, or the last window closes.
 `surface.zoom` with the target `quick` has it fill its screen. A new one starts in the directory of the session in front, or
-at home when that is on a network disk or, for a session of another Mac, no folder here.
+at home when that is a session of another Mac and the directory is no folder here or on a network disk.
 
 `pick.open` takes rows as agterm does: `search` is text a query finds and nobody sees, and `status`, `statusColor` and
 `statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever

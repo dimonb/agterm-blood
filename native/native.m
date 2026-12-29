@@ -1183,7 +1183,6 @@ void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *hole
     p.box.lid.layer.backgroundColor = [[NSColor colorWithCGColor:p.box.layer.backgroundColor] colorWithAlphaComponent:dim].CGColor;
 }
 
-/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
 /// Loads what the page shows now once more, as the load `number`. 0 when there is none, until a first load has got through.
 uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     AgbPage *p = g_pages[@(ident)];
@@ -1193,6 +1192,7 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     return 1;
 }
 
+/// `op`: 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
@@ -1417,7 +1417,9 @@ static BOOL own_device(const Mounts *m, dev_t dev) {
 /// one here than on some disks, which only refuses more.
 static BOOL same_name(NSString *a, NSString *b) {
     NSString *(^plain)(NSString *) = ^(NSString *s) {
-        return [s.decomposedStringWithCanonicalMapping stringByFoldingWithOptions:NSCaseInsensitiveSearch locale:nil];
+        // Folding alone leaves a few letters as they are that a disk takes for others, such as U+1C80 for the Cyrillic ve.
+        NSString *upper = s.decomposedStringWithCanonicalMapping.uppercaseString;
+        return [upper stringByFoldingWithOptions:NSCaseInsensitiveSearch locale:nil].decomposedStringWithCanonicalMapping;
     };
     return [plain(a) isEqualToString:plain(b)];
 }
