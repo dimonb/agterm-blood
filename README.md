@@ -101,7 +101,7 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
-| Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` `window.remote.open` `.reconnect` `.dismiss` `session.detach` `.reattach` `workspace.detach` `.reattach` |
+| Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` `session.lead` `window.remote.open` `.reconnect` `.dismiss` `session.detach` `.reattach` `workspace.detach` `.reattach` |
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
 | Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` `.density` `.workspace-weight` `.flagged-layout` `.projection.set` `.projection.show` `.projection.delete` |
 | Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
@@ -113,6 +113,10 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 | Field | |
 |---|---|
 | `foreground` `foregroundShell`, and with `split` in front | The arguments of the program in front of a pane, or the name of the shell when that is a shell. Neither when macOS does not let them be read, as with `top` and `sudo`, nor while the app has no connection to the shell: for a moment after a start, and when the shell is gone until the session is shown. A program that gave itself a title shows that instead. An attached session shows its `ssh` |
+| `lead` | `leader` or `follower`, for a pane that a holder keeps: whether [this Mac's window sizes it](#sessions-on-other-macs). Missing for a shell started by a version without it |
+| `reconnect` `attachWaiting` `attachEnded` | Of a pane of another Mac that has no connection: `failures` in a row and the `reason`; it waits for its host to start it; it ended there |
+| `originPaneID` | The id that pane has on its Mac. In a remote window the session and pane ids are the host's already |
+| `operations` of a window's `remote`, `pending` of its sessions | Actions on their way to the host, `pending`, or with an `unknown` outcome |
 | `backedByZmx` | Whether a holder keeps the shell, so that it [outlives the app](#shells-outlive-the-app): for a session, all its panes |
 | `commandWait` `splitCommandWait` | The pane was made for a command with `--wait`, and stays when that ends |
 | `pendingMessages`, `scratchPendingMessages` | Messages not acknowledged yet. For a pane of another Mac, those waiting there at its last report |
@@ -151,7 +155,7 @@ leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
-own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
+own link between Macs, which this app replaces: `zmx.present` `catalog.subscribe`
 `session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`.
 
 ## Title bar
@@ -477,7 +481,16 @@ palette, or use the CLI:
 - Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too. An info line
   or a HUD of this Mac goes before the host's, and a HUD leaves when its time is over there. One over a pane lies over
   the same terminal here, on whichever side that stands, or over the whole session when it is not on screen; over a
-  terminal of this Mac it always has its frame. The terminal takes the size of whoever typed last.
+  terminal of this Mac it always has its frame.
+- One window at a time leads in a pane: the terminal has its size, and only it types. The others show a cover, "In use
+  from another Mac" or "In use on the Mac it runs on". Any key or a click there takes the lead, and that key does not
+  reach the program; the next one does. `session lead` does the same. Attaching a session, opening a remote window, and
+  what you create, reopen, split or restart from here take the lead at once. A connection that comes back, a restarted app
+  and a reopened window take back only a lead they had, if nobody used the pane since. Who leaves gives the lead to
+  whoever still watches. A Mac that sleeps or drops off the net keeps it until its ssh connection ends or somebody else
+  takes it, whichever is first. On the Mac the session runs on `session type`, `session text` and `surface cursor` work
+  under the cover as well, elsewhere they are refused. A shell started by a version without this knows no lead: there the
+  terminal has the size of whoever typed last, until it is restarted.
 - Each notification of the session counts here once: through the pane, or by that Mac's next report when the pane was
   not connected, still logging in or has ended. Those sent before the row was attached, or while the whole link was down, do
   not count. A row closed here and brought back counts what came meanwhile, as long as the link stayed up: the
@@ -521,8 +534,13 @@ A remote window shows a whole window of another Mac: `agtermctl window remote op
 workspace ▸ Open Remote Window…, or pick it in the command palette. Creating, copying, renaming, moving, flagging and
 closing sessions and workspaces there act on that Mac, and so does swapping the panes of a session; its own changes show
 up here. ⌘W and Detach only hide a session here and leave it running; Detached Sessions… or `session reattach` brings it
-back, and Terminate ends it. Detached ones also show while the window over there has no others. While the Mac can't be
-reached the last sidebar stays, with the reason on top.
+back, and Terminate ends it. Detached ones also show while the window over there has no others. What an undo or Recently
+Closed brings back shows up in the sidebar and is not selected.
+
+While the Mac can't be reached the last sidebar stays, with the reason on top and in a strip over the terminals. After a
+login that the ssh agent refused that strip has Retry, as `window remote reconnect`. When the answer to an action is lost,
+nobody knows whether it was done: a strip counts those, and the host is asked about each as soon as it answers. One it
+never got is given up and will not run later. Dismiss, or `window remote dismiss`, drops the count.
 
 A page that is a session there shows in the remote window too, and as a companion under an attached row, in a view of
 its own on this Mac: it is loaded and scrolled here, and what is typed into it stays here. In a remote window ⌘W hides
