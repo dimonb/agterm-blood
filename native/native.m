@@ -961,7 +961,7 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
     return 0;
 }
 
-/// Whether any of the window can be seen. The first call begins to end the wait for events when that changes.
+/// 1 when any part of the window can be seen, 0 when none, 2 for one that is not known. The first call begins to end the wait for events when that changes.
 uint64_t agb_window_seen(uint64_t win) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -972,7 +972,8 @@ uint64_t agb_window_seen(uint64_t win) {
         }];
     });
     NSWindow *w = [g_windows objectForKey:@(win)];
-    return !w || (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    if (!w) return 2;
+    return (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
 
 uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t ident, uint64_t flags,

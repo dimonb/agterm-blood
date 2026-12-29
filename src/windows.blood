@@ -455,6 +455,8 @@ priv fn bt_dispatch_pane_actions(
     for act in move drained {
         let .Some((wi, pi)) = bt_pane_at(app, win_id, pane_id) else { break }
         let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+        // The answer to a question of the program is between the two, and a title that is another one marks the window.
+        if !(act is ui.terminal.PaneAction.SendBytes(_)) && !(act is ui.terminal.PaneAction.TitleChanged(_)) { app.news = true }
         match move act {
             .SendBytes(bytes) => {
                 bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
@@ -1704,6 +1706,8 @@ priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.Windo
 
 priv fn bt_show_window(mut win: BtWin) needs { ui.WindowHost, std.sys.Clock } {
     win.dock = .Some((false, std.sys.Clock.now()))
+    // What macOS says now may still be about the time before.
+    win.met = false
     if !win.hidden { win.sh.set_visible(true) }
 }
 
@@ -1717,7 +1721,8 @@ priv fn bt_raise_for_script(mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u6
 }
 
 /// A hidden window's frame never reaches a screen, so its submit never reads as finished.
-priv fn bt_submit_pending(win: BtWin) -> bool { !win.hidden && win.sh.has_pending_submit() }
+/// One that nobody can see gets its frame later.
+priv fn bt_submit_pending(win: BtWin) -> bool { !win.hidden && !win.away && win.sh.has_pending_submit() }
 
 /// Scrolls the sidebar just far enough to show the row of the current workspace.
 priv fn bt_reveal_place(mut win: BtWin) {
@@ -1758,7 +1763,47 @@ priv fn bt_cursor_blinks(p: ui.terminal.PaneState) -> bool {
     if p.snap.cursor is .Visible { blink, .. } { blink } else { false }
 }
 
+/// Looks whether the window is all behind others, in the Dock or in another space. macOS ends the wait when that changes, and
+/// `bt_wait_turn` looks again each time it wakes, so a change that is not told is found after `bt_CALM_POLL_MS` at the latest.
+priv fn bt_look_away(mut win: BtWin) needs { NvSys } { win.away = bt_is_away(mut win, NvSys.window_seen(win.model.win_id)) }
+
+/// Whether `told`, see `NvSys.window_seen`, means that nobody can see the window. In doubt it counts as seen: before its first
+/// frame, before it is shown, and until macOS once said, since then or since it got the focus, that it can be seen.
+priv fn bt_is_away(mut win: BtWin, told: u64) -> bool {
+    if told == 1u64 { win.met = true }
+    told == 0u64 && win.met && !win.hidden && win.has_presented && !win.first_frame && !win.pending_show
+}
+
+/// Draws a window whose last frame is an old one for a picture of it, though not on the screen: that frame stays owed.
+priv fn bt_draw_owed(mut win: BtWin, now_ns: u64) needs { ui.WindowHost, std.sys.Clock, NvSys } {
+    if !win.away && !win.owed { return }
+    // A list that moves by itself is in its place one frame later, and images come one after the other.
+    for _ in 0..8u64 {
+        bt_step_window(mut win, now_ns, true, true)
+        if !win.model.dirty && !bt_seen_panes(win.model).any(|i| win.model.panes[i].state.has_pending_media_sync()) { break }
+    }
+    win.owed = true
+}
+
+/// Leaves out a frame that nobody would see: the window is drawn whole once it can be seen, see `bt_look_away`.
+priv fn bt_owe_frame(mut win: BtWin, seen: [u64]) {
+    win.model.dirty = false
+    win.input_dirty = false
+    for i in seen { win.model.panes[i].state.dirty = false }
+    win.owed = true
+}
+
 priv fn bt_step_present_window(
+    mut win: BtWin,
+    now_ns: u64,
+    offscreen: bool,
+    force_draw: bool,
+) needs { ui.WindowHost, std.sys.Clock, NvSys } {
+    bt_look_away(mut win)
+    bt_step_window(mut win, now_ns, offscreen, force_draw)
+}
+
+priv fn bt_step_window(
     mut win: BtWin,
     now_ns: u64,
     offscreen: bool,
@@ -1786,9 +1831,15 @@ priv fn bt_step_present_window(
         }
     }
     let submit_pending: bool = bt_submit_pending(win)
-    let chrome_dirty: bool = win.model.dirty || win.input_dirty || win.first_frame || win.pending_show || force_draw
+    let chrome_dirty: bool = win.owed || win.model.dirty || win.input_dirty || win.first_frame || win.pending_show || force_draw
     let need_draw: bool = chrome_dirty || any_pane_dirty || (offscreen && !win.has_presented)
     if !need_draw && !submit_pending {
+        return
+    }
+    if win.away && !force_draw && !offscreen && !submit_pending {
+        // The Dock and the list of windows show the title all the same.
+        if win.model.dirty { bt_sync_native_title(mut win) }
+        bt_owe_frame(mut win, seen.view_of())
         return
     }
     if (!offscreen || win.hidden) && !chrome_dirty && !submit_pending && win.has_presented && dm_elapsed_ns(win.last_present_ns, now_ns) < dm_MIN_FRAME_NS {
@@ -1803,6 +1854,7 @@ priv fn bt_step_present_window(
             win.model.look_rev += 1u64
             bt_sync_native_title(mut win)
         }
+        win.owed = false
         win.model.dirty = false
         win.input_dirty = false
         win.first_frame = false
@@ -1851,7 +1903,8 @@ priv fn bt_step_present_window(
             let _ = win.sh.a11y_announce(msg, true)
         }
     }
-    if !offscreen && need_draw {
+    // A picture tells the input method too.
+    if need_draw && (!offscreen || win.away) {
         bt_sync_cursor_and_ime(mut win, true)
     }
 }
