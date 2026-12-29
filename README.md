@@ -661,8 +661,8 @@ and, less exactly, Go, Java, C#, PHP, Ruby, R and GraphQL. These stay plain, sin
 LESS, HTML, XML and property lists, Lua, Perl, Visual Basic, WebAssembly text, Dockerfiles and makefiles. So does a text over
 256 KB, one with a great many colored pieces, and one with colors of its own from a program.
 
-Markdown shows png, jpg, gif and webp pictures from the file's own folder; any other picture is its description. Its
-`<details>` sections fold (`src/folds.blood`); other raw HTML shows as text, and a comment that stands by
+Markdown shows png, jpg, gif and webp pictures from the file's own folder, and looks for up to 256 of them; any other picture
+is its description. Its `<details>` sections fold (`src/folds.blood`); other raw HTML shows as text, and a comment that stands by
 itself not at all. With over 128 KB of raw HTML in a file all of it shows as text. Find, the list and
 `[` and `]` open the sections they lead into.
 

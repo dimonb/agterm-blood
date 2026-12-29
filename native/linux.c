@@ -24,7 +24,7 @@ uint64_t agb_page_run(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)
 void agb_page_send(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
 uint64_t agb_file_mark(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_file_tail(const void *a0, size_t a1, uint64_t a2, uint64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
-uint64_t agb_path_real(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_path_real(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_path_beside(const void *a0, size_t a1, const void *a2, size_t a3, uint64_t a4, uint64_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 void agb_page_files(uint64_t a0, uint64_t a1, uint64_t a2, float a3, float a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 uint64_t agb_path_look(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }

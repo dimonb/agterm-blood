@@ -1507,13 +1507,19 @@ uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint
     }
 }
 
-uint64_t agb_path_real(const uint8_t *path, size_t path_len) {
+/// The folder of the file `first`, whose disk may be read: whoever named the file without a click chose it.
+static NSString *trusted_folder(NSString *first, uint64_t clicked) {
+    char at[PATH_MAX];
+    return !clicked && realpath(first.stringByDeletingLastPathComponent.fileSystemRepresentation, at) ? str((const uint8_t *)at, strlen(at)) : nil;
+}
+
+uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
     g_read = nil;
     @autoreleasepool {
         OFFLINE;
         struct stat st;
         NSString *real = nil, *named = str(path, path_len);
-        Mounts m = mounts_now(nil);
+        Mounts m = mounts_now(trusted_folder(named, clicked));
         BOOL is = walk(named, &m, &real, &st) == kFile && lstat(named.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
         mounts_free(&m);
         if (is) g_read = [real dataUsingEncoding:NSUTF8StringEncoding];
@@ -1531,8 +1537,7 @@ uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t
         OFFLINE;
         struct stat st;
         NSString *first = str(origin, origin_len), *from = nil, *real = nil;
-        char at[PATH_MAX];
-        NSString *trusted = !clicked && realpath(first.stringByDeletingLastPathComponent.fileSystemRepresentation, at) ? str((const uint8_t *)at, strlen(at)) : nil;
+        NSString *trusted = trusted_folder(first, clicked);
         Mounts m = mounts_now(trusted);
         int why = walk(first, &m, &from, &st);
         mounts_free(&m);
