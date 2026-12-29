@@ -60,7 +60,8 @@ blood build --dev bterm.main -o /tmp/bterm
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
 | `transport.blood` | `dm_` / `bt_` | Local PTY launch, `OSC 7` CWD decoding, and shell-integration setup |
 | `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
-| `worker.blood` | `dm_` / `bt_` | Multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
+| `worker.blood` | `bt_` | The worker that has every terminal (`bt_mux_worker_main`), and the step of one pane (`bt_mux_step`) |
+| `wait.blood` | `dm_` / `bt_` | How the worker waits for its panes: a poller on macOS and Linux |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, app state (`BtApp`, `BtWin`) and main loop (`bt_run_app`) |
 | `input.blood` | `bt_` | Keys, mouse, overlays and control messages: `bt_handle_host_event`, `bt_exec_action`, `bt_handle_msg` |
 | `windows.blood` | `bt_` | Opening, laying out, presenting and closing windows, tabs and panes; the quick terminal |
@@ -68,8 +69,9 @@ blood build --dev bterm.main -o /tmp/bterm
 
 ## Notes & limitations
 
-- **PTY worker:** one multiplexed `std.sys.Poll` worker serves every pane on POSIX, with an inline
-  polling fallback on Windows, single-worker pools, failed `Poll` setup, or inline-executed forks.
+- **PTY worker:** one multiplexed `std.sys.Poll` worker serves every pane on macOS and Linux. When it cannot
+  start, the app says why on stderr and exits with `1`; `--demo` runs have no programs and need no worker.
+  How it waits is in `wait.blood` alone; on Windows, which has none yet, a timer can call the same step.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at
   `$XDG_CONFIG_HOME/bterm/config.toml` or `~/.config/bterm/config.toml` (`%APPDATA%\bterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via

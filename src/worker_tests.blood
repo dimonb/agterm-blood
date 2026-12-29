@@ -55,8 +55,8 @@ test "a pane that always has more to read does not keep the others waiting" {
         let poller: std.sys.Poller = std.sys.Poll.open()?
         let waker: std.sys.Waker = poller.waker(bt_MUX_WAKER_TOKEN)?
         defer std.sys.Waker.release(move waker)
-        let shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>> = bt_mux_new_shared(move poller, 0u64)
-        defer bt_mux_release_shared(move shared)
+        let shared: BtMuxHub = bt_hub_new(move poller)
+        defer bt_hub_release(move shared)
         let .Some(file) = wkt_file("${dir}/flood", 64u64) else { assert false; return }
         bt_mux_push_cmd(shared, waker, BtMuxCmd.Add { mux_id: 1u64, local: io_of_link(HdLink { wire: hd_wire(move file), secret: false, exit: .None }) })
         let .Some(pair) = wkt_pair() else { assert false; return }
@@ -67,7 +67,7 @@ test "a pane that always has more to read does not keep the others waiting" {
         let (since, before): (u64, u64) = (std.sys.Clock.now(), 0u64)
         let parent_tid: u64 = std.perf.thread_id()
         scope {
-            let worker = fork { bt_mux_worker_main(parent_tid, shared.share()) }
+            let worker = fork { bt_mux_worker_main(parent_tid, bt_hub_share(shared)) }
             // The output is taken as fast as it is read, so that the first pane is never told to wait.
             while !heard && !ended && dm_elapsed_ns(since, std.sys.Clock.now()) < 10_000_000_000u64 {
                 for ev in bt_mux_drain_events(shared, waker) {
@@ -99,14 +99,125 @@ test "what is sent on a broken connection waits, each send by itself" {
         let .Some(pair) = wkt_pair() else { assert false; return }
         let WktPair { here, there } = move pair
         std.os.close_quiet(move there)
-        let slot: BtMuxSlot = BtMuxSlot {
-            mux_id: 1u64, local: io_of_link(HdLink { wire: hd_wire(move here), secret: false, exit: .None }), tx_buf: std.bytes.Bytes.new(), tx_off: 0u64,
-            fd: -1i32, reg_state: 0u8, ready: true, quiet: false, busy_ns: 0u64, draining: false, closed_sent: false, last_pw: false, last_pw_check_ns: 0u64,
-        }
+        let slot: BtMuxSlot = bt_mux_slot(1u64, io_of_link(HdLink { wire: hd_wire(move here), secret: false, exit: .None }), 0u64)
         for text in ["\x1b[<0;10;5M", "ls", "\r"] { bt_mux_send_tx_slot(mut slot, std.bytes.of_str(text)) }
         let BtMuxSlot { local, left, tx_buf, .. } = move slot
         io_release(move local)
         assert tx_buf.len() == 0u64 && left.len() == 3u64
         assert std.bytes.eq(left[0u64].view_of(), std.bytes.of_str("\x1b[<0;10;5M")) && std.bytes.eq(left[2u64].view_of(), std.bytes.of_str("\r"))
     }
+}
+
+/// Each event in a word or two, and output with its text.
+priv fn wkt_told(events: [BtMuxEvent]) -> str {
+    let all: Vec<str> = Vec.new<str>()
+    for ev in events {
+        all.push(match ev {
+            .Output { mux_id, bytes } => "${mux_id}:${bytes.clone().into_str_lossy()}",
+            .StreamClosed { .. } => "closed",
+            .Exited { exit_status, .. } => "exited ${dm_exit_status_to_u8(exit_status)}",
+            .Lost { .. } => "lost",
+            _ => "other",
+        })
+    }
+    std.text.join(all, ", ")
+}
+
+test "output goes behind that of the same pane while there is room, by the byte and by the event" {
+    let out: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+    bt_mux_push_output(mut out, 1u64, std.bytes.of_str(""))
+    bt_mux_push_event(mut out, wkt_out(1u64, ""))
+    assert out.is_empty()
+    bt_mux_push_output(mut out, 1u64, std.bytes.of_str("a"))
+    bt_mux_push_event(mut out, wkt_out(1u64, "b"))
+    bt_mux_push_output(mut out, 1u64, std.bytes.of_str("c"))
+    bt_mux_push_event(mut out, wkt_out(2u64, "d"))
+    bt_mux_push_event(mut out, BtMuxEvent.StreamClosed { mux_id: 2u64 })
+    bt_mux_push_output(mut out, 2u64, std.bytes.of_str("e"))
+    assert wkt_told(out.view_of()) == "1:abc, 2:d, closed, 2:e"
+    let full: str = "x".repeat(bt_MUX_COALESCE_MAX_BYTES - 1u64)
+    bt_mux_push_output(mut out, 2u64, std.bytes.of_str(full))
+    assert out.len() == 4u64
+    bt_mux_push_output(mut out, 2u64, std.bytes.of_str("f"))
+    bt_mux_push_event(mut out, wkt_out(2u64, "g"))
+    assert out.len() == 5u64 && (out[4u64] is .Output { bytes, .. }) && bytes.len() == 2u64
+}
+
+test "a pane goes from its first word to its end by steps alone, called by a timer" {
+    provide { TsReal } {
+        let s: ui.terminal.LocalSession = ui.terminal.LocalSession.spawn("/bin/sh", ["-c", "printf 'one '; read -r x; printf \"two $$x\"; exit 3"], "", vt.GridSize.new(24u64, 80u64))?
+        let slot: BtMuxSlot = bt_mux_slot(7u64, io_of_pty(move s), 0u64)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+        let (since, typed, read, next): (u64, bool, u64, BtMuxNext) = (std.sys.Clock.now(), false, 0u64, .Rest)
+        while next != .Ended && dm_elapsed_ns(since, std.sys.Clock.now()) < 10_000_000_000u64 {
+            slot.ready = true
+            let (got, now): (u64, BtMuxNext) = bt_mux_step(mut slot, 0u64, std.sys.Clock.now(), mut rx, mut out)
+            read += got
+            next = now
+            if read >= 4u64 && !typed { typed = true; bt_mux_send_tx_slot(mut slot, std.bytes.of_str("go\n")) }
+            dm_sleep_backoff_ms(1u64)
+        }
+        let BtMuxSlot { local, .. } = move slot
+        io_release(move local)
+        let text: str = wkt_told(out.view_of())
+        assert next == .Ended && text.starts_with("7:one ") && text.contains("two go") && text.ends_with("exited 3")
+    }
+}
+
+test "a pane is not read while the app has too much of it, and one whose holder went keeps what it was sent" {
+    provide { TsReal } {
+        std.sys.Process.ignore_sigpipe()
+        let .Some(pair) = wkt_pair() else { assert false; return }
+        let WktPair { here, there } = move pair
+        let slot: BtMuxSlot = bt_mux_slot(1u64, io_of_link(HdLink { wire: hd_wire(move here), secret: false, exit: .None }), 0u64)
+        let w: HdWire = hd_wire(move there)
+        hd_send_output(mut w, std.bytes.of_str("text"))
+        hd_flush(mut w)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+        let full: (u64, BtMuxNext) = bt_mux_step(mut slot, bt_MUX_MAX_RX_PER_PANE, 0u64, mut rx, mut out)
+        assert full.0 == 0u64 && full.1 == .Rest && slot.ready && out.is_empty()
+        let read: (u64, BtMuxNext) = bt_mux_step(mut slot, 0u64, 0u64, mut rx, mut out)
+        assert read.0 == 4u64 && read.1 == .Rest && !slot.ready && wkt_told(out.view_of()) == "1:text"
+        // Nobody said that there is more, so nobody looks.
+        hd_send_output(mut w, std.bytes.of_str("more"))
+        hd_flush(mut w)
+        assert bt_mux_step(mut slot, 0u64, 0u64, mut rx, mut out).0 == 0u64
+        mtt_drop(move w)
+        slot.ready = true
+        let last: (u64, BtMuxNext) = bt_mux_step(mut slot, 0u64, 0u64, mut rx, mut out)
+        assert last.0 == 4u64 && last.1 == .Lost && wkt_told(out.view_of()) == "1:textmore, lost"
+        slot.tx_buf.push_bytes(std.bytes.of_str("sent"))
+        slot.tx_off = 2u64
+        bt_mux_leave(mut slot.left, std.bytes.of_str("later"))
+        let BtMuxAdrift { mux_id, left } = bt_mux_cast_off(mut slot)
+        assert mux_id == 1u64 && left.len() == 2u64
+        assert std.bytes.eq(left[0u64].view_of(), std.bytes.of_str("nt")) && std.bytes.eq(left[1u64].view_of(), std.bytes.of_str("later"))
+        let BtMuxSlot { local, .. } = move slot
+        io_release(move local)
+    }
+}
+
+/// A system that lets the app run one thread at a time.
+priv layer WktOneThread: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1u64 }
+    ..
+}
+
+test "without a thread for its terminals the app says so and ends with 1" {
+    provide { TsApp } { provide { DmHostPostSys, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        let rc: u8 = provide { WktOneThread } { bt_run_with_worker(mut app, dm_parse_args(["--serve"])) }
+        assert rc == 1u8 && app.wins.len() == 1u64
+        let said: str = std.sys.Stdio.Capture.stderr_text()?
+        assert said.starts_with("agterm-blood: ") && said.contains("BLOOD_THREADS=2") && std.text.lines(said).len() == 1u64 && said.ends_with("\n")
+        // A fork that runs right here would never come back from the worker's loop.
+        let hub: BtMuxHub = bt_hub_new(std.sys.Poll.open()?)
+        assert !bt_mux_no_thread(hub)
+        bt_mux_worker_main(std.perf.thread_id(), bt_hub_share(hub))
+        assert bt_mux_no_thread(hub)
+        bt_hub_release(move hub)
+    } }
 }

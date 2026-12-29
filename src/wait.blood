@@ -1,0 +1,218 @@
+/// Waiting for descriptors: the poller as the app's threads and the holders use it, and how the worker of the terminals waits.
+namespace bterm
+
+priv fn dm_close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll, std.Log } {
+    try {
+        std.sys.Poll.close(mut poller)?
+    } catch {
+        err => dm_report_io("PTY poller close failed", err),
+    }
+}
+
+priv fn dm_poll_wait(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+    mut reported_err: bool,
+) -> bool needs { std.sys.Poll, std.Log } {
+    try {
+        let _ = std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
+        true
+    } catch {
+        err => {
+            if !reported_err {
+                reported_err = true
+                dm_report_io("PTY poller wait failed", err)
+            }
+            false
+        }
+    }
+}
+
+priv fn dm_sleep_backoff_ms(ms: u64) needs { std.sys.Clock } {
+    if ms > 0u64 {
+        let max_ms: u64 = (std.i64.MAX / 1_000_000i64).to_u64()
+        let clamped: u64 = if ms > max_ms { max_ms } else { ms }
+        std.sys.Clock.sleep(std.time.millis(clamped.to_i64()))
+    }
+}
+
+// `want` / `current`: 0 = none, 1 = readable, 2 = readable | writable, 3 = writable (read paused).
+priv fn dm_deregister_pty_watch(mut poller: std.sys.Poller, pty_fd: i32) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.deregister(mut poller, pty_fd)?
+        true
+    } catch {
+        err => err.kind is std.sys.IoKind.NotFound,
+    }
+}
+
+/// Watch state used when `Poll.modify` and its fallback `Poll.deregister` both fail so kernel
+/// registration is uncertain (Darwin drops both filters; Linux preserves the old one). Forces a
+/// deregister-before-register retry even if `want` returns to the pre-failure state.
+priv const dm_WATCH_UNKNOWN: u8 = 4u8
+
+/// Returns `true` if `current` retains a read or write interest that `want` no longer requests.
+/// Watch states: `0` = none, `1` = read, `2` = read+write, `3` = write, `4` = unknown.
+priv fn dm_watch_has_unwanted(current: u8, want: u8) -> bool {
+    if current == dm_WATCH_UNKNOWN {
+        return want != 2u8
+    }
+    let cur_r: bool = current == 1u8 || current == 2u8
+    let cur_w: bool = current == 2u8 || current == 3u8
+    let want_r: bool = want == 1u8 || want == 2u8
+    let want_w: bool = want == 2u8 || want == 3u8
+    (cur_r && !want_r) || (cur_w && !want_w)
+}
+
+priv fn dm_sync_pty_watch_token(
+    mut poller: std.sys.Poller,
+    pty_fd: i32,
+    token: std.sys.Token,
+    want: u8,
+    mut current: u8,
+) -> bool needs { std.sys.Poll } {
+    if pty_fd < 0i32 || want == current {
+        return want == 0u8 || current == want
+    }
+    if current == dm_WATCH_UNKNOWN {
+        if !dm_deregister_pty_watch(mut poller, pty_fd) {
+            return false
+        }
+        current = 0u8
+        if want == 0u8 {
+            return true
+        }
+    }
+    let interest: std.sys.Interest = if want == 2u8 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want == 3u8 {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let was_modify: bool = want != 0u8 && current != 0u8
+    let ok: bool = if want == 0u8 {
+        dm_deregister_pty_watch(mut poller, pty_fd)
+    } else {
+        try {
+            if current == 0u8 {
+                std.sys.Poll.register(mut poller, pty_fd, token, interest)?
+            } else {
+                std.sys.Poll.modify(mut poller, pty_fd, token, interest)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if ok {
+        current = want
+        return true
+    }
+    // Darwin `Poll.modify` drops both filters on error while Linux `epoll` keeps the old watch.
+    // Clear to `0` once deregister confirms removal (or `NotFound`); otherwise mark unknown so
+    // the next call retries deregister-then-register even if `want` reverts to the old state.
+    if was_modify {
+        current = if dm_deregister_pty_watch(mut poller, pty_fd) { 0u8 } else { dm_WATCH_UNKNOWN }
+    }
+    false
+}
+
+/// What the poller watches for one pane: its descriptor, below 0 when it has none, and for what, as `dm_sync_pty_watch_token` counts.
+@derive(Copy)
+priv struct BtWatch {
+    fd: i32,
+    state: u8 = 0u8,
+}
+
+/// How the worker waits for its panes, and the only part of it that knows on what. Here a poller tells which descriptors are ready, on
+/// macOS and Linux. A system whose terminals are pipes that can only be asked needs another one: a timer that calls every pane ready.
+priv struct BtWait {
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    reported: bool = false,
+    /// The poller does not tell of one of the panes, so all are looked at every `bt_MUX_SHORT_POLL_NS`.
+    blind: bool = false,
+    /// The poller still tells of something that is not wanted any more, which would end every wait at once.
+    noisy: bool = false,
+}
+
+/// What the worker is to wait with and what wakes it, or why there is none.
+priv fn bt_wait_open() -> Result<(std.sys.Poller, std.sys.Waker), str> needs { std.sys.Poll, std.Log } {
+    if std.os.target_os() >= 2u8 { return .Err("no way to wait for terminals on this system") }
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poller) = move opened else { return .Err("cannot open the poller of the terminals") }
+    let made: Result<std.sys.Waker, std.sys.IoError> = try poller.waker(bt_MUX_WAKER_TOKEN)
+    match move made {
+        .Ok(waker) => .Ok((move poller, move waker)),
+        .Err(_) => {
+            dm_close_poller(mut poller)
+            .Err("cannot open the poller of the terminals")
+        }
+    }
+}
+
+priv fn bt_wait_new(move poller: std.sys.Poller) -> BtWait {
+    BtWait { poller: move poller, events: Vec.with_capacity<std.sys.PollEvent>(16u64) }
+}
+
+/// A pane goes, and its descriptor is about to be closed.
+priv fn bt_wait_forget(mut wait: BtWait, watch: BtWatch) needs { std.sys.Poll } {
+    if watch.fd >= 0i32 && watch.state != 0u8 { let _ = dm_deregister_pty_watch(mut wait.poller, watch.fd) }
+}
+
+/// Brings what the poller watches in step with the panes. `queued` is the output that the app has yet to parse: a pane with too much of
+/// it is not read, so nothing is to tell of more.
+priv fn bt_wait_follow(mut wait: BtWait, mut slots: Vec<BtMuxSlot>, queued: Vec<(u64, u64)>) needs { std.sys.Poll } {
+    wait.blind = false
+    wait.noisy = false
+    let any_full: bool = false
+    for q in queued { if q.1 >= bt_MUX_MAX_RX_PER_PANE { any_full = true } }
+    for i in 0..slots.len() {
+        let id: u64 = slots[i].mux_id
+        let full: bool = any_full && bt_mux_get_queued(queued, id) >= bt_MUX_MAX_RX_PER_PANE
+        let writes: bool = bt_mux_has_tx(slots[i])
+        let want: u8 = if slots[i].draining { 0u8 } else if full { if writes { 3u8 } else { 0u8 } } else if writes { 2u8 } else { 1u8 }
+        let watch: BtWatch = slots[i].watch
+        if watch.fd < 0i32 {
+            slots[i].ready = true
+            if !slots[i].draining { wait.blind = true }
+            continue
+        }
+        let ok: bool = dm_sync_pty_watch_token(mut wait.poller, watch.fd, std.sys.Token { raw: bt_MUX_PANE_TOKEN_BASE + id }, want, mut watch.state)
+        slots[i].watch = watch
+        if ok { continue }
+        slots[i].ready = true
+        wait.blind = true
+        if dm_watch_has_unwanted(watch.state, want) { wait.noisy = true }
+    }
+}
+
+/// Marks the panes that the poller told of.
+priv fn bt_wait_mark(mut wait: BtWait, mut slots: Vec<BtMuxSlot>) {
+    for e in wait.events { for k in 0..slots.len() { if bt_MUX_PANE_TOKEN_BASE + slots[k].mux_id == e.token.raw { slots[k].ready = true } } }
+    wait.events.clear()
+}
+
+/// Looks which panes have something, without waiting.
+priv fn bt_wait_look(mut wait: BtWait, mut slots: Vec<BtMuxSlot>) needs { std.sys.Poll, std.Log } {
+    let _ = dm_poll_wait(mut wait.poller, mut wait.events, .Some(0u64), mut wait.reported)
+    bt_wait_mark(mut wait, mut slots)
+}
+
+/// Waits until a pane has something, the worker is woken, or `most_ns` have passed.
+priv fn bt_wait_for(mut wait: BtWait, mut slots: Vec<BtMuxSlot>, most_ns: Option<u64>) needs { std.sys.Poll, std.Log, std.sys.Clock } {
+    if wait.noisy {
+        dm_sleep_backoff_ms(bt_MUX_SHORT_POLL_NS / 1_000_000u64)
+        return
+    }
+    let most: Option<u64> = if wait.blind { .Some(std.num.min(most_ns ?? bt_MUX_SHORT_POLL_NS, bt_MUX_SHORT_POLL_NS)) } else { most_ns }
+    if !dm_poll_wait(mut wait.poller, mut wait.events, most, mut wait.reported) { dm_sleep_backoff_ms(20u64) }
+    bt_wait_mark(mut wait, mut slots)
+}
+
+priv fn bt_wait_close(move wait: BtWait) needs { std.sys.Poll, std.Log } {
+    let BtWait { poller, .. } = move wait
+    dm_close_poller(mut poller)
+}
