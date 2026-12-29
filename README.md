@@ -569,9 +569,8 @@ palette, or use the CLI:
     agtermctl session new --remote studio.local
 
 - ssh has to log in without asking: a login that needs a password, a passphrase or a word about a host key fails, and
-  the pane shows ssh's message. The same goes for a jump host, unless the app has a program in `SSH_ASKPASS` that asks
-  for it. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or `/opt/homebrew/bin`, or
-  `AgtermBlood.app` in `/Applications` or `~/Applications`.
+  the pane shows ssh's message. The same goes for a jump host. The host needs `agterm-blood` in `~/.local/bin`,
+  `/usr/local/bin` or `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too. An info line
   or a HUD of this Mac goes before the host's, and a HUD leaves when its time is over there. One over a pane lies over
   the same terminal here, on whichever side that stands, or over the whole session when it is not on screen; over a
