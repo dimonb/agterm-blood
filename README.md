@@ -306,7 +306,7 @@ that for the session that `--target` names, in its first terminal, or with `--pa
 `tree` has the sizes as `fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with
 the session, and a new split, scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the
 settings. A change of that one, and Reload Config, give it to every terminal, those of closed windows too. In a
-dashboard with a size of its own they change the size of the cell, see [Dashboard](#dashboard).
+dashboard with a size of its own the keys and `font` change the size of the cell, see [Dashboard](#dashboard).
 
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
@@ -802,10 +802,11 @@ size of their cells.
 
 With `--auto-size`, as ⌘⇧G opens it, or `--font-size` the text of all cells has a size of the grid's own. ⌘+, ⌘− and
 `font` then change one cell, that of the terminal in focus or of the one they name, whichever cell is highlighted, and ⌘0
-and `font reset` bring back the size of the grid. `tree` has the size of the cell while the dashboard is open. A cell keeps
-its size when others come or go, and when `dashboard` is called again with the same font option. The terminal has its own
-size again once the dashboard closes. Without a size of its own the dashboard shows the terminals in theirs, and the keys
-change that.
+and `font reset` bring back the size of the grid. A terminal that is not in the grid changes its own size, as without a
+dashboard. `tree` has the size of the cell while the dashboard is open. A cell keeps its size when others come or go, and
+when `dashboard` is called again with the same font option. Another font size in the settings, and Reload Config, bring all
+cells back to the size of the grid. The terminal has its own size again once the dashboard closes. Without a size of its own
+the dashboard shows the terminals in theirs, and the keys change that.
 
 ## Keys, commands and hooks
 
