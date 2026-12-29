@@ -306,7 +306,7 @@ that for the session that `--target` names, in its first terminal, or with `--pa
 `tree` has the sizes as `fontSize`, `splitFontSize` and `scratchFontSize`. The size of the first terminal is saved with
 the session, and a new split, scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the
 settings. A change of that one, and Reload Config, give it to every terminal, those of closed windows too. In a
-dashboard with a size of its own the new size shows when that closes.
+dashboard with a size of its own they change the size of the cell, see [Dashboard](#dashboard).
 
 **Select Theme…** in the View menu and the palette, or `select_theme` in `keymap.conf`, lists the themes with a search. The
 terminals show the selected one at once; Return keeps it, and any other way to close the list brings the old one back. While
@@ -800,6 +800,13 @@ Forward are in the strip, and in `session overlay navigate`. `session overlay re
 highlight, Enter or a click goes to that session and pane, Esc leaves. While it is open its terminals have the
 size of their cells.
 
+With `--auto-size`, as ⌘⇧G opens it, or `--font-size` the text of all cells has a size of the grid's own. ⌘+, ⌘− and
+`font` then change one cell, that of the terminal in focus or of the one they name, whichever cell is highlighted, and ⌘0
+and `font reset` bring back the size of the grid. `tree` has the size of the cell while the dashboard is open. A cell keeps
+its size when others come or go, and when `dashboard` is called again with the same font option. The terminal has its own
+size again once the dashboard closes. Without a size of its own the dashboard shows the terminals in theirs, and the keys
+change that.
+
 ## Keys, commands and hooks
 
 ⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
@@ -964,6 +971,6 @@ remote window takes no folders, as its sessions run on the other Mac.
 - What runs again after a start is typed as zsh, bash and fish read it, also in elvish and nushell, so there an argument
   with a quotation mark in it may not come out the same.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
-- The captions of the dashboard do not pulse, and ⌘+ and ⌘− do not change its cells while it has a font size of its own.
+- The captions of the dashboard do not pulse.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.
