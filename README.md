@@ -628,6 +628,30 @@ palette, or use the CLI:
   `session restart` ends and starts the shell there and wants the pane named, with `--pane left|right` or `--pane-id`; the
   pane here connects again at once and takes the lead. All of this needs the connection: nothing starts here instead, and
   when that Mac gave no answer a message says that nobody knows whether it was done. Nothing is asked twice.
+- A question (`ask open`) or a picker (`pick open`) for a session shows on the attached Mac that leads the pane it is about,
+  or the main pane when it is about the session, and says "Asked by HOST" there. Where no attached Mac leads, the first one
+  that attached the session has it, and when the pane is used on its own Mac it stays there. An open one follows the lead,
+  and what was typed or chosen in it so far does not come along. The answer goes back to the caller as always; Escape is an
+  answer too. When the session has another question on that Mac already, the question is back where it was asked. When the Mac
+  goes away, the next attached one has it, or it is back too; without a place there it ends as cancelled with the reason
+  `presentation-lost`. On a Mac with `--serve` it waits until another one can show it. A Mac that says nothing for 30
+  seconds counts as gone, one whose ssh ends at once.
+- Such a question does not come up while you type, only a second and a half later. A `gui` one waits until its session
+  is on screen, a picker until any session of the same Mac is, and both for the end of another dialog and until you
+  leave the quick terminal. A message says that something waits, at most every 30 seconds per Mac. A picker that comes
+  up by itself takes no answer for half a second, as a question does.
+- What you type for one Mac does not go to another: no question comes up over a program that runs on this Mac, such as
+  an overlay over a session of the other one. One that is out of sight there goes down again, with what was typed in it.
+- None comes up over a page either, and one that is open goes down when a page opens under it. A question waits until no
+  page lies over its session or in a pane of it, a picker until a session of that Mac without a page is in front. A question
+  of the terminal style about one pane minds only a page over that pane. A strip over the other Mac's page says who asks and
+  what, and all you type goes to the page. Where a page of this Mac has the keyboard there is no strip. A host with
+  `--serve` refuses a question for a session that is a page.
+- One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
+- In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
+  no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
+  other Macs that show it. The sound for a new blocked status plays on the same Mac as a question about the pane would show,
+  and only there: it is that Mac's own setting, so with none set there it is silent. A sound named with `--sound` always plays on the session's own Mac.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
@@ -767,8 +791,8 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
-Web views lie above all that the app draws, so a page gets holes where a HUD, a floating overlay or a strip of a remote
-window is over it. A click on the HUD goes to the page, and with ⌘ to the link there. One on a strip is for the strip.
+Web views lie above all that the app draws, so a page gets holes where a HUD, a floating overlay or a strip of another
+Mac is over it. A click on the HUD goes to the page, and with ⌘ to the link there. One on a strip is for the strip.
 Behind a floating overlay a page is dimmed, and keys, clicks and drops do not reach it.
 
 Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
@@ -931,6 +955,9 @@ Arithmetic of any kind runs what is in a value even inside quotes, for example `
 or the offset in `${V:…}`: compare with `[ … -gt … ]`.
 
 What another Mac lists is taken only with proper ids for its windows, workspaces and sessions; any other listing is refused.
+Its questions are read by the rules for those of a script here, their text is shown plain, and an answer goes to that Mac
+only. In the same way a host takes from an attached Mac only an answer that its question can have, for a question that Mac
+has at that moment.
 
 `AGT_SESSION_PWD` is the pane's directory, and the command starts there when that is a directory on this Mac, else in the
 home folder. For a session of another Mac it is a path there, at first the one which that Mac lists for the session.
@@ -990,7 +1017,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
   `command` with arguments.
 - `agbloodctl` refuses `--op-id` and `--attach-pending`.
-- A picker of a session that another Mac shows opens on this Mac only.
+- An overlay, a program or a page, over a session that another Mac shows opens on the session's own Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
 - With no window open and a hotkey for the quick terminal in the settings, that one starts its shell at once, at home, and

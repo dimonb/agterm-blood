@@ -1,9 +1,9 @@
 /// The small processes behind sessions attached from another Mac. They are this same binary.
 ///
 /// On the host, started by ssh: `__attach` shows a kept shell in ssh's terminal, `__ctl` passes one
-/// request to the app there, `__follow` prints what the app offers whenever it changes.
+/// request to the app there, `__follow` prints what the app offers whenever it changes, and passes on what it is told.
 /// On this Mac: `__fetch` runs one request over ssh and hands the answer to the app, `__watch` keeps a
-/// `__follow` running and connects again when it drops.
+/// `__follow` running and connects again when it drops, and `__feed` writes to it what the app here has to say.
 namespace bterm
 
 priv const FR_CONNECT_TIMEOUT: str = "10"
@@ -109,20 +109,103 @@ priv fn fr_dated(line: str) -> str needs { std.sys.Clock } {
     "{\"now\":${std.sys.Clock.now()},${whole[1u64..whole.len()]}"
 }
 
-/// `__follow`: a `zmx.tree` answer per line until stdout closes.
-priv fn fr_follow_main() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+/// The longest line of the other Mac that is read, and how often `__feed` writes one to show that the link lives.
+priv const FR_MAX_SAYS: u64 = 400_000u64
+priv const FR_PULSE_MS: i32 = 5_000i32
+
+/// Takes the whole lines out of what came from the other Mac. The last one that says something is the state there; `{}` is
+/// only a sign of life.
+priv fn fr_said(mut rx: std.bytes.Bytes, mut says: str) {
+    let from: u64 = 0u64
+    for i in 0..rx.len() {
+        if rx.view_of()[i] != 0x0Au8 { continue }
+        let line: str = std.text.from_utf8_lossy(rx.view_of()[from..i]).trim().clone()
+        from = i + 1u64
+        if line.starts_with("{\"") { says = line }
+    }
+    if from == 0u64 { return }
+    let rem: u64 = rx.len() - from
+    rx.copy_within(0u64, from, rem)
+    rx.truncate(rem)
+}
+
+/// `__follow`: a `zmx.tree` answer per line, and the way for what the other Mac says of itself, a line of JSON each time. It
+/// ends with stdout or stdin, or when nothing came for `WK_SILENT_NS`. The app here knows that Mac by the name made here.
+priv fn fr_follow_main() -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } {
     let path: str = ct_socket_path(fr_state_dir())
+    let viewer: str = bt_fresh_id()
     let last: str = ""
     let told: u64 = 0u64
-    loop {
-        let line: str = fr_ask(path, "{\"cmd\":\"zmx.tree\"}") ?? ct_error_line("agterm-blood is not running on this host")
+    let says: str = ""
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let heard: u64 = std.sys.Clock.now()
+    let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
+    let open: bool = true
+    while open {
+        // Said again each time: the app may have been started anew.
+        let ask: str = if says.is_empty() { mn_request("zmx.tree", "", [("viewer", viewer.clone())]) } else { mn_request("zmx.tree", "", [("viewer", viewer.clone()), ("says", says.clone())]) }
+        let line: str = fr_ask(path, ask) ?? ct_error_line("agterm-blood is not running on this host")
         let now: u64 = std.sys.Clock.now()
         if line != last || dm_elapsed_ns(told, now) > FR_BEAT_NS {
-            if !fr_print("${fr_dated(line)}\n") { return 0u8 }
+            if !fr_print("${fr_dated(line)}\n") { break }
             last = line
             told = now
         }
-        dm_sleep_backoff_ms(FR_POLL_MS)
+        if NvSys.wait_two(-1i32, 0u64, FR_POLL_MS.to_i32()) & 1u64 == 0u64 {
+            if dm_elapsed_ns(heard, std.sys.Clock.now()) >= WK_SILENT_NS { open = false }
+            continue
+        }
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.read(0i32, mut std.buf.slice_u8_mut(mut chunk, 0u64, HD_CHUNK))
+        match got {
+            .Ok(n) => { if n <= 0i64 { open = false } else { rx.push_bytes(std.buf.slice_u8(chunk, 0u64, n.to_u64())) } }
+            .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { open = false } }
+        }
+        heard = std.sys.Clock.now()
+        fr_said(mut rx, mut says)
+        if rx.len() > FR_MAX_SAYS { open = false }
+    }
+    let _ = fr_ask(path, "{\"cmd\":\"zmx.tree\",\"args\":{\"viewer\":\"${viewer}\",\"gone\":true}}")
+    0u8
+}
+
+/// The line for the host in an answer to `remote.feed`, "" for a refusal.
+priv fn fr_say(answer: str) -> str {
+    match try std.json.Doc.parse(answer) {
+        .Ok(doc) => if doc.root().get("result") is .Some(r) && r.get("say") is .Some(s) { s.encode() } else { "" },
+        .Err(_) => "",
+    }
+}
+
+/// `__feed SOCKET ID`: writes what the app has to say to the host of the watcher `ID`, a line each time. The app answers when
+/// there is something. Ends with the app, with the watcher, and with ssh, which reads this.
+priv fn fr_feed_main(words: [str]) -> u8 needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.len() < 2u64 { return 2u8 }
+    let first: bool = true
+    loop {
+        let .Some(fd) = kp_connect(words[0u64]) else { return 0u8 }
+        let wire: HdWire = hd_wire(move fd)
+        let ask: str = if first { mn_request("remote.feed", "", [("id", words[1u64].clone()), ("first", "1")]) } else { mn_request("remote.feed", "", [("id", words[1u64].clone())]) }
+        wire.tx.push_str("${ask}\n")
+        let answer: Option<str> = .None
+        let read: bool = true
+        let told: u64 = std.sys.Clock.now()
+        while read && answer is .None && !wire.gone {
+            hd_flush(mut wire)
+            let ready: u64 = NvSys.wait_out(wire.raw, if hd_backlog(wire) > 0u64 { 20i32 } else { FR_PULSE_MS })
+            if ready & 1u64 != 0u64 { read = false }
+            if ready & 2u64 != 0u64 { let _ = hd_recv(mut wire) }
+            let now: u64 = std.sys.Clock.now()
+            if dm_elapsed_ns(told, now) >= FR_PULSE_MS.to_u64() * 1_000_000u64 {
+                told = now
+                if !fr_print("{}\n") { read = false }
+            }
+            for i in 0..wire.rx.len() { if answer is .None && wire.rx.view_of()[i] == 0x0Au8 { answer = .Some(std.text.from_utf8_lossy(wire.rx.view_of()[0u64..i])) } }
+        }
+        let HdWire { fd: open, .. } = move wire
+        std.os.close_quiet(move open)
+        let say: str = fr_say(answer ?? "")
+        if say.is_empty() || !fr_print("${say}\n") { return 0u8 }
+        first = false
     }
 }
 
@@ -325,11 +408,12 @@ priv fn fr_attach_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.U
     if !done && (a.again || !a.numbered || kp_outlives(path, holder)) { RM_EXIT_LET_GO.to_u8() } else { 0u8 }
 }
 
-priv fn fr_shell(command: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+/// `grouped`: the command has helpers, which end with it.
+priv fn fr_shell(command: str, grouped: bool = false) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     cmd.args = ["-c", command.clone()]
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: false,
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: grouped, reset_sigpipe: true, detached: false,
     })?
 }
 
@@ -400,12 +484,14 @@ priv fn fr_patience(said: bool) -> u64 { if said { FR_BEAT_NS * 4u64 } else { FR
 priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     if words.len() < 3u64 { return 2u8 }
     let failures: u64 = 0u64
+    let .Ok(exe) = (try std.sys.Process.self_path()) else { return 1u8 }
+    let command: str = "${fr_quote(exe)} __feed ${fr_quote(words[0u64])} ${fr_quote(words[1u64])} | ${words[2u64]}"
     loop {
         let why: str = "cannot start ssh"
         let wanted: bool = true
         let refused: bool = false
         try {
-            let child: std.sys.IoChild = fr_shell(words[2u64])?
+            let child: std.sys.IoChild = fr_shell(command, true)?
             let got: std.bytes.Bytes = std.bytes.Bytes.new()
             let open: bool = true
             let said: bool = false
