@@ -3,11 +3,12 @@ namespace bterm
 
 /// What `text` makes of the default settings, and its mistakes and idle lines.
 priv fn gyt_take(text: str) -> (BtConfig, Vec<str>, Vec<str>) {
-    let (cfg, bad, idle): (BtConfig, Vec<str>, Vec<str>) = (cfg_default(), Vec.new<str>(), Vec.new<str>())
+    let (cfg, n): (BtConfig, GyNotes) = (cfg_default(), GyNotes {})
     for l in std.text.lines(text) {
         let at: u64 = std.text.find_byte_in(l, 0u64, l.len(), '=')
-        gy_take(mut cfg, l[0u64..at].trim(), gy_unquoted(l[at + 1u64..l.len()].trim()), mut bad, mut idle)
+        gy_take(mut cfg, l[0u64..at].trim(), gy_unquoted(l[at + 1u64..l.len()].trim()), mut n)
     }
+    let GyNotes { bad, idle } = move n
     (move cfg, move bad, move idle)
 }
 
@@ -33,6 +34,13 @@ test "a mistake changes nothing and is counted, and what Ghostty can do and this
     for line in ["window-theme = dark", "cursor-color = cell-foreground", "palette = 16=#ffffff", "env = AGTERM_SESSION_ID=x", "env = TERM_PROGRAM=x", "env = DYLD_LIBRARY_PATH=/x", "command = fish --login", "adjust-cell-height = 2", "mouse-scroll-multiplier = precision:1,discrete:3", "right-click-action = context-menu", "keybind = ctrl+shift+j=write_screen_file:paste"] {
         let (cfg, bad, idle) = gyt_take(line)
         assert bad.is_empty() && idle.len() == 1u64 && cfg == cfg_default()
+    }
+    // Spaces inside the quotes are part of a value, and no number has any.
+    for key in ["window-padding-x", "window-padding-y", "font-size"] {
+        for value in ["\" 5 \"", "\" \""] {
+            let (cfg, bad, idle) = gyt_take("${key} = 9\n${key} = ${value}")
+            assert bad == ["invalid value for ${key}: expected number"] && idle.is_empty() && (if key == "font-size" { cfg.font_size } else if key == "window-padding-x" { cfg.padding_x } else { cfg.padding_y }) == 9.0
+        }
     }
     let (small, told, _) = gyt_take("mouse-scroll-multiplier = 0")
     assert small.term.scroll == 0.01f64 && told.len() == 1u64 && gyt_take("mouse-scroll-multiplier = 20000").0.term.scroll == 10_000.0f64
@@ -259,7 +267,7 @@ test "a new shell gets the variables of the file, but never another pane's" {
 
 test "the settings of a program's clipboard and what is written there survive a copy of the settings" {
     let (cfg, _, _) = gyt_take("clipboard-read = deny\nenv = A=b\npalette = 2=#123456")
-    assert cfg_clone(cfg) == cfg && cfg != cfg_default()
+    assert cfg.clone() == cfg && cfg != cfg_default()
     let .Ok(load) = cfg_parse_toml("use_ghostty_config = true\n") else { assert false; return }
     let .Ok(back) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
     assert back.config.use_ghostty && back.warnings.is_empty()
@@ -304,10 +312,10 @@ test "an import takes what ghostty.conf takes, follows its includes, and leaves 
             ("macos-option-as-alt", "left"), ("scrollback-limit", "160000"), ("shell-integration", "none"), ("confirm-close-surface", "false"),
             ("copy-on-select", "true"), ("right-click-action", "paste"), ("cursor-style", "bar"), ("cursor-style-blink", "false"), ("keybind", "ctrl+a=quit"),
         ] {
-            let (one, bad, idle): (BtConfig, Vec<str>, Vec<str>) = (cfg_default(), Vec.new<str>(), Vec.new<str>())
-            gy_take(mut one, key, value, mut bad, mut idle)
-            assert bad.is_empty() && idle.is_empty()
-            gy_take(mut odd, key, value, mut bad, mut idle)
+            let (one, n): (BtConfig, GyNotes) = (cfg_default(), GyNotes {})
+            gy_take(mut one, key, value, mut n)
+            assert n.bad.is_empty() && n.idle.is_empty()
+            gy_take(mut odd, key, value, mut n)
         }
         let .Ok(reset) = gy_import("${dir}/config", dir, odd) else { assert false; return }
         assert reset.config == cfg_default() && reset.warnings.is_empty()
@@ -341,7 +349,7 @@ test "the global config is the file that an import would take" {
                 std.sys.Fs.make_dir_all("${dir}/${place}")?
                 std.sys.write_text("${dir}/${place}/config", "font-size = ${size}\n")?
                 gy_load(mut app)
-                assert app.cfg.font_size == size && cio_ghostty_config_path() == .Some("${dir}/${place}/config")
+                assert app.cfg.font_size == size && cd_ghostty_path() == .Some("${dir}/${place}/config")
                 assert app.cfg_store.ghostty_path == .Some("${dir}/${place}/config")
             }
         } }
@@ -373,10 +381,50 @@ test "a global config that cannot be looked at is told of, and lets programs do 
                 gy_load(mut app)
                 assert app.cfg.clipboard_write is .Deny && app.cfg_store.ghostty.notes.len() == 1u64 && app.cfg.font_size != 17.0
                 // The import says so as well and takes no other file instead.
-                assert cio_ghostty_config_path() == .Some(first.clone()) && app.cfg_store.ghostty_path == .Some(first.clone())
+                assert cd_ghostty_path() == .Some(first.clone()) && app.cfg_store.ghostty_path == .Some(first.clone())
                 assert cio_import_ghostty(mut app.cfg_store, true, app.cfg, dir) is .Err(_) && fo_kind("${dir}/xdg/agterm-blood/config.toml") is .None
                 std.sys.Fs.remove(first)?
             }
+        } }
+    }
+}
+
+test "the import asks before it replaces a file and says what it did, and Settings shows what the files say now" {
+    provide { TsReal } {
+        let dir: str = ciot_temp_dir("gyask")?
+        defer { let _ = ciot_remove_tree(dir) }
+        provide { TsApp } { provide { CiotEnv([("HOME", dir.clone())]), std.sys.SystemFs } {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = cdt_app(dir)? else { assert false; return }
+            defer ts_end(move app)
+            let (file, theirs): (str, str) = (app.cfg_store.path.clone(), "${dir}/.config/ghostty/config")
+            std.sys.Fs.make_dir_all("${dir}/.config/ghostty")?
+            std.sys.write_text(theirs, "font-size = 19\nbogus = 1\n")?
+            std.sys.write_text(file, "font_size = 11\n")?
+            bt_reload_config(mut app, 1u64, mux, 0u64, true)
+            assert cdt_sized(app, 11.0) && app.wins[0u64].model.has_ghostty && app.wins[0u64].model.config_warn_count == 0u64
+            bt_handle_msg(mut app, 1u64, .ImportGhostty, mux, 0u64)
+            assert app.wins[0u64].model.overlay is .Confirm { kind: .ImportGhostty, .. }
+            assert srt_read(file) == "font_size = 11\n" && fo_kind("${file}.bak") is .None && cdt_sized(app, 11.0)
+            bt_confirm_accept(mut app, 1u64, mux, 0u64)
+            assert app.wins[0u64].model.toast == "Imported Ghostty config (saved .bak)" && app.wins[0u64].model.overlay is .Settings { .. }
+            assert srt_read("${file}.bak") == "font_size = 11\n" && srt_read(file).contains("font_size = 19.0") && cdt_sized(app, 19.0)
+            assert app.wins[0u64].model.config_warn_count == 1u64
+            // With no file there is nothing to ask.
+            std.sys.Fs.remove(file)?
+            bt_handle_msg(mut app, 1u64, .ImportGhostty, mux, 0u64)
+            assert app.wins[0u64].model.toast == "Imported Ghostty config" && fo_kind(file) is .Some(_) && !(app.wins[0u64].model.overlay is .Confirm { .. })
+            // A mistake in the file shows until it is gone.
+            std.sys.write_text(file, "font_size = [\n")?
+            bt_reload_config(mut app, 1u64, mux, 0u64, false)
+            assert app.wins[0u64].model.config_error.contains("TOML parse error") && cdt_sized(app, 19.0)
+            std.sys.write_text(file, "font_size = 12\n")?
+            bt_reload_config(mut app, 1u64, mux, 0u64, false)
+            assert app.wins[0u64].model.config_error == "" && app.wins[0u64].model.config_warn_count == 0u64 && cdt_sized(app, 12.0)
+            std.sys.Fs.remove(theirs)?
+            bt_import_ghostty(mut app, 1u64, true, mux, 0u64)
+            assert app.wins[0u64].model.toast == "Ghostty config file not found" && srt_read(file) == "font_size = 12\n"
         } }
     }
 }
