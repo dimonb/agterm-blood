@@ -666,12 +666,12 @@ palette, or use the CLI:
   ended: canceled`; `launch-failed` means that it did not start, and `unknown` that nobody can say. It goes on while
   only the link between the two apps is made again.
 - An overlay from another Mac opens over terminals of that same Mac only, and when you have not typed for a second and a
-  half. While the session has a page open that is not hidden, over another overlay, or beside a split of this Mac, it waits. One that is open
-  already and would get the keyboard as a page loses it goes out of sight for that time. When nobody has shown it for 30
-  seconds, or its ssh failed, it opens on the session's own Mac. With `--serve` it ends there as `launch-failed`, but
-  waits as long as no Mac is attached, or the one that has it waits for a place. One Mac has at most 16 here, and they
-  open half a second apart, later each time when its ssh fails. After a login that you declined none opens here until
-  you ask. `--follow` neither selects the row on another Mac nor raises a window there.
+  half. While the session has a page open that is not hidden, over another overlay, or beside a split of this Mac, it
+  waits. One that is open already and would get the keyboard as a page loses it goes out of sight until no page is open
+  there. When nobody has shown it for 30 seconds, or its ssh failed, it opens on the session's own Mac. With `--serve` it
+  ends there as `launch-failed`, but waits as long as no Mac is attached, or the one that has it waits for a place. One
+  Mac has at most 16 here, and they open half a second apart, later each time when its ssh fails. After a login that you
+  declined none opens here until you ask. `--follow` neither selects the row on another Mac nor raises a window there.
 - In `tree` such an overlay is in the list `remoteOverlays`, with its `pane` and `sizePercent`: on its own Mac as long as it
   has its place, and with `replica` on the other one while it waits. `waiting` means that it is not open yet.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
