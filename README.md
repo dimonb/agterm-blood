@@ -635,11 +635,16 @@ palette, or use the CLI:
   goes away, the next attached one has it, or it is back too; without a place there it ends as cancelled with the reason
   `presentation-lost`. On a Mac with `--serve` it waits until another one can show it. A Mac that says nothing for 30
   seconds counts as gone, one whose ssh ends at once.
-- Such a question does not come up while you type, only a second and a half later, and one Mac has at most 16 of them open
-  here. One whose request is over 128 KB stays on its Mac. A `gui` one waits until its session is on screen, a picker until any
-  session of the same Mac is, and both for the end of another dialog. None comes up over a program that runs on this Mac,
-  such as an overlay over such a session, and none but a question of the terminal style while you are in the quick terminal:
-  what you type for one Mac does not go to another. A message says that something waits, at most every 30 seconds per Mac.
+- Such a question does not come up while you type, only a second and a half later. A `gui` one waits until its session
+  is on screen, a picker until any session of the same Mac is, and both for the end of another dialog and until you
+  leave the quick terminal. A message says that something waits, at most every 30 seconds per Mac. A picker that comes
+  up by itself takes no answer for half a second, as a question does.
+- What you type for one Mac does not go to another: no question comes up over a program that runs on this Mac, such as
+  an overlay over a session of the other one. One that is out of sight there goes down again, with what was typed in it.
+  A web address that the other Mac opened as a session counts the same way. Only a `gui` question about that page comes
+  up over it, and only one without a text field. For such a session a host with `--serve` refuses a picker or a question
+  with a field.
+- One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, a pane has `remote` when the
   next one goes elsewhere, and a session has `presenters`, the rows on other Macs that show it. The sound for a new blocked
   status plays on the same Mac as a question about the pane would show, and only there: it is that Mac's own setting, so with
