@@ -827,7 +827,7 @@ static const NSUInteger kMostAsked = 65536;
     NSMutableDictionary *req = [m.body mutableCopy];
     // `AY_BARRED` and `ay_run` say the same for a page that another Mac shows: change both together.
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
-    if ([@[ @"session.overlay.page", @"window.input", @"job.done", @"install.done" ] containsObject:cmd]) {
+    if ([@[ @"session.overlay.page", @"window.input", @"insert", @"insert.submit", @"job.done", @"install.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
     }
     NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};

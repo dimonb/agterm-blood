@@ -736,8 +736,8 @@ counts the matches; ⏎ goes to the oldest one and then down, ⇧⏎ to the newe
 match is the current one, and both go on from it. The field edits as the other fields do, also with the mouse and an
 input method. An editing key edits also when it is bound to an action, unless it has ⌘⌥, ⌃⌥ or ⌃⇧, such as ⌘⌥← for the
 pane to the left.
-`Aa` minds the case. Esc closes. A strip on top, such as that of a lost connection, lies
-below an open bar.
+`Aa` minds the case. Esc closes. A strip on top, such as that of a lost connection, moves
+below an open bar that it would cover.
 
 A program with a screen of its own, such as `less`, `vim` or Claude Code, keeps its earlier lines to itself. Over one the
 bar says that only the visible screen is searched. `agtermctl session search` goes to the first match at once.
