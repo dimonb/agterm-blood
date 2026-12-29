@@ -100,8 +100,8 @@ left alone and named. From the menu the installs see the PATH and the variables 
 like. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
 
 agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
-internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`. `sidebar panel attach`
-([#94](https://github.com/dimonb/agterm-blood/issues/94)) is not built yet.
+internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`, and `sidebar panel attach`,
+which hands a page of the sidebar to the iPhone app.
 
 | Area | Commands |
 |---|---|
@@ -133,8 +133,21 @@ internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `pa
 | `pendingMessages`, `scratchPendingMessages` | Messages not acknowledged yet. For a pane of another Mac, those waiting there at its last report |
 | `scratchCwd` `progress` | Also of a scratch terminal out of sight; `progress` has overlays too |
 | `quickVisible` | The same in every window |
+| `overlayWidth` `overlayHeight` | Points that the program or page of a floating overlay has, without a page's strip |
+| `zoomedSurface` | `quick` in every window while the quick terminal fills its screen |
 | `pickPending`, `askPending` | The picker open in the window, and its question of the `gui` style. A session has `pick` and `ask` for what is bound to it |
 | `canGoBack` `canGoForward` `idleMs` | Of the window; `idleMs` only once there was a key or a click |
+
+`session.overlay.open` and `.resize` take `width` and `height` in points beside `sizePercent`: each sets its axis of a
+floating overlay, up to 80% of the session, and counts what the program or page gets, without the page's strip. With a
+percent `.resize` starts over from that, alone the two change only their own axis. A picture opened without a size, by
+`--image` or a click, has its own: one pixel of it on one of the screen, times the zoom of the pages, at least 240 points
+wide and never more than 80% of the session.
+
+`quick` with `mode: show` holds the quick terminal: it stays when it loses the keyboard, also when it was on screen
+already, until it is hidden, a picker, a `gui` question or the dashboard comes up, or the last window closes.
+`surface.zoom` with the target `quick` has it fill its screen. A new one starts in the directory of the session in front, or
+at home when that is on a network disk or, for a session of another Mac, no folder here.
 
 `pick.open` takes rows as agterm does: `search` is text a query finds and nobody sees, and `status`, `statusColor` and
 `statusShape` put a mark at the end of a row. With a `target` the picker opens in the window of that session, whichever
@@ -168,7 +181,8 @@ Such an instance keeps web logins apart from the normal ones, and has a clipboar
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.op` `catalog.subscribe`
-`session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`.
+`session.overlay.job.run` `session.overlay.page.serve` `session.companion.page.attach` `debug.appearance`. So is
+`sidebar.panel.attach`, which is for the iPhone app.
 
 ## Title bar
 
@@ -643,6 +657,10 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
+Web views lie above all that the app draws, so a page gets holes where a HUD or a floating overlay is over it. A click on
+the HUD goes to the page, and with ⌘ to the link there. Behind a floating overlay a page is dimmed, and keys, clicks and
+drops do not reach it.
+
 Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
 `--js` and `--accept-files` the page gets the paths, never the contents: an `agterm:files` event whose `detail` has
 `paths`, `kind` (`drop` or `paste`) and, for a drop, `x` and `y`; a picture without text is saved like one pasted into a
@@ -846,20 +864,21 @@ remote window takes no folders, as its sessions run on the other Mac.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a session of another Mac, or on a page that it shows. In a markdown page of
   another Mac, links to other files do nothing.
-- `--width` and `--height` of a page; `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold
-  code in an info line look like the rest: `ui` has no such fonts.
+- `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
+  `ui` has no such fonts.
 - Options of `agbloodctl` that the app takes and does not act on: `font` with a target, window or pane when no page is
   there. It refuses `session lead`, `--op-id` and `--attach-pending`.
 - A picker of a session that another Mac shows opens on this Mac only.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
-- Zooming the quick terminal. The action `attach_remote_attention`. `open` lines for a file on another Mac.
+- With no window open and a hotkey for the quick terminal in the settings, that one starts its shell at once, at home, and
+  keeps it for its next show.
+- The action `attach_remote_attention`. `open` lines for a file on another Mac.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
 - What runs again after a start is typed as zsh, bash and fish read it, also in elvish and nushell, so there an argument
   with a quotation mark in it may not come out the same.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
-- A page over one pane is out of sight while a floating overlay is open over its session, and a HUD is drawn below it.
 - The dashboard sizes text the same for every session that has no size of its own, and its captions do not pulse.
 - At most 512 sessions a window, scratch terminals and overlays included.
 - A change made in the last second before `kill -9` may not be saved.

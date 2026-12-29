@@ -1289,7 +1289,7 @@ error keeps those names for compatibility.
   `--full` switches it back to the full-pane overlay that hides the session; passing both, or none of the
   options, or a percent outside 1–100, is an error.
   `--width`/`--height` (positive points, also on `open` beside `--size-percent`) override the specified
-  content axes of a floating program or page. A non-chromeless HTML page adds its 29pt strip before the
+  content axes of a floating program or page. A non-chromeless HTML page adds its 28pt strip before the
   point-sized outer axis is capped at 80% of the session; a percent axis keeps 1–100. With `--size-percent` the panel
   re-sizes from that percent with exactly the point axes given; alone they change only their axes of a
   panel that is already floating (`... need a floating overlay; pass --size-percent too` on a full one);
