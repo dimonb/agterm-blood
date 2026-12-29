@@ -95,10 +95,7 @@ priv fn ca_window(app: BtApp, name: Option<str>) -> Result<u64, str> {
     if target == "active" {
         return match ca_front_window(app) { .Some(id) => .Ok(id), .None => .Err("no open window") }
     }
-    let ids: Vec<str> = Vec.new<str>()
-    let wins: Vec<u64> = Vec.new<u64>()
-    for w in app.wins { if !w.model.is_quick { ids.push(w.model.uuid.clone()); wins.push(w.model.win_id) } }
-    match ca_find("window", ids.view_of(), target) { .Ok(i) => .Ok(wins[i]), .Err(e) => .Err(e) }
+    match lb_find(app, target) { .Ok(w) => if w.win_id == 0u64 { .Err(LB_SHUT.clone()) } else { .Ok(w.win_id) }, .Err(e) => .Err(e) }
 }
 
 @derive(Copy)
@@ -119,13 +116,23 @@ priv fn ca_elsewhere(app: BtApp, window: Option<str>, uuid: str) -> Option<str> 
     .Some("")
 }
 
-/// Resolves a session or workspace target: `active` in the addressed window, an id in any window.
+/// The commands that are about a workspace proper, and what they say of the root of a window.
+priv const CA_NAMED: str = " workspace.rename workspace.delete workspace.select workspace.move workspace.collapse workspace.expand workspace.tint workspace.detach "
+priv const CA_ROOT: str = "top-level sessions are not a workspace"
+
+/// Whether the command is refused for the workspace it is about, as that is the root.
+priv fn ca_not_root(app: BtApp, cmd: str, at: CaAt) -> bool { CA_NAMED.contains(" ${cmd} ") && app.wins[at.wi].model.tree.workspaces[at.i].root }
+
+/// Resolves a session or workspace target: `active`, and `root` for a workspace, in the addressed window, an id in any
+/// window.
 priv fn ca_resolve(app: BtApp, workspace: bool, target: str, window: Option<str>) -> Result<CaAt, str> {
     let what: str = if workspace { "workspace" } else { "session" }
-    if target == "active" {
+    let root: bool = workspace && target == TR_ROOT
+    if root || target == "active" {
         let win_id: u64 = match ca_window(app, window) { .Ok(id) => id, .Err(e) => return .Err(e) }
         let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Err("no open window") }
         let t: view TrTree = app.wins[wi].model.tree
+        if root { return match tr_root(t) { .Some(i) => .Ok(CaAt { wi, i }), .None => .Err("no such workspace: ${target}") } }
         let found: Option<u64> = if workspace { tr_find_workspace(t, t.active_workspace) } else { tr_active_session(t, app.wins[wi].model.ws) }
         return match found { .Some(i) => .Ok(CaAt { wi, i }), .None => .Err("no active ${what}") }
     }
@@ -453,11 +460,14 @@ priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.
     w.begin_object()
     w.key("workspaces")
     w.begin_array()
-    for k in 0..app.wins[wi].model.tree.workspaces.len() {
-        let wk: TrWorkspace = app.wins[wi].model.tree.workspaces[k].clone()
+    // agterm lists the root last, though the sidebar shows it first.
+    let (first, count): (u64, u64) = (tr_named_from(app.wins[wi].model.tree), app.wins[wi].model.tree.workspaces.len())
+    for n in 0..count {
+        let wk: TrWorkspace = app.wins[wi].model.tree.workspaces[(first + n) % count].clone()
         w.begin_object()
         w.field_str("id", wk.id)
         w.field_str("name", wk.name)
+        if wk.root { w.field_bool("root", true) }
         w.field_bool("active", wk.id == app.wins[wi].model.tree.active_workspace)
         w.field_bool("collapsed", wk.collapsed)
         w.field_bool("focused", wk.focused)
@@ -504,13 +514,19 @@ priv fn ca_windows(mut app: BtApp, now_ns: u64) -> str needs { NvSys, ui.WindowH
     w.begin_object()
     w.key("windows")
     w.begin_array()
-    for win in app.wins {
-        if win.model.is_quick { continue }
+    for one in lb_windows(app) {
         w.begin_object()
-        w.field_str("id", win.model.uuid)
-        w.field_str("name", if win.model.tree.title.is_empty() { win.model.native_title } else { win.model.tree.title })
-        w.field_bool("open", true)
-        w.field_bool("active", win.model.win_id == front)
+        w.field_str("id", one.id)
+        w.field_str("name", one.name)
+        w.field_bool("open", one.win_id != 0u64)
+        w.field_bool("active", one.win_id != 0u64 && one.win_id == front)
+        // The rest is about what is on screen.
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), one.win_id) else {
+            for c in app.agent.closed { if c.id == one.id { mi_shut_node(mut w, c.mirror) } }
+            w.end_object()
+            continue
+        }
+        let win: view BtWin = app.wins[wi]
         w.field_bool("sidebarVisible", win.model.tree.sidebar_visible)
         fw_delay(mut w, win.model)
         mi_node(mut w, win.model, app.agent)
@@ -1257,16 +1273,13 @@ priv fn ca_go(
     .Id(id)
 }
 
-/// Starts a session in the workspace used last but for `leaves`, which is about to go with every session of the window, or in
-/// a new one. Says why when it cannot, and then nothing has changed.
+/// Starts a session in the workspace used last but for `leaves`, which is about to go with every session of the window. With
+/// no other left it is a top-level one. Says why when it cannot, and then nothing has changed.
 priv fn ca_start_over(mut app: BtApp, wi: u64, leaves: str, mux: view BtMux, now_ns: u64) -> Result<bool, str> needs { BtHost } {
     let win_id: u64 = app.wins[wi].model.win_id
-    let stays: Option<str> = tr_last_place(app.wins[wi].model.tree, leaves)
-    let place: str = match stays { .Some(id) => id.clone(), .None => bt_fresh_id() }
-    if stays is .None { let _ = tr_add_workspace(mut app.wins[wi].model.tree, place, "workspace 1", false) }
+    let place: str = tr_last_place(app.wins[wi].model.tree, leaves) ?? ""
     let cwd: str = bh_expand(bh_cwd(app, win_id), app.home)
-    if bt_create_session(mut app, win_id, TrPlace { workspace: place.clone(), parent: "", name: "" }, cwd, "", true, mux, now_ns) is .Err(why) {
-        if stays is .None { tr_remove_workspace(mut app.wins[wi].model.tree, place) }
+    if bt_create_session(mut app, win_id, TrPlace { workspace: place, parent: "", name: "" }, cwd, "", true, mux, now_ns) is .Err(why) {
         return .Err("cannot delete the workspace: ${why}")
     }
     .Ok(true)
@@ -1281,6 +1294,7 @@ priv fn ca_workspace(
         if rf_any(args, ["after", "before"]) {
             let at: CaAt = match ca_resolve(app, true, ca_str(args, "after") ?? ca_str(args, "before") ?? "", .Some(ca_str(args, "window") ?? "active")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
             wi = at.wi
+            if app.wins[wi].model.tree.workspaces[at.i].root { return .Fail(CA_ROOT) }
             seat = .Some(if rf_has(args, "after") { at.i + 1u64 } else { at.i })
         } else {
             let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
@@ -1288,7 +1302,7 @@ priv fn ca_workspace(
         }
         let id: str = bt_fresh_id()
         let name: str = (ca_str(args, "name") ?? "").trim()
-        if name.is_empty() { name = "workspace ${app.wins[wi].model.tree.workspaces.len() + 1u64}" }
+        if name.is_empty() { name = "workspace ${tr_named_len(app.wins[wi].model.tree) + 1u64}" }
         let k: u64 = tr_add_workspace(mut app.wins[wi].model.tree, id, name, ca_bool(args, "collapsed"))
         app.wins[wi].model.tree.workspaces[k].tint = tint
         app.wins[wi].model.tree.workspaces[k].tint_on = tint_on
@@ -1315,6 +1329,7 @@ priv fn ca_workspace(
         return .Done
     }
     let at: CaAt = match ca_resolve(app, true, if cmd == "workspace.go" { "active" } else { target }, ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e) }
+    if ca_not_root(app, cmd, at) { return .Fail(CA_ROOT) }
     let id: str = app.wins[at.wi].model.tree.workspaces[at.i].id.clone()
     let win_id: u64 = app.wins[at.wi].model.win_id
     tr_touch(mut app.wins[at.wi].model.tree)
@@ -1706,11 +1721,9 @@ priv fn ca_overlay(
                 if app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden { return .Fail("overlay hidden") }
                 return .Fail(if over_pane { "pane overlay already open" } else { "overlay already open" })
             }
-            // The host's gives way.
-            let aside: Option<TrHud> = if hud { ec_yield(mut app.wins[at.wi].model.tree.sessions[at.i]) } else { .None }
-            if hud && aside is .None { return .Fail("overlay already open") }
             let laid_out: bool = match slot { .Session => true, .Pane(p) => !tr_put_away(app.wins[at.wi].model.tree.sessions[at.i], p), .Nowhere => false }
             if !laid_out { return .Fail("pane not visible") }
+            let aside: Option<TrHud> = if hud { ec_yield(mut app.wins[at.wi].model.tree.sessions[at.i]) } else { .None }
             if spec is .Some(page) {
                 let opened: CaRes = pg_open(mut app, at, slot, page, args, percent, mux, now_ns)
                 if (opened is .Fail(_)) && aside is .Some(_) { app.wins[at.wi].model.tree.sessions[at.i].hud = aside.clone() }
@@ -1805,26 +1818,23 @@ priv fn ca_overlay(
     .Id(id)
 }
 
-priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_ns: u64) -> CaRes {
+priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_ns: u64) -> CaRes needs { NvSys } {
     let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
     let had: Option<TrHud> = app.wins[at.wi].model.tree.sessions[at.i].hud.clone()
-    let fresh: bool = cmd == "session.hud.open"
-    if !fresh && had is .None { return .Fail("no hud") }
-    app.wins[at.wi].model.dirty = true
     if cmd == "session.hud.close" {
+        if had is .None { return .Fail("no hud") }
         app.wins[at.wi].model.tree.sessions[at.i].hud = .None
+        app.wins[at.wi].model.dirty = true
         return .Id(id)
     }
-    if tr_cover_of(app.wins[at.wi].model.tree.sessions[at.i], .Overlay) is .Some(k) {
-        return .Fail(if app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden { "overlay hidden" } else { "overlay already open" })
-    }
-    let message: str = ca_str(args, "message") ?? ""
-    let markdown: bool = ca_bool(args, "markdown")
-    if markdown {
-        if hu_unfit(message) { return .Fail("hud text must not contain control characters") }
-        if message.char_count() > HU_TEXT_MAX { return .Fail("hud message too long (max ${HU_TEXT_MAX} characters)") }
-    }
-    if message.trim().is_empty() || (markdown && !hu_seen(hu_markdown(message))) { return .Fail("${cmd} requires a message") }
+    let fresh: bool = cmd == "session.hud.open"
+    if ca_str(args, "pane") is .Some(name) && ca_pane_index(name) is .None { return .Fail("--pane must be left or right") }
+    // A letter and its accent count and show as one character.
+    let (message, detail, markdown): (str, str, bool) = (km_form(ca_str(args, "message") ?? ""), km_form(ca_str(args, "detail") ?? ""), ca_bool(args, "markdown"))
+    let why: str = hu_refused(cmd, message, detail, markdown)
+    if !why.is_empty() { return .Fail(why) }
+    if ca_str(args, "color") is .Some(c) && !bk_is_color(c) { return .Fail("invalid color: ${c} (#rrggbb)") }
+    if ca_str(args, "textColor") is .Some(c) && !bk_is_color(c) { return .Fail("invalid text color: ${c} (#rrggbb)") }
     let font: Option<f64> = ca_f64(args, "fontSize")
     if font is .Some(pt) {
         if !fresh { return .Fail("${cmd}: --font-size is fixed at open; reopen the hud to change it") }
@@ -1845,7 +1855,13 @@ priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_n
         all.push("${TR_HUD_POSITIONS[i]}|")
     }
     let .Some(place) = position else { return .Fail("invalid position: ${given} (${all}top|bottom)") }
+    let spinner: str = ca_str(args, "spinner") ?? "none"
+    if spinner == "none" { spinner = "" } else if hs_style(spinner) is .None { return .Fail("invalid spinner: ${spinner} (${hs_names()})") }
+    if !fresh && had is .None { return .Fail("no hud") }
+    let over: Option<u64> = tr_cover_of(app.wins[at.wi].model.tree.sessions[at.i], .Overlay)
+    if over is .Some(k) && app.wins[at.wi].model.tree.sessions[at.i].covers[k].hidden { return .Fail("overlay hidden") }
     let pane: Option<PaneId> = match ca_hud_pane(app.wins[at.wi].model, at.i, args, false, fresh) { .Ok(p) => p, .Err(e) => return .Fail(e.clone()) }
+    if over is .Some(_) { return .Fail("overlay already open") }
     // An update replaces everything but the color and the size of the text it was opened with.
     let (background, points): (str, f64) = (ca_str(args, "color") ?? "", hu_points(app.wins[at.wi].model.cfg, font))
     if !fresh && had is .Some(h) {
@@ -1853,9 +1869,11 @@ priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_n
         font = h.font_size
         points = h.font_pt
     }
+    if fresh { app.wins[at.wi].model.tree.sessions[at.i].overlay_exit = .None }
+    app.wins[at.wi].model.dirty = true
     app.wins[at.wi].model.tree.sessions[at.i].hud = .Some(TrHud {
-        message, detail: ca_str(args, "detail") ?? "", position: place,
-        background, ink: ca_str(args, "textColor") ?? "", spinner: ca_str(args, "spinner") ?? "",
+        message, detail, position: place,
+        background, ink: ca_str(args, "textColor") ?? "", spinner,
         hide_after: hide, until_ns: if hide > 0.0f64 { now_ns + (hide * 1_000.0f64).to_u64() * 1_000_000u64 } else { 0u64 },
         pane, markdown, size_percent: percent, font_size: font, font_pt: points, sticky: ca_bool(args, "sticky"),
         frame: match args.get("frame") { .Some(n) => n.as_bool() ?? true, .None => true },
@@ -1875,7 +1893,6 @@ priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, asks: bool, 
     let s: view TrSession = m.tree.sessions[si]
     let named: Option<str> = ca_str(args, "pane")
     let at: Option<u64> = match named { .Some(name) => ca_pane_index(name), .None => .None }
-    if named is .Some(_) && at is .None { return .Err("${what} pane must be left or right") }
     let token: str = ca_str(args, "paneID") ?? ""
     if !token.is_empty() {
         for c in s.covers { if c.kind == .Scratch && c.id == token { return .Err("${what} pane must be left or right") } }
@@ -1959,9 +1976,9 @@ priv fn ca_window_go(mut app: BtApp, to: str, mux: view BtMux, now_ns: u64) -> C
     let open: Vec<u64> = Vec.new<u64>()
     let at: u64 = 0u64
     let front: u64 = ca_front_window(app) ?? 0u64
-    for i in 0..app.wins.len() {
-        if app.wins[i].model.is_quick { continue }
-        if app.wins[i].model.win_id == front { at = open.len() }
+    for w in lb_windows(app) {
+        let .Some(i) = bt_find_win_idx(app.wins.view_of(), w.win_id) else { continue }
+        if w.win_id == front { at = open.len() }
         open.push(i)
     }
     if open.len() < 2u64 { return .Fail("no other open window to navigate to") }
@@ -1978,7 +1995,7 @@ priv fn ca_window_cmd(
     if cmd == "window.list" { return .Result(ca_windows(mut app, now_ns)) }
     if cmd == "window.new" {
         let back: u64 = app.focused_win_id
-        let made: Option<u64> = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now_ns)
+        let made: Option<u64> = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now_ns, bt_starts_top(app))
         let .Some(win_id) = made else { return .Fail("cannot open a window") }
         let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
         app.wins[wi].model.tree.title = rn_clean(ca_str(args, "name") ?? "")
@@ -1987,14 +2004,15 @@ priv fn ca_window_cmd(
         return .Id(id)
     }
     if cmd == "window.go" { return ca_window_go(mut app, ca_str(args, "to") ?? "", mux, now_ns) }
+    if target is .Some(name) && name != "active" && lb_find(app, name) is .Ok(w) && w.win_id == 0u64 { return lb_command(mut app, cmd, w.id, args, mux, now_ns) }
     let win_id: u64 = match ca_window(app, target) { .Ok(id) => id, .Err(e) => return .Fail(e) }
     let wi: u64 = bt_find_win_idx(app.wins.view_of(), win_id) ?? 0u64
     let id: str = app.wins[wi].model.uuid.clone()
     match cmd {
         "window.delete" => {
-            // This app keeps no closed windows, so deleting one is closing it for good.
-            if pl_windows(app) < 2u64 { return .Fail("cannot delete the last window") }
-            bt_close_window_force(mut app, win_id, mux)
+            if lb_windows(app).len() < 2u64 { return .Fail(LB_LAST.clone()) }
+            lb_close(mut app, win_id, mux, now_ns)
+            lb_forget(mut app, id, now_ns)
         }
         "window.move" => {
             let (.Some(x), .Some(y)) = (ca_f64(args, "x"), ca_f64(args, "y")) else { return .Fail("window.move requires x and y") }
@@ -2031,7 +2049,7 @@ priv fn ca_window_cmd(
             bt_show_window(mut app.wins[wi])
             bh_take_front(mut app, win_id, mux, now_ns)
         }
-        "window.close" => bt_close_window_force(mut app, win_id, mux),
+        "window.close" => lb_close(mut app, win_id, mux, now_ns),
         "window.rename" => {
             bt_rename_window(mut app.wins[wi].model, rn_clean(ca_str(args, "name") ?? ""))
         }

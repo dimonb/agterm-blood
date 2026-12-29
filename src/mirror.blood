@@ -101,6 +101,7 @@ priv fn mi_route(app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNo
             let at: CaAt = match ca_resolve(app, on_workspace, n, window) { .Ok(a) => a, .Err(_) => return .None }
             if home is .Some(h) && h != at.wi && (app.wins[h].model.tree.mirror is .Some(_) || app.wins[at.wi].model.tree.mirror is .Some(_)) { return .Some(.Err("${cmd}: the sessions are in different windows")) }
             home = .Some(at.wi)
+            if on_workspace && ca_not_root(app, cmd, at) { return .Some(.Err(CA_ROOT)) }
             ids.push(if on_workspace { app.wins[at.wi].model.tree.workspaces[at.i].id.clone() } else { app.wins[at.wi].model.tree.sessions[at.i].id.clone() })
         }
         wi = home ?? 0u64
@@ -302,7 +303,8 @@ priv fn mi_listed(m: TrMirror, remote: std.json.DocNode) -> Vec<u64> {
 }
 
 priv fn mi_places(m: TrMirror, window: std.json.DocNode, old: [TrWorkspace]) -> Vec<TrWorkspace> {
-    let out: Vec<TrWorkspace> = Vec.new<TrWorkspace>()
+    // The root goes before the workspaces, wherever the host lists it.
+    let (out, named): (Vec<TrWorkspace>, Vec<TrWorkspace>) = (Vec.new<TrWorkspace>(), Vec.new<TrWorkspace>())
     let .Some(list) = window.get("workspaces") else { return out }
     for i in 0..list.len() {
         let .Some(w) = list.at(i) else { continue }
@@ -310,11 +312,12 @@ priv fn mi_places(m: TrMirror, window: std.json.DocNode, old: [TrWorkspace]) -> 
         if id.is_empty() || m.workspaces.contains(id) { continue }
         let place: TrWorkspace = TrWorkspace {
             id: id.clone(), name: ca_str(w, "name") ?? "", collapsed: false, focused: false,
-            tint: ca_str(w, "tint") ?? "", tint_on: (ca_u64(w, "tintOn") ?? 1u64).to_u8(),
+            tint: ca_str(w, "tint") ?? "", tint_on: (ca_u64(w, "tintOn") ?? 1u64).to_u8(), root: ca_bool(w, "root"),
         }
         for o in old { if o.id == id { place.collapsed = o.collapsed; place.focused = o.focused } }
-        out.push(move place)
+        if place.root { out.push(move place) } else { named.push(move place) }
     }
+    for w in move named { out.push(move w) }
     out
 }
 
@@ -342,9 +345,11 @@ priv fn mi_open(
     let m: TrMirror = TrMirror { host: job.host.clone(), window: ca_str(window, "id") ?? "", state: "connected" }
     let have: str = ""
     for w in app.wins { if w.model.tree.mirror is .Some(o) && o.host == m.host && o.window == m.window { have = w.model.uuid.clone() } }
+    // One that was closed here opens again.
+    for w in app.agent.closed { if have.is_empty() && w.mirror is .Some(o) && o.host == m.host && o.window == m.window { have = w.id.clone() } }
     if !have.is_empty() { return match ca_run(mut app, mn_request("window.select", have, []), mux, now_ns) { .Fail(e) => .Fail(e.clone()), _ => .Id(have) } }
     let places: Vec<SsWorkspace> = Vec.new<SsWorkspace>()
-    for w in mi_places(m, window, []) { places.push(SsWorkspace { id: w.id.clone(), name: w.name.clone(), collapsed: false, tint: w.tint.clone(), tint_on: w.tint_on }) }
+    for w in mi_places(m, window, []) { places.push(SsWorkspace { id: w.id.clone(), name: w.name.clone(), collapsed: false, tint: w.tint.clone(), tint_on: w.tint_on, root: w.root }) }
     let rows: Vec<SsSession> = Vec.new<SsSession>()
     if remote.get("sessions") is .Some(list) {
         for i in mi_listed(m, remote) {
@@ -358,7 +363,7 @@ priv fn mi_open(
     app.agent.restore.clear()
     app.agent.restore.push(SsWindow {
         id: uuid.clone(), sidebar_visible: true, sidebar_w: TR_SIDEBAR_DEFAULT_PT.to_f64(), flagged_only: false, title: m.host.clone(),
-        active_workspace: places[0u64].id.clone(), selected, workspaces: move places, sessions: move rows, mirror: .Some(m),
+        active_workspace: "", selected, workspaces: move places, sessions: move rows, mirror: .Some(m),
     })
     let made: Option<u64> = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, "", "", true, now_ns)
     app.agent.restore.clear()
@@ -445,7 +450,7 @@ priv fn mi_sync(
     }
     if changed {
         app.wins[wi].model.tree.workspaces = move places
-        if tr_find_workspace(app.wins[wi].model.tree, app.wins[wi].model.tree.active_workspace) is .None { app.wins[wi].model.tree.active_workspace = app.wins[wi].model.tree.workspaces[0u64].id.clone() }
+        if tr_find_workspace(app.wins[wi].model.tree, app.wins[wi].model.tree.active_workspace) is .None { app.wins[wi].model.tree.active_workspace = tr_first_place(app.wins[wi].model.tree) }
         tr_touch(mut app.wins[wi].model.tree)
     }
     let order: Vec<str> = Vec.new<str>()
@@ -601,6 +606,7 @@ priv fn mi_detach(
     if names.is_empty() { names.push(target.clone()) }
     for n in names {
         let at: CaAt = match ca_resolve(app, places, n, ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e.clone()) }
+        if places && ca_not_root(app, cmd, at) { return .Fail(CA_ROOT) }
         if app.wins[at.wi].model.tree.mirror is .None { return .Fail("${cmd}: not a remote window") }
         if home is .Some(h) && h != at.wi { return .Fail("${cmd}: the sessions are in different windows") }
         home = .Some(at.wi)
@@ -638,18 +644,30 @@ priv fn mi_detach(
 
 priv fn mi_node(mut w: std.json.Writer, win: BtWinModel, agent: BtAgent) {
     let .Some(m) = win.tree.mirror else { return }
+    mi_head(mut w, m, true)
+    mk_node(mut w, win, agent)
+    w.end_object()
+}
+
+/// What a closed remote window showed, which has no connection to tell of.
+priv fn mi_shut_node(mut w: std.json.Writer, mirror: Option<TrMirror>) {
+    let .Some(m) = mirror else { return }
+    mi_head(mut w, m, false)
+    w.end_object()
+}
+
+/// What a remote window shows of which Mac, up to the end of its object.
+priv fn mi_head(mut w: std.json.Writer, m: TrMirror, open: bool) {
     w.key("remote")
     w.begin_object()
     w.field_str("host", m.host)
     w.field_str("catalogID", m.window)
     w.field_str("originWindow", m.window)
-    w.field_str("state", m.state)
+    if open { w.field_str("state", m.state) }
     if m.paused { w.field_bool("paused", true) }
     if !m.reason.is_empty() { w.field_str("reason", m.reason) }
     if !m.sessions.is_empty() { ms_write_strings(mut w, "detachedSessions", m.sessions.view_of()) }
     if !m.workspaces.is_empty() { ms_write_strings(mut w, "detachedWorkspaces", m.workspaces.view_of()) }
-    mk_node(mut w, win, agent)
-    w.end_object()
 }
 
 priv const MI_STRIP_PT: f32 = 24.0
