@@ -647,9 +647,9 @@ palette, or use the CLI:
   until you click **Show** there: then the question lies over the page and has the keys. A click counts only for the strip as
   it is drawn, and not in the first half second after it came, moved or changed. When something else comes on screen under
   the question, as when the page closes, a pane is zoomed or the scratch terminal opens, it goes down with what was typed in
-  it, and waits again. A question about one pane has no strip while the scratch terminal or a zoom hides that pane. Nor has
-  one that would lie over a pane with a page of this Mac, or one about the whole session while such a page has the
-  keyboard: there the message that something waits shows over the page.
+  it, and waits again. A question about one pane has no strip while the scratch terminal hides that pane or anything is
+  zoomed. Nor has one that would lie over a pane with a page of this Mac, or one about the whole session while such a page
+  has the keyboard: there the message that something waits shows over the page.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
   no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
