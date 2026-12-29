@@ -59,7 +59,12 @@ blood build --dev bterm.main -o /tmp/bterm
 | `redact.blood` | `dm_` | Stdio helpers and URL redaction for logs |
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
 | `transport.blood` | `dm_` / `bt_` | Local PTY launch, `OSC 7` CWD decoding, and shell-integration setup |
-| `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
+| `win_model.blood` | `bt_` / `Bt` | What a window shows (`BtWinModel`) and the messages it sends (`BtMsg`) |
+| `draw.blood` | `ch_` | Drawing helpers: colors, fills, text styles, symbols, sheets, buttons |
+| `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view and toasts |
+| `palette_view.blood` | `palette_` / `ch_` | The command palette and the prompt on its card |
+| `settings_view.blood` | `bt_settings_` / `ch_` | The settings modal, its rows and pages |
+| `confirm.blood` | `ch_` | The confirm dialog |
 | `worker.blood` | `dm_` / `bt_` | Multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, app state (`BtApp`, `BtWin`) and main loop (`bt_run_app`) |
 | `input.blood` | `bt_` | Keys, mouse, overlays and control messages: `bt_handle_host_event`, `bt_exec_action`, `bt_handle_msg` |
