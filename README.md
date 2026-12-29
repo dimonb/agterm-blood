@@ -825,7 +825,8 @@ with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, an
 a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
 overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. A file on another Mac is copied here whole, whatever is
 in it, and the line gets the copy, with that Mac in `$AGT_SESSION_HOST`; a change to the copy stays here. Copies over an hour old are
-removed at the next such click and when the app starts or quits. A log over 4 MB shows its end as a page instead. Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
+removed at the next such click and when the app starts or quits. A log over 4 MB shows its end as a page instead.
+Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
 
 Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
 `com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other
