@@ -276,19 +276,55 @@ priv fn jb_send(path: str, line: str) needs { std.sys.Unix, std.os.Libc } {
     }
 }
 
-/// The host that the shell in `pane` runs on, or that of the one under an overlay, and the pane it is in. `.None` on this
-/// Mac: also for a scratch terminal and a split of one's own in the row of another Mac's session.
-priv fn jb_host(s: TrSession, pane: PaneId) -> Option<(str, PaneId)> {
-    let .Some(f) = s.far else { return .None }
-    let under: PaneId = pane
+/// The pane of the session's own that has its focus.
+priv fn jb_own(m: BtWinModel, si: u64) -> Option<PaneId> {
+    let s: view TrSession = m.tree.sessions[si]
+    if tr_tab_index(m.ws, s.tab) is .Some(ti) { return .Some(ly_base(m.ws.tabs[ti], m.ws.tabs[ti].focused)) }
+    if s.panes.is_empty() { .None } else { .Some(s.panes[0u64].pane) }
+}
+
+/// The terminal a command is started in: by a key the one that was typed in, and `listed`, from the palette or the list of
+/// the title bar, the session's own pane, whatever covers it.
+priv fn jb_from(m: BtWinModel, listed: bool) -> Option<PaneId> {
+    match tr_active_session(m.tree, m.ws) { .Some(si) if listed => jb_own(m, si), _ => ly_active_pane(m.ws) }
+}
+
+/// The terminal a command started in `pane` is about: `pane` itself, and with an overlay what is under it. That is the
+/// scratch terminal while it shows, else the pane the overlay is over, else the one with the focus.
+priv fn jb_under(m: BtWinModel, si: u64, pane: PaneId) -> PaneId {
+    let s: view TrSession = m.tree.sessions[si]
     for c in s.covers {
-        if c.pane != pane { continue }
-        if !c.far.is_empty() { return .Some((dm_sanitize_line_bounded(f.host, 255u64, true), pane)) }
-        if c.kind == .Scratch || s.panes.is_empty() { return .None }
-        under = c.base ?? s.panes[0u64].pane
+        if c.pane != pane || c.kind == .Scratch || c.kind == .Page { continue }
+        if tr_cover_of(s, .Scratch) is .Some(k) && !s.covers[k].hidden { return s.covers[k].pane }
+        return c.base ?? jb_own(m, si) ?? pane
     }
-    for p in s.panes { if p.pane == under && !p.far.is_empty() { return .Some((dm_sanitize_line_bounded(f.host, 255u64, true), under)) } }
-    .None
+    pane
+}
+
+/// The host that the shell in `under` runs on, "" on this Mac: also for a scratch terminal and a split of one's own in the
+/// row of another Mac's session.
+priv fn jb_host(s: TrSession, under: PaneId) -> str {
+    let .Some(f) = s.far else { return "" }
+    let there: bool = s.covers.any(|c| c.pane == under && !c.far.is_empty()) || s.panes.any(|p| p.pane == under && !p.far.is_empty())
+    if there { dm_sanitize_line_bounded(f.host, 255u64, true) } else { "" }
+}
+
+/// The directory of `under`. One that has not said its own yet has that of the left pane, and on another Mac at last the
+/// one that Mac lists for the session. With `far` it is a path there.
+priv fn jb_dir(m: BtWinModel, si: u64, under: PaneId, far: bool) -> str {
+    let s: view TrSession = m.tree.sessions[si]
+    let own: str = if far { jb_far_dir(m, under) } else { sb_pane_cwd(m, s, under) }
+    if own.is_empty() && !far { for c in s.covers { if c.pane == under { own = c.cwd.clone() } } }
+    if !own.is_empty() { return own }
+    if !s.panes.is_empty() && s.panes[0u64].far.is_empty() != far {
+        let left: PaneId = s.panes[0u64].pane
+        own = if far { jb_far_dir(m, left) } else { sb_pane_cwd(m, s, left) }
+    }
+    if own.is_empty() && far && s.far is .Some(f) { f.cwd.clone() } else { own }
+}
+
+priv fn jb_far_dir(m: BtWinModel, pane: PaneId) -> str {
+    match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => m.panes[pi].far_cwd.clone(), .None => "" }
 }
 
 /// Where a command of a pane in `cwd` starts: a path of another host, or one that is gone, is no place here.
@@ -297,35 +333,29 @@ priv fn jb_place(cwd: str, home: str) -> str needs { std.sys.Fs } {
     if here { cwd.clone() } else { home.clone() }
 }
 
-/// The values a custom command sees, empty without a session.
+/// The values a custom command started in `pane` sees, empty without a session. The selection is that of `pane` itself.
 priv fn jb_command_vars(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
     let m: view BtWinModel = app.wins[wi].model
-    let role: str = "left"
-    if bt_find_pane_session(m, pane) is .Some((_, ti)) { role = tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)) }
-    let far: Option<(str, PaneId)> = .None
-    let (session, name, workspace, place): (str, str, str, str) = match bt_find_pane_session(m, pane) {
-        .Some((si, _)) => {
-            let s: view TrSession = m.tree.sessions[si]
-            let title: str = match tr_find_workspace(m.tree, s.workspace) { .Some(w) => m.tree.workspaces[w].name.clone(), .None => "" }
-            far = jb_host(s, pane)
-            (s.id.clone(), sb_session_label(m, s), s.workspace.clone(), title)
-        }
-        .None => ("", "", "", ""),
-    }
-    let (cwd, picked): (str, str) = match bt_find_pane_idx(m.panes.view_of(), pane) {
-        .Some(pi) => (m.panes[pi].cwd.clone(), m.panes[pi].state.term.selected_text()),
-        .None => ("", ""),
-    }
-    // Its directory is on that Mac too, so it is not the pane's own.
-    let host: str = ""
-    if far is .Some((h, under)) {
-        host = h.clone()
-        cwd = match bt_find_pane_idx(m.panes.view_of(), under) { .Some(pi) => m.panes[pi].far_cwd.clone(), .None => "" }
-    }
+    let (session, name, workspace, place): (str, str, str, str) = ("", "", "", "")
+    let (cwd, host, role): (str, str, str) = ("", "", "left")
+    let under: PaneId = pane
+    if bt_find_pane_session(m, pane) is .Some((si, _)) {
+        let s: view TrSession = m.tree.sessions[si]
+        under = jb_under(m, si, pane)
+        session = s.id.clone()
+        name = sb_session_label(m, s)
+        workspace = s.workspace.clone()
+        if tr_find_workspace(m.tree, s.workspace) is .Some(w) { place = m.tree.workspaces[w].name.clone() }
+        host = jb_host(s, under)
+        cwd = jb_dir(m, si, under, !host.is_empty())
+        if tr_cover_of(s, .Scratch) is .Some(k) && s.covers[k].pane == under { role = "scratch" }
+        else if tr_tab_index(m.ws, s.tab) is .Some(ti) { role = tr_role_name(tr_pane_role(m.ws.tabs[ti], under)) }
+    } else if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) { cwd = m.panes[pi].cwd.clone() }
+    let picked: str = match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => m.panes[pi].state.term.selected_text(), .None => "" }
     [
         ("AGT_SESSION_ID", session), ("AGT_SESSION_NAME", name), ("AGT_SESSION_PWD", cwd), ("AGT_SESSION_HOST", host),
         ("AGT_WORKSPACE_ID", workspace), ("AGT_WORKSPACE_NAME", place), ("AGT_WINDOW_ID", m.uuid.clone()), ("AGT_WINDOW_NAME", dm_sanitize_title(tb_window_name(m))),
-        ("AGT_PANE", role), ("AGT_PANE_ID", tr_pane_id(m.tree, pane)), ("AGT_SELECTION", picked), ("AGT_SOCKET", ct_socket_path(app.agent.state_dir)),
+        ("AGT_PANE", role), ("AGT_PANE_ID", tr_pane_id(m.tree, under)), ("AGT_SELECTION", picked), ("AGT_SOCKET", ct_socket_path(app.agent.state_dir)),
     ]
 }
 

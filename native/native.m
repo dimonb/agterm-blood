@@ -2186,6 +2186,64 @@ void agb_alert(uint64_t win, uint64_t warning, const uint8_t *title, size_t titl
     }];
 }
 
+static NSView *alert_label(NSView *in, NSString *text) {
+    for (NSView *v in in.subviews) {
+        if ([v isKindOfClass:NSTextField.class] && [((NSTextField *)v).stringValue isEqual:text]) return v;
+        NSView *found = alert_label(v, text);
+        if (found) return found;
+    }
+    return nil;
+}
+
+/// A dialog with Install and Later and a checked box for each of `options`. AppKit puts what is narrower than the dialog at
+/// its left edge, under the icon, so the boxes are moved to where the text begins, which is known only once it is laid out.
+static NSAlert *welcome_with(NSString *title, NSString *text, NSArray<NSString *> *options, NSMutableArray<NSButton *> *boxes) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = title;
+    alert.informativeText = text;
+    [alert addButtonWithTitle:@"Install"];
+    [alert addButtonWithTitle:@"Later"];
+    NSStackView *stack = [NSStackView new];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 4;
+    for (NSString *option in options) {
+        NSButton *box = [NSButton checkboxWithTitle:option target:nil action:nil];
+        box.state = NSControlStateValueOn;
+        [boxes addObject:box];
+        [stack addArrangedSubview:box];
+    }
+    stack.frame = (NSRect){ NSZeroPoint, stack.fittingSize };
+    NSView *room = [[NSView alloc] initWithFrame:stack.frame];
+    [room addSubview:stack];
+    alert.accessoryView = room;
+    [alert layout];
+    NSView *content = alert.window.contentView, *label = alert_label(content, title);
+    if (label) {
+        CGFloat at = [label convertPoint:NSZeroPoint toView:content].x + label.alignmentRectInsets.left;
+        CGFloat indent = at - [room convertPoint:NSZeroPoint toView:content].x;
+        if (indent > 0) {
+            [stack setFrameOrigin:NSMakePoint(indent, 0)];
+            [room setFrameSize:NSMakeSize(indent + stack.frame.size.width, room.frame.size.height)];
+            [alert layout];
+        }
+    }
+    return alert;
+}
+
+uint64_t agb_welcome(uint64_t win, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len, const uint8_t *options, size_t options_len) {
+    NSWindow *w = [g_windows objectForKey:@(win)];
+    if (!w) return 0;
+    NSMutableArray<NSButton *> *boxes = [NSMutableArray new];
+    NSAlert *alert = welcome_with(str(title, title_len), str(text, text_len), [str(options, options_len) componentsSeparatedByString:@"\n"], boxes);
+    [alert beginSheetModalForWindow:w completionHandler:^(NSModalResponse pressed) {
+        uint64_t picked = 0;
+        if (pressed == NSAlertFirstButtonReturn) for (NSUInteger i = 0; i < boxes.count; i++) if (boxes[i].state == NSControlStateValueOn) picked |= 1ull << i;
+        post(g_menu_host, g_menu_wake, @{ @"kind" : @"welcome", @"picked" : @(picked) });
+    }];
+    return 1;
+}
+
 // MARK: - notifications and sounds
 
 /// macOS shows no banner of the app in front unless the center's delegate asks for it. That delegate belongs to

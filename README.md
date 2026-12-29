@@ -66,9 +66,17 @@ finds this app by itself:
 
 In the shells of this app `agtermctl` is a second name of the same program, and first on their PATH, before the one of an
 installed agterm: the agent skill, the status hooks and your scripts call it so. The PATH is put in order after your
-startup files have run, by the shell integration for zsh, bash and fish; with `shell_integration = false`, or in another
-shell, your startup files have the last word. These shells get their own `AGTERM_*` variables, `AGTERM_STATE_DIR`
+startup files have run, by the shell integration for zsh, bash, fish, elvish and nushell; with `shell_integration = false`, or in
+another shell, your startup files have the last word. These shells get their own `AGTERM_*` variables, `AGTERM_STATE_DIR`
 included, so the command never reaches a real agterm running beside this app. agterm itself is not needed.
+`TERM_PROGRAM` is `agterm`, and `TERM_PROGRAM_VERSION` the version of this app that `tree` and `version` give.
+
+The shell integration also marks the prompts and tells the app the directory. Elvish loads it only when asked to: put
+`use ghostty-integration` in your `rc.elv`, the line that agterm takes too. It cannot mark where a prompt ends there. Nushell marks
+its prompts and tells its directory by itself, unless its own `$env.config.shell_integration` turns that off.
+
+The first launch offers the agent skill and the status hooks in a dialog, once, and not where an earlier run left its state, its
+settings or its shells. **Later** leaves both for the Help menu.
 
 The **Help** menu, and the command palette, install three things and say in a dialog what was done or what stood in the
 way. The same from a shell:
@@ -146,7 +154,8 @@ around the socket; `window.screenshot` with an absolute `path`; `palette.open`, 
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
 the Dock's menu, gives the app folders and an appearance, answers its folder dialog, stands in for an input method with
-`compose` and `commit`, and reads the dialog of an install or what went to the browser or Finder, which such an instance
+`compose` and `commit`, and reads the dialog of an install or of the first launch (`picked` answers that one: 1 for the skill, 2 for the hooks, 3 for both, 0
+for Later) or what went to the browser or Finder, which such an instance
 leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
 
@@ -329,7 +338,9 @@ Settings ▸ Behavior, for the scroll speed Settings ▸ Terminal, for `session_
 The page has two more, which their commands set too: what a start restores (`restore mode`) and how the flagged view
 lists sessions (`sidebar flagged-layout`). A request to the control socket keeps to what it says: without a directory
 `session new` starts in that of the terminal in focus, and it goes to the end. Its `--cwd` may begin with `~`,
-and `agbloodctl` takes a relative one from the directory it is called in, save with `--remote`.
+and `agbloodctl` takes a relative one from the directory it is called in, save with `--remote`. The program of `session overlay
+open` starts in the directory of the session's left pane, or in that of `--cwd`, read in the same way. Both refuse a directory
+that cannot be used, `session new` only with a `--command`.
 
 ## Notifications
 
@@ -584,6 +595,16 @@ addresses, `path:line` and OSC 8 links to the web or to a `file:` can be clicked
 opens nothing yet: the file is there. Links in an overlay's program or in the quick terminal only select a file in Finder
 or go to the browser.
 
+## Camera, microphone and other permissions
+
+A program in a terminal may ask macOS for the camera, the microphone, automation of other apps, contacts, calendars, reminders,
+photos, the location, Bluetooth, the local network, speech recognition or the sound of the system. macOS takes the app for the one that
+asks, so the question names AgtermBlood, and without the texts and entitlements that the app carries for this there would be no question,
+only a refusal. They grant nothing by themselves: each is still yours to allow.
+
+The answer is about the app, not about the program that asked. Once you allow the camera, every program in every session can use
+it without another question. To change an answer, also one you only dismissed, open System Settings ▸ Privacy & Security.
+
 ## Programs and the clipboard
 
 A program can set the clipboard with OSC 52, over ssh too. `clipboard_write` says whether it may: `allow` (the default),
@@ -710,9 +731,16 @@ session stops them, with a message; `session.split` acts under either. A double 
 hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the
 session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
 
-A command starts in the directory of its pane. When that is on another Mac, or gone, it starts in the home folder, and
-`AGT_SESSION_PWD` still has the path. `AGT_SESSION_HOST` is the host of a session from another Mac, and empty for one of this
-Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
+A command from `keymap.conf` that is chosen in the palette or in the list of the title bar is about the session's own pane, the one
+that has or last had the focus, whatever covers it. One started by a key is about the terminal the key was typed in: in the
+scratch terminal it gets that one's directory, id and selection, and `scratch` in `AGT_PANE`. In an overlay it gets the
+directory, id and name of the terminal under it, which is the pane it is over, or for one over the whole session the scratch
+terminal while that shows and else the pane with the focus; the selection is that of the overlay.
+
+`AGT_SESSION_PWD` is the pane's directory, and the command starts there when that is a directory on this Mac, else in the home
+folder. For a session of another Mac it is a path there, at first the one which that Mac lists for the session.
+`AGT_SESSION_HOST` is the host of a session from another Mac. It is empty for one of this Mac, and also in a scratch terminal
+and in a split of your own over there that run on this Mac. `AGT_EVENT_HOST` is the host in the hooks of `remote.opened` and `remote.closed`, and empty in all others.
 
 The event `pane.focused` tells of a session whose focus went to its other pane and stayed there for a tenth of a second.
 `progress` tells when the bar of a terminal starts, pauses, fails, resumes or goes away, and why it went; not of each
