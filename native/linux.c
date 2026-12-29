@@ -34,23 +34,23 @@ uint64_t agb_path_real(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void
 uint64_t agb_path_beside(const void *a0, size_t a1, const void *a2, size_t a3, uint64_t a4, uint64_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 void agb_page_files(uint64_t a0, uint64_t a1, uint64_t a2, float a3, float a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 uint64_t agb_path_look(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
-uint64_t agb_dir_told(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+uint64_t agb_dir_told(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_path_mark(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 void agb_mount_test(const void *a0, size_t a1) { (void)a0; (void)a1; }
 uint64_t agb_path_open(const void *a0, size_t a1, uint64_t a2, uint64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_picture(const void *a0, size_t a1, const void *a2, size_t a3, uint64_t a4, uint64_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
-uint64_t agb_page_take(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_take(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_snapshot(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_events(void) { return 0; }
 void agb_drops(uint64_t a0, uint64_t a1, uint64_t a2, const void *a3, size_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; }
 uint64_t agb_drop_test(uint64_t a0, double a1, double a2, uint64_t a3, const void *a4, size_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
-uint64_t agb_drop_picture(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_drop_picture(void) { return 0; }
 void agb_own_clipboard(void) { }
-uint64_t agb_clip_test(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+uint64_t agb_clip_test(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_event(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 void agb_menu(const void *a0, size_t a1, uint64_t a2, uint64_t a3, const void *a4, size_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; }
 uint64_t agb_menu_test(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
-uint64_t agb_menu_read(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_menu_read(void) { return 0; }
 uint64_t agb_menu_takes(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 void agb_folder(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 void agb_open_test(const void *a0, size_t a1) { (void)a0; (void)a1; }
@@ -81,10 +81,9 @@ uint64_t agb_file_check(const void *file, size_t file_len, const void *dir, size
 }
 uint64_t agb_picture_load(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, uint64_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
 uint64_t agb_picture_size(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
-uint64_t agb_picture_take(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_window_state(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_move(uint64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
-size_t agb_window_frame(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
+uint64_t agb_window_frame(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_window_reframe(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_window_bar(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
@@ -92,18 +91,18 @@ uint64_t agb_window_blur(uint64_t a0, int64_t a1) { (void)a0; (void)a1; return 0
 uint64_t agb_browser_clear(void) {  return 0; }
 uint64_t agb_browser_clearing(void) {  return 0; }
 uint64_t agb_window_key(uint64_t a0) { (void)a0; return 0; }
-uint64_t agb_insert(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
+uint64_t agb_insert(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, const void *a4, size_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 uint64_t agb_peer_pid(int32_t a0) { (void)a0; return 0; }
 uint64_t agb_child(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_started(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_page_used(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_proc_alive(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
-uint64_t agb_front(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
-uint64_t agb_running(uint64_t a0, uint64_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
-uint64_t agb_build(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_front(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_running(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_build(void) { return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_key_base(uint64_t a0) { (void)a0; return 0; }
-uint64_t agb_composed(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+uint64_t agb_composed(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 void agb_banners(void) {}
 uint64_t agb_notes_allowed(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_note(const void *a0, size_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
@@ -119,10 +118,10 @@ uint64_t agb_still(void) { return 0; }
 uint64_t agb_reduced(void) { return 0; }
 uint64_t agb_dark(void) { return 1; }
 void agb_dark_test(uint64_t a0) { (void)a0; }
-uint64_t agb_fonts(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_fonts(void) { return 0; }
 uint64_t agb_woken(void) { return 0; }
-uint64_t agb_layout(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
-uint64_t agb_layouts(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
+uint64_t agb_layout(void) { return 0; }
+uint64_t agb_layouts(void) { return 0; }
 uint64_t agb_layout_pick(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_layout_moved(void) { return 0; }
 uint64_t agb_layout_focus(void) { return 0; }
