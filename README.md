@@ -33,6 +33,15 @@ pull request. The macOS parts, `native/*.m` and `make app`, are not built there.
     make app      # optimized build/AgtermBlood.app
     make test
 
+The sessions of a running app live on in processes that run from the app's own files, also while the app itself restarts. macOS
+looks at these files when a program in a session asks for the microphone, a protected folder and the like, and refuses while
+they are missing or do not fit their signature. So `make app` builds and signs beside the old app and then renames file by file.
+Do not delete and copy an app in `/Applications` by hand while it has sessions; after `make app` put the new one over it with
+
+    make replace TO=/Applications/AgtermBlood.app
+
+Nothing is removed there: when `codesign` names a file that only the old app had, remove that one.
+
 State and the socket live in `~/Library/Application Support/agterm-blood`; settings in
 `~/.config/agterm-blood/config.toml`, or `agterm-blood/config.toml` in `XDG_CONFIG_HOME` when that is set. `AGTERM_BLOOD_STATE_DIR` moves the state directory (keep it short:
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
@@ -98,7 +107,8 @@ All can be repeated, and should be after the app has moved: the hooks remember w
 take the place of the ones agterm installed. A configuration file they change is kept beside it as `.bak`, save the
 shells' own, which get one marked block at the end; one they cannot parse, or that has other hooks in their place, is
 left alone and named. From the menu the installs see the PATH and the variables of your login shell, `CODEX_HOME` and the
-like. When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
+like. What Codex or you added between the two marks in Codex's `config.toml` stays when the hooks are installed again.
+When OpenCode does not tell its version, the dialog asks for it; in a shell that is `--opencode v1` or `v2`.
 
 agterm commands with nothing behind them here are missing: `phone` `question` `server` `terminfo` `catalog` and its
 internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`, and `sidebar panel attach`,
@@ -991,7 +1001,8 @@ would show for the file: an image, markdown, HTML, a PDF or text. A selector is 
 which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
 with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
 a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
-overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. A file on another Mac is copied here whole, whatever is
+overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. So does a symbolic link to a file whose own name none of
+the line's selectors takes: `notes.md` that leads to `run.command` runs no `*.md` line. A file on another Mac is copied here whole, whatever is
 in it, and the line gets the copy, with that Mac in `$AGT_SESSION_HOST`; a change to the copy stays here. Copies over an hour old are
 removed at the next such click and when the app starts or quits. A log over 4 MB shows its end as a page instead.
 Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
