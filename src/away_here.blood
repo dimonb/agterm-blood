@@ -1,0 +1,241 @@
+/// The other side of `away.blood`: program overlays of another Mac's sessions that this one shows, over the rows attached from
+/// there. The program runs on that Mac, and the terminal here only shows it: `__run` over ssh, once for each offer.
+///
+/// `ah_may` is the one rule for when something of another Mac may open here.
+namespace bterm
+
+/// The least time between two overlays of one host that open here.
+priv const AH_PAUSE_NS: u64 = 500_000_000u64
+
+/// An overlay of a host that is for this Mac.
+priv struct AhView {
+    priv host: str,
+    priv id: str,
+    priv offer: u64,
+    /// The host's session, and the holder of the pane it is over there, "" for the whole session.
+    priv session: str,
+    priv daemon: str,
+    priv hold: bool = false,
+    priv percent: u64 = 0u64,
+    priv points: TrPoints = TrPoints {},
+    priv color: str = "",
+    priv shown: bool = false,
+    /// `refuse` or `closed`, once it is one of them. It is said until the host lists it no more.
+    priv done: str = "",
+}
+
+priv fn ah_holder(run: Option<TrRun>) -> str { match run { .Some(r) => kp_name(r.id), .None => "" } }
+
+/// What was known of an overlay before this listing.
+priv fn ah_was(app: BtApp, host: str, e: std.json.DocNode) -> Option<AhView> {
+    let (id, offer): (str, u64) = (ca_str(e, "id") ?? "", ca_u64(e, "offer") ?? 0u64)
+    for v in app.agent.remote.views { if v.host == host && v.id == id && v.offer == offer { return .Some(v.clone()) } }
+    .None
+}
+
+/// Takes what the host's listing has for this Mac. What runs goes on without a link, on a connection of its own.
+priv fn ah_heard(mut app: BtApp, h: u64, remote: Option<std.json.DocNode>, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(r) = remote else { return }
+    let .Some(list) = r.get("views") else { return }
+    let host: str = app.agent.remote.hosts[h].host.clone()
+    let (next, most): (Vec<AhView>, u64) = (Vec.new<AhView>(), std.num.min(list.len(), 4u64 * WO_MAX))
+    // Those that are here already count first, so that a new one is the one too many.
+    let count: u64 = 0u64
+    for n in 0..most { if list.at(n) is .Some(e) && ah_was(app, host, e) is .Some(was) && was.done.is_empty() { count += 1u64 } }
+    for n in 0..most {
+        let .Some(e) = list.at(n) else { continue }
+        let id: str = ca_str(e, "id") ?? ""
+        if next.any(|v| v.id == id) { continue }
+        let (daemon, color): (str, str) = (ca_str(e, "daemon") ?? "", ca_str(e, "color") ?? "")
+        let v: AhView = AhView {
+            host: host.clone(), id: id.clone(), offer: ca_u64(e, "offer") ?? 0u64, session: ca_str(e, "session") ?? "", daemon: daemon.clone(), hold: ca_bool(e, "wait"),
+            percent: std.num.min(ca_u64(e, "sizePercent") ?? 0u64, 100u64), points: ov_points(e), color: if bk_is_color(color) { color } else { "" },
+        }
+        if ah_was(app, host, e) is .Some(was) {
+            // Only its size changes.
+            if was.shown && (was.percent != v.percent || was.points != v.points) { ah_resize(mut app, host, v, mux, now_ns) }
+            next.push(AhView { percent: v.percent, points: v.points, ..was })
+            continue
+        }
+        if count >= WO_MAX || ca_str(e, "kind") != .Some("run") || (!daemon.is_empty() && !rm_name_ok(daemon)) { v.done = "refuse" } else { count += 1u64 }
+        next.push(move v)
+    }
+    // Those that the host has no more.
+    let gone: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
+    for w in app.wins {
+        for s in w.model.tree.sessions {
+            if !(s.far is .Some(f) && f.host == host) { continue }
+            for c in s.covers { if c.run is .Some(x) && !next.any(|v| v.id == x.id && v.offer == x.offer) { gone.push((w.model.win_id, c.pane)) } }
+        }
+    }
+    for v in app.agent.remote.views { if v.host != host { next.push(v.clone()) } }
+    app.agent.remote.views = move next
+    for g in gone {
+        // A host that takes them back before the login is done gets the next one no sooner than after a login that failed.
+        if bt_find_win_idx(app.wins.view_of(), g.0) is .Some(wi) { app.agent.remote.hosts[h].view_fails = if ah_came(app, wi, g.1) { 0u64 } else { app.agent.remote.hosts[h].view_fails + 1u64 } }
+        bt_close_pane_force(mut app, g.0, g.1, mux, now_ns)
+    }
+}
+
+/// Where an overlay of `host` is shown here: the window, the row and the cover.
+priv fn ah_find(app: BtApp, host: str, id: str, offer: u64) -> Option<(u64, u64, u64)> {
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+            if !(s.far is .Some(f) && f.host == host) { continue }
+            for k in 0..s.covers.len() { if s.covers[k].run is .Some(r) && r.id == id && r.offer == offer { return .Some((wi, si, k)) } }
+        }
+    }
+    .None
+}
+
+priv fn ah_resize(mut app: BtApp, host: str, v: AhView, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some((wi, si, k)) = ah_find(app, host, v.id, v.offer) else { return }
+    if app.wins[wi].model.tree.sessions[si].covers[k].kind != .Overlay { return }
+    app.wins[wi].model.tree.sessions[si].covers[k].percent = v.percent
+    app.wins[wi].model.tree.sessions[si].covers[k].points = v.points
+    app.wins[wi].model.dirty = true
+    bt_sync_window_layout(mut app, app.wins[wi].model.win_id, mux, now_ns, false)
+}
+
+/// Opens the overlays that have their place by now, and notes those that were closed.
+priv fn ah_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if app.agent.remote.views.is_empty() { return }
+    // The keys of a page that has closed since the last turn are not for what opens now.
+    fw_pages(mut app, now_ns)
+    wv_note(mut app, now_ns)
+    for k in 0..app.agent.remote.views.len() {
+        let v: AhView = app.agent.remote.views[k].clone()
+        if !v.done.is_empty() { continue }
+        let link: Option<u64> = wo_host(app, v.host)
+        if v.shown {
+            if ah_find(app, v.host, v.id, v.offer) is .Some(_) { continue }
+            app.agent.remote.views[k].done = "closed"
+            if link is .Some(h) { app.agent.remote.hosts[h].view_fails = 0u64 }
+            continue
+        }
+        let .Some(h) = link else { continue }
+        if app.agent.remote.hosts[h].state != .Connected || now_ns < ah_next_ns(app.agent.remote.hosts[h]) { continue }
+        match ah_open(mut app, v.host, v, mux, now_ns) {
+            .Some(true) => {
+                app.agent.remote.views[k].shown = true
+                app.agent.remote.hosts[h].view_ns = now_ns
+            }
+            .Some(false) => { app.agent.remote.views[k].done = "refuse" }
+            .None => {}
+        }
+    }
+    if app.agent.remote.views.is_empty() { return }
+    // Without a row of the host nothing of it is shown, and nobody hears of it.
+    let hosts: Vec<str> = Vec.new<str>()
+    for h in app.agent.remote.hosts { hosts.push(h.host.clone()) }
+    for w in app.wins { for s in w.model.tree.sessions { if s.far is .Some(f) { hosts.push(f.host.clone()) } } }
+    app.agent.remote.views.retain(|v| hosts.contains(v.host))
+}
+
+/// When the next overlay of this host may open. Each one is a login of its own: a host that lists new ones without end, or
+/// one that cannot be logged in to, does not get them all.
+priv fn ah_next_ns(h: RmHost) -> u64 {
+    if h.view_ns == 0u64 { 0u64 } else { h.view_ns + (if h.view_fails == 0u64 { AH_PAUSE_NS } else { fr_delay_ms(h.view_fails) * 1_000_000u64 }) }
+}
+
+/// Which of the rows attached from a session shows what is for the pane of holder `daemon`, or for the whole session: the one
+/// that leads there, else one on screen, else the first.
+priv fn ah_row(app: BtApp, host: str, session: str, daemon: str) -> Option<(u64, u64, PaneId)> {
+    let (at, best): (Option<(u64, u64, PaneId)>, u64) = (.None, 0u64)
+    for r in wo_rows(app, host, session) {
+        let .Some(pane) = wo_pane(app.wins[r.0].model, r.1, daemon) else { continue }
+        let rank: u64 = if wo_leads(app.wins[r.0].model, pane) { 3u64 } else if ak_on_screen(app.wins[r.0].model, r.1) { 2u64 } else { 1u64 }
+        if rank > best { best = rank; at = .Some((r.0, r.1, pane)) }
+    }
+    at
+}
+
+/// Whether something of `host` may open now over its row, or over the pane `over` of it: its place is free, what it would cover
+/// is a terminal of the same Mac, and it takes no keys that the user is typing. It opens neither over a program of this Mac nor
+/// with a page on screen, where what is typed can be for anyone: there it waits.
+priv fn ah_may(app: BtApp, wi: u64, si: u64, over: Option<PaneId>, host: str, now_ns: u64) -> bool needs { ui.WindowHost } {
+    let m: view BtWinModel = app.wins[wi].model
+    let s: view TrSession = m.tree.sessions[si]
+    let slot: TrSlot = match over { .Some(p) => .Pane(p), .None => .Session }
+    if tr_cover_in(s, slot) is .Some(_) || (over is .Some(p) && tr_put_away(s, p)) { return false }
+    if !wo_under(m, si, over, host) || wo_web(m, si) { return false }
+    // One over the whole session lies over its other pane too.
+    if over is .None && tr_front_tab(s) == s.tab && tr_tab_index(m.ws, s.tab) is .Some(ti) {
+        for p in s.panes { if tr_pane_shown(m.ws, s, p.pane) && !wo_runs(m, ly_front(m.ws.tabs[ti], p.pane), host) { return false } }
+    }
+    tr_active_session(m.tree, m.ws) != .Some(si) || !wo_typing(app, now_ns)
+}
+
+/// Shows an overlay. `.Some(false)` when it cannot be shown here, `.None` when it has to wait.
+priv fn ah_open(mut app: BtApp, host: str, v: AhView, mux: view BtMux, now_ns: u64) -> Option<bool> needs { BtHost } {
+    if wo_rows(app, host, v.session).is_empty() { return .None }
+    // Each one is a login, which the user has just declined.
+    if rh_quiet(app, host) { return .Some(false) }
+    let .Some((wi, si, pane)) = ah_row(app, host, v.session, v.daemon) else { return .Some(false) }
+    let over: Option<PaneId> = if v.daemon.is_empty() { .None } else { .Some(pane) }
+    if !ah_may(app, wi, si, over, host, now_ns) { return .None }
+    let aside: Option<TrHud> = if over is .None { ec_yield(mut app.wins[wi].model.tree.sessions[si]) } else { .None }
+    let (win_id, run): (u64, TrRun) = (app.wins[wi].model.win_id, TrRun { id: v.id.clone(), offer: v.offer })
+    let back: Option<TrBack> = bk_plain(v.color)
+    let opened: bool = match over {
+        .Some(p) => bt_open_pane_cover(mut app, win_id, si, p, "", "", v.hold, mux, now_ns, back, .Some(run)),
+        .None => bt_open_cover(mut app, win_id, si, .Overlay, "", "", v.hold, v.percent, mux, now_ns, v.points, back, .Some(run)),
+    }
+    if !opened && aside is .Some(_) { app.wins[wi].model.tree.sessions[si].hud = aside }
+    .Some(opened)
+}
+
+/// Whether the program of the overlay `pane` ever showed: its holder has said who leads.
+priv fn ah_came(app: BtApp, wi: u64, pane: PaneId) -> bool {
+    match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) {
+        .Some(pi) => app.wins[wi].model.panes[pi].role == .Leads || app.wins[wi].model.panes[pi].role == .Follows,
+        .None => false,
+    }
+}
+
+/// The terminal of an overlay ended. Whether its program never came: the login failed, or the host has it no more. Then nothing
+/// is to be read there, and the host is told that it was not shown.
+priv fn ah_untaken(mut app: BtApp, wi: u64, pane: PaneId) -> bool {
+    let .Some(run) = rm_run(app.wins[wi].model.tree, pane) else { return false }
+    let .Some((host, _)) = rm_pane(app.wins[wi].model.tree, pane) else { return false }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return true }
+    if ah_came(app, wi, pane) { return false }
+    for v in mut app.agent.remote.views { if v.host == host && v.id == run.id && v.offer == run.offer && v.done.is_empty() { v.done = "refuse" } }
+    let .Some(h) = wo_host(app, host) else { return true }
+    app.agent.remote.hosts[h].view_fails += 1u64
+    // Declined by the user: nothing asks again before they do something with that Mac.
+    if rh_login_refused(app.wins[wi].model.panes[pi].state.term) { app.agent.remote.hosts[h].quiet = true }
+    true
+}
+
+/// What the host `h` is told of its overlays.
+priv fn ah_say(app: BtApp, h: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("views")
+    w.begin_array()
+    for v in app.agent.remote.views {
+        if v.host != app.agent.remote.hosts[h].host { continue }
+        w.begin_object()
+        w.field_str("id", v.id)
+        w.field_u64("offer", v.offer)
+        w.field_str("did", if !v.done.is_empty() { v.done.clone() } else if v.shown { "open" } else { "waits" })
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let text: str = std.json.Writer.finish(move w)
+    text[1u64..text.len() - 1u64].clone()
+}
+
+/// When an overlay that waits may come up.
+priv fn ah_due_ns(app: BtApp, now_ns: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for v in app.agent.remote.views {
+        if v.shown || !v.done.is_empty() { continue }
+        let next: u64 = match wo_host(app, v.host) { .Some(h) => ah_next_ns(app.agent.remote.hosts[h]), .None => 0u64 }
+        for at in [wo_quiet_ns(app, now_ns), if next > now_ns { .Some(next) } else { .None }] { if at is .Some(t) { due = .Some(std.num.min(due ?? t, t)) } }
+    }
+    due
+}
