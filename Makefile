@@ -7,7 +7,7 @@ BLOOD ?= blood
 # would ask for everything again; a certificate keeps the grants. Override with `make app SIGN_ID=...`.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning | awk '/Developer ID Application|Apple Development/ {print $$2; exit}')
 
-.PHONY: check test test-deep test-guard test-asan test-ubsan test-seeds test-tsan lint build linux app icon sign run clean
+.PHONY: check test test-deep test-guard test-asan test-ubsan test-seeds test-tsan lint build linux app replace icon sign run clean
 
 # ctl/ is a package of its own: agbloodctl, the command line. A store that BLOOD_DB names, as in CI, belongs to one
 # package: with it Blood would go back to the root package there and check that twice.
@@ -46,45 +46,58 @@ linux:
 	BLOOD_CPU=generic; export BLOOD_CPU; $(CTL) build --dev agbloodctl.main -o ../build/agbloodctl-linux-x86_64.new
 	mv build/agbloodctl-linux-x86_64.new build/agbloodctl-linux-x86_64
 
+# Live sessions run from $(APP), so the new app is built and signed here, and a build that fails changes nothing there. The dot
+# keeps Spotlight from offering it as a second app.
+NEXT := build/.next/AgtermBlood.app
+
 # The first link is the command other Macs run over ssh, the second what the agent skill, the hooks and scripts written
 # for agterm call.
 app:
-	mkdir -p $(APP)/Contents/MacOS
-	"$(BLOOD)" build bterm.main -o build/AgtermBlood.new
-	mv build/AgtermBlood.new $(APP)/Contents/MacOS/AgtermBlood
-	ln -sf AgtermBlood $(APP)/Contents/MacOS/agterm-blood
-	$(CTL) build agbloodctl.main -o ../build/agbloodctl.app.new
-	mv build/agbloodctl.app.new $(APP)/Contents/MacOS/agbloodctl
-	ln -sf agbloodctl $(APP)/Contents/MacOS/agtermctl
-	mkdir -p $(APP)/Contents/Resources
-	rm -rf $(APP)/Contents/Resources/agterm
-	cp -R packaging/agterm $(APP)/Contents/Resources/agterm
-	cp LICENSE-themes $(APP)/Contents/Resources/LICENSE-themes
-	cp packaging/Info.plist build/Info.plist.new
-	plutil -insert GitCommit -string "$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" build/Info.plist.new
-	mv build/Info.plist.new $(APP)/Contents/Info.plist
+	mkdir -p $(NEXT)/Contents/MacOS $(NEXT)/Contents/Resources
+	"$(BLOOD)" build bterm.main -o $(NEXT)/Contents/MacOS/AgtermBlood
+	ln -sf AgtermBlood $(NEXT)/Contents/MacOS/agterm-blood
+	$(CTL) build agbloodctl.main -o ../$(NEXT)/Contents/MacOS/agbloodctl
+	ln -sf agbloodctl $(NEXT)/Contents/MacOS/agtermctl
+	rm -rf $(NEXT)/Contents/Resources/agterm
+	cp -R packaging/agterm $(NEXT)/Contents/Resources/agterm
+	cp LICENSE-themes $(NEXT)/Contents/Resources/LICENSE-themes
+	cp packaging/Info.plist $(NEXT)/Contents/Info.plist
+	plutil -insert GitCommit -string "$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" $(NEXT)/Contents/Info.plist
 	$(MAKE) icon
 	$(MAKE) sign
+	$(MAKE) replace TO=$(APP)
 
-# packaging/AppIcon.icon is an Icon Composer document. actool (Xcode 26+) turns it into Assets.car, which
-# macOS 26 draws with live glass and tints, and AppIcon.icns for older systems.
+# Puts the app that `make app` built last over the one at TO, in the order of agterm's BundleRefresh. macOS checks the file of a
+# running program when something in it asks for a permission. It refuses while there is no file at that path, and while the main
+# program is newer than the files its signature covers. rsync writes each file beside the old one and renames it, and the main
+# program goes last. Nothing is removed: codesign names a file that only the old app had, and that one goes by hand.
+TO ?= $(APP)
+MAIN := Contents/MacOS/AgtermBlood
+replace:
+	codesign --verify --strict $(NEXT)
+	mkdir -p "$(TO)"
+	rsync -a --checksum --exclude=/$(MAIN) $(NEXT)/ "$(TO)/"
+	rsync -a --checksum $(NEXT)/$(MAIN) "$(TO)/$(MAIN)"
+	codesign --verify --strict --verbose "$(TO)"
+
+# A step of `app`, as `sign` is. packaging/AppIcon.icon is an Icon Composer document. actool (Xcode 26+) turns it into
+# Assets.car, which macOS 26 draws with live glass and tints, and AppIcon.icns for older systems.
 #
 # The paths are absolute: actool hands the work to a daemon that keeps the directory of its first caller, so
 # relative ones can land in another checkout, with no error.
 icon:
-	mkdir -p $(APP)/Contents/Resources
-	rm -f $(APP)/Contents/Resources/AppIcon.icns $(APP)/Contents/Resources/Assets.car
-	xcrun actool "$(CURDIR)/packaging/AppIcon.icon" --compile "$(CURDIR)/$(APP)/Contents/Resources" --app-icon AppIcon \
+	rm -f $(NEXT)/Contents/Resources/AppIcon.icns $(NEXT)/Contents/Resources/Assets.car
+	xcrun actool "$(CURDIR)/packaging/AppIcon.icon" --compile "$(CURDIR)/$(NEXT)/Contents/Resources" --app-icon AppIcon \
 		--platform macosx --target-device mac --minimum-deployment-target 14.0 \
 		--output-partial-info-plist "$(CURDIR)/build/icon.plist" --errors --warnings
-	test -s $(APP)/Contents/Resources/AppIcon.icns && test -s $(APP)/Contents/Resources/Assets.car
+	test -s $(NEXT)/Contents/Resources/AppIcon.icns && test -s $(NEXT)/Contents/Resources/Assets.car
 
 # The command first: the seal of the bundle covers it.
 # The entitlements let macOS ask the user when a program in a terminal wants the camera and the like. They are for the app alone:
 # `agbloodctl` starts nothing of the kind. codesign takes no comments in that file.
 sign:
-	codesign --force --sign "$(or $(SIGN_ID),-)" $(APP)/Contents/MacOS/agbloodctl
-	codesign --force --entitlements packaging/AgtermBlood.entitlements --sign "$(or $(SIGN_ID),-)" $(APP)
+	codesign --force --sign "$(or $(SIGN_ID),-)" $(NEXT)/Contents/MacOS/agbloodctl
+	codesign --force --entitlements packaging/AgtermBlood.entitlements --sign "$(or $(SIGN_ID),-)" $(NEXT)
 
 # Runs beside a real agterm without touching it: own state directory, own socket.
 run: build
