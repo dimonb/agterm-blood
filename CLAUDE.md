@@ -15,6 +15,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - `make test-tsan` reports races in `ui_metal_render_frame` (library `ui`) in one window-drag test on `master` too; only other reports matter
 - Property tests use `pkg/verify`; `ctt_app` and `ctt_broken` in `src/control_tests.blood` give a whole app without processes and check that it is consistent
 - `make lint` fails on `master` too (~90 old findings): compare with the base commit, only new findings matter
+- New tests start from `src/kit_tests.blood`: `provide { TsApp }`, `ts_app`, `ts_split`, `ts_window`, `ts_attach` for a row of another Mac, `ts_end` checks the whole app at the end. A test that cannot run on this system says `std.r#test.skip("why")`, never `return`: skipped tests are counted
 - Render tests: `cht_model()` + `cht_render_a11y(m)` in `src/chrome_tests.blood`; key and mouse tests: `bt_handle_overlay_event` in `src/main_tests.blood`
 
 ## See a change without touching the running app
