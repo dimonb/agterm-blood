@@ -50,6 +50,7 @@ void agb_folder(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a
 void agb_open_test(const void *a0, size_t a1) { (void)a0; (void)a1; }
 void agb_activate(void) {}
 void agb_alert(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }
+uint64_t agb_welcome(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0; }
 void agb_reply(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
 uint64_t agb_file_check(const void *a0, size_t a1, const void *a2, size_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 uint64_t agb_picture_load(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, uint64_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
