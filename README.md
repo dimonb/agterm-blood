@@ -636,10 +636,9 @@ palette, or use the CLI:
   goes away, the next attached one has it, or it is back too; without a place there it ends as cancelled with the reason
   `presentation-lost`. On a Mac with `--serve` it waits until another one can show it. A Mac that says nothing for 30
   seconds counts as gone, one whose ssh ends at once.
-- Such a question does not come up while you type, only a second and a half later, nor while Find or the name of a session
-  has the keys. A `gui` one waits until its session
-  is on screen, a picker until any session of the same Mac is, and both for the end of another dialog and until you
-  leave the quick terminal. A message says that something waits, at most every 30 seconds per Mac. A picker that comes
+- Such a question does not come up while you type, only a second and a half later, nor while you give a session its name
+  or have Find open in the pane where you type. A `gui` one waits until its session is on screen, a picker until any
+  session of the same Mac is, and both for the end of another dialog and until you leave the quick terminal. A message says that something waits, at most every 30 seconds per Mac. A picker that comes
   up by itself takes no answer for half a second, as a question does.
 - What you type for one Mac does not go to another: no question comes up over a program that runs on this Mac, such as
   an overlay over a session of the other one. One that is out of sight there goes down again, with what was typed in it.
@@ -666,8 +665,8 @@ palette, or use the CLI:
   ssh ends, with its session or pane, or when the app on the session's own Mac ends. Then `overlay result` says `overlay
   ended: canceled`; `launch-failed` means that it did not start, and `unknown` that nobody can say. It goes on while
   only the link between the two apps is made again.
-- An overlay from another Mac opens over terminals of that same Mac only, and when you have not typed for a second and a
-  half. While the session has a page open that is not hidden, over another overlay, or beside a split of this Mac, it
+- An overlay from another Mac opens over terminals of that same Mac only, when you have not typed for a second and a
+  half, and not while Find is open there. While the session has a page open that is not hidden, over another overlay, or beside a split of this Mac, it
   waits. One that is open already and would get the keyboard as a page loses it goes out of sight until no page is open
   there. When nobody has shown it for 30 seconds, or its ssh failed, it opens on the session's own Mac. With `--serve` it
   ends there as `launch-failed`, but waits as long as no Mac is attached, or the one that has it waits for a place. One
