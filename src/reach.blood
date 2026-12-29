@@ -48,9 +48,10 @@ priv fn rh_share(mut app: BtApp) {
             let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
             let quiet: bool = rh_quiet(app, far.host)
             for h in app.agent.remote.hosts {
-                if h.host != far.host || (h.state == far.link && h.error == far.why && quiet == far.quiet) { continue }
+                if h.host != far.host || (h.state == far.link && h.error == far.why && h.fails == far.fails && quiet == far.quiet) { continue }
                 far.link = h.state
                 far.why = h.error.clone()
+                far.fails = h.fails
                 far.quiet = quiet
                 app.wins[wi].model.tree.sessions[si].far = .Some(far.clone())
                 app.wins[wi].model.dirty = true
@@ -79,6 +80,29 @@ priv fn rh_node(mut w: std.json.Writer, f: TrFar) {
     w.field_str("mode", "mirror")
     if !f.why.is_empty() { w.field_str("error", f.why) }
     if f.link == .Paused { w.field_bool("paused", true) }
+    w.end_object()
+}
+
+/// What `tree` says of a pane of another Mac that has no connection. `s` is its row.
+priv fn rh_pane_node(mut w: std.json.Writer, m: BtWinModel, s: TrSession, pane: PaneId) {
+    let .Some(f) = s.far else { return }
+    // In a remote window too, unlike in agterm: there the panes have the host's ids, here only the sessions do.
+    for p in s.panes { if p.pane == pane && !p.there.is_empty() { w.field_str("originPaneID", p.there) } }
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pane) else { return }
+    let .Some(end) = m.panes[pi].far_end else { return }
+    if end != .Lost {
+        if end != .Gone { w.field_bool("attachEnded", true) }
+        return
+    }
+    if m.panes[pi].waits && f.link == .Connected {
+        w.field_bool("attachWaiting", true)
+        return
+    }
+    w.key("reconnect")
+    w.begin_object()
+    w.field_u64("failures", f.fails + rh_retry_of(m.tree, pane).tries)
+    let why: str = if m.panes[pi].far_refused { FR_REFUSED.clone() } else if f.why.starts_with("ssh: ") { f.why[5u64..f.why.len()].clone() } else { f.why.clone() }
+    if !why.is_empty() { w.field_str("reason", why) }
     w.end_object()
 }
 
@@ -116,11 +140,8 @@ priv struct RhRetry {
     /// When it was attached again last; 0 for never.
     priv up_ns: u64 = 0u64,
     priv due_ns: u64 = 0u64,
-    /// The shell's holder let the pane go, so another window leads there, and the pane follows it when it comes back. After
-    /// a broken ssh it takes the lead instead: its old `__attach` may live on there for long, and still have it. That goes
-    /// for an ssh that fails on the way back too, which cannot be told from one that broke later.
-    priv follow: bool = false,
-    /// The shell there is about to be a new one that was asked for here, so the pane takes the lead when it comes back.
+    /// Somebody here asked for the pane, or for a new shell in it, so it takes the lead when it is connected. Else it gets
+    /// back only a lead it had and nobody used since: its holder knows that. See `fr_attach_words`.
     priv lead: bool = false,
 }
 
@@ -148,7 +169,7 @@ priv fn rh_due_now(mut app: BtApp, host: str) {
             if !mine { continue }
             for pane in rm_far_panes(app.wins[wi].model.tree.sessions[si]) {
                 let was: RhRetry = rh_retry_of(app.wins[wi].model.tree, pane)
-                rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { follow: was.follow, lead: was.lead })
+                rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { lead: was.lead })
             }
         }
     }
@@ -178,9 +199,14 @@ priv fn rh_pane_ended(mut app: BtApp, wi: u64, pi: u64, status: pty.ExitStatus, 
     let pane: PaneId = app.wins[wi].model.panes[pi].id
     app.wins[wi].model.panes[pi].progress = .None
     app.wins[wi].model.panes[pi].progress_until_ns = 0u64
+    // Who leads there now nobody here knows.
+    let role: LeRole = app.wins[wi].model.panes[pi].role
+    app.wins[wi].model.panes[pi].role = .Unknown
+    if role != .Unknown { tr_touch(mut app.wins[wi].model.tree) }
+    app.wins[wi].model.panes[pi].taking_ns = 0u64
     let was: RhRetry = rh_retry_of(app.wins[wi].model.tree, pane)
     let retry: RhRetry = rh_lost_again(was, now_ns)
-    rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { follow: (status == .Exited(RM_EXIT_LET_GO) || status == .Exited(0u32)) && !was.lead, ..retry })
+    rh_set_retry(mut app.wins[wi].model.tree, pane, RhRetry { lead: was.lead, ..retry })
     // A question about a paste has nobody to paste to.
     if app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_) { app.wins[wi].model.panes[pi].state.overlay = ui.terminal.Overlay.None }
     app.wins[wi].model.panes[pi].far_refused = status == .Exited(RM_EXIT_LOST) && rh_login_refused(app.wins[wi].model.panes[pi].state.term)
@@ -247,11 +273,12 @@ priv fn rh_panel(m: BtWinModel, pi: u64, keys: bool) -> Option<RhPanel> {
         let .Some(f) = s.far else { continue }
         for p in rm_far_panes(s) {
             if p != m.panes[pi].id { continue }
-            let closes: str = if keys { "Any key closes" } else { "" }
+            let closes: str = if keys && m.tree.mirror is .None { "Any key closes" } else { "" }
             return match end {
                 .Gone => .None,
                 .Missing => .Some(RhPanel { symbol: "xmark.circle", title: "agterm-blood is not installed on ${f.host}", hint: closes, reason: "" }),
                 .Ended => .Some(RhPanel { symbol: "xmark.circle", title: "${sb_session_label(m, s)} on ${f.host} ended", hint: closes, reason: "" }),
+                .Lost if m.panes[pi].waits && f.link == .Connected => .Some(RhPanel { symbol: "hourglass", title: "Waiting for ${f.host} to start this pane", hint: "", reason: "" }),
                 .Lost => {
                     // The host may be up, and only the pane's own login refused.
                     let refused: bool = m.panes[pi].far_refused
