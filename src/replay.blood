@@ -24,13 +24,9 @@ priv struct RpFront {
 
 priv fn rp_front(shell: u64) -> Option<RpFront> needs { NvSys } {
     if shell == 0u64 { return .None }
-    let room: buf<u8> = std.buf.filled<u8>(1_048_576u64, 0u8)
-    let size: u64 = {
-        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
-        NvSys.front(shell, mut into)
-    }
-    if size == 0u64 { return .None }
-    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(pg_str(room, size))
+    let said: str = nv_text(NvSys.front(shell))
+    if said.is_empty() { return .None }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(said)
     let doc: std.json.Doc = match move parsed { .Ok(d) => move d, .Err(_) => return .None }
     let root: std.json.DocNode = doc.root()
     let argv: Vec<str> = ca_strings(root, "argv")
@@ -112,20 +108,12 @@ priv fn rp_running(mut e: BtPaneEntry, login: str) -> (Vec<str>, str) needs { Nv
     if !e.running { return none }
     if e.shell == 0u64 && e.holder != 0u64 { e.shell = NvSys.child(e.holder) }
     if e.shell == 0u64 { return none }
-    let room: buf<u8> = std.buf.filled<u8>(1_024u64, 0u8)
-    let size: u64 = {
-        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
-        NvSys.running(e.holder, e.shell, mut into)
-    }
-    if size > room.len() {
-        // It may run something else by now, with more arguments still.
-        room = std.buf.filled<u8>(size, 0u8)
-        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
-        size = NvSys.running(e.holder, e.shell, mut into)
-    }
-    if size < 2u64 || size > room.len() { return none }
+    let said: str = nv_text(NvSys.running(e.holder, e.shell))
+    if said.len() < 2u64 { return none }
     let argv: Vec<str> = Vec.new<str>()
-    for a in pg_str(room, size - 1u64).split("\0") { argv.push(a.clone()) }
+    for a in said.split("\0") { argv.push(a.clone()) }
+    // Each ends with a NUL, so nothing follows the last one.
+    let _ = argv.try_pop()
     rp_told(move argv, login)
 }
 
@@ -331,21 +319,14 @@ priv fn rp_command(mut app: BtApp, cmd: str, args: std.json.DocNode, now_ns: u64
 /// The pane of `session.restore` and `session.restart` by its holder, as another Mac names it, by its id, else by its side.
 /// `strict` refuses an unknown id even beside a side.
 priv fn rp_pick(s: TrSession, args: std.json.DocNode, strict: bool, scratch: str) -> Result<u64, str> {
-    let side: Option<str> = ca_str(args, "pane")
-    if ca_str(args, "daemon") is .Some(name) {
-        for k in 0..s.panes.len() { if kp_name(s.panes[k].id) == name && !name.is_empty() { return .Ok(k) } }
-        return .Err("no pane ${name} in this session")
-    }
-    if ca_str(args, "paneID") is .Some(id) {
-        for k in 0..s.panes.len() { if tr_lower(s.panes[k].id) == tr_lower(id) { return .Ok(k) } }
-        for c in s.covers { if c.kind == .Scratch && tr_lower(c.id) == tr_lower(id) { return .Err(scratch.clone()) } }
-        if strict || side is .None { return .Err("unknown pane id: ${id}") }
-    }
-    match side ?? "left" {
-        "left" | "top" | "primary" => .Ok(0u64),
-        "right" | "bottom" | "split" => if s.panes.len() > 1u64 { .Ok(1u64) } else { .Err("session has no split") },
-        "scratch" => .Err(scratch.clone()),
-        _ => .Err("--pane must be left, right, or scratch"),
+    if ca_str(args, "daemon") is .Some(name) { return match tr_pane_held(s, name) { .Some(k) => .Ok(k), .None => .Err("no pane ${name} in this session") } }
+    match ca_named(s, ca_str(args, "paneID"), ca_str(args, "pane"), strict) {
+        .None => .Ok(0u64),
+        .Pane(k) => .Ok(k),
+        .Side(k) => if k < s.panes.len() { .Ok(k) } else { .Err("session has no split") },
+        .Scratch => .Err(scratch.clone()),
+        .Lost(id) => .Err("unknown pane id: ${id}"),
+        .Unknown(_) => .Err("--pane must be left, right, or scratch"),
     }
 }
 
@@ -377,7 +358,7 @@ priv fn rp_pin(mut app: BtApp, at: CaAt, args: std.json.DocNode, now_ns: u64) ->
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("id", app.wins[at.wi].model.tree.sessions[at.i].id)
-    w.field_str("pane", if k == 0u64 { "left" } else { "right" })
+    w.field_str("pane", tr_side_name(k))
     if mode != "clear" && rp_active(app.agent) == "none" { w.field_str("text", "saved for rerun and live modes; active restore mode is none") }
     w.end_object()
     .Result(std.json.Writer.finish(move w))
@@ -404,7 +385,7 @@ priv fn rp_restart(
     let win_id: u64 = app.wins[wi].model.win_id
     let k: u64 = match rp_pick(app.wins[wi].model.tree.sessions[si], args, true, "session.restart does not address the scratch pane") { .Ok(k) => k, .Err(e) => return .Fail(e.clone()) }
     let (pane, pane_id): (PaneId, str) = (app.wins[wi].model.tree.sessions[si].panes[k].pane, app.wins[wi].model.tree.sessions[si].panes[k].id.clone())
-    let side: str = if k == 0u64 { "left" } else { "right" }
+    let side: str = tr_side_name(k)
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .Fail("session not realized") }
     if app.wins[wi].model.panes[pi].holder == 0u64 { return .Fail("session.restart needs Live sessions mode; this pane has no live shell to replace") }
     let old: u64 = rp_shell(app, wi, pane)

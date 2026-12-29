@@ -171,51 +171,86 @@ priv enum CaBare {
     Focused,
 }
 
+/// What a request names in a session, by the id of a terminal or by a word. As agterm's `paneAddress`; each command has its own
+/// words for the last two.
+priv enum CaNamed {
+    None,
+    Side(u64),
+    Scratch,
+    Pane(u64),
+    /// An id that no pane has, nor the scratch terminal.
+    Lost(str),
+    Unknown(str),
+}
+
+/// The id comes first. Beside one that is lost the word counts, unless the command is `strict`.
+priv fn ca_named(s: TrSession, id: Option<str>, word: Option<str>, strict: bool) -> CaNamed {
+    if id is .Some(given) {
+        for k in 0..s.panes.len() { if tr_same_id(s.panes[k].id, given) { return .Pane(k) } }
+        if tr_cover_of(s, .Scratch) is .Some(k) && tr_same_id(s.covers[k].id, given) { return .Scratch }
+        if strict || word is .None { return .Lost(given.clone()) }
+    }
+    let .Some(name) = word else { return .None }
+    if name == "scratch" { return .Scratch }
+    match tr_side_parse(name) { .Some(k) => .Side(k), .None => .Unknown(name.clone()) }
+}
+
+/// The `paneID` of a request for a command that takes an empty one for none.
+priv fn ca_pane_id(args: std.json.DocNode) -> Option<str> {
+    match ca_str(args, "paneID") { .Some(id) if !id.is_empty() => .Some(id), _ => .None }
+}
+
 /// The pane a command addresses: `daemon`, which only another Mac sends, `paneID`, else `pane` by role, else `bare`.
 priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode, bare: CaBare) -> Result<PaneId, str> {
     let s: view TrSession = m.tree.sessions[si]
     if ca_str(args, "daemon") is .Some(name) {
-        for p in s.panes { if kp_name(p.id) == name && !name.is_empty() { return .Ok(p.pane) } }
-        return .Err("no pane ${name} in this session")
+        return match tr_pane_held(s, name) { .Some(k) => .Ok(s.panes[k].pane), .None => .Err("no pane ${name} in this session") }
     }
-    if ca_str(args, "paneID") is .Some(id) {
-        for c in s.covers { if tr_same_id(c.id, id) && c.kind != .Page { return .Ok(c.pane) } }
-        for p in s.panes { if tr_same_id(p.id, id) { return .Ok(p.pane) } }
-        if ca_str(args, "pane") is .None { return .Err("no pane ${id} in this session") }
-    }
-    if ca_str(args, "pane") == .Some("scratch") {
-        return match tr_cover_of(s, .Scratch) { .Some(k) => .Ok(s.covers[k].pane), .None => .Err("no scratch") }
+    let id: Option<str> = ca_str(args, "paneID")
+    // agterm knows no overlay by an id.
+    if id is .Some(id) { for c in s.covers { if c.kind != .Page && tr_same_id(c.id, id) { return .Ok(c.pane) } } }
+    ca_terminal(m, si, ca_named(s, id, ca_str(args, "pane"), false), bare)
+}
+
+/// The terminal that `named` is, or why there is none.
+priv fn ca_terminal(m: BtWinModel, si: u64, named: CaNamed, bare: CaBare) -> Result<PaneId, str> {
+    let s: view TrSession = m.tree.sessions[si]
+    match named {
+        .Pane(k) => return .Ok(s.panes[k].pane),
+        .Scratch => return match tr_cover_of(s, .Scratch) { .Some(k) => .Ok(s.covers[k].pane), .None => .Err("no scratch") },
+        .Lost(id) => return .Err("no pane ${id} in this session"),
+        _ => {}
     }
     let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return .Err("session not realized") }
     let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
-    match ca_str(args, "pane") ?? "" {
-        "" => match bare {
-            .Main => .Ok(panes[0u64]),
-            .Focused => .Ok(m.ws.tabs[ti].focused),
-            .OnScreen => match tr_cover_of(s, .Scratch) {
-                .Some(k) if !s.covers[k].hidden => .Ok(s.covers[k].pane),
-                _ => .Ok(m.ws.tabs[ti].focused),
-            },
-            .Searched => {
-                let .Ok(front) = ca_pane(m, si, args, .OnScreen) else { return .Err("session not realized") }
-                let found: Option<PaneId> = .None
-                for p in m.panes {
-                    let mine: bool = panes.any(|x| x == p.id) || s.covers.any(|c| c.pane == p.id)
-                    if mine && (p.state.overlay is ui.terminal.Overlay.Find(_)) && (found is .None || p.id == front) { found = .Some(p.id) }
-                }
-                .Ok(found ?? front)
-            }
+    match named {
+        .Side(k) => return if k < panes.len() { .Ok(panes[k]) } else { .Err("session has no split") },
+        .Unknown(word) if !word.is_empty() => return .Err("invalid pane: ${word}"),
+        _ => {}
+    }
+    match bare {
+        .Main => .Ok(panes[0u64]),
+        .Focused => .Ok(m.ws.tabs[ti].focused),
+        .OnScreen => match tr_cover_of(s, .Scratch) {
+            .Some(k) if !s.covers[k].hidden => .Ok(s.covers[k].pane),
+            _ => .Ok(m.ws.tabs[ti].focused),
         },
-        "left" | "top" | "primary" => .Ok(panes[0u64]),
-        "right" | "bottom" | "split" => if panes.len() > 1u64 { .Ok(panes[1u64]) } else { .Err("session has no split") },
-        other => .Err("invalid pane: ${other}"),
+        .Searched => {
+            let .Ok(front) = ca_terminal(m, si, .None, .OnScreen) else { return .Err("session not realized") }
+            let found: Option<PaneId> = .None
+            for p in m.panes {
+                let mine: bool = panes.any(|x| x == p.id) || s.covers.any(|c| c.pane == p.id)
+                if mine && (p.state.overlay is ui.terminal.Overlay.Find(_)) && (found is .None || p.id == front) { found = .Some(p.id) }
+            }
+            .Ok(found ?? front)
+        }
     }
 }
 
-/// The role `ca_pane` knows `pane` by.
+/// The word for `pane` in what a command answers and in a status. agterm has none for an overlay, which has no id there.
 priv fn ca_role(m: BtWinModel, si: u64, pane: PaneId) -> str {
     if tr_cover_at(m.tree.sessions[si], pane) is .Some(k) { return if m.tree.sessions[si].covers[k].kind == .Scratch { "scratch" } else { "overlay" } }
-    match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => tr_role_name(tr_pane_role(m.ws.tabs[ti], pane)), .None => "left" }
+    match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => tr_pane_role(m.ws.tabs[ti], pane), .None => "left" }
 }
 
 /// What `tree` needs from outside the window's tree, gathered once for all its sessions.
@@ -305,8 +340,8 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
         w.begin_array()
         for k in 0..panes.len() {
             w.begin_object()
-            w.field_str("id", "surface:${s.id}:${if k == 0u64 { "left" } else { "right" }}")
-            w.field_str("kind", if k == 0u64 { "left" } else { "right" })
+            w.field_str("id", "surface:${s.id}:${tr_side_name(k)}")
+            w.field_str("kind", tr_side_name(k))
             let bare: bool = active && front == s.tab && ly_shows(m.ws, ti, panes[k])
             w.field_bool("active", bare && panes[k] == tab.focused)
             w.field_bool("visible", bare)
@@ -422,15 +457,10 @@ priv struct CaBuild {
 }
 
 priv fn ca_build() -> CaBuild needs { NvSys } {
-    let room: buf<u8> = std.buf.filled<u8>(512u64, 0u8)
-    let size: u64 = {
-        let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
-        NvSys.build(mut into)
-    }
-    ca_build_of(pg_str(room, size))
+    ca_build_of(nv_text(NvSys.build()))
 }
 
-/// Reads what `agb_build` writes.
+/// Reads what `NvSys.build` answers with.
 priv fn ca_build_of(said: str) -> CaBuild {
     let cut: u64 = said.find("\n") ?? said.len()
     if cut == 0u64 { return CaBuild {} }
@@ -673,7 +703,7 @@ priv fn ca_enter(
 /// that nobody knows and that has no side beside it is not told as the main one: that is the second value.
 priv fn ca_status_pane(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<(Option<PaneId>, bool), str> {
     let named: str = ca_str(args, "pane") ?? "left"
-    match named { "left" | "top" | "primary" | "right" | "bottom" | "split" | "scratch" => {}, _ => return .Err("invalid pane: ${named}") }
+    if named != "scratch" && tr_side_parse(named) is .None { return .Err("invalid pane: ${named}") }
     if ca_pane(m, si, args, .Main) is .Ok(p) { return .Ok((.Some(p), false)) }
     let stray: bool = ca_str(args, "pane") is .None && ca_str(args, "paneID") is .Some(_)
     match tr_tab_index(m.ws, m.tree.sessions[si].tab) { .Some(ti) => .Ok((.Some(ly_tab_panes(m.ws.tabs[ti])[0u64]), stray)), .None => .Ok((.None, stray)) }
@@ -1060,7 +1090,7 @@ priv fn ca_regroup(
     // A Mac that shows this session too may have the other pane in focus, and names it.
     if !convert && ca_str(args, "daemon") is .Some(name) && !name.is_empty() {
         let s: view TrSession = app.wins[wi].model.tree.sessions[at.i]
-        for p in s.panes { if kp_name(p.id) == name && !sb_pane_cwd(app.wins[wi].model, s, p.pane).is_empty() { cwd = sb_pane_cwd(app.wins[wi].model, s, p.pane) } }
+        if tr_pane_held(s, name) is .Some(k) && !sb_pane_cwd(app.wins[wi].model, s, s.panes[k].pane).is_empty() { cwd = sb_pane_cwd(app.wins[wi].model, s, s.panes[k].pane) }
     }
     let made: str = match bt_create_session(mut app, win_id, place, cwd, "", !convert && !ca_bool(args, "noSelect"), mux, now_ns) { .Ok(m) => m.clone(), .Err(e) => return .Fail(e.clone()) }
     let _ = tr_move_beside(mut app.wins[wi].model.tree, made, id, !convert)
@@ -1102,22 +1132,13 @@ priv fn ca_input(
         return if took { .Done } else { .Fail("nothing takes that there") }
     }
     if ca_str(args, "kind") == .Some("clip") {
-        let room: buf<u8> = std.buf.filled<u8>(CT_MAX_REQUEST, 0u8)
-        let size: u64 = {
-            let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
-            NvSys.clip_test(list.view_of(), mut into)
-        }
-        return ca_one("text", pg_str(room, std.num.min(size, room.len())))
+        return ca_one("text", nv_text(NvSys.clip_test(list.view_of())))
     }
     if ca_str(args, "kind") == .Some("menu") {
         let .Some(item) = ca_str(args, "item") else {
             if ca_str(args, "key") is .Some(key) { return .Result("{\"taken\":${NvSys.menu_takes(nv(key).view_of(), ca_u64(args, "mods") ?? 0u64) == 1u64}}") }
-            let room: buf<u8> = std.buf.filled<u8>(CT_MAX_REQUEST, 0u8)
-            let size: u64 = {
-                let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
-                NvSys.menu_read(mut into)
-            }
-            return if size == 0u64 || size > room.len() { .Fail("there are no menus") } else { .Result("{\"menus\":${pg_str(room, size)}}") }
+            let menus: str = nv_text(NvSys.menu_read())
+            return if menus.is_empty() { .Fail("there are no menus") } else { .Result("{\"menus\":${menus}}") }
         }
         let took: bool = NvSys.menu_test(nv(ca_str(args, "menu") ?? "").view_of(), nv(item).view_of()) == 1u64
         return if took { .Done } else { .Fail("no such menu item, or it is off") }
@@ -1704,11 +1725,7 @@ priv fn ca_scratch(
 /// The overlay `pane` names, the session's without it.
 priv fn ca_slot(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<TrSlot, str> {
     let .Some(name) = ca_str(args, "pane") else { return .Ok(.Session) }
-    let at: u64 = match name {
-        "left" | "top" | "primary" => 0u64,
-        "right" | "bottom" | "split" => 1u64,
-        _ => return .Err("session.overlay: --pane must be left or right"),
-    }
+    let .Some(at) = tr_side_parse(name) else { return .Err("session.overlay: --pane must be left or right") }
     let s: view TrSession = m.tree.sessions[si]
     .Ok(if at < s.panes.len() { .Pane(s.panes[at].pane) } else { .Nowhere })
 }
@@ -1784,7 +1801,7 @@ priv fn ca_overlay(
                 // One without a file is refused here. What else is wrong with it the page itself says, wherever it shows.
                 let away: Option<str> = if (own is .None) && ay_goes(page) && pg_refusal(PG_OPEN, page).is_empty() { aw_hand(mut app, at, slot, "", args, percent, points, now_ns, spec) } else { .None }
                 if away is .Some(given) { return .Result("{\"id\":\"${id}\",\"pageID\":\"${given}\"}") }
-                let opened: CaRes = pg_open(mut app, at, slot, page, args, percent, mux, now_ns, points)
+                let opened: CaRes = pg_open(mut app, at, slot, page, args, percent, mux, now_ns, 0u64, points)
                 if (opened is .Fail(_)) && aside is .Some(_) { app.wins[at.wi].model.tree.sessions[at.i].hud = aside.clone() }
                 return opened
             }
@@ -1906,7 +1923,7 @@ priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_n
         return .Id(id)
     }
     let fresh: bool = cmd == "session.hud.open"
-    if ca_str(args, "pane") is .Some(name) && ca_pane_index(name) is .None { return .Fail("--pane must be left or right") }
+    if ca_str(args, "pane") is .Some(name) && tr_side_parse(name) is .None { return .Fail("--pane must be left or right") }
     // A letter and its accent count and show as one character.
     let (message, detail, markdown): (str, str, bool) = (km_form(ca_str(args, "message") ?? ""), km_form(ca_str(args, "detail") ?? ""), ca_bool(args, "markdown"))
     let why: str = hu_refused(cmd, message, detail, markdown)
@@ -1959,27 +1976,19 @@ priv fn ca_hud(mut app: BtApp, cmd: str, at: CaAt, args: std.json.DocNode, now_n
     .Id(id)
 }
 
-/// Which pane of a split a script means by its name.
-priv fn ca_pane_index(name: str) -> Option<u64> {
-    match name { "left" | "top" | "primary" => .Some(0u64), "right" | "bottom" | "split" => .Some(1u64), _ => .None }
-}
-
 /// The pane a message panel or a question (`asks`) goes over, or none for the whole session. A `fresh` panel needs one that can
 /// be seen, also in the place of another. A question waits under a zoom for the end of it.
 priv fn ca_hud_pane(m: BtWinModel, si: u64, args: std.json.DocNode, asks: bool, fresh: bool) -> Result<Option<PaneId>, str> {
     let what: str = if asks { "ask" } else { "hud" }
     let s: view TrSession = m.tree.sessions[si]
-    let named: Option<str> = ca_str(args, "pane")
-    let at: Option<u64> = match named { .Some(name) => ca_pane_index(name), .None => .None }
-    let token: str = ca_str(args, "paneID") ?? ""
-    if !token.is_empty() {
-        for c in s.covers { if c.kind == .Scratch && tr_same_id(c.id, token) { return .Err("${what} pane must be left or right") } }
-        let hit: Option<u64> = .None
-        for k in 0..s.panes.len() { if tr_same_id(s.panes[k].id, token) { hit = .Some(k) } }
-        if hit is .None && at is .None { return .Err("unknown pane id: ${token}") }
-        if hit is .Some(_) { at = hit }
+    let k: u64 = match ca_named(s, ca_pane_id(args), ca_str(args, "pane"), false) {
+        .Pane(k) => k,
+        .Side(k) => k,
+        .Scratch => return .Err("${what} pane must be left or right"),
+        .Lost(id) => return .Err("unknown pane id: ${id}"),
+        // The callers have refused a word that nobody knows.
+        .None | .Unknown(_) => return .Ok(.None),
     }
-    let .Some(k) = at else { return .Ok(.None) }
     if k >= s.panes.len() { return .Err(if fresh { "pane not visible" } else { "session has no split" }) }
     let pane: PaneId = s.panes[k].pane
     if fresh && !(if asks { tr_pane_laid(m.ws, s, pane) } else { tr_pane_shown(m.ws, s, pane) }) { return .Err("pane not visible") }

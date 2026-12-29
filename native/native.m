@@ -1,5 +1,6 @@
 // The parts of AppKit that Blood's window library has no call for: web pages over a session, and window
-// placement. Everything runs on the UI thread. Results come back through one event queue, read by `agb_event`.
+// placement. Everything runs on the UI thread. What happens later comes back
+// through one event queue, read by `agb_event`. A call that answers with bytes at once leaves them by `agb_answer`.
 #include <sys/stat.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AppKit/AppKit.h>
@@ -31,10 +32,31 @@ static NSString *str(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
 }
 
-static size_t copy_out(NSData *data, uint8_t *out, size_t cap) {
-    if (data.length <= cap) memcpy(out, data.bytes, data.length);
+/// What the last call that answers with bytes left. A plain pointer, as ARC keeps none for each thread: the app makes all
+/// these calls on its UI thread, but tests run on several.
+static _Thread_local CFDataRef t_answer;
+
+/// Leaves `data` for `agb_take` in place of what was there, nil for nothing. Returns its size.
+uint64_t agb_answer(NSData *data) {
+    if (t_answer) CFRelease(t_answer);
+    t_answer = data.length ? CFBridgingRetain(data) : NULL;
     return data.length;
 }
+
+/// The answer, which is then gone from there. nil without one.
+static NSData *take_answer(void) {
+    NSData *data = CFBridgingRelease(t_answer);
+    t_answer = NULL;
+    return data;
+}
+
+static size_t copy_out(NSData *data, uint8_t *out, size_t cap) {
+    if (data.length && data.length <= cap) memcpy(out, data.bytes, data.length);
+    return data.length;
+}
+
+/// Hands the answer over and returns its size. It is gone afterwards, also when it did not fit and nothing was copied.
+uint64_t agb_take(uint8_t *out, size_t cap) { return copy_out(take_answer(), out, cap); }
 
 static NSString *css_color(NSString *hex) {
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"^#[0-9a-fA-F]{6}$" options:0 error:nil];
@@ -103,13 +125,10 @@ uint64_t agb_typed_key(uint64_t scalar) {
 }
 
 /// The text in Unicode's form NFC.
-uint64_t agb_composed(const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+uint64_t agb_composed(const uint8_t *text, size_t len) {
     @autoreleasepool {
         NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
-        NSData *form = [s.precomposedStringWithCanonicalMapping dataUsingEncoding:NSUTF8StringEncoding];
-        if (!form || form.length > cap) return 0;
-        memcpy(out, form.bytes, form.length);
-        return form.length;
+        return agb_answer([s.precomposedStringWithCanonicalMapping dataUsingEncoding:NSUTF8StringEncoding]);
     }
 }
 
@@ -167,19 +186,19 @@ static NSArray *layout_sources(void) {
     return CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false)) ?: @[];
 }
 
-uint64_t agb_layout(uint8_t *out, size_t cap) {
+uint64_t agb_layout(void) {
     NSString *ident = g_own_layout;
     if (!g_own_layouts) {
-        if (hidden_run()) return 0;
+        if (hidden_run()) return agb_answer(nil);
         TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-        if (!source) return 0;
+        if (!source) return agb_answer(nil);
         ident = source_text(source, kTISPropertyInputSourceID);
         CFRelease(source);
     }
-    return copy_out([ident ?: @"" dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+    return agb_answer([ident dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
-uint64_t agb_layouts(uint8_t *out, size_t cap) {
+uint64_t agb_layouts(void) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     if (g_own_layouts) {
         for (NSString *ident in [g_own_layouts.allKeys sortedArrayUsingSelector:@selector(compare:)])
@@ -191,7 +210,7 @@ uint64_t agb_layouts(uint8_t *out, size_t cap) {
             if (ident) [lines addObject:[NSString stringWithFormat:@"%@\t%@", ident, source_text(source, kTISPropertyLocalizedName) ?: ident]];
         }
     }
-    return copy_out([[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+    return agb_answer([[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
 uint64_t agb_layout_pick(const uint8_t *ident, size_t len) {
@@ -301,6 +320,7 @@ static BOOL has_promises(NSPasteboard *board) {
     return NO;
 }
 
+/// The picture of the last drop. An event tells of it, so other answers can come before it is asked for.
 static NSData *g_dropped;
 static NSData *dragged_picture(NSPasteboard *board, BOOL *large);
 
@@ -1090,8 +1110,6 @@ uint64_t agb_file_check(const uint8_t *file, size_t file_len, const uint8_t *dir
     return [f hasPrefix:[d stringByAppendingString:@"/"]] ? 0 : 4;
 }
 
-static NSData *g_read;
-
 /// The kind of picture that the first bytes of a file say it is, nil for any that pages do not show.
 static NSString *picture_kind(NSData *d) {
     const uint8_t *b = d.bytes;
@@ -1182,8 +1200,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     } else if (kind == 3) {
         load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
     } else if (kind == 4) {
-        NSData *d = g_read;
-        g_read = nil;
+        NSData *d = take_answer();
         NSString *kind = picture_kind(d);
         if (is_pdf(d)) {
             load_sealed(p, ^(WKWebView *web) { return [web loadData:d MIMEType:@"application/pdf" characterEncodingName:@"utf-8" baseURL:[NSURL URLWithString:@"about:blank"]]; });
@@ -1371,24 +1388,23 @@ NSWindow *agb_window(uint64_t win) { return [g_windows objectForKey:@(win)]; }
 BOOL agb_spin(BOOL *done, NSTimeInterval seconds) { return spin(done, seconds); }
 
 /// Reads the main frame as it is now, `{page,title,html|text}` or `{error}`, and returns its size.
-static size_t run_script(AgbPage *p, NSString *js) {
-    if (!p) return 0;
+static uint64_t run_script(AgbPage *p, NSString *js) {
+    if (!p) return agb_answer(nil);
     __block BOOL done = NO;
     __block id got = nil;
     [p.web callAsyncJavaScript:js arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"]
         completionHandler:^(id r, NSError *e) { got = r; done = YES; }];
     if (!spin(&done, 5)) got = @{ @"error" : @"the page did not answer after 5 seconds" };
     if (![got isKindOfClass:NSDictionary.class]) got = @{ @"error" : @"the page could not be read" };
-    g_read = [NSJSONSerialization dataWithJSONObject:got options:0 error:nil];
-    return g_read.length;
+    return agb_answer([NSJSONSerialization dataWithJSONObject:got options:0 error:nil]);
 }
 
-size_t agb_page_read(uint64_t ident, uint64_t visible) {
+uint64_t agb_page_read(uint64_t ident, uint64_t visible) {
     return run_script(g_pages[@(ident)], [NSString stringWithFormat:@"return {page:location.href,title:document.title,%@}",
         visible ? @"text:document.body?document.body.innerText:''" : @"html:document.documentElement.outerHTML"]);
 }
 
-size_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
+uint64_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
 
 void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
     AgbPage *p = g_pages[@(ident)];
@@ -1619,9 +1635,9 @@ NSArray<NSString *> *agb_dirs_of(uint64_t shell);
 
 /// The directory to go by when a program of the pane with this shell says that it is in `path`. A folder on a disk of this Mac
 /// is taken at its word: 1. On any other disk a program of the pane has to be there by what the kernel says, and nothing asks
-/// that disk: then the kernel's path is written, and its length returned. Where a link on that disk hides which folder is
-/// meant, it is that of the program in the foreground. Otherwise 0.
-uint64_t agb_dir_told(uint64_t shell, const uint8_t *path, size_t path_len, uint8_t *out, size_t cap) {
+/// that disk: then the answer is the kernel's path. Where a link on that disk hides which folder is meant, it is that of the
+/// program in the foreground. Otherwise 0.
+uint64_t agb_dir_told(uint64_t shell, const uint8_t *path, size_t path_len) {
     @autoreleasepool {
         OFFLINE;
         Mounts m = mounts_now(nil);
@@ -1629,6 +1645,7 @@ uint64_t agb_dir_told(uint64_t shell, const uint8_t *path, size_t path_len, uint
         Halt halt = {0};
         int is = walk_to(str(path, path_len), &m, NULL, &st, &halt);
         mounts_free(&m);
+        agb_answer(nil);
         if (is == kFolder) return 1;
         if (!halt.path) return 0;
         NSArray<NSString *> *dirs = agb_dirs_of(shell);
@@ -1637,10 +1654,8 @@ uint64_t agb_dir_told(uint64_t shell, const uint8_t *path, size_t path_len, uint
         const char *said = short_path(halt.path.UTF8String);
         for (NSString *dir in dirs) if (!in && dir.length && same_name(@(short_path(dir.UTF8String)), @(said))) in = dir;
         if (!in && dirs.firstObject.length && is_under(short_path(dirs.firstObject.UTF8String), short_path(halt.top.UTF8String))) in = dirs.firstObject;
-        NSData *d = [in dataUsingEncoding:NSUTF8StringEncoding];
-        if (d.length < 2 || d.length > cap) return 0;
-        memcpy(out, d.bytes, d.length);
-        return d.length;
+        // One byte is `/`, which is no disk to be told of, and would read as 1.
+        return in.length < 2 ? 0 : agb_answer([in dataUsingEncoding:NSUTF8StringEncoding]);
     }
 }
 
@@ -1717,12 +1732,12 @@ static NSData *log_end(int fd, off_t size, uint64_t most, uint64_t lines, BOOL *
 }
 
 /// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it
-/// read, for `agb_page_take`; a picture or a PDF also for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
+/// read, for `agb_take`; a picture or a PDF also for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
 /// of which the last `most` bytes are read, 4 whatever is in the file. Returns 1 for a good one, else why not, and `kClipped`
 /// with it for a log that `log_end` calls so. The length of what was read is in the bits from the eighth on. A clicked log shows
 /// `kLogLines` lines.
 uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint64_t most) {
-    g_read = nil;
+    agb_answer(nil);
     @autoreleasepool {
         OFFLINE;
         struct stat st;
@@ -1738,7 +1753,7 @@ uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint
         if (form == 1) good = picture_kind(d) != nil;
         if (form == 2) good = is_pdf(d);
         if (!good) return kFalse;
-        g_read = d;
+        agb_answer(d);
         return kFile | (clipped ? kClipped : 0) | (uint64_t)d.length << 8;
     }
 }
@@ -1750,7 +1765,7 @@ static NSString *trusted_folder(NSString *first, uint64_t clicked) {
 }
 
 uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
-    g_read = nil;
+    agb_answer(nil);
     @autoreleasepool {
         OFFLINE;
         struct stat st;
@@ -1758,8 +1773,7 @@ uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
         Mounts m = mounts_now(trusted_folder(named, clicked));
         BOOL is = walk(named, &m, &real, &st) == kFile && lstat(named.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
         mounts_free(&m);
-        if (is) g_read = [real dataUsingEncoding:NSUTF8StringEncoding];
-        return g_read.length;
+        return agb_answer(is ? [real dataUsingEncoding:NSUTF8StringEncoding] : nil);
     }
 }
 
@@ -1768,7 +1782,7 @@ uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
 /// page chose the path, so it is looked up as a clicked one is. `clicked`: a program in a terminal chose the folder too.
 /// Answers as `agb_path_open` does.
 uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t *path, size_t path_len, uint64_t clicked, uint64_t most) {
-    g_read = nil;
+    agb_answer(nil);
     @autoreleasepool {
         OFFLINE;
         struct stat st;
@@ -1795,7 +1809,7 @@ uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t
         close(fd);
         if (d.length != (size_t)st.st_size) return kOther;
         if (!good_text(d.bytes, d.length)) return kFalse;
-        g_read = d;
+        agb_answer(d);
         return kFile | (uint64_t)d.length << 8;
     }
 }
@@ -1826,7 +1840,7 @@ uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
 
 /// The end of a log that a script named, of which the page shows `lines` lines. Answers as `agb_path_open` does.
 uint64_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most, uint64_t lines) {
-    g_read = nil;
+    agb_answer(nil);
     @autoreleasepool {
         struct stat st;
         // One that is no file can keep the reader waiting.
@@ -1836,15 +1850,15 @@ uint64_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most, uint
         NSData *d = file ? log_end(fd, st.st_size, most, lines, &clipped) : nil;
         close(fd);
         if (!d) return file ? kFalse : kOther;
-        g_read = d;
+        agb_answer(d);
         return kFile | (clipped ? kClipped : 0) | (uint64_t)d.length << 8;
     }
 }
 
 /// A picture inside `folder` as a `data:` address. Whoever wrote the page chose `path`, so it is looked up as a clicked
 /// one is. `clicked`: a program in a terminal chose the folder too.
-size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path, size_t path_len, uint64_t clicked, uint64_t most) {
-    g_read = nil;
+uint64_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path, size_t path_len, uint64_t clicked, uint64_t most) {
+    agb_answer(nil);
     @autoreleasepool {
         NSString *from = str(folder, folder_len), *dir = nil, *file = nil;
         NSString *want = [NSString stringWithFormat:@"%@/%@", from, str(path, path_len)];
@@ -1864,8 +1878,7 @@ size_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path
         close(fd);
         NSString *kind = picture_kind(d);
         if (!kind) return 0;
-        g_read = [[NSString stringWithFormat:@"data:image/%@;base64,%@", kind, [d base64EncodedStringWithOptions:0]] dataUsingEncoding:NSUTF8StringEncoding];
-        return g_read.length;
+        return agb_answer([[NSString stringWithFormat:@"data:image/%@;base64,%@", kind, [d base64EncodedStringWithOptions:0]] dataUsingEncoding:NSUTF8StringEncoding]);
     }
 }
 
@@ -1874,7 +1887,7 @@ uint64_t agb_picture_size(const uint8_t *path, size_t path_len, uint64_t read) {
         CGImageSourceRef from = NULL;
         // Only what pages show gets to the decoder, whatever the name says.
         if (read) {
-            if (g_read && picture_kind(g_read)) from = CGImageSourceCreateWithData((__bridge CFDataRef)g_read, NULL);
+            if (t_answer && picture_kind((__bridge NSData *)t_answer)) from = CGImageSourceCreateWithData(t_answer, NULL);
         } else {
             OFFLINE;
             NSString *file = str(path, path_len);
@@ -1891,12 +1904,6 @@ uint64_t agb_picture_size(const uint8_t *path, size_t path_len, uint64_t read) {
         int turned = [props[(id)kCGImagePropertyOrientation] intValue];
         return turned >= 5 && turned <= 8 ? h << 32 | w : w << 32 | h;
     }
-}
-
-size_t agb_page_take(uint8_t *out, size_t cap) {
-    size_t n = copy_out(g_read ?: [NSData data], out, cap);
-    g_read = nil;
-    return n;
 }
 
 uint64_t agb_page_snapshot(uint64_t ident, const uint8_t *path, size_t path_len) {
@@ -1928,7 +1935,6 @@ uint64_t agb_page_snapshot(uint64_t ident, const uint8_t *path, size_t path_len)
 
 // MARK: - pictures
 
-static NSMutableData *g_picture;
 static const size_t kPictureSide = 3072;
 
 static CGImageRef picture_of_text(NSString *text, NSColor *ink) CF_RETURNS_RETAINED {
@@ -1952,12 +1958,12 @@ static CGImageRef picture_of_text(NSString *text, NSColor *ink) CF_RETURNS_RETAI
     return out;
 }
 
-/// Decodes a file (kind 0) or draws a line of text in `color` (kind 1) for `agb_picture_take`. `out`
+/// Decodes a file (kind 0) or draws a line of text in `color` (kind 1) and answers with its pixels. `out`
 /// gets the pixels' width and height and the picture's own. With `tile`, a small picture is repeated an
 /// odd number of times in one, which leaves the middle and every edge where they were.
 uint64_t agb_picture_load(uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *color, size_t color_len,
                           uint64_t tile, uint64_t *out, size_t cap) {
-    g_picture = nil;
+    agb_answer(nil);
     if (cap < 4) return 0;
     CGImageRef image = NULL;
     size_t own_w = 0, own_h = 0;
@@ -2002,15 +2008,8 @@ uint64_t agb_picture_load(uint64_t kind, const uint8_t *source, size_t source_le
         if (a == 0 || a == 255) continue;
         for (int k = 0; k < 3; k++) p[k] = (uint8_t)MIN(255u, (p[k] * 255u + a / 2) / a);
     }
-    g_picture = pixels;
     out[0] = full_w; out[1] = full_h; out[2] = own_w * across; out[3] = own_h * down;
-    return pixels.length;
-}
-
-size_t agb_picture_take(uint8_t *out, size_t cap) {
-    size_t n = copy_out(g_picture ?: [NSData data], out, cap);
-    g_picture = nil;
-    return n;
+    return agb_answer(pixels);
 }
 
 // MARK: - windows
@@ -2049,11 +2048,11 @@ uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
     return 1;
 }
 
-/// Copies out AppKit's own text for a window's frame. Nothing for a full-screen window, whose frame is the screen's.
-size_t agb_window_frame(uint64_t win, uint8_t *out, size_t cap) {
+/// AppKit's own text for a window's frame. Nothing for a full-screen window, whose frame is the screen's.
+uint64_t agb_window_frame(uint64_t win) {
     NSWindow *w = [g_windows objectForKey:@(win)];
-    if (!w || (w.styleMask & NSWindowStyleMaskFullScreen)) return 0;
-    return copy_out([w.stringWithSavedFrame dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+    BOOL none = !w || (w.styleMask & NSWindowStyleMaskFullScreen);
+    return agb_answer(none ? nil : [w.stringWithSavedFrame dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
 /// Puts a window where `agb_window_frame` found it. When that display is gone or changed AppKit picks the nearest
@@ -2279,9 +2278,9 @@ static NSDictionary *dragged(NSPasteboard *board) {
     return large ? @{ @"large" : @YES } : g_dropped.length ? @{ @"picture" : @YES } : nil;
 }
 
-size_t agb_drop_picture(uint8_t *out, size_t cap) {
-    size_t n = copy_out(g_dropped ?: [NSData data], out, cap);
-    if (n <= cap) g_dropped = nil;
+uint64_t agb_drop_picture(void) {
+    uint64_t n = agb_answer(g_dropped);
+    g_dropped = nil;
     return n;
 }
 
@@ -2452,14 +2451,14 @@ void agb_own_clipboard(void) {
     method_setImplementation(m, imp_implementationWithBlock(^NSPasteboard *(id self) { return g_board; }));
 }
 
-uint64_t agb_clip_test(const uint8_t *things, size_t things_len, uint8_t *out, size_t cap) {
+uint64_t agb_clip_test(const uint8_t *things, size_t things_len) {
+    agb_answer(nil);
     if (!g_board) return 0;
     if (things_len) {
         put_things(g_board, str(things, things_len));
         return 0;
     }
-    NSString *text = [g_board stringForType:NSPasteboardTypeString] ?: @"";
-    return copy_out([text dataUsingEncoding:NSUTF8StringEncoding], out, cap);
+    return agb_answer([[g_board stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
 uint64_t agb_drop_test(uint64_t win, double x, double y, uint64_t hold, const uint8_t *things, size_t things_len) {
@@ -2728,12 +2727,11 @@ static NSArray *menu_said(NSMenu *menu) {
     return out;
 }
 
-uint64_t agb_menu_read(uint8_t *out, size_t cap) {
+uint64_t agb_menu_read(void) {
     NSMutableArray *all = [NSMutableArray new];
     for (NSMenuItem *top in NSApp.mainMenu.itemArray) if (top.submenu) [all addObject:@{ @"menu" : top.submenu.title, @"rows" : menu_said(top.submenu) }];
     if (g_dock) [all addObject:@{ @"menu" : @"Dock", @"rows" : menu_said(g_dock) }];
-    NSData *data = [NSJSONSerialization dataWithJSONObject:all options:0 error:nil];
-    return data ? copy_out(data, out, cap) : 0;
+    return agb_answer([NSJSONSerialization dataWithJSONObject:all options:0 error:nil]);
 }
 
 uint64_t agb_menu_takes(const uint8_t *key, size_t key_len, uint64_t mods) {
@@ -3118,7 +3116,7 @@ void agb_dark_test(uint64_t want) {
 
 /// The installed font families whose regular face has letters of one width, by name, one to a line. Reading the traits of
 /// a descriptor loads no font.
-uint64_t agb_fonts(uint8_t *out, size_t cap) {
+uint64_t agb_fonts(void) {
     static NSData *list;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -3137,8 +3135,7 @@ uint64_t agb_fonts(uint8_t *out, size_t cap) {
         [names sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
         list = [[names componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
     }
-    if (list.length <= cap) memcpy(out, list.bytes, list.length);
-    return list.length;
+    return agb_answer(list);
 }
 
 uint64_t agb_still(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
