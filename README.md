@@ -776,14 +776,15 @@ neither `map` and `command` lines nor `[keys]` can bind Control with Tab. Only `
 workspaces to put in focus and take out. Return toggles a row and leaves the list open; neither has a key of its own.
 ⇧⌘P also has a row for each workspace the selected session can move to, and one for each color it can be tinted.
 
-The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
-still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
-step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session, ⌥⇧⌘R one that
-needs attention, and ⌃⌘F is full screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close, a snooze
-or another view brought on screen is not noted, and one that the sidebar does not show now is passed by. With no close
-to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a close made in a window
-that is gone since. The command palette lists every action with its key. As in agterm, it leaves out some that have
-nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed row does nothing.
+The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells still
+run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓ step
+through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session, ⌥⇧⌘R one that needs
+attention, and ⌃⌘F is full screen. Back and Forward follow where you went yourself: a session that a script, a page,
+auto-follow, a close, a snooze or another view brought on screen is not noted, and one that the sidebar does not show
+now is passed by. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes
+back a close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
+leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
+row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
