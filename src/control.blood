@@ -337,7 +337,7 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
         w.field_bool("realized", false)
     }
     w.field_bool("active", active)
-    pg_overlays_node(mut w, s, m.cfg.page_zoom)
+    pg_overlays_node(mut w, m, i)
     let scratch: Option<u64> = tr_cover_of(s, .Scratch)
     w.field_bool("scratch", if scratch is .Some(k) { !s.covers[k].hidden } else { false })
     if scratch is .Some(k) {
@@ -446,7 +446,8 @@ priv fn ca_version(agent: BtAgent, there: CaBuild) -> str {
 
 priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.sys.Env } {
     let around: CaAround = ca_around(app.agent)
-    let quick: bool = match bt_find_quick_win_id(app.wins.view_of()) { .Some(id) => app.wins.any(|x| x.model.win_id == id && x.visible), .None => false }
+    let quick: Option<u64> = qk_shown(app)
+    let filled: bool = match quick { .Some(q) => app.wins[q].filled, .None => false }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("tree")
@@ -477,10 +478,10 @@ priv fn ca_tree(mut app: BtApp, wi: u64, now_ns: u64) -> str needs { NvSys, std.
     w.field_bool("sidebarVisible", t.sidebar_visible)
     w.field_f64("sidebarWidth", t.sidebar_w.to_f64())
     w.field_bool("workspaceFilter", t.focus_filter)
-    w.field_bool("quickVisible", quick)
+    w.field_bool("quickVisible", quick is .Some(_))
     w.field_bool("canGoBack", xt_step_back(m, true) is .Some(_))
     w.field_bool("canGoForward", xt_step_back(m, false) is .Some(_))
-    if m.zoom is .Some(z) { w.field_str("zoomedSurface", z.id) }
+    if filled { w.field_str("zoomedSurface", "quick") } else if m.zoom is .Some(z) { w.field_str("zoomedSurface", z.id) }
     lk_node(mut w, t)
     fw_node(mut w, m, now_ns)
     ms_write_strings(mut w, "sidebarSelection", sl_ids(m).view_of())
@@ -1672,7 +1673,7 @@ priv fn ca_slot(m: BtWinModel, si: u64, args: std.json.DocNode) -> Result<TrSlot
 
 /// Starts an overlay's terminal in `slot`, which is free.
 priv fn ca_open_slot(
-    mut app: BtApp, at: CaAt, slot: TrSlot, cwd: str, command: str, hold: bool, percent: u64, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, at: CaAt, slot: TrSlot, cwd: str, command: str, hold: bool, percent: u64, mux: view BtMux, now_ns: u64, points: TrPoints,
 ) -> bool needs { BtHost } {
     let win_id: u64 = app.wins[at.wi].model.win_id
     if slot is .Pane(base) {
@@ -1682,7 +1683,7 @@ priv fn ca_open_slot(
         return bt_open_pane_cover(mut app, win_id, at.i, base, cwd, command, hold, mux, now_ns)
     }
     app.wins[at.wi].model.tree.sessions[at.i].overlay_exit = .None
-    bt_open_cover(mut app, win_id, at.i, .Overlay, cwd, command, hold, percent, mux, now_ns)
+    bt_open_cover(mut app, win_id, at.i, .Overlay, cwd, command, hold, percent, mux, now_ns, points)
 }
 
 /// `own` is the overlay of the page that sent the command, `.None` for a caller who names one in `args`.
@@ -1694,19 +1695,24 @@ priv fn ca_overlay(
     let row: bool = tr_cover_of(app.wins[at.wi].model.tree.sessions[at.i], .Page) is .Some(_)
     let sized: bool = ca_f64(args, "sizePercent") is .Some(_)
     let percent: u64 = ca_u64(args, "sizePercent") ?? 0u64
+    let points: TrPoints = ov_points(args)
     let spec: Option<PgPage> = .None
     if cmd == "session.overlay.open" {
         match pg_spec(args) { .Ok(p) => spec = p.clone(), .Err(e) => return .Fail(e) }
         if ca_str(args, "color") is .Some(c) && !bk_is_color(c) { return .Fail("invalid color: ${c} (#rrggbb)") }
     }
+    // Its page fills its session. A page that asks this for itself does not pass `pr_refusal`.
+    if row && cmd == "session.overlay.resize" && !ca_bool(args, "full") { return .Fail("${cmd}: not available on a page session") }
     if cmd == "session.overlay.resize" && ca_str(args, "pane") is .Some(_) { return .Fail("${cmd}: --pane is not supported (pane overlays are always full)") }
     let slot: TrSlot = match own {
         .Some(given) => given,
         .None => match ca_slot(app.wins[at.wi].model, at.i, args) { .Ok(s) => s, .Err(e) => return .Fail(e) },
     }
     let over_pane: bool = !(slot is .Session)
-    if over_pane && sized { return .Fail("${cmd}: --pane is mutually exclusive with --size-percent") }
-    if sized && (percent == 0u64 || percent > 100u64) { return .Fail("${cmd}: --size-percent must be 1...100") }
+    if cmd == "session.overlay.open" || cmd == "session.overlay.resize" {
+        let why: str = ov_refused(cmd, args, over_pane)
+        if !why.is_empty() { return .Fail(why) }
+    }
     let have: Option<u64> = tr_cover_in(app.wins[at.wi].model.tree.sessions[at.i], slot)
     let hud: bool = !over_pane && app.wins[at.wi].model.tree.sessions[at.i].hud is .Some(_)
     match cmd {
@@ -1719,12 +1725,12 @@ priv fn ca_overlay(
             if !laid_out { return .Fail("pane not visible") }
             let aside: Option<TrHud> = if hud { ec_yield(mut app.wins[at.wi].model.tree.sessions[at.i]) } else { .None }
             if spec is .Some(page) {
-                let opened: CaRes = pg_open(mut app, at, slot, page, args, percent, mux, now_ns)
+                let opened: CaRes = pg_open(mut app, at, slot, page, args, percent, mux, now_ns, points)
                 if (opened is .Fail(_)) && aside is .Some(_) { app.wins[at.wi].model.tree.sessions[at.i].hud = aside.clone() }
                 return opened
             }
             let cwd: str = ca_str(args, "cwd") ?? ca_session_cwd(app, at)
-            if !ca_open_slot(mut app, at, slot, cwd, ca_str(args, "command") ?? "", ca_bool(args, "wait"), percent, mux, now_ns) {
+            if !ca_open_slot(mut app, at, slot, cwd, ca_str(args, "command") ?? "", ca_bool(args, "wait"), percent, mux, now_ns, points) {
                 if aside is .Some(_) { app.wins[at.wi].model.tree.sessions[at.i].hud = aside.clone() }
                 return .Fail("failed to start the overlay's program")
             }
@@ -1764,10 +1770,8 @@ priv fn ca_overlay(
             }
         }
         "session.overlay.resize" => {
-            if sized && ca_bool(args, "full") { return .Fail("${cmd}: --full is mutually exclusive with --size-percent") }
-            if ca_bool(args, "full") && (args.get("width") is .Some(_) || args.get("height") is .Some(_)) { return .Fail("${cmd}: --full is mutually exclusive with --width/--height") }
-            if hud && (args.get("width") is .Some(_) || args.get("height") is .Some(_)) { return .Fail("a hud measures its own height: --width/--height do not apply") }
-            if !sized && !ca_bool(args, "full") { return .Fail("${cmd} requires --size-percent or --full") }
+            let pointed: bool = points != TrPoints {}
+            if hud && pointed { return .Fail("a hud measures its own height: --width/--height do not apply") }
             if hud {
                 if !sized { return .Fail("a hud is always floating: pass --size-percent, not --full") }
                 if app.wins[at.wi].model.tree.sessions[at.i].hud is .Some(h) {
@@ -1777,7 +1781,15 @@ priv fn ca_overlay(
                 }
             } else if !row {
                 let .Some(k) = have else { return .Fail("no overlay") }
-                app.wins[at.wi].model.tree.sessions[at.i].covers[k].percent = percent
+                if pointed && !sized {
+                    let was: view TrCover = app.wins[at.wi].model.tree.sessions[at.i].covers[k]
+                    if was.percent == 0u64 { return .Fail("${cmd}: --width/--height need a floating overlay; pass --size-percent too") }
+                    let (wide, tall): (u64, u64) = (if points.wide > 0u64 { points.wide } else { was.points.wide }, if points.tall > 0u64 { points.tall } else { was.points.tall })
+                    app.wins[at.wi].model.tree.sessions[at.i].covers[k].points = TrPoints { wide, tall }
+                } else {
+                    app.wins[at.wi].model.tree.sessions[at.i].covers[k].percent = percent
+                    app.wins[at.wi].model.tree.sessions[at.i].covers[k].points = points
+                }
                 bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
@@ -2112,7 +2124,7 @@ priv fn ca_run(
         "remote.list" | "remote.menu" | "remote.done" | "remote.state" | "remote.clear" | "session.remote.new" | "zmx.tree" | "zmx.attach" | "zmx.attach.group" => rm_command(mut app, cmd, target, args, mux, now_ns),
         "window.remote.open" | "window.remote.reconnect" | "window.remote.dismiss" | "window.remote.hidden" | "session.detach" | "session.reattach" | "workspace.detach" | "workspace.reattach" => mi_command(mut app, cmd, target, args, mux, now_ns),
         "update.check" => .Fail("update checks are off: this build has no update feed"),
-        "debug.appearance" | "zmx.present" | "catalog.op" | "catalog.subscribe" | "session.overlay.job.run" | "session.overlay.page.serve" | "session.companion.page.attach" => .Fail("${cmd}: internal to the original app, not used here"),
+        "debug.appearance" | "zmx.present" | "catalog.op" | "catalog.subscribe" | "session.overlay.job.run" | "session.overlay.page.serve" | "session.companion.page.attach" | "sidebar.panel.attach" => .Fail("${cmd}: internal to the original app, not used here"),
         "keymap.reload" | "keymap.list" | "keymap.run" | "keymap.run.pane" | "hooks.reload" | "hooks.list" => ca_conf(mut app, cmd, target, args, now_ns),
         "session.undo" | "recent.list" | "recent.open" | "recent.clear" => rc_command(mut app, cmd, target, args, mux, now_ns),
         "quick" | "quick.type" | "quick.text" | "surface.cursor" => nt_quick(mut app, cmd, to, args, mux, now_ns),

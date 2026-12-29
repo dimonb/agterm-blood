@@ -428,13 +428,16 @@ priv fn pg_attach(mut app: BtApp, at: PgAt) -> str needs { NvSys, ui.WindowHost,
 
 /// Shows a page over a session or one of its panes.
 priv fn pg_open(
-    mut app: BtApp, at: CaAt, slot: TrSlot, page: PgPage, args: std.json.DocNode, percent: u64, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, at: CaAt, slot: TrSlot, page: PgPage, args: std.json.DocNode, percent: u64, mux: view BtMux, now_ns: u64, points: TrPoints = TrPoints {},
 ) -> CaRes needs { BtHost } {
     let bad: str = pg_refusal(PG_OPEN, page)
     if !bad.is_empty() { return .Fail(bad) }
     let win_id: u64 = app.wins[at.wi].model.win_id
     let session: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
-    if !ca_open_slot(mut app, at, slot, "/", PG_FILLER, false, percent, mux, now_ns) { return .Fail("failed to open the overlay") }
+    // A picture that no size is asked for has its own.
+    let own: bool = page.kind == .Image && (slot is .Session) && percent == 0u64
+    let (share, size): (u64, TrPoints) = if own { (OV_PICTURE_PERCENT, ov_picture(app, at.wi, page)) } else { (percent, points) }
+    if !ca_open_slot(mut app, at, slot, "/", PG_FILLER, false, share, mux, now_ns, size) { return .Fail("failed to open the overlay") }
     let .Some(k) = tr_cover_in(app.wins[at.wi].model.tree.sessions[at.i], slot) else { return .Fail("failed to open the overlay") }
     let id: str = app.wins[at.wi].model.tree.sessions[at.i].covers[k].id.clone()
     app.wins[at.wi].model.tree.sessions[at.i].covers[k].page = .Some(page.clone())
@@ -617,11 +620,20 @@ priv fn pg_slots(s: TrSession) -> Vec<(str, u64)> {
     out
 }
 
-/// The overlay fields of a session's node.
-priv fn pg_overlays_node(mut w: std.json.Writer, s: TrSession, zoom: f32) {
+/// The overlay fields of the node of session `i`.
+priv fn pg_overlays_node(mut w: std.json.Writer, m: BtWinModel, i: u64) {
+    let (s, zoom): (view TrSession, f32) = (m.tree.sessions[i], m.cfg.page_zoom)
     let over: Option<u64> = tr_cover_of(s, .Overlay)
     w.field_bool("overlay", over is .Some(_))
-    if over is .Some(k) && s.covers[k].percent > 0u64 { w.field_u64("overlaySizePercent", s.covers[k].percent) }
+    if over is .Some(k) && s.covers[k].percent > 0u64 {
+        w.field_u64("overlaySizePercent", s.covers[k].percent)
+        if width_known(m) {
+            let all: LyRect = bt_full_bounds(m)
+            let (wide, tall): (f32, f32) = ov_panel(s.covers[k], all.w, all.h)
+            w.field_f64("overlayWidth", wide.to_f64())
+            w.field_f64("overlayHeight", std.f32.max(0.0, tall - ov_strip(s.covers[k])).to_f64())
+        }
+    }
     let (panes, hidden, pages): (Vec<str>, Vec<str>, u64) = (Vec.new<str>(), Vec.new<str>(), 0u64)
     let slots: Vec<(str, u64)> = pg_slots(s)
     for (name, k) in slots {
@@ -825,6 +837,16 @@ priv fn pg_focused(mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64) needs
     if ly_active_pane(app.wins[wi].model.ws) != .Some(pane) && ly_focus_pane(mut app.wins[wi].model.ws, pane) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
 }
 
+/// A press on the app's own view took the keyboard from a page, and the web view does not tell. The next `pg_place` gives it
+/// back to the one that should have it.
+priv fn pg_lost_keys(mut m: BtWinModel) {
+    for i in 0..m.tree.sessions.len() {
+        for k in 0..m.tree.sessions[i].covers.len() {
+            if m.tree.sessions[i].covers[k].page is .Some(p) && p.keys { m.tree.sessions[i].covers[k].page = .Some(PgPage { keys: false, ..p.clone() }) }
+        }
+    }
+}
+
 /// The page's own hide button: a page over a pane hides itself, one over the session every overlay it has.
 priv fn pg_hide(mut m: BtWinModel, i: u64, k: u64) {
     let all: bool = m.tree.sessions[i].covers[k].base is .None
@@ -837,6 +859,64 @@ priv fn pg_hide(mut m: BtWinModel, i: u64, k: u64) {
 priv fn pg_rect(m: BtWinModel, pane: PaneId) -> Option<LyRect> {
     for r in ly_compute_rects(m.ws, bt_ws_bounds(m), BT_DIVIDER_PT).panes { if r.pane == pane { return .Some(r.rect) } }
     .None
+}
+
+/// Where a page lies behind a floating overlay, in the window. It is on screen there, and nothing reaches it.
+priv fn pg_below(m: BtWinModel, pane: PaneId) -> Option<LyRect> {
+    for r in bt_under_places(m) { if r.pane == pane { return .Some(r.rect) } }
+    .None
+}
+
+/// What the app draws over a page at `at`, as `page_under` takes it: the floating overlay when the page is below that, and
+/// the HUD.
+priv fn pg_holes(m: BtWinModel, at: LyRect, below: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    let all: LyRect = bt_full_bounds(m)
+    // Each place with its frame, and how round it is.
+    let over: Vec<(LyRect, f32)> = Vec.new<(LyRect, f32)>()
+    if below && bt_float_rect(m, all.w, all.h) is .Some(r) { over.push((LyRect { x: r.x - 1.0, y: r.y - 1.0, w: r.w + 2.0, h: r.h + 2.0 }, 0.0)) }
+    if hu_view(m, all.w, all.h) is .Some(h) { over.push((h.panel.rect, if h.hud.frame { HU_RADIUS } else { 0.0 })) }
+    for (r, radius) in over {
+        let (x, y): (f32, f32) = (r.x + (all.x - at.x), r.y + (all.y - at.y))
+        if x >= at.w || y >= at.h || x + r.w <= 0.0 || y + r.h <= 0.0 { continue }
+        for f in [x, y, r.w, r.h, radius] { out.push(f) }
+    }
+    out
+}
+
+/// How a page is to be on screen, see `pg_look`.
+priv struct PgLook {
+    priv at: LyRect,
+    priv radius: f32,
+    priv shown: bool,
+    /// Whether it should have the keyboard.
+    priv keys: bool,
+    /// Behind a floating overlay, how much that dims it.
+    priv under: Option<f32>,
+    priv holes: Vec<f32>,
+}
+
+/// Where the page `p` at `at` goes, and whether it is on screen at all.
+priv fn pg_look(app: BtApp, at: PgAt, p: PgPage) -> PgLook {
+    let (rect, radius, focus, below): (Option<LyRect>, f32, bool, bool) = match at {
+        .Cover { wi, i, k } => {
+            let m: view BtWinModel = app.wins[wi].model
+            let c: view TrCover = m.tree.sessions[i].covers[k]
+            let (front, behind): (Option<LyRect>, Option<LyRect>) = (pg_rect(m, c.pane), pg_below(m, c.pane))
+            (if front is .Some(_) { front } else { behind }, if c.percent > 0u64 { 10.0 } else { 0.0 }, ly_active_pane(m.ws) == .Some(c.pane), (front is .None) && (behind is .Some(_)))
+        }
+        .Panel(wi) => (pn_rect(app.wins[wi].model), 6.0, false, false),
+    }
+    let wi: u64 = match at { .Cover { wi, .. } => wi, .Panel(wi) => wi }
+    let m: view BtWinModel = app.wins[wi].model
+    // The sidebar stays usable beside a dialog, but a palette or a menu may reach over it.
+    let clear: bool = m.overlay is BtOverlay.None && m.dash is .None && m.switcher is .None && (match at { .Cover { i, k, .. } => !ak_over(m, m.tree.sessions[i].covers[k].pane), .Panel(_) => m.ask is .None })
+    let shown: bool = clear && rect is .Some(_)
+    let to: LyRect = rect ?? (p.at ?? LyRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
+    PgLook {
+        at: to, radius, shown, keys: shown && focus && !below && m.rename is .None, under: if below { .Some(bt_mute(app.cfg)) } else { .None },
+        holes: if shown && at is .Cover { .. } { pg_holes(m, to, below) } else { Vec.new<f32>() },
+    }
 }
 
 /// Makes the web views of the pages that came into being without one, puts every view where its page is,
@@ -871,21 +951,11 @@ priv fn pg_place(mut app: BtApp) needs { NvSys, ui.WindowHost, std.sys.Fs } {
             pg_set(mut app, at, PgPage { zoom: app.cfg.page_zoom, ..was })
         }
         let .Some(p) = pg_get(app, at) else { continue }
-        let (rect, radius, focus): (Option<LyRect>, f32, bool) = match at {
-            .Cover { wi, i, k } => {
-                let c: view TrCover = app.wins[wi].model.tree.sessions[i].covers[k]
-                (pg_rect(app.wins[wi].model, c.pane), if c.percent > 0u64 { 10.0 } else { 0.0 }, ly_active_pane(app.wins[wi].model.ws) == .Some(c.pane))
-            }
-            .Panel(wi) => (pn_rect(app.wins[wi].model), 6.0, false),
-        }
-        let wi: u64 = match at { .Cover { wi, .. } => wi, .Panel(wi) => wi }
-        // The sidebar stays usable beside a dialog, but a palette or a menu may reach over it.
-        let clear: bool = app.wins[wi].model.overlay is BtOverlay.None && app.wins[wi].model.dash is .None && app.wins[wi].model.switcher is .None && (match at { .Cover { i, k, .. } => !ak_over(app.wins[wi].model, app.wins[wi].model.tree.sessions[i].covers[k].pane), .Panel(_) => app.wins[wi].model.ask is .None })
-        let shown: bool = clear && rect is .Some(_)
-        let to: LyRect = rect ?? (p.at ?? LyRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
-        let keys: bool = shown && focus && app.wins[wi].model.rename is .None
-        if p.shown == shown && p.at == .Some(to) && p.keys == keys { continue }
-        NvSys.page_place(number, to.x, to.y, to.w, to.h, radius, if shown { 1u64 } else { 0u64 }, if keys == p.keys { 0u64 } else if keys { 1u64 } else { 2u64 })
-        pg_set(mut app, at, PgPage { at: .Some(to), shown, keys, ..p })
+        let now: PgLook = pg_look(app, at, p)
+        if p.shown == now.shown && p.at == .Some(now.at) && p.keys == now.keys && p.under == now.under && p.holes == now.holes { continue }
+        let to: LyRect = now.at
+        NvSys.page_place(number, to.x, to.y, to.w, to.h, now.radius, if now.shown { 1u64 } else { 0u64 }, if now.keys == p.keys { 0u64 } else if now.keys { 1u64 } else { 2u64 })
+        NvSys.page_under(number, if now.under is .Some(_) { 1u64 } else { 0u64 }, now.under ?? 0.0, now.holes.view_of())
+        pg_set(mut app, at, PgPage { at: .Some(to), shown: now.shown, keys: now.keys, under: now.under, holes: now.holes.clone(), ..p })
     }
 }
