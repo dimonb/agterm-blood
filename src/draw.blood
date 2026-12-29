@@ -1,0 +1,634 @@
+/// What all drawing code shares: colors and fills from the terminal theme, texts cut to a size, symbols, sheets and buttons.
+namespace bterm
+
+priv const HAIRLINE_PT: f32 = 0.5
+priv const SHEET_RADIUS_PT: f32 = 26.0
+/// Dark edge drawn around every sheet.
+priv const SHEET_CONTOUR_PT: f32 = 0.5
+priv const SHEET_FILL_ALPHA: f32 = 0.94
+priv const UNBLURRED_FILL_ALPHA: f32 = 0.98
+/// A bare half-point rim. Every light effect is off, so the glass adds no haze over the panel.
+priv const SHEET_RIM: ui.GlassRim = ui.GlassRim {
+    width: 0.5, glow_spread: 1.0, glow: 0.0, prism: 0.0, sheen: 0.0, corner: 0.0, wash: 0.0,
+}
+
+/// Compact theme snapshot carried across chrome draw helpers.
+@derive(Copy)
+priv struct ChPalette {
+    bg: ui.terminal.Srgb,
+    is_dark: bool,
+    focused: bool,
+    /// The desktop shows through the window, so bar surfaces drop part of their fill.
+    priv translucent: bool = false,
+    /// The tint of the sidebar, see `ap_shift`.
+    priv shift: f32 = 0.0,
+    /// The theme's selection.
+    priv selection: ui.terminal.Srgb = ui.terminal.Srgb { r: 74u8, g: 78u8, b: 90u8 },
+    /// The selected row that is drawn on, see `ap_on_selected`.
+    priv under: Option<ui.Color> = .None,
+    /// Of the lists' texts, see `ap_scale`.
+    priv scale: f32 = 1.0,
+}
+
+/// Returns the effective root background alpha clamped to `[0.1, 1.0]`.
+priv fn bt_effective_bg_alpha(cfg: BtConfig, reduced: bool) -> f32 {
+    if ap_flat(cfg, reduced) { return 1.0 }
+    let raw: f32 = if std.f32.is_finite(cfg.background_opacity) { cfg.background_opacity } else { 1.0 }
+    let base: f32 = if cfg.glass && raw >= 0.99 { 0.68 } else { raw }
+    ch_clamp_f32(base, 0.1, 1.0)
+}
+
+/// Like dm_sanitize_title, but keep an empty result empty: a blank tab can
+/// fall through to its pane, and a blank file name has its own fallback.
+priv fn ch_sanitize_title_bounded(raw: str, max_bytes: u64) -> str {
+    dm_sanitize_line_bounded(raw, max_bytes, true)
+}
+
+/// Sanitizes a long path or error message (up to 4 KiB) and middle-elides it to `max_cols`
+/// display cells (via `ui.tokens.fit`) so leading context and trailing basenames or I/O reasons
+/// remain visible.
+priv fn ch_sanitize_long_middle(raw: str, max_cols: u64) -> str {
+    let clean: str = dm_sanitize_line_bounded(raw, 4096u64, true)
+    if clean.is_empty() { "" } else { ui.tokens.fit(clean, max_cols, .Middle) }
+}
+
+priv fn ch_sanitize_title(raw: str) -> str {
+    ch_sanitize_title_bounded(raw, dm_TITLE_MAX_BYTES)
+}
+
+priv fn ch_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) || v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn ch_truncate_utf8(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    let keep: u64 = max_chars - 1u64
+    let scalars: u64 = 0u64
+    let cut: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            if scalars == keep {
+                cut = i
+            }
+            scalars += 1u64
+            if scalars > max_chars {
+                return std.text.concat(s[0u64..cut], "\u{2026}")
+            }
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+priv fn ch_fmt_pct(v: f32) -> str {
+    let percent = (ch_clamp_f32(v, 0.0, 1.0) * 100.0 + 0.5).to_u64()
+    "${percent}%"
+}
+
+priv fn ch_fmt_pt(v: f32) -> str {
+    let tenths = (ch_clamp_f32(v, 0.0, 999.0) * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10
+    let fraction = tenths % 10
+    if fraction != 0 { "${whole}.${fraction} pt" } else { "${whole} pt" }
+}
+
+priv fn ch_fmt_ratio(v: f32) -> str {
+    let hundredths = (ch_clamp_f32(v, 0.0, 99.0) * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let fraction = hundredths % 100
+    if fraction < 10 { "${whole}.0${fraction}" } else { "${whole}.${fraction}" }
+}
+
+priv fn ch_fmt_u64(n: u64) -> str {
+    let raw = "${n}"
+    let len = raw.len()
+    if len <= 3 {
+        return raw
+    }
+    let out = std.text.with_capacity(len + (len - 1) / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(raw[i..i + 1])
+    }
+    out
+}
+
+priv fn ch_clamp_dim(win_dim: f32, desired: f32) -> f32 {
+    if !std.f32.is_finite(win_dim) || win_dim <= 0.0 { return desired }
+    let margin = ch_clamp_f32((win_dim - 256.0) * 0.125, 8.0, 28.0)
+    std.f32.min(desired, std.f32.max(1.0, win_dim - margin * 2.0))
+}
+
+priv fn ch_bg(pal: ChPalette, a: f32) -> ui.Color {
+    ui.terminal.srgb_to_ui(pal.bg, a)
+}
+
+/// Signal red for carets and unread dots.
+priv fn ch_accent(pal: ChPalette, a: f32) -> ui.Color {
+    ch_tone(pal, 0xF0525F, 0xC41E3A).with_alpha(a)
+}
+
+priv fn ch_white(a: f32) -> ui.Color {
+    ui.Color.from_rgb(0xFFFFFF, a)
+}
+
+priv fn shade(a: f32) -> ui.Color {
+    ui.Color.from_rgb(0x000000, a)
+}
+
+priv fn ch_tone(pal: ChPalette, dark: u32, light: u32) -> ui.Color {
+    ui.Color.from_rgb(if pal.is_dark { dark } else { light }, 1.0)
+}
+
+/// Mixes `base` toward white on dark themes and toward black on light ones, keeping its alpha.
+priv fn tinted(pal: ChPalette, base: ui.Color, dark: f32, light: f32) -> ui.Color {
+    if pal.is_dark {
+        ui.Color.over_srgb(base, ch_white(1.0), dark)
+    } else {
+        ui.Color.over_srgb(base, shade(1.0), light)
+    }
+}
+
+/// How far one control state moves away from the surface under it, on dark and on light themes.
+@derive(Copy)
+priv struct FillStep {
+    priv dark: f32,
+    priv light: f32,
+}
+
+priv const FILL_CARD: FillStep = FillStep { dark: 0.035, light: 0.030 }
+priv const FILL_HOVER: FillStep = FillStep { dark: 0.055, light: 0.040 }
+priv const FILL_ON: FillStep = FillStep { dark: 0.110, light: 0.080 }
+priv const FILL_ON_HOVER: FillStep = FillStep { dark: 0.150, light: 0.110 }
+priv const FILL_PRESS: FillStep = FillStep { dark: 0.190, light: 0.140 }
+
+priv fn filled(pal: ChPalette, base: ui.Color, step: FillStep) -> ui.Color {
+    tinted(pal, base, step.dark, step.light)
+}
+
+@derive(Copy, Eq)
+priv enum RowSelection { Idle, Selected }
+
+/// Fills for anything pressable on `base`. Buttons at rest look like a selected row.
+priv fn press_fills(pal: ChPalette, base: ui.Color, selection: RowSelection) -> ui.Style {
+    let selected = selection == .Selected
+    ui.Style {
+        bg: .Some(if selected { filled(pal, base, FILL_ON) } else { ui.Color.clear() }),
+        hover_bg: .Some(filled(pal, base, if selected { FILL_ON_HOVER } else { FILL_HOVER })),
+        pressed_bg: .Some(filled(pal, base, FILL_PRESS)),
+    }
+}
+
+/// Terminal ground under bar controls, which take `alpha` only when the window is translucent.
+priv fn bar_ground(pal: ChPalette, alpha: f32) -> ui.Color {
+    ch_bg(pal, if pal.translucent { alpha } else { 1.0 })
+}
+
+/// Resting ink for bar controls, which fade while another window is in front.
+priv fn bar_ink(pal: ChPalette) -> ui.Color {
+    if pal.focused { ch_quiet(pal) } else { ch_muted(pal) }
+}
+
+/// Ground for the bar and for regions without a live pane. Panes paint their own background, so a
+/// translucent window leaves the root clear and every region covers the desktop exactly once.
+priv fn ground_fill(m: BtWinModel, pal: ChPalette) -> ui.Color {
+    if pal.translucent { ch_bg(pal, bt_effective_bg_alpha(m.cfg, m.reduced)) } else { ui.Color.clear() }
+}
+
+priv fn divider_color(pal: ChPalette) -> ui.Color {
+    tinted(pal, ch_bg(pal, 1.0), 0.10, 0.09)
+}
+
+priv fn split_color(m: BtWinModel, pal: ChPalette) -> ui.Color { if m.cfg.term.divider is .Some(c) { ui.Color.from_rgb(c, 1.0) } else { divider_color(pal) } }
+
+/// Tint the surfaces in encoded sRGB. The terminal's own foreground can be
+/// muted (particularly Solarized); label contrast stays independent of it.
+priv fn ch_panel(pal: ChPalette) -> ui.Color {
+    ui.Color.over_srgb(ch_tone(pal, 0x202125, 0xFFFFFF), ch_bg(pal, 1.0), if pal.is_dark { 0.18 } else { 0.30 })
+}
+
+/// Fill of the cards inside a sheet, and the surface their controls sit on.
+priv fn card_fill(pal: ChPalette) -> ui.Color {
+    filled(pal, ch_panel(pal), FILL_CARD)
+}
+
+/// Panel fill for a frosted surface. Only macOS blurs the backdrop, so other hosts keep the fill
+/// nearly opaque to stop sharp terminal text from showing through.
+priv fn frosted_fill(pal: ChPalette) -> ui.Color {
+    ch_panel(pal).with_alpha(if std.os.target() is .MacOs { SHEET_FILL_ALPHA } else { UNBLURRED_FILL_ALPHA })
+}
+
+priv fn ch_ink(pal: ChPalette) -> ui.Color {
+    ch_tone(pal, 0xF2F2F5, 0x1D1D1F)
+}
+
+priv fn ch_quiet(pal: ChPalette) -> ui.Color {
+    ch_tone(pal, 0xB4B5BC, 0x54555D)
+}
+
+priv fn ch_muted(pal: ChPalette) -> ui.Color {
+    ch_tone(pal, 0x9596A0, 0x6A6B73)
+}
+
+/// Hairline and neutral fill ink. Metal blends in linear light, where white over a dark surface
+/// needs about an eighth of the alpha that black needs over a light one.
+priv fn ch_line(pal: ChPalette, alpha: f32) -> ui.Color {
+    if pal.is_dark { ch_white(alpha * 0.12) } else { ui.Color.from_rgb(0x0B0C11, alpha) }
+}
+
+@derive(Copy)
+priv enum ChTone { Info, Success, Warning, Error }
+
+priv fn ch_tone_ink(pal: ChPalette, tone: ChTone) -> ui.Color {
+    match tone {
+        .Info => ch_tone(pal, 0x93C8FF, 0x125490),
+        .Success => ch_tone(pal, 0x8BE1AE, 0x146340),
+        .Warning => ch_tone(pal, 0xFFCF7E, 0x804807),
+        .Error => ch_tone(pal, 0xFFA4AC, 0x8A2433),
+    }
+}
+
+priv fn ch_text_style(mut v: ui.View<BtMsg>, ink: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(size, face),
+        color: .Some(ink),
+        text_trim: .Cap,
+    })
+}
+
+/// A text field on whatever is behind it. Without a color of its own the scene paints one as a button, and an empty one draws
+/// its prompt in the text's color.
+priv fn ch_field_style(mut v: ui.View<BtMsg>, pal: ChPalette, f: ui.TextField, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ch_bg(pal, 0.0)), pad: ui.Insets.all(0.0), color: .Some(if ln_held(f).is_empty() { ch_muted(pal) } else { ch_ink(pal) }),
+        caret_ink: .Some(ch_accent(pal, 1.0)), font,
+    })
+}
+
+priv const PROGRESS_BAR_HEIGHT_PT: f32 = 2.0
+
+priv fn progress_fill_pt(prog: PaneProgress, width_pt: f32) -> f32 {
+    if !std.f32.is_finite(width_pt) || width_pt <= 0.0 {
+        return 0.0
+    }
+    match prog.state {
+        .Hidden => 0.0,
+        .Indeterminate => ch_clamp_f32(width_pt * 0.35, std.f32.min(12.0, width_pt), width_pt),
+        .Normal | .Error | .Paused => {
+            let percent: u8 = match prog.progress {
+                .Some(p) => if p > 100 { 100 } else { p },
+                .None => if prog.state == .Normal { 0 } else { 100 },
+            }
+            ch_clamp_f32(width_pt * percent.to_f32() / 100.0, 0.0, width_pt)
+        }
+    }
+}
+
+priv fn progress_color(pal: ChPalette, state: vt.ProgressState) -> ui.Color {
+    match state {
+        .Error => ch_tone_ink(pal, .Error),
+        .Paused => ch_tone_ink(pal, .Warning),
+        .Normal | .Indeterminate | .Hidden => ch_quiet(pal),
+    }
+}
+
+priv fn draw_progress_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    track: ui.Color,
+    fill: ui.Color,
+    prog: PaneProgress,
+    width_pt: f32,
+    radius: f32 = 0.0,
+) {
+    let eff_width = if std.f32.is_finite(width_pt) && width_pt > 0.0 { width_pt } else { CH_TAB_MAX_W_PT }
+    let fill_width = progress_fill_pt(prog, eff_width)
+    let justify: ui.Justify = if prog.state == .Indeterminate { .Center } else { .Start }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style { bg: .Some(track), radius, clip_children: true }),
+        w: .Fill,
+        h: .Fixed { pt: PROGRESS_BAR_HEIGHT_PT },
+        justify,
+    }) { mut v =>
+        v.decorative()
+        if fill_width > 0.0 {
+            v.rect("fill", ui.Box {
+                style: v.style(ui.Style { bg: .Some(fill), radius }),
+                w: .Fixed { pt: fill_width },
+                h: .Fill,
+            })
+            v.decorative()
+        }
+    }
+}
+
+priv fn ch_hairline_h(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, alpha: f32) {
+    v.rect(key, ui.Box {
+        h: .Fixed { pt: HAIRLINE_PT },
+        style: v.style(ui.Style { bg: .Some(ch_line(pal, alpha)) }),
+    })
+    v.decorative()
+}
+
+/// Weights of a symbol, the library's lightest but one and its heaviest.
+priv const CH_SYMBOL_MEDIUM: u8 = 1u8
+priv const CH_SYMBOL_BOLD: u8 = 3u8
+
+priv fn ch_symbol(
+    mut v: ui.View<BtMsg>,
+    symbol: str,
+    box_pt: f32,
+    pt_size: f32,
+    ink: ui.Color,
+    overlay: bool = true,
+    hover: Option<ui.Color> = .None,
+    weight: u8 = CH_SYMBOL_MEDIUM,
+) {
+    if std.os.target() is .MacOs {
+        v.icon_styled("ic", symbol, ui.Size { w: box_pt, h: box_pt }, ui.IconSpec {
+            kind: .Symbol, weight, pt_size, tint: .StyleInk, overlay,
+        }, v.style(ui.Style { color: .Some(ink), hover_color: hover, inherit_hover: true }))
+    } else {
+        // Keep icon-only actions legible on hosts without a symbols atlas.
+        let glyph: str = match symbol {
+            "plus" | "plus.rectangle.on.rectangle" => "+",
+            "gearshape" => "⚙",
+            "xmark" | "xmark.rectangle" => "×",
+            "magnifyingglass" => "⌕",
+            "arrow.clockwise" => "↻",
+            "checkmark.circle.fill" | "checkmark.circle" | "checkmark" => "✓",
+            "exclamationmark.triangle.fill" => "!",
+            "info.circle.fill" => "i",
+            "return" => "↩",
+            "command" | "keyboard" => "⌘",
+            "textformat" | "textformat.size" => "A",
+            "terminal" => ">",
+            "doc.on.clipboard" => "▤",
+            "power" => "⏻",
+            "circle.lefthalf.filled" => "◐",
+            "slider.horizontal.3" => "≡",
+            "arrow.right" | "arrow.right.square" => "→",
+            "arrow.left" | "arrow.left.square" => "←",
+            "arrow.up" => "↑",
+            "arrow.down" => "↓",
+            "square.split.2x1" | "rectangle.split.2x1" => "◫",
+            "square.split.1x2" | "rectangle.split.1x2" => "⊟",
+            "square.grid.2x2" => "▦",
+            "square.grid.2x2.fill" => "▩",
+            "square.stack.fill" => "▣",
+            "doc.on.doc" | "rectangle.stack" => "▣",
+            "arrow.up.left.and.arrow.down.right" => "⤢",
+            "macwindow.badge.plus" | "rectangle.stack.badge.plus" => "⊞",
+            "trash" => "⌫",
+            "clock.arrow.circlepath" => "◷",
+            "moon.zzz" => "☾",
+            "bell" => "♪",
+            "bell.fill" => "♫",
+            "ellipsis.circle" => "…",
+            "chevron.left" => "‹",
+            "chevron.up" => "↑",
+            "chevron.down" => "↓",
+            "chevron.right" => "›",
+            "square.fill" | "capsule.fill" => "■",
+            "triangle.fill" => "▲",
+            "arrowtriangle.down.fill" => "▼",
+            "play.fill" => "▶",
+            "diamond.fill" => "◆",
+            "star.fill" | "seal.fill" => "★",
+            _ => "◇",
+        }
+        // Linux and Windows truncate single-line runs wider than boxes past 20 pt, so scale large
+        // fallback glyphs down to stay comfortably inside the box.
+        let fallback_size = if box_pt > 20.0 { std.f32.min(pt_size, box_pt * 0.64) } else { pt_size }
+        v.text_box("ic", glyph, .Fixed { pt: box_pt }, .Fixed { pt: box_pt }, v.style(ui.Style {
+            font: ui.Font.aligned(fallback_size, if weight == CH_SYMBOL_BOLD { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, .Center),
+            color: .Some(ink), hover_color: hover, inherit_hover: true, text_trim: .Cap,
+        }))
+    }
+    v.decorative()
+}
+
+/// Full-window dimmer behind a sheet. It takes every click that misses the sheet.
+priv fn ch_scrim_box(mut v: ui.View<BtMsg>, pal: ChPalette, strength: FillStep) -> ui.Box {
+    ui.Box {
+        h: .Fill,
+        style: v.style(ui.Style {
+            overlay: true, blocks_input: true,
+            bg: .Some(shade(if pal.is_dark { strength.dark } else { strength.light })),
+        }),
+    }
+}
+
+priv fn ch_backdrop(mut v: ui.View<BtMsg>, msg: BtMsg) {
+    v.rect("backdrop", ui.Box.fill())
+    v.on_click(msg)
+    v.decorative()
+}
+
+/// The shadow of a sheet drawn in `over`, and its card in it.
+priv fn ch_shadow_id(over: ui.Id) -> ui.Id { over.child("anchor").child("shadow") }
+priv fn ch_card_id(over: ui.Id) -> ui.Id { ch_shadow_id(over).child("card") }
+
+/// The glass shader uses its shadow channels for the rim. A flat parent carries the ambient shadow
+/// so the two effects can coexist, and draws the contour half a point outside the sheet.
+priv fn ch_shadow_box(
+    mut v: ui.View<BtMsg>,
+    pal: ChPalette,
+    width: f32,
+    height: ui.Sizing,
+) -> ui.Box {
+    ui.Box {
+        w: .Fixed { pt: width }, h: height, pad: ui.Insets.all(SHEET_CONTOUR_PT),
+        style: v.style(ui.Style {
+            corners: .Squircle, radius: SHEET_RADIUS_PT,
+            border: .Some(shade(if pal.is_dark { 0.50 } else { 0.20 })), border_w: SHEET_CONTOUR_PT,
+            shadow_blur: 48.0, shadow_dy: 16.0,
+            shadow_alpha: if pal.is_dark { 0.42 } else { 0.18 },
+        }),
+    }
+}
+
+/// Frosted sheet, nearly opaque so its color comes from the panel. Dark sheets add a thin light rim.
+priv fn ch_sheet_style(mut v: ui.View<BtMsg>, pal: ChPalette) -> ui.StyleId {
+    let sheet = ui.Style {
+        overlay: true, blocks_input: true, clip_children: true, frost: 1.0,
+        bg: .Some(frosted_fill(pal)),
+        corners: .Squircle, radius: SHEET_RADIUS_PT - SHEET_CONTOUR_PT,
+    }
+    if !pal.is_dark { return v.style(sheet) }
+    v.style(ui.Style {
+        glass: .Surface, glass_rim: .Some(SHEET_RIM),
+        border: .Some(ch_white(0.08)), border_w: 0.5,
+        ..sheet
+    })
+}
+
+priv const CH_CHIP_RADIUS: f32 = 18.0
+/// Small surface that floats over the terminal, such as a toast or the zoom label.
+priv fn chip_style(pal: ChPalette) -> ui.Style {
+    ui.Style {
+        overlay: true, blocks_input: false, frost: 1.0,
+        corners: .Squircle, radius: CH_CHIP_RADIUS,
+        bg: .Some(frosted_fill(pal)),
+        border: .Some(if pal.is_dark { ch_white(0.05) } else { shade(0.22) }), border_w: 0.5,
+        shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: if pal.is_dark { 0.36 } else { 0.14 },
+    }
+}
+
+priv fn ch_dot(mut v: ui.View<BtMsg>, key: str, size: f32, ink: ui.Color) {
+    v.rect(key, ui.Box {
+        w: .Fixed { pt: size }, h: .Fixed { pt: size },
+        style: v.style(ui.Style { bg: .Some(ink), corners: .Circle }),
+    })
+    v.decorative()
+}
+
+priv fn ch_selection(selected: bool) -> u8 {
+    if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+}
+
+/// Round icon button on `ground`, drawn in `ink` until the pointer is over it. Faint and dead while not `enabled`. One that
+/// turns something `on` and off says which it is.
+priv fn ch_bar_button(
+    mut v: ui.View<BtMsg>,
+    key: str,
+    pal: ChPalette,
+    icon: str,
+    label: str,
+    msg: BtMsg,
+    size: f32,
+    symbol_pt: f32,
+    ground: ui.Color,
+    ink: ui.Color,
+    enabled: bool = true,
+    on: Option<bool> = .None,
+) {
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        if !enabled {
+            v.describe(ui.DISABLED | (if on == .Some(true) { ui.CHECKED } else { 0u8 }), label)
+            v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                ch_symbol(mut v, icon, size - 6.0, symbol_pt, ink.scale_alpha(0.35), false)
+            }
+            return
+        }
+        let action_id = v.scope_id().child("action")
+        let symbol_ink = if v.is_hovered(action_id) { ch_ink(pal) } else { ink }
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), corners: .Circle, pad: ui.Insets.zero(), focus_for: action_id,
+            ..press_fills(pal, ground, .Idle)
+        }), move msg)
+        if on is .Some(checked) { v.describe_switch(checked) }
+        v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            ch_symbol(mut v, icon, size - 6.0, symbol_pt, symbol_ink, false)
+        }
+    }
+}
+
+/// About how wide a line of text is drawn, where a small letter takes `pt`: rather too much than too little.
+priv fn ch_text_pt(text: str, pt: f32) -> f32 {
+    let n: f32 = 0.0
+    for c in text.chars() { n += ch_letter_width(c) }
+    n * pt
+}
+
+/// Against a small letter of the system font.
+priv fn ch_letter_width(c: u32) -> f32 {
+    if c == 0x4du32 || c == 0x57u32 || c == 0x6du32 || c == 0x77u32 || c == 0x25u32 || c == 0x40u32 { return 1.75 }
+    if c < 0x41u32 { return 1.15 }
+    if c < 0x5bu32 { return 1.4 }
+    if c < 0x80u32 { return 1.05 }
+    // The small ones of Cyrillic, all else of Europe, signs, East Asia, emoji.
+    if c >= 0x430u32 && c < 0x460u32 { return 1.25 }
+    if c < 0x1100u32 { return 1.55 }
+    if c < 0x1f000u32 { 2.0 } else { 2.6 }
+}
+
+/// How many lines it takes in a box that is `room` wide. What does not fit goes to the next one by words.
+priv fn ch_text_lines(text: str, pt: f32, room: f32) -> f32 {
+    let (lines, x, most): (f32, f32, f32) = (1.0, 0.0, std.f32.max(room, 40.0) + 0.5)
+    for word in text.split(" ") {
+        let w: f32 = ch_text_pt(word, pt)
+        if x > 0.0 && x + pt + w > most { lines += 1.0; x = 0.0 }
+        if x > 0.0 { x += pt }
+        while w > most { lines += 1.0; w -= most }
+        x += w
+    }
+    lines
+}
+
+/// A Mac chord has a run of modifier glyphs and one key name. Other hosts
+/// use '+' separators. A final '+' can itself be the key (e.g. Ctrl++).
+priv fn ch_keycaps(shortcut: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < shortcut.len() {
+        let d = std.text.decode_char(shortcut, i)
+        let c: u32 = d.c
+        let end = i + d.len
+        let modifier = c == 0x2303 || c == 0x2325 || c == 0x21E7 || c == 0x2318
+        let plus = c == 0x2B
+        if modifier || plus {
+            if start < i { parts.push(shortcut[start..i].clone()) }
+            if modifier || end == shortcut.len() { parts.push(shortcut[i..end].clone()) }
+            start = end
+        }
+        i = end
+    }
+    if start < shortcut.len() { parts.push(shortcut[start..shortcut.len()].clone()) }
+    parts
+}
+
+/// Plain key glyphs. On a Mac each modifier takes an equal centered cell, so shortcuts line up from
+/// row to row. Other hosts name their modifiers, which need a space between the words.
+priv fn draw_shortcut(mut v: ui.View<BtMsg>, pal: ChPalette, shortcut: str, platform: ui.terminal.HostPlatform, off: bool = false, scale: f32 = 1.0) {
+    // The keys of a command are as `keymap.conf` has them, in words.
+    let plain: bool = platform is .MacOs && shortcut.is_ascii()
+    let keys: Vec<str> = if plain && !shortcut.is_empty() { [shortcut.clone()] } else { ch_keycaps(shortcut) }
+    if keys.is_empty() { return }
+    let glyph_style = ch_text_style(mut v, if off { ch_muted(pal) } else { ch_quiet(pal) }, ap_text(13.0, scale), ui.FACE_REGULAR)
+    v.row("keys", ui.Box { w: .Hug, gap: if platform is .MacOs { 0.0 } else { 6.0 }, align: .Center }) { mut v =>
+        v.describe(0u8, shortcut)
+        for i in 0..keys.len() {
+            v.row_ix(i, ui.Box { w: .Hug, min_w: ap_pt(14.0, scale), justify: .Center }) { mut v =>
+                v.decorative()
+                v.text("key", keys[i], glyph_style)
+            }
+        }
+    }
+}
+
+priv fn ch_hex(text: str, fallback: ui.Color) -> ui.Color {
+    match sb_parse_hex(text) { .Some(n) => ui.Color.from_rgb(n, 1.0), .None => fallback }
+}
+
+priv fn ch_hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    let low: u8 = std.text.ascii_lower(b)
+    if low >= 97u8 && low <= 102u8 { .Some((low - 87u8).to_u32()) } else { .None }
+}
+
+priv fn ch_ask_mark(multiple: bool, on: bool) -> str {
+    if multiple { if on { "☑" } else { "☐" } } else if on { "◉" } else { "○" }
+}
+
+priv fn ch_palette(m: BtWinModel) -> ChPalette {
+    ChPalette {
+        bg: m.theme.bg, is_dark: m.is_dark, focused: m.is_focused, translucent: bt_effective_bg_alpha(m.cfg, m.reduced) < 1.0,
+        shift: ap_shift(m.cfg), selection: m.theme.selection_bg, scale: ap_scale(m.cfg),
+    }
+}
