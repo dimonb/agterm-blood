@@ -660,9 +660,9 @@ palette, or use the CLI:
   its Mac does to the scratch terminal and the split waits for a later report, so that no terminal comes in front and gets keys meant for the page. A
   scratch terminal that you ask for there comes at once, unless you used the page since, and a new split then opens beside
   the page without the keyboard. A page of that Mac that you type in is hidden or closed by it only after a pause of as long.
-  When it takes away the page that you are in, or the pane or the session under it, or the page closes itself, what you type or
-  paste in the next second and a half goes to no terminal; a click half a second later or a shortcut that does something else
-  ends that. A session that you asked for there does not come in front of a page that you went to since, and a remote window
+  When it takes away the page that you are in, or the pane or the session under it, or the page closes itself, what you type,
+  paste or drop in the next second and a half goes to no terminal, and a click in the first half second does nothing there; a
+  later one or a shortcut that does something else ends that. A session that you asked for there does not come in front of a page that you went to since, and a remote window
   that does takes no keys for as long.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
