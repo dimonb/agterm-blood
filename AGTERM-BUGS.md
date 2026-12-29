@@ -15,3 +15,15 @@ Collected while porting. Checked against `umputun/agterm` master `4b799194` (202
 - Other readers treat empty as unset: `isCustomStateDirectory`, `DebugStateDirectory.adopted`, `ServerConfiguration`.
 
 Fix: read the variable in one place that drops an empty value.
+
+## 2. A font key in a dashboard with a size of its own changes the terminal for good
+
+`dashboardFontOverride` is meant to be gone when the dashboard closes, and never to reach `session.fontSize`. A step on such
+a cell breaks both. From reading the code only, not tried:
+
+- libghostty marks a size changed by `increase_font_size` as adjusted, and `Surface.updateConfig` then keeps it. So the
+  config that `dashboardFontOverride = nil` applies does not bring the terminal's own size back.
+- The same update reports the cell size again. `reportFontSize` compares it with `pendingFontRestore`, finds another one
+  and saves the size of the cell as that of the session.
+
+Fix: run `reset_font_size` on the surface before the override is cleared, and drop the reports until the size is back.
