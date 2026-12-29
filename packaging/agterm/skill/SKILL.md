@@ -36,8 +36,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   works in every pane; without them it means the pane it runs in. The limit is about 1 MB, and 12 KB for a terminal attached
 >   over ssh. It fails when no terminal showing the pane may take the text.
 > - `session paste` refuses text of several lines or with control characters, a tab too, when the program has no bracketed
->   paste, and files and pictures for a pane of another Mac. `session paste --stdin` sends such text, so its lines
->   run at once there; tabs go through, and other control characters become spaces.
+>   paste. `session paste --stdin` sends such text, so its lines run at once there; tabs go through, and other control
+>   characters become spaces.
 > - Outside its shells there is only the name `agbloodctl`, once **Help ▸ Install Command Line Tool…** has linked it into
 >   `~/.local/bin`. The installers of the Help menu are commands too: `agbloodctl install cli|skill|hooks|all`.
 > - `keymap.conf`, `hooks.conf`, `ghostty.conf` and `remotes.conf` are in `~/.config/agterm-blood`, beside
@@ -55,7 +55,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another
->   Mac follows no links between markdown files and takes no dropped files.
+>   Mac follows no links between markdown files and takes no dropped files. A log clicked in a session of another Mac shows its end
+>   as it was then: `session overlay follow on` is refused for it, and `session overlay reload` reads it again.
 > - `text` in `htmlOverlays` has no `language`.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 

@@ -59,36 +59,39 @@ priv fn dr_controls(path: str) -> bool {
     false
 }
 
-/// What files and web addresses put into a pane's shell, empty when there are none. An error is for the user. A program
-/// on another Mac cannot open a path of this one.
-priv fn dr_paths(t: TrTree, pane: PaneId, files: [str]) -> Result<str, str> {
+/// What files and web addresses put into a pane's shell, empty when there are none. An error is for the user. The files are on
+/// the Mac of the pane: for one of another Mac far_paste.blood copies them first.
+priv fn dr_paths(files: [str]) -> Result<str, str> {
     let text: str = dr_text(files)
     if text.is_empty() { return .Ok(text) }
-    let paths: bool = false
-    for f in files { if f.starts_with("/") { paths = true } }
-    if paths && rm_pane(t, pane) is .Some((host, _)) { return .Err("The files are on this Mac, not on ${host}") }
     for path in files { if dr_controls(path) { return .Err("Not pasted: a file name has a line end or another control character in it") } }
     .Ok(text)
 }
 
-/// What a clipboard with these files and this text puts there: the paths, else the text.
+/// What a clipboard with these files and this text puts there: the paths, else the text. Nothing for files that have to be
+/// copied to another Mac first.
 priv fn dr_choose(t: TrTree, pane: PaneId, files: [str], text: str) -> Result<str, str> {
-    match dr_paths(t, pane, files) {
+    if sp_sends(t, pane, files) { return .Ok("") }
+    match dr_paths(files) {
         .Ok(paths) => .Ok(if paths.is_empty() { text.clone() } else { paths }),
         .Err(why) => .Err(why),
     }
 }
 
-/// The same for the clipboard as it is now.
-priv fn dr_clipboard(win: BtWin, pane: PaneId) -> Result<str, str> needs { ui.WindowHost, ui.desktop.Host, std.Log } {
-    let files: Vec<str> = try { ui.desktop.clipboard_read_files()? } catch {
+/// The files and links of the clipboard.
+priv fn dr_files() -> Vec<str> needs { ui.desktop.Host, std.Log } {
+    try { ui.desktop.clipboard_read_files()? } catch {
         e => {
             let why: str = "${e}"
             std.Log.log(.Warn, "bterm", "failed to read the files of the clipboard", [.Str("error", why)])
             Vec.new<str>()
         }
     }
-    dr_choose(win.model.tree, pane, files.view_of(), win.sh.clipboard_read() ?? "")
+}
+
+/// What the clipboard as it is now puts into the pane, as `dr_choose` says.
+priv fn dr_clipboard(win: BtWin, pane: PaneId) -> Result<str, str> needs { ui.WindowHost, ui.desktop.Host, std.Log } {
+    dr_choose(win.model.tree, pane, dr_files().view_of(), win.sh.clipboard_read() ?? "")
 }
 
 /// The same for a paste by the user, which an open find bar takes as text to look for.
@@ -106,7 +109,7 @@ priv fn dr_areas(m: BtWinModel) -> Vec<DrArea> {
     for pr in shown.panes {
         if ak_over(m, pr.pane) { continue }
         let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pr.pane) else { continue }
-        // One of another Mac refuses with the reason, also when its connection is gone.
+        // One of another Mac takes it without a connection too, to say why nothing is pasted.
         let takes: bool = (m.panes[pi].running || rm_pane(m.tree, pr.pane) is .Some(_)) && !(m.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_))
         if le_covered(m.panes[pi]) { takes = false }
         if tr_find_cover(m.tree, pr.pane) is .Some((si, k)) && m.tree.sessions[si].covers[k].page is .Some(_) { takes = false }
@@ -152,11 +155,11 @@ priv fn dr_folder() -> str needs { std.sys.Env } {
     "${caches}/agterm-blood/paste"
 }
 
-/// Removes the pictures saved more than a day ago.
-priv fn dr_sweep(root: str, now: std.time.Timestamp) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Removes the folders in `root` that were made more than `keep_ns` ago.
+priv fn dr_sweep(root: str, now: std.time.Timestamp, keep_ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(root)? {
         let folder: str = "${root}/${e.name}"
-        if ms_is_uuid(e.name) && now.ns - std.sys.Fs.stat(folder)?.modified.ns > DR_KEEP_NS { std.sys.Fs.remove_tree(folder)? }
+        if ms_is_uuid(e.name) && now.ns - std.sys.Fs.stat(folder)?.modified.ns > keep_ns { std.sys.Fs.remove_tree(folder)? }
     }
 }
 
@@ -169,7 +172,7 @@ priv fn dr_save(root: str, png: [u8], name: str, id: str, now: std.time.Timestam
         let st: std.sys.Stat = std.sys.Fs.stat(root)?
         if !(st.kind is .Dir) || (st.mode & 0o777u16) != 0o700u16 { return .Err("The picture was not saved: ${root} is not a private folder") }
     } catch { e => return .Err("The picture was not saved: ${e}") }
-    try { dr_sweep(root, now)? } catch {
+    try { dr_sweep(root, now, DR_KEEP_NS)? } catch {
         e => {
             dm_report_io("old pictures were not removed", e)
         }
@@ -191,42 +194,51 @@ priv fn dr_save(root: str, png: [u8], name: str, id: str, now: std.time.Timestam
 /// Saves a picture under a name that tells when, and returns its path.
 priv fn dr_saved(png: [u8]) -> Result<str, str> needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let now: std.time.Timestamp = std.sys.Clock.wall()
+    dr_save(dr_folder(), png, dr_name(now), bt_fresh_id(), now)
+}
+
+priv fn dr_name(now: std.time.Timestamp) -> str needs { std.sys.Clock } {
     let at: std.time.DateTime = try { std.time.local(now)? } catch { std.sys.IoError { .. } => std.time.utc(now) }
-    dr_save(dr_folder(), png, "clipboard-${std.time.format_civil(at, "%Y%m%d-%H%M%S")}.png", bt_fresh_id(), now)
+    "clipboard-${std.time.format_civil(at, "%Y%m%d-%H%M%S")}.png"
 }
 
 /// Saves a picture for the pane's program and returns the path as a shell argument.
-priv fn dr_picture(t: TrTree, pane: PaneId, png: [u8]) -> Result<str, str>
-    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
-{
-    if rm_pane(t, pane) is .Some((host, _)) { return .Err("The picture is on this Mac, not on ${host}") }
+priv fn dr_picture(png: [u8]) -> Result<str, str> needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     match dr_saved(png) {
         .Ok(path) => .Ok(dr_text([path])),
         .Err(why) => .Err(why),
     }
 }
 
-/// The same for the picture on the clipboard, empty when there is none.
-priv fn dr_clipboard_picture(win: BtWin, pane: PaneId) -> Result<str, str>
-    needs { ui.desktop.Host, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
-{
+/// The picture on the clipboard.
+priv fn dr_png() -> Result<Option<Vec<u8>>, str> needs { ui.desktop.Host, std.Log } {
     let found: Option<Vec<u8>> = try { ui.desktop.clipboard_read_png()? } catch {
         ui.desktop.Error.Unsupported => .None,
         e => {
             let why: str = "${e}"
             std.Log.log(.Warn, "bterm", "failed to read the picture of the clipboard", [.Str("error", why)])
-            return .Err("The picture is too large to paste, or damaged")
+            return .Err("the picture is too large, or damaged")
         }
     }
-    match found { .Some(png) => dr_picture(win.model.tree, pane, png.view_of()), .None => .Ok("") }
+    .Ok(move found)
 }
 
-/// Pastes the picture on the clipboard, which holds nothing else.
+/// The path of the picture on the clipboard, saved for a program of this Mac, empty when there is none.
+priv fn dr_clipboard_picture() -> Result<str, str> needs { ui.desktop.Host, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    match dr_png() { .Ok(.Some(png)) => dr_picture(png.view_of()), .Ok(.None) => .Ok(""), .Err(why) => .Err("Not pasted: ${why}") }
+}
+
+/// Pastes the picture on the clipboard, which holds no text and no path that is of use in the pane; for one of another Mac
+/// also the files.
 priv fn dr_paste_picture(mut app: BtApp, win_id: u64, pane: PaneId, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
     if app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.Find(_) { return }
-    match dr_clipboard_picture(app.wins[wi], pane) {
+    if rm_pane(app.wins[wi].model.tree, pane) is .Some(_) {
+        if sp_clipboard(mut app, wi, pane, "", now_ns) is .Some(why) && !why.is_empty() { bt_set_toast(mut app, win_id, "Not pasted: ${why}", now_ns) }
+        return
+    }
+    match dr_clipboard_picture() {
         .Ok(path) => if !path.is_empty() { dr_input(mut app, win_id, pane, path, mux, now_ns) },
         .Err(why) => bt_set_toast(mut app, win_id, why, now_ns),
     }
@@ -243,7 +255,7 @@ priv fn dr_command(win: BtWin, pane: PaneId, framed: bool) -> Result<str, str>
     needs { ui.WindowHost, ui.desktop.Host, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     let clip: str = match dr_clipboard(win, pane) { .Ok(text) => text, .Err(why) => return .Err(why) }
-    if clip.is_empty() { return dr_clipboard_picture(win, pane) }
+    if clip.is_empty() { return dr_clipboard_picture() }
     dr_typed(clip, framed)
 }
 
@@ -307,11 +319,17 @@ priv fn dr_drop(
     if fo_dropped(mut app, wi, x, y, what.links.view_of(), mux, now_ns) { return }
     let .Some(pane) = dr_target(app.wins[wi].model, x, y) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
-    let given: Result<str, str> = dr_paths(app.wins[wi].model.tree, pane, what.links.view_of())
+    let sends: bool = sp_sends(app.wins[wi].model.tree, pane, what.links.view_of())
+    if sends || (rm_pane(app.wins[wi].model.tree, pane) is .Some(_) && dr_text(what.links.view_of()).is_empty() && what.text.is_empty() && what.picture.len() > 0u64) {
+        let why: str = if sends { sp_start(mut app, wi, pane, what.links.view_of(), [], "", now_ns) } else { sp_start(mut app, wi, pane, [], what.picture.view_of(), "", now_ns) }
+        if !why.is_empty() { bt_set_toast(mut app, win_id, "Not pasted: ${why}", now_ns) }
+        return
+    }
+    let given: Result<str, str> = dr_paths(what.links.view_of())
     if given == .Ok("") {
         given = if !what.text.is_empty() { .Ok(what.text.clone()) }
             else if what.large { .Err("The picture is too large to paste") }
-            else if what.picture.len() > 0u64 { dr_picture(app.wins[wi].model.tree, pane, what.picture.view_of()) }
+            else if what.picture.len() > 0u64 { dr_picture(what.picture.view_of()) }
             else { .Ok("") }
     }
     let text: str = match given {

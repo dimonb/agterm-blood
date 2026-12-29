@@ -81,8 +81,8 @@ priv const LI_MAX_MEDIA: u64 = 67_108_864u64
 priv const LI_MAX_LINK: u64 = 4_096u64
 
 /// The folders where macOS mounts a disk of another machine as soon as somebody looks into them.
-priv const LI_AUTO: [str; 6] = [
-    "/net", "/network", "/home", "/system/volumes/data/home", "/system/volumes/data/net", "/system/volumes/data/network/servers",
+priv const LI_AUTO: [str; 5] = [
+    "/net", "/network", "/system/volumes/data/home", "/system/volumes/data/net", "/system/volumes/data/network/servers",
 ]
 /// Names in / that lead to a file by its number, or change how the rest of the path is looked up.
 priv const LI_MAGIC: [str; 4] = ["/.vol", "/.file", "/.nofollow", "/.resolve"]
@@ -129,11 +129,17 @@ priv fn li_under(path: str, roots: [str]) -> bool {
     false
 }
 
-/// The path as it may be looked at, `.None` for one that is not to be touched at all. `//` starts the name of a server.
+/// The path flat, `.None` when its text alone is no good for one. `//` starts the name of a server.
+priv fn li_plain(path: str) -> Option<str> {
+    if !path.starts_with("/") || path.starts_with("//") || path.len() > LI_MAX_LINK || li_masked(path) { .None } else { .Some(li_flat(path)) }
+}
+
+/// The path as it may be looked at, `.None` for one that is not to be touched at all.
 priv fn li_guard(path: str) -> Option<str> {
-    if !path.starts_with("/") || path.starts_with("//") || path.len() > LI_MAX_LINK || li_masked(path) { return .None }
-    let flat: str = li_flat(path)
-    if li_under(flat, LI_AUTO) || li_under(flat, LI_MAGIC) { .None } else { .Some(flat) }
+    let .Some(flat) = li_plain(path) else { return .None }
+    // On Linux /home holds the files of every user, and mounts nothing.
+    let mounts: bool = li_under(flat, LI_AUTO) || (std.os.target_os() == 1u8 && li_under(flat, ["/home"]))
+    if mounts || li_under(flat, LI_MAGIC) { .None } else { .Some(flat) }
 }
 
 /// The name of a host without what one Mac may add to it and another leave out.
@@ -162,15 +168,20 @@ priv fn li_path(c: LiClick, home: str, own: str) -> Option<str> {
     if named && !first.is_empty() && !first.contains(":") && !first.starts_with("~") {
         return if c.cwd.starts_with("/") { .Some("${c.cwd}/${c.text}") } else { .None }
     }
-    if !li_file(c.text) { return .None }
+    match li_url(c.text) { .Some(u) if li_here(u.0, own) => .Some(u.1.clone()), _ => .None }
+}
+
+/// The host and the path of a `file:` link.
+priv fn li_url(text: str) -> Option<(str, str)> {
+    if !li_file(text) { return .None }
     // `file:/x` is `file:///x`.
-    let rest: str = if c.text[5u64..].starts_with("//") { c.text[7u64..].clone() } else { c.text[5u64..].clone() }
+    let rest: str = if text[5u64..].starts_with("//") { text[7u64..].clone() } else { text[5u64..].clone() }
     let slash: u64 = rest.find("/") ?? rest.len()
-    if slash == rest.len() || !li_here(rest[0u64..slash].clone(), own) { return .None }
+    if slash == rest.len() { return .None }
     let path: str = rest[slash..].clone()
     for end in ["#", "?"] { path = path[0u64..path.find(end) ?? path.len()].clone() }
     let out: str = ""
-    try { std.url.decode_segment(path, mut out)?; .Some(out) } catch { std.Malformed { .. } => .None }
+    try { std.url.decode_segment(path, mut out)?; .Some((rest[0u64..slash].clone(), out)) } catch { std.Malformed { .. } => .None }
 }
 
 /// The number that all of `s` is, `.None` for anything else.
@@ -342,7 +353,7 @@ priv fn li_under_pane(t: TrTree, pane: PaneId) -> Option<u64> {
 priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), c.win) else { return }
     let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, c.pane)
-    if far is .Some(f) && li_names_file(c.text, c.line) { bt_set_toast(mut app, c.win, "The file is on ${f.0}", now_ns); return }
+    if far is .Some(f) && li_names_file(c.text, c.line) { ff_click(mut app, wi, c, f.0, f.1, now_ns); return }
     let route: LiRoute = li_route(if far is .Some(_) { LiClick { cwd: "/", ..c.clone() } } else { c.clone() }, app.home, app.local_host)
     match route {
         // A path in a session of ssh, say. One from a HUD has no folder and is no link.
@@ -355,7 +366,7 @@ priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) need
             if !why.is_empty() { bt_set_toast(mut app, c.win, why, now_ns) }
         }
         .Web(url) => {
-            if c.how == .Browser || c.hud || app.agent.look.links == "browser" || !lk_open(mut app, c.win, c.pane, url, mux, now_ns) { li_out(mut app, .Url(url.clone())) }
+            if far is .Some(f) && fl_page(url) is .Some(_) { fl_click(mut app, wi, c, f.0, url, mux, now_ns) } else { li_web(mut app, c, url, mux, now_ns) }
         }
         .Barred(why) => bt_set_toast(mut app, c.win, "Not opened: ${why}", now_ns),
         .Files(places) => {
@@ -375,6 +386,11 @@ priv fn li_follow(mut app: BtApp, c: LiClick, mux: view BtMux, now_ns: u64) need
     }
 }
 
+/// Opens a web address, over the session or in the browser.
+priv fn li_web(mut app: BtApp, c: LiClick, url: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if c.how == .Browser || c.hud || app.agent.look.links == "browser" || !lk_open(mut app, c.win, c.pane, url, mux, now_ns) { li_out(mut app, .Url(url.clone())) }
+}
+
 /// Whether a link clicked in a session of another Mac is for a file, which only that Mac can judge.
 priv fn li_names_file(text: str, line: u64) -> bool {
     li_file(text) || li_path(LiClick { win: 0u64, pane: PaneId { raw: 0u64 }, text: text.clone(), line, cwd: "/" }, "/", "") is .Some(_)
@@ -391,7 +407,7 @@ priv fn li_out(mut app: BtApp, target: ui.terminal.LinkTarget) needs { ui.deskto
 priv fn li_run(mut app: BtApp, wi: u64, pane: PaneId, place: LiPlace) -> bool needs { BtHost } {
     if li_kind(place.path) is .None || app.wins[wi].model.is_quick || li_under_pane(app.wins[wi].model.tree, pane) is .None { return false }
     let .Some(at) = op_for(app.keymap, pg_file_name(place.path)) else { return false }
-    bt_run_opener(mut app, wi, pane, at, place.path, place.line)
+    let _ = bt_run_opener(mut app, wi, pane, at, place.path, place.line)
     true
 }
 
