@@ -7,7 +7,7 @@ priv bundle CstReal = {
     std.sys.Clock.Live,
 }
 
-/// A clock that runs sixty times faster, so that half a minute of silence takes half a second.
+/// A clock for the server that runs sixty times faster, so that half a minute of silence takes half a second.
 priv layer CstFast: std.sys.Clock needs { std.sys.Clock } {
     fn now() -> u64 { std.sys.Clock.now() * 60u64 }
     ..
@@ -259,21 +259,30 @@ test "a line that is too long or cannot be read is refused, and the server goes 
     }
 }
 
-test "one that says nothing for half a minute is told so, one that waits for its answer is not" {
+test "after half a minute a silent client is told so, one that does not read is dropped, one that waits for its answer is neither" {
     provide { CstReal, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { CstFast } {
             cst_serve("slow") { ctl, path =>
-                let waits: CstClient = cst_open(path)
-                cst_say(waits, "later\n")
-                let asked: Vec<CtRequest> = cst_asked(ctl, 1u64)
-                let mute: CstClient = cst_open(path)
-                cst_say(mute, "{\"cmd\"")
-                assert ts_until(600_000u64) { cst_read(mut mute) }
-                assert std.text.from_utf8_lossy(mute.heard.view_of()) == "{\"ok\":false,\"error\":\"request too large or read failed\"}\n"
-                cst_bye(move mute)
-                bt_ctl_reply(ctl, asked[0u64].conn, "here")
-                assert cst_hears(mut waits) == "here\n"
-                cst_bye(move waits)
+                provide { std.sys.Clock.Live } {
+                    let waits: CstClient = cst_open(path)
+                    cst_say(waits, "later\n")
+                    let asked: Vec<CtRequest> = cst_asked(ctl, 1u64)
+                    let mute: CstClient = cst_open(path)
+                    cst_say(mute, "{\"cmd\"")
+                    assert cst_hears(mut mute) == "{\"ok\":false,\"error\":\"request too large or read failed\"}\n"
+                    cst_bye(move mute)
+                    // More than the socket holds. Nothing can be sent to a server that has let go.
+                    let deaf: CstClient = cst_open(path)
+                    cst_say(deaf, "much\n")
+                    let much: str = "x".repeat(4_194_304u64)
+                    bt_ctl_reply(ctl, cst_asked(ctl, 1u64)[0u64].conn, much.clone())
+                    assert ts_until(CST_WAIT_MS) { dm_sleep_backoff_ms(20u64); !cst_send(deaf, [32u8]) }
+                    assert cst_hears(mut deaf).len() < much.len()
+                    cst_bye(move deaf)
+                    bt_ctl_reply(ctl, asked[0u64].conn, "here")
+                    assert cst_hears(mut waits) == "here\n"
+                    cst_bye(move waits)
+                }
             }?
         }
     }
@@ -326,13 +335,6 @@ test "one instance serves a folder, its socket is the user's alone, and what a c
     }
 }
 
-/// What the whole app needs, with a server on a thread of its own.
-priv bundle CstApp = {
-    NvSys, ui.WindowHost, pty.PtySys, DmHostPostSys, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live,
-    std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory, std.Log.Null, std.sys.Clock.Live,
-    ui.terminal.KittyTransferSys,
-}
-
 /// Whether `n` requests come to wait for the app, which takes none yet.
 priv fn cst_waiting(ctl: view BtCtl, n: u64) -> bool needs { std.sys.Clock } {
     ts_until(CST_WAIT_MS) {
@@ -344,51 +346,53 @@ priv fn cst_waiting(ctl: view BtCtl, n: u64) -> bool needs { std.sys.Clock } {
 }
 
 test "one turn of the app answers all who wait, each after the one before, and a later answer finds who asked" {
-    provide { CstApp, std.tasks.Tasks = std.tasks.PoolTasks } {
-        cst_serve("turn") { ctl, path =>
-            let mux: BtMux = BtMux.None
-            let .Some(app) = ts_app(["row", "own"]) else { assert false; return }
-            ts_attach(mut app, .Connected)
-            app.agent.jobs.exe = "/usr/bin/true"
-            let (first, second, bad): (CstClient, CstClient, CstClient) = (cst_open(path), cst_open(path), cst_open(path))
-            cst_say(first, "{\"cmd\":\"session.rename\",\"target\":\"own\",\"args\":{\"name\":\"deploy\"}}\n")
-            assert cst_waiting(ctl, 1u64)
-            cst_say(second, "{\"cmd\":\"tree\"}\n")
-            assert cst_waiting(ctl, 2u64)
-            cst_say(bad, "{\"cmd\":\"nothing\"}\n")
-            assert cst_waiting(ctl, 3u64)
-            bt_serve_control(mut app, ctl, mux, 0u64)
-            assert cst_hears(mut first) == "{\"ok\":true,\"result\":{\"id\":\"own\"}}\n"
-            let tree: str = cst_hears(mut second)
-            assert tree.contains("\"name\":\"deploy\"") && tree.ends_with("}\n")
-            assert cst_hears(mut bad) == "{\"ok\":false,\"error\":\"unsupported command: nothing\"}\n"
-
-            // The other Mac has to say whether the name is taken, so the answer waits for it. Others do not.
-            let (far, near): (CstClient, CstClient) = (cst_open(path), cst_open(path))
-            cst_say(far, "{\"cmd\":\"session.rename\",\"target\":\"row\",\"args\":{\"name\":\"there\"}}\n")
-            assert cst_waiting(ctl, 1u64)
-            cst_say(near, "{\"cmd\":\"version\"}\n")
-            assert cst_waiting(ctl, 2u64)
-            bt_serve_control(mut app, ctl, mux, 0u64)
-            assert cst_hears(mut near).starts_with("{\"ok\":true") && !cst_read(mut far) && far.heard.is_empty()
-            // First that it is done, then the listing that shows it.
-            for said in ["{\"ok\":true,\"result\":{\"id\":\"${TS_FAR}\"}}", ts_listing([ts_entry(TS_FAR, [TS_DAEMON_A], "")], "")] {
-                assert app.agent.remote.jobs.len() == 1u64 && !cst_read(mut far) && far.heard.is_empty()
-                let told: CstClient = cst_open(path)
-                cst_say(told, "${mn_request("remote.done", "", [("id", "${app.agent.remote.jobs[0u64].id}"), ("state", "ok"), ("text", said.clone())]).trim()}\n")
+    provide { TsReal, DmHostPostSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Poll.Live } {
+            cst_serve("turn") { ctl, path =>
+                let mux: BtMux = BtMux.None
+                let .Some(app) = ts_app(["row", "own"]) else { assert false; return }
+                ts_attach(mut app, .Connected)
+                app.agent.jobs.exe = "/usr/bin/true"
+                let (first, second, bad): (CstClient, CstClient, CstClient) = (cst_open(path), cst_open(path), cst_open(path))
+                cst_say(first, "{\"cmd\":\"session.rename\",\"target\":\"own\",\"args\":{\"name\":\"deploy\"}}\n")
                 assert cst_waiting(ctl, 1u64)
+                cst_say(second, "{\"cmd\":\"tree\"}\n")
+                assert cst_waiting(ctl, 2u64)
+                cst_say(bad, "{\"cmd\":\"nothing\"}\n")
+                assert cst_waiting(ctl, 3u64)
                 bt_serve_control(mut app, ctl, mux, 0u64)
-                assert cst_hears(mut told).starts_with("{\"ok\":true")
-                cst_bye(move told)
-            }
-            assert cst_hears(mut far) == "{\"ok\":true,\"result\":{\"id\":\"row\"}}\n"
-            cst_bye(move first)
-            cst_bye(move second)
-            cst_bye(move bad)
-            cst_bye(move far)
-            cst_bye(move near)
-            ts_end(move app)
-            bt_mux_release(move mux)
-        }?
+                assert cst_hears(mut first) == "{\"ok\":true,\"result\":{\"id\":\"own\"}}\n"
+                let tree: str = cst_hears(mut second)
+                assert tree.contains("\"name\":\"deploy\"") && tree.ends_with("}\n")
+                assert cst_hears(mut bad) == "{\"ok\":false,\"error\":\"unsupported command: nothing\"}\n"
+
+                // The other Mac has to say whether the name is taken, so the answer waits for it. Others do not.
+                let (far, near): (CstClient, CstClient) = (cst_open(path), cst_open(path))
+                cst_say(far, "{\"cmd\":\"session.rename\",\"target\":\"row\",\"args\":{\"name\":\"there\"}}\n")
+                assert cst_waiting(ctl, 1u64)
+                cst_say(near, "{\"cmd\":\"version\"}\n")
+                assert cst_waiting(ctl, 2u64)
+                bt_serve_control(mut app, ctl, mux, 0u64)
+                assert cst_hears(mut near).starts_with("{\"ok\":true") && !cst_read(mut far) && far.heard.is_empty()
+                // First that it is done, then the listing that shows it.
+                for said in ["{\"ok\":true,\"result\":{\"id\":\"${TS_FAR}\"}}", ts_listing([ts_entry(TS_FAR, [TS_DAEMON_A], "")], "")] {
+                    assert app.agent.remote.jobs.len() == 1u64 && !cst_read(mut far) && far.heard.is_empty()
+                    let told: CstClient = cst_open(path)
+                    cst_say(told, "${mn_request("remote.done", "", [("id", "${app.agent.remote.jobs[0u64].id}"), ("state", "ok"), ("text", said.clone())]).trim()}\n")
+                    assert cst_waiting(ctl, 1u64)
+                    bt_serve_control(mut app, ctl, mux, 0u64)
+                    assert cst_hears(mut told).starts_with("{\"ok\":true")
+                    cst_bye(move told)
+                }
+                assert cst_hears(mut far) == "{\"ok\":true,\"result\":{\"id\":\"row\"}}\n"
+                cst_bye(move first)
+                cst_bye(move second)
+                cst_bye(move bad)
+                cst_bye(move far)
+                cst_bye(move near)
+                ts_end(move app)
+                bt_mux_release(move mux)
+            }?
+        }
     }
 }
