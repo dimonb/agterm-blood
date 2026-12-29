@@ -258,9 +258,10 @@ priv fn wk_home(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool ne
 /// Hands the open questions of this Mac to those who should have them, moves those that are elsewhere after the lead, and
 /// takes back what nobody shows any more.
 priv fn wk_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
-    if app.agent.remote.viewers.is_empty() && app.agent.remote.work.is_empty() { return }
+    if app.agent.remote.viewers.is_empty() && app.agent.remote.work.is_empty() && app.agent.remote.away.is_empty() { return }
     fw_pages(mut app, now_ns)
     app.agent.remote.viewers.retain(|v| dm_elapsed_ns(v.heard_ns, now_ns) < WK_SILENT_NS)
+    aw_tick(mut app, mux, now_ns)
     let k: u64 = 0u64
     while k < app.agent.remote.work.len() { if wk_move(mut app, k, mux, now_ns) { k += 1u64 } }
     for wi in 0..app.wins.len() {
@@ -343,6 +344,7 @@ priv fn wk_serve(mut app: BtApp, viewer: str, args: std.json.DocNode, mux: view 
             .Ok(doc) => {
                 wk_rows(mut app, viewer, doc.root())
                 wk_answers(mut app, viewer, doc.root(), news, now_ns)
+                aw_said(mut app, viewer, doc.root(), news, now_ns)
             }
             .Err(_) => if news { wk_note("an attached Mac said what cannot be read") },
         }
@@ -506,7 +508,7 @@ priv fn wk_tree(mut app: BtApp, viewer: str) -> str needs { NvSys, std.sys.Env }
     }
     let list: str = rm_own_tree(mut app, rp_base(std.sys.Env.var("SHELL") ?? ""))
     let open: str = "{\"remote\":{"
-    "${open}\"work\":[${work}],${head[1u64..head.len() - 1u64]},${list[open.len()..list.len()]}"
+    "${open}\"work\":[${work}],${aw_list(app, viewer)}${head[1u64..head.len() - 1u64]},${list[open.len()..list.len()]}"
 }
 
 /// When time alone changes something here.
@@ -517,6 +519,7 @@ priv fn wk_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
         if i.until_ns > 0u64 { due = std.num.min(due, i.until_ns) }
         if !(i.kind is .Ask) && wo_quiet_ns(app, now_ns) is .Some(at) { due = std.num.min(due, at) }
     }
+    for soon in [aw_due_ns(app, now_ns), ah_due_ns(app, now_ns)] { if soon is .Some(at) { due = std.num.min(due, at) } }
     if wo_due_ns(app, now_ns) is .Some(at) { due = std.num.min(due, at) }
     if due == std.u64.MAX { .None } else { .Some((due.saturating_sub(now_ns) + 999_999u64) / 1_000_000u64) }
 }
@@ -534,6 +537,17 @@ priv struct WkAround {
     priv away: Vec<(str, bool, str, str, str, bool)> = Vec.new<(str, bool, str, str, str, bool)>(),
     /// Those of other Macs that wait here for a place: the row, whether it is a picker, the id and the title.
     priv waits: Vec<(str, bool, str, str)> = Vec.new<(str, bool, str, str)>(),
+    /// The overlays that are not here, and those of other Macs that wait here for a place.
+    priv views: Vec<WkOverlay> = Vec.new<WkOverlay>(),
+}
+
+/// An overlay in `tree` that is no cover here: its session, its pane by id or for one of another Mac by the holder there.
+priv struct WkOverlay {
+    priv session: str,
+    priv pane: str,
+    priv percent: u64,
+    priv waits: bool,
+    priv replica: bool,
 }
 
 priv fn wk_around(app: BtApp, wi: u64) -> WkAround {
@@ -550,10 +564,12 @@ priv fn wk_around(app: BtApp, wi: u64) -> WkAround {
         let title: str = match try std.json.Doc.parse(i.note.args) { .Ok(d) => ca_str(d.root(), "title") ?? "", .Err(_) => "" }
         around.away.push((i.session.clone(), i.kind is .Pick, i.id.clone(), title, i.pane.clone(), !i.viewer.is_empty()))
     }
+    for a in app.agent.remote.away { around.views.push(WkOverlay { session: a.session.clone(), pane: a.pane.clone(), percent: a.percent, waits: a.state == .Waits || a.state == .Offered, replica: false }) }
     for s in m.tree.sessions {
         let .Some(f) = s.far else { continue }
         for h in app.agent.remote.hosts {
             if h.host != f.host { continue }
+            for v in h.views { if v.session == f.session && !v.shown && v.done.is_empty() { around.views.push(WkOverlay { session: s.id.clone(), pane: v.daemon.clone(), percent: v.percent, waits: true, replica: true }) } }
             for t in h.tasks { if t.session == f.session && !t.shown && t.given.is_empty() { around.waits.push((s.id.clone(), t.kind is .Pick, t.id.clone(), t.title.clone())) } }
         }
     }
@@ -593,6 +609,20 @@ priv fn wk_node(mut w: std.json.Writer, m: BtWinModel, s: TrSession, around: WkA
         w.field_bool("replica", true)
         w.field_bool("waiting", true)
         w.end_object()
+    }
+    if around.views.any(|v| v.session == s.id) {
+        w.key("remoteOverlays")
+        w.begin_array()
+        for v in around.views {
+            if v.session != s.id { continue }
+            w.begin_object()
+            for p in s.panes { if !v.pane.is_empty() && v.pane == (if v.replica { p.far.clone() } else { p.id.clone() }) { w.field_str("pane", tr_side(s, .Some(p.pane))) } }
+            if v.percent > 0u64 { w.field_u64("sizePercent", v.percent) }
+            if v.replica { w.field_bool("replica", true) }
+            if v.waits { w.field_bool("waiting", true) }
+            w.end_object()
+        }
+        w.end_array()
     }
     if s.far is .None && around.seen.get_cloned(s.id) is .Some(n) {
         w.key("presenters")

@@ -1,0 +1,347 @@
+/// Program overlays of a session here that a window of another Mac shows. An overlay opens where the user works in the pane, by
+/// the rule for questions (`wk_route`). Its place in the session here stays taken, and nothing covers the session.
+///
+/// The listing for the attached Mac says that there is an overlay, never what it runs. That Mac opens a terminal with
+/// `__run ID OFFER` over ssh, which takes the program from the app here, once, and shows it from a holder. The program starts
+/// when that terminal is there and ends with it. An overlay that nobody took in time opens here, or on a host without windows
+/// waits for a Mac. One that runs stays where it is, and its exit status is recorded as that of an overlay here.
+namespace bterm
+
+/// How long an attached Mac has to take an overlay, and its holder to come up: agterm's figures.
+priv const AW_TAKE_NS: u64 = 30_000_000_000u64
+priv const AW_START_NS: u64 = 10_000_000_000u64
+/// How often the holder of one that runs is looked for.
+priv const AW_LOOK_NS: u64 = 2_000_000_000u64
+
+@derive(Copy, Eq, Show)
+priv enum AwState {
+    /// On a host without windows: no Mac has it.
+    Waits,
+    /// A Mac is to open it, since `since_ns`.
+    Offered,
+    /// Its program was handed out, and is to start.
+    Taken,
+    Runs,
+    /// The program ended, and its last screen is still open there.
+    Over,
+}
+
+/// An overlay for another Mac.
+priv struct AwItem {
+    priv id: str,
+    priv session: str,
+    /// The pane it is over, by its id, "" for the whole session.
+    priv pane: str,
+    priv command: str,
+    priv cwd: str,
+    /// Its last screen stays until a key is pressed.
+    priv hold: bool,
+    priv percent: u64,
+    priv points: TrPoints,
+    priv color: str,
+    /// As in `WkItem` and `WkNote`.
+    priv viewer: str,
+    priv key: str,
+    priv offer: u64 = 1u64,
+    priv barred: str = "",
+    priv state: AwState = .Offered,
+    priv since_ns: u64,
+    /// When its holder was looked for last.
+    priv look_ns: u64 = 0u64,
+}
+
+priv fn aw_slot_pane(m: BtWinModel, slot: TrSlot) -> str { match slot { .Pane(p) => tr_pane_id(m.tree, p), _ => "" } }
+
+/// The overlay that holds this place of a session, `pane` as in `AwItem`.
+priv fn aw_at(agent: BtAgent, session: str, pane: str) -> Option<u64> { agent.remote.away.find_index(|a| a.session == session && a.pane == pane) }
+
+/// Gives an overlay that is opened just now to the attached Mac it belongs to. `false` when it is for this one. A host without
+/// windows shows none itself, and keeps it for the next Mac.
+priv fn aw_hand(mut app: BtApp, at: CaAt, slot: TrSlot, cwd: str, args: std.json.DocNode, percent: u64, points: TrPoints, now_ns: u64) -> bool needs { std.sys.Random } {
+    // Without holders nothing could be shown from elsewhere.
+    if app.agent.holder.is_empty() { return false }
+    let over: Option<PaneId> = match slot { .Pane(p) => .Some(p), .Session => .None, .Nowhere => return false }
+    let to: Option<WkRoute> = wk_route(app, at.wi, at.i, over)
+    if to is .Some(r) && !aw_fits(app, r.viewer) { to = .None }
+    if to is .None && (!app.serving || app.wins[at.wi].model.tree.sessions[at.i].far is .Some(_)) { return false }
+    let (viewer, key): (str, str) = match to { .Some(r) => (r.viewer.clone(), r.key.clone()), .None => ("", "") }
+    let m: view BtWinModel = app.wins[at.wi].model
+    let item: AwItem = AwItem {
+        id: bt_fresh_id(), session: m.tree.sessions[at.i].id.clone(), pane: aw_slot_pane(m, slot), command: ca_str(args, "command") ?? "", cwd: cwd.clone(),
+        hold: ca_bool(args, "wait"), percent, points, color: ca_str(args, "color") ?? "", state: if viewer.is_empty() { .Waits } else { .Offered }, viewer: viewer.clone(), key: key.clone(), since_ns: now_ns,
+    }
+    aw_record(mut app, at.wi, at.i, item.pane, .None, "")
+    app.agent.remote.away.push(move item)
+    app.wins[at.wi].model.dirty = true
+    true
+}
+
+priv fn aw_fits(app: BtApp, viewer: str) -> bool {
+    let count: u64 = 0u64
+    for a in app.agent.remote.away { if a.viewer == viewer { count += 1u64 } }
+    count < WK_MAX_OPEN
+}
+
+/// Where the status of the overlay over `pane` is kept: its exit code, or in `why` how it ended without one.
+priv fn aw_record(mut app: BtApp, wi: u64, si: u64, pane: str, code: Option<u64>, why: str) {
+    let key: str = "${app.wins[wi].model.tree.sessions[si].id}/${pane}"
+    // Sessions come and go, and what is kept of them must not only grow.
+    if app.agent.remote.failed.len() >= WK_MAX_ROWS { app.agent.remote.failed.clear() }
+    if why.is_empty() { let _ = app.agent.remote.failed.remove(key) } else { app.agent.remote.failed.insert(key, why.clone()) }
+    if pane.is_empty() { app.wins[wi].model.tree.sessions[si].overlay_exit = code; return }
+    for p in 0..app.wins[wi].model.tree.sessions[si].panes.len() {
+        if app.wins[wi].model.tree.sessions[si].panes[p].id == pane { app.wins[wi].model.tree.sessions[si].panes[p].overlay_exit = code }
+    }
+}
+
+/// Ends the item `k` as `why` says, in agterm's words, or with an exit `code`. Its holder goes with it: see `bt_reap_kept`.
+/// With `held` its place stays taken until the other Mac has closed it.
+priv fn aw_end(mut app: BtApp, k: u64, code: Option<u64>, why: str, held: bool = false) {
+    let (session, pane): (str, str) = (app.agent.remote.away[k].session.clone(), app.agent.remote.away[k].pane.clone())
+    if app.agent.remote.away[k].state != .Over && (wk_session(app, session) is .Some((wi, si))) {
+        aw_record(mut app, wi, si, pane, code, why)
+        app.wins[wi].model.dirty = true
+    }
+    if held { app.agent.remote.away[k].state = .Over } else { let _ = app.agent.remote.away.try_remove(k) }
+}
+
+/// A `session.overlay` command for a place that the item `k` holds. The words are agterm's.
+priv fn aw_command(mut app: BtApp, cmd: str, at: CaAt, k: u64, args: std.json.DocNode) -> CaRes {
+    let a: AwItem = app.agent.remote.away[k].clone()
+    match cmd {
+        "session.overlay.open" => return .Fail(if a.pane.is_empty() { "overlay already open" } else { "pane overlay already open" }),
+        "session.overlay.result" => return .Fail("overlay still running"),
+        "session.overlay.close" => aw_end(mut app, k, .None, "canceled"),
+        "session.overlay.resize" => {
+            if !wk_shows(app, a.viewer, a.session) { return .Fail("the viewer showing this overlay is gone") }
+            let points: TrPoints = ov_points(args)
+            let axis: bool = points != TrPoints {} && ca_f64(args, "sizePercent") is .None
+            if axis {
+                if a.percent == 0u64 { return .Fail(OV_UNSIZED) }
+                app.agent.remote.away[k].points = ov_merged(a.points, points)
+            } else {
+                app.agent.remote.away[k].percent = ca_u64(args, "sizePercent") ?? 0u64
+                app.agent.remote.away[k].points = points
+            }
+        }
+        "session.overlay.text" | "session.overlay.copy" => return .Fail(AW_THERE),
+        _ => return .Fail("the overlay is not an html page"),
+    }
+    .Id(app.wins[at.wi].model.tree.sessions[at.i].id.clone())
+}
+
+priv const AW_THERE: str = "overlay is shown on another Mac"
+
+/// Why the last overlay over `pane` ended without an exit code, "" when it did not.
+priv fn aw_failed(agent: BtAgent, session: str, pane: str) -> str { agent.remote.failed.get_cloned("${session}/${pane}") ?? "" }
+
+/// What the attached Mac `viewer` says of the overlays it has. It says the same until the listing changes.
+priv fn aw_said(mut app: BtApp, viewer: str, said: std.json.DocNode, news: bool, now_ns: u64) needs { std.Log } {
+    let .Some(list) = said.get("views") else { return }
+    for n in 0..std.num.min(list.len(), 4u64 * WK_MAX_OPEN) {
+        let .Some(e) = list.at(n) else { continue }
+        let (id, offer): (str, u64) = (ca_str(e, "id") ?? "", ca_u64(e, "offer") ?? 0u64)
+        let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.offer == offer) else { continue }
+        let state: AwState = app.agent.remote.away[k].state
+        let theirs: bool = app.agent.remote.away[k].viewer == viewer
+        match ca_str(e, "did") ?? "" {
+            // The connection was made again, which gives that Mac another name here. Only it was told this id with this offer,
+            // and what it shows goes on.
+            "open" => if !theirs && state != .Waits && wk_shows(app, viewer, app.agent.remote.away[k].session) {
+                app.agent.remote.away[k].viewer = viewer.clone()
+            },
+            // Nobody but a Mac shows what a host without windows has, so there is time.
+            "waits" => if theirs && state == .Offered && app.serving { app.agent.remote.away[k].since_ns = now_ns },
+            "refuse" if theirs && state == .Offered => aw_back(mut app, k, app.agent.remote.away[k].key.clone()),
+            // Its `__run` has said before how the program ended, unless that was cut off.
+            "refuse" | "closed" => if theirs && state != .Waits { aw_end(mut app, k, .None, "canceled") },
+            _ => if news { wk_note("an attached Mac did with an overlay what this app does not know") },
+        }
+    }
+}
+
+/// Nobody has the item `k` any more. The Mac that has the lead `barred` is not asked again.
+priv fn aw_back(mut app: BtApp, k: u64, barred: str) {
+    app.agent.remote.away[k].barred = barred.clone()
+    app.agent.remote.away[k].viewer = ""
+    app.agent.remote.away[k].state = .Waits
+}
+
+priv fn aw_socket(app: BtApp, id: str) -> str { "${kp_dir(app.agent.state_dir)}/${kp_name(id)}" }
+
+/// Moves each overlay on: to the Mac that is to show it, to this one, or to its end.
+priv fn aw_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let k: u64 = 0u64
+    while k < app.agent.remote.away.len() { if aw_move(mut app, k, mux, now_ns) { k += 1u64 } }
+}
+
+/// Settles one item. `false` when it is gone from the list.
+priv fn aw_move(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let a: AwItem = app.agent.remote.away[k].clone()
+    let .Some((wi, si)) = wk_session(app, a.session) else { aw_end(mut app, k, .None, "canceled"); return false }
+    let over: Option<PaneId> = .None
+    for p in app.wins[wi].model.tree.sessions[si].panes { if !a.pane.is_empty() && p.id == a.pane { over = .Some(p.pane) } }
+    if !a.pane.is_empty() && over is .None { aw_end(mut app, k, .None, "canceled"); return false }
+    let there: bool = wk_shows(app, a.viewer, a.session)
+    match a.state {
+        .Over => {
+            // A short break of the connection does not take the last screen away there.
+            if there { app.agent.remote.away[k].look_ns = now_ns } else if dm_elapsed_ns(a.look_ns, now_ns) >= AW_TAKE_NS { let _ = app.agent.remote.away.try_remove(k); return false }
+            return true
+        }
+        .Taken | .Runs => {
+            if dm_elapsed_ns(a.look_ns, now_ns) < AW_LOOK_NS { return true }
+            app.agent.remote.away[k].look_ns = now_ns
+            let lives: bool = try { std.sys.Fs.exists(aw_socket(app, a.id))? } catch { std.sys.IoError { .. } => true }
+            if lives { app.agent.remote.away[k].state = .Runs; return true }
+            if a.state == .Taken && dm_elapsed_ns(a.since_ns, now_ns) < AW_START_NS { return true }
+            // Its `__run` is gone without a word, and the program with it.
+            aw_end(mut app, k, .None, "unknown", a.hold && there)
+            return a.hold && there
+        }
+        .Offered => {
+            if there && dm_elapsed_ns(a.since_ns, now_ns) < AW_TAKE_NS { return true }
+            aw_back(mut app, k, if there { a.key } else { a.barred })
+        }
+        .Waits => {}
+    }
+    if wk_route(app, wi, si, over) is .Some(to) && to.key != app.agent.remote.away[k].barred && aw_fits(app, to.viewer) {
+        app.agent.remote.away[k].viewer = to.viewer.clone()
+        app.agent.remote.away[k].key = to.key.clone()
+        app.agent.remote.away[k].offer += 1u64
+        app.agent.remote.away[k].state = .Offered
+        app.agent.remote.away[k].since_ns = now_ns
+        return true
+    }
+    // It takes the keys, so it does not come up in the middle of a word.
+    if app.serving || wo_typing(app, now_ns) { return true }
+    let _ = app.agent.remote.away.try_remove(k)
+    let _ = ec_yield(mut app.wins[wi].model.tree.sessions[si])
+    let slot: TrSlot = match over { .Some(p) => .Pane(p), .None => .Session }
+    if !ca_open_slot(mut app, CaAt { wi, i: si }, slot, a.cwd, a.command, a.hold, a.percent, mux, now_ns, a.points, a.color) { aw_record(mut app, wi, si, a.pane, .None, "launch-failed") }
+    app.wins[wi].model.dirty = true
+    false
+}
+
+/// When time alone changes something here.
+priv fn aw_due_ns(app: BtApp, now_ns: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for a in app.agent.remote.away {
+        let at: Option<u64> = match a.state {
+            .Offered => .Some(a.since_ns + AW_TAKE_NS),
+            .Taken | .Runs => .Some(a.look_ns + AW_LOOK_NS),
+            .Over => .Some(a.look_ns + AW_TAKE_NS),
+            .Waits => if app.serving { .None } else { wo_quiet_ns(app, now_ns) },
+        }
+        if at is .Some(t) { due = .Some(std.num.min(due ?? t, t)) }
+    }
+    due
+}
+
+/// What the listing for `viewer` says of overlays, "" before that Mac said anything: it may show some of a connection before
+/// this one, which an empty list would close.
+priv fn aw_list(app: BtApp, viewer: str) -> str {
+    let .Some(v) = wk_viewer(app, viewer) else { return "" }
+    if app.agent.remote.viewers[v].said.is_empty() { return "" }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("views")
+    w.begin_array()
+    for a in app.agent.remote.away {
+        if a.viewer != viewer { continue }
+        w.begin_object()
+        w.field_str("id", a.id)
+        w.field_u64("offer", a.offer)
+        w.field_str("kind", "run")
+        w.field_str("session", a.session)
+        if !a.pane.is_empty() { w.field_str("daemon", kp_name(a.pane)) }
+        if a.hold { w.field_bool("wait", true) }
+        if a.percent > 0u64 { w.field_u64("sizePercent", a.percent) }
+        if a.points.wide > 0u64 { w.field_u64("width", a.points.wide) }
+        if a.points.tall > 0u64 { w.field_u64("height", a.points.tall) }
+        if !a.color.is_empty() { w.field_str("color", a.color) }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let text: str = std.json.Writer.finish(move w)
+    "${text[1u64..text.len() - 1u64]},"
+}
+
+/// Where the program of an overlay for another Mac is, for a file named in it. It says no directory of its own here.
+priv fn aw_click(app: BtApp, daemon: str) -> Option<LiClick> {
+    let .Some(k) = app.agent.remote.away.find_index(|a| kp_name(a.id) == daemon) else { return .None }
+    let a: view AwItem = app.agent.remote.away[k]
+    let .Some((wi, si)) = wk_session(app, a.session) else { return .None }
+    .Some(LiClick { win: app.wins[wi].model.win_id, pane: app.wins[wi].model.tree.sessions[si].panes[0u64].pane, text: "", cwd: a.cwd.clone() })
+}
+
+/// `remote.run` of a `__run`: it takes the program of an offer, and says how that ended. Only the first word on that counts.
+priv fn aw_run(mut app: BtApp, id: str, args: std.json.DocNode, now_ns: u64) -> CaRes needs { BtHost } {
+    let offer: u64 = li_number(ca_str(args, "offer") ?? "") ?? 0u64
+    let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.offer == offer) else { return .Fail("this overlay is over") }
+    let a: AwItem = app.agent.remote.away[k].clone()
+    let did: str = ca_str(args, "did") ?? ""
+    if did == "take" {
+        if a.state != .Offered || dm_elapsed_ns(a.since_ns, now_ns) >= AW_TAKE_NS { return .Fail("this overlay is not to be taken any more") }
+        let .Some((wi, si)) = wk_session(app, a.session) else { return .Fail("this overlay is over") }
+        let base: PaneId = app.wins[wi].model.tree.sessions[si].panes[0u64].pane
+        for p in app.wins[wi].model.tree.sessions[si].panes { if p.id == a.pane { base = p.pane } }
+        // What a program of an overlay here sees: it is in none of the panes.
+        let env: Vec<(str, str)> = bt_agent_env(app, wi, base)
+        for e in mut env { if e.0 == "AGTERM_PANE" { e.1 = "" } else if e.0 == "AGTERM_PANE_ID" { e.1 = a.id.clone() } }
+        let launch: DmLaunch = dm_local_launch(a.command, app.cfg.shell_integration, std.os.target_os() == 1u8, env.view_of())
+        if !kp_start(app.agent.holder, aw_socket(app, a.id), launch, a.cwd, app.cfg.scrollback_lines) {
+            aw_end(mut app, k, .None, "launch-failed")
+            return .Fail("the overlay's program cannot be started")
+        }
+        app.agent.kept.push(kp_name(a.id))
+        app.agent.remote.away[k].state = .Taken
+        app.agent.remote.away[k].since_ns = now_ns
+        app.agent.remote.away[k].look_ns = now_ns
+        return .Done
+    }
+    if a.state != .Taken && a.state != .Runs { return .Fail("this overlay does not run") }
+    let held: bool = a.hold && wk_shows(app, a.viewer, a.session)
+    match did {
+        "exited" => {
+            let .Some(code) = li_number(ca_str(args, "code") ?? "") else { return .Fail("remote.run needs the exit code") }
+            aw_end(mut app, k, .Some(std.num.min(code, 255u64)), "", held)
+        }
+        "canceled" => aw_end(mut app, k, .None, "canceled", held),
+        "failed" => aw_end(mut app, k, .None, "launch-failed", held),
+        _ => return .Fail("remote.run: unknown word ${did}"),
+    }
+    .Done
+}
+
+/// `__run ID OFFER WHO`: this terminal, on another Mac, shows the overlay ID of the app here as the pane WHO. Its program
+/// starts now and ends with this terminal. The exit status is the program's.
+priv fn aw_run_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if words.len() < 3u64 || !ms_is_uuid(words[0u64]) { return 2u8 }
+    // The end of the connection is to be told.
+    NvSys.watch_term()
+    let dir: str = fr_state_dir()
+    let (socket, id): (str, str) = (ct_socket_path(dir), words[0u64].clone())
+    let took: str = fr_ask(socket, mn_request("remote.run", id, [("offer", words[1u64].clone()), ("did", "take")])) ?? ct_error_line("agterm-blood is not running on this host")
+    if !took.starts_with("{\"ok\":true") {
+        let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(took)
+        dm_write_stderr("${match move parsed { .Ok(d) => ca_str(d.root(), "error") ?? "the app refused", .Err(_) => "the app gave no answer" }}\n")
+        return RM_EXIT_LOST.to_u8()
+    }
+    let a: FrAttach = FrAttach { who: words[2u64].clone() }
+    let code: Option<u8> = .None
+    let there: bool = false
+    if kp_await("${kp_dir(dir)}/${kp_name(id)}") is .Some(fd) {
+        there = true
+        let wire: HdWire = hd_wire(move fd)
+        let _ = fr_show(mut wire, mut a, HD_CLAIMS, HD_BOUND)
+        if a.exit is .Some(st) { code = .Some(dm_exit_status_to_u8(st)) }
+        let HdWire { fd: open, .. } = move wire
+        std.os.close_quiet(move open)
+        let _ = NvSys.tty_raw(0u64)
+    }
+    let did: str = if code is .Some(_) { "exited" } else if there { "canceled" } else { "failed" }
+    let _ = fr_ask(socket, mn_request("remote.run", id, [("offer", words[1u64].clone()), ("did", did), ("code", "${code ?? 0u8}")]))
+    code ?? 127u8
+}
