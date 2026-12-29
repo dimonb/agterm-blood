@@ -568,6 +568,14 @@ palette, or use the CLI:
     agtermctl zmx attach studio.local SESSION --companions
     agtermctl session new --remote studio.local
 
+- The list to pick from says where each session is, its context, folder and programs, and has its status mark. A session
+  brings its companions along; a companion picked by itself comes alone, or under its parent if that has one row here. A
+  page that is a companion is not in the list: it comes with its parent.
+- ⌥⇧⌘R, **File ▸ Attach Remote Attention…** or `attach_remote_attention` in `keymap.conf` lists only the sessions there
+  that have a status: first the blocked ones, then the active, then the completed.
+- `zmx tree` lists the sessions in the order of the sidebar, with pages (`content`), scratch terminals (`scratch`), the
+  look of a status (`statusColor`, `statusShape`) and the program in front of each pane (`foreground`, up to 4 KB of its
+  arguments; none while a shell waits for a command).
 - ssh has to log in without asking. The host needs `agterm-blood` in `~/.local/bin`, `/usr/local/bin` or
   `/opt/homebrew/bin`, or `AgtermBlood.app` in `/Applications` or `~/Applications`.
 - Name, status with its color, shape and blinking, context, info line, HUD and progress bars show here too. An info line
@@ -838,14 +846,15 @@ neither `map` and `command` lines nor `[keys]` can bind Control with Tab. Only `
 workspaces to put in focus and take out. Return toggles a row and leaves the list open; neither has a key of its own.
 ⇧⌘P also has a row for each workspace the selected session can move to, and one for each color it can be tinted.
 
-The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells
-still run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓
-step through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session and ⌃⌘F is full
-screen. Back and Forward follow where you went yourself: a session that a script, a page, auto-follow, a close, a snooze
-or another view brought on screen is not noted, and one that the sidebar does not show now is passed by. With no close
-to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes back a close made in a window
-that is gone since. The command palette lists every action with its key. As in agterm, it leaves out some that have
-nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed row does nothing.
+The keys follow agterm: ⇧⌘T reopens the last closed session, ⌘Z undoes a close made in the window while its shells still
+run, ⇧⌘J hides and shows the overlays, ⌘R reloads the page in focus, ⌘[ and ⌘] go back and forward, ⌃⌥↑ and ⌃⌥↓ step
+through the sessions that need attention, ⌃` is the quick terminal, ⇧⌘R attaches a remote session, ⌥⇧⌘R one that needs
+attention, and ⌃⌘F is full screen. Back and Forward follow where you went yourself: a session that a script, a page,
+auto-follow, a close, a snooze or another view brought on screen is not noted, and one that the sidebar does not show
+now is passed by. With no close to undo or no page in focus ⌘Z and ⌘R go to the shell. Unlike in agterm, ⌘Z also takes
+back a close made in a window that is gone since. The command palette lists every action with its key. As in agterm, it
+leaves out some that have nothing to act on, such as Close Split without a split, and dims the others: picking a dimmed
+row does nothing.
 
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
@@ -974,7 +983,6 @@ remote window takes no folders, as its sessions run on the other Mac.
   length of the text of a HUD.
 - With no window open and a hotkey for the quick terminal in the settings, that one starts its shell at once, at home, and
   keeps it for its next show.
-- The action `attach_remote_attention`.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
 - What runs again after a start is typed as zsh, bash and fish read it, also in elvish and nushell, so there an argument

@@ -51,6 +51,8 @@ priv struct RmJob {
     priv workspace: str,
     priv select: bool,
     priv group: bool,
+    /// With `Choose`, only the sessions that have a status.
+    priv attention: bool = false,
     /// The session it makes comes in a workspace of its own that was not there before.
     priv adds: bool = false,
     /// With `Shown`, the answer already in hand.
@@ -161,8 +163,54 @@ priv fn rm_hosts(agent: BtAgent) -> Vec<(str, str)> needs { std.sys.Env, std.sys
     rm_parse_hosts(jb_read("${dir}/remotes.conf", mut notes))
 }
 
-/// What this Mac offers for attaching: sessions of its own whose every pane has a holder.
-priv fn rm_own_tree(app: BtApp) -> str {
+/// The longest list of arguments of one program that goes into the listing, in bytes. The other Mac takes the whole listing
+/// as one request, and one program can have as much as that holds.
+priv const RM_ARGV_MAX: u64 = 4_096u64
+
+/// The arguments that fit: whole ones from the front, and at least the start of the first.
+priv fn rm_argv(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let size: u64 = 0u64
+    for a in argv {
+        if !out.is_empty() && size + a.len() > RM_ARGV_MAX { break }
+        // A character has up to four bytes.
+        out.push(if a.len() > RM_ARGV_MAX { ch_truncate_utf8(a, RM_ARGV_MAX / 4u64) } else { a.clone() })
+        size += a.len()
+    }
+    out
+}
+
+/// Whether the session itself can be attached from another Mac: a page, or a terminal whose every pane has a holder.
+priv fn rm_held(app: BtApp, wi: u64, i: u64) -> bool {
+    let m: view BtWinModel = app.wins[wi].model
+    let s: view TrSession = m.tree.sessions[i]
+    if s.far is .Some(_) { return false }
+    let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return false }
+    if pr_is_page(s) { return true }
+    let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
+    !panes.is_empty() && !panes.any(|p| !app.agent.kept.contains(kp_name(tr_pane_id(m.tree, p))))
+}
+
+/// Whether the listing has the session. A page that is a companion is attached under its parent's row, so it needs that.
+priv fn rm_offered(app: BtApp, wi: u64, i: u64) -> bool {
+    let t: view TrTree = app.wins[wi].model.tree
+    if !rm_held(app, wi, i) { return false }
+    if !pr_is_page(t.sessions[i]) || t.sessions[i].parent.is_empty() { return true }
+    match tr_find_session(t, t.sessions[i].parent) { .Some(up) => rm_held(app, wi, up), .None => false }
+}
+
+/// What this Mac offers for attaching, in the order of the sidebar. `login` is the name of the user's own shell.
+priv fn rm_own_tree(mut app: BtApp, login: str) -> str needs { NvSys } {
+    // First, since it may note a pane's shell, and what follows only looks at the app.
+    let fronts: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for wi in 0..app.wins.len() {
+        for k in 0..app.wins[wi].model.panes.len() {
+            let name: str = kp_name(tr_pane_id(app.wins[wi].model.tree, app.wins[wi].model.panes[k].id))
+            if !app.agent.kept.contains(name) { continue }
+            let argv: Vec<str> = rp_running(mut app.wins[wi].model.panes[k], login).0
+            if !argv.is_empty() { fronts.insert(name, rm_argv(argv.view_of())) }
+        }
+    }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("remote")
@@ -206,10 +254,12 @@ priv fn rm_own_tree(app: BtApp) -> str {
     w.end_array()
     w.key("sessions")
     w.begin_array()
-    for win in app.wins {
-        let m: view BtWinModel = win.model
+    for wi in 0..app.wins.len() {
+        let m: view BtWinModel = app.wins[wi].model
         if m.is_quick { continue }
-        for s in m.tree.sessions {
+        for place in m.tree.workspaces { for i in tr_workspace_sessions(m.tree, place.id) {
+            if !rm_offered(app, wi, i) { continue }
+            let s: view TrSession = m.tree.sessions[i]
             let .Some(ti) = tr_tab_index(m.ws, s.tab) else { continue }
             let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
             let names: Vec<(str, Option<PaneProgress>)> = Vec.new<(str, Option<PaneProgress>)>()
@@ -217,16 +267,14 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 let name: str = kp_name(tr_pane_id(m.tree, p))
                 if app.agent.kept.contains(name) { names.push((name, match bt_find_pane_idx(m.panes.view_of(), p) { .Some(pi) => m.panes[pi].progress, .None => .None })) }
             }
-            if s.far is .Some(_) || (!pr_is_page(s) && (names.len() != panes.len() || names.is_empty())) { continue }
             w.begin_object()
             w.field_str("id", s.id)
             w.field_str("name", sb_session_label(m, s))
             w.field_str("windowID", m.uuid)
             w.field_str("windowName", m.tree.title)
             w.field_str("workspaceID", s.workspace)
-            let place: Option<u64> = tr_find_workspace(m.tree, s.workspace)
-            w.field_str("workspaceName", match place { .Some(k) => m.tree.workspaces[k].name.clone(), .None => "" })
-            if place is .Some(_) && place == tr_root(m.tree) { w.field_bool("workspaceRoot", true) }
+            w.field_str("workspaceName", place.name)
+            if place.root { w.field_bool("workspaceRoot", true) }
             if !s.context.is_empty() { w.field_str("context", s.context) }
             w.field_str("cwd", if s.panes.len() > 0u64 { s.panes[0u64].cwd.clone() } else { "" })
             if panes.len() > 1u64 { w.field_str("splitAxis", if rm_stacked(m.ws.tabs[ti]) { "horizontal" } else { "vertical" }) }
@@ -268,6 +316,7 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 w.field_str("pane", if k == 0u64 { "left" } else { "right" })
                 w.field_str("daemon", names[k].0)
                 w.field_str("id", tr_pane_id(m.tree, panes[k]))
+                if fronts.get_view(names[k].0) is .Some(argv) { ms_write_strings(mut w, "foreground", argv.view_of()) }
                 if names[k].1 is .Some(bar) {
                     w.key("progress")
                     w.begin_object()
@@ -283,12 +332,18 @@ priv fn rm_own_tree(app: BtApp) -> str {
             }
             w.end_array()
             w.end_object()
-        }
+        } }
     }
     w.end_array()
     // Those of closed windows cannot be attached, but have not ended.
     let held: Vec<str> = Vec.new<str>()
     for c in app.agent.closed { for s in c.sessions { if s.host.is_empty() { held.push(s.id.clone()) } } }
+    // Nor has a page that only waits for its parent to be listed again.
+    for wi in 0..app.wins.len() {
+        let t: view TrTree = app.wins[wi].model.tree
+        if app.wins[wi].model.is_quick { continue }
+        for i in 0..t.sessions.len() { if pr_is_page(t.sessions[i]) && t.sessions[i].far is .None && !rm_offered(app, wi, i) { held.push(t.sessions[i].id.clone()) } }
+    }
     ms_write_strings(mut w, "held", held.view_of())
     w.end_object()
     w.end_object()
@@ -351,7 +406,7 @@ priv fn rm_command(
         "remote.file" => return ff_command(app, target ?? "", args),
         "remote.done" | "remote.state" => return rm_report(mut app, cmd == "remote.done", args, mux, now_ns),
         "remote.clear" => return rh_clear(mut app, target ?? "", args),
-        "zmx.tree" if host.is_empty() => return .Result(rm_own_tree(app)),
+        "zmx.tree" if host.is_empty() => return .Result(rm_own_tree(mut app, rp_base(std.sys.Env.var("SHELL") ?? ""))),
         _ => {}
     }
     let win_id: u64 = match ca_window(app, ca_str(args, "window")) { .Ok(id) => id, .Err(e) => return .Fail(e) }
@@ -434,14 +489,31 @@ priv fn rm_menu(
     if mode == "window" { return ca_run(mut app, mn_request("window.remote.open", "", [("host", one)]), mux, now_ns) }
     if mode == "new" { return ca_run(mut app, mn_request("session.remote.new", "", [("host", one)]), mux, now_ns) }
     let job: RmJob = rm_job(mut app.agent, .Choose, win_id, one, "")
+    job.attention = mode == "attention"
     let sent: CaRes = rm_send(mut app.agent, move job, RM_LIST)
     if !(sent is .Fail(_)) { bt_set_toast(mut app, win_id, "Asking ${one} for its sessions…", now_ns) }
     sent
 }
 
+/// A row of one of this file's pickers.
+priv struct RmItem {
+    priv id: str,
+    priv label: str,
+    priv detail: str = "",
+    priv mark: TrMark = TrMark {},
+}
+
 /// Opens the app's picker for this file. Items are id, label, detail.
 priv fn rm_offer(
     mut app: BtApp, win_id: u64, id: str, prompt: str, items: [(str, str, str)], mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } {
+    let rows: Vec<RmItem> = Vec.new<RmItem>()
+    for i in items { rows.push(RmItem { id: i.0.clone(), label: i.1.clone(), detail: i.2.clone() }) }
+    rm_offer_rows(mut app, win_id, id, prompt, rows.view_of(), mux, now_ns)
+}
+
+priv fn rm_offer_rows(
+    mut app: BtApp, win_id: u64, id: str, prompt: str, items: [RmItem], mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Fail("no such window") }
     let w: std.json.Writer = std.json.Writer.new()
@@ -455,10 +527,15 @@ priv fn rm_offer(
     w.begin_array()
     for i in items {
         w.begin_object()
-        w.field_str("id", i.0)
+        w.field_str("id", i.id)
         // Names of another Mac may hold control characters, which a script's rows are refused for.
-        w.field_str("label", dm_sanitize_line_bounded(i.1, PK_TEXT_MAX, false))
-        if !i.2.is_empty() { w.field_str("subtitle", dm_sanitize_line_bounded(i.2, PK_TEXT_MAX, false)) }
+        w.field_str("label", dm_sanitize_line_bounded(i.label, PK_TEXT_MAX, false))
+        if !i.detail.is_empty() { w.field_str("subtitle", dm_sanitize_line_bounded(i.detail, PK_TEXT_MAX, false)) }
+        if !(i.mark.status is .Idle) {
+            w.field_str("status", tr_status_name(i.mark.status))
+            if i.mark.color is .Some(c) { w.field_str("statusColor", sb_hex(c)) }
+            if i.mark.shape is .Some(k) { w.field_str("statusShape", TR_SHAPES[k].0) }
+        }
         w.end_object()
     }
     w.end_array()
@@ -469,6 +546,52 @@ priv fn rm_offer(
         app.wins[wi].model.pick = .Some(BtPick { id: id.clone(), ..mine })
     }
     shown
+}
+
+/// What the picker shows of a host's listing: every session, or with `attention` those that have a status, the most urgent
+/// first and else in the host's order. The id is that of the session after a `g`, or after an `s` for a companion, which
+/// comes alone. A companion that is a page has no row: it is attached under its parent's.
+priv fn rm_choices(list: std.json.DocNode, attention: bool) -> Vec<RmItem> {
+    // A companion's parent may have no row of its own here.
+    let names: Map<str, str> = Map.new<str, str>()
+    for i in 0..list.len() { if list.at(i) is .Some(s) { names.insert(ca_str(s, "id") ?? "", rm_line(s, "name")) } }
+    let out: Vec<RmItem> = Vec.new<RmItem>()
+    let seen: Set<str> = Set.new<str>()
+    for i in 0..list.len() {
+        let .Some(s) = list.at(i) else { continue }
+        let (id, parent, mark): (str, str, TrMark) = (ca_str(s, "id") ?? "", ca_str(s, "parent") ?? "", ec_mark(s))
+        if (!parent.is_empty() && ca_str(s, "content") is .Some(_)) || (attention && (mark.status is .Idle)) || !seen.insert(id.clone()) { continue }
+        let name: str = rm_line(s, "name")
+        if name.is_empty() { name = ch_truncate_utf8(id, 8u64) }
+        if !parent.is_empty() && names.get_view(parent) is .Some(up) && !up.is_empty() { name = "${up} › ${name}" }
+        out.push(RmItem { id: "${if parent.is_empty() { "g" } else { "s" }}${id}", label: name, detail: rm_detail(s), mark })
+    }
+    if !attention { return out }
+    let ranked: Vec<RmItem> = Vec.new<RmItem>()
+    for rank in 0u64..3u64 { for o in out { if tr_status_rank(o.mark.status) == rank { ranked.push(o.clone()) } } }
+    ranked
+}
+
+/// A text of a host's entry as one line.
+priv fn rm_line(e: std.json.DocNode, key: str) -> str { dm_sanitize_line_bounded(ca_str(e, key) ?? "", 256u64, true) }
+
+/// The second line of a session's row: where it is, its context, its folder and what runs in it.
+priv fn rm_detail(e: std.json.DocNode) -> str {
+    // A window that was never named has no name.
+    let (window, workspace): (str, str) = (rm_line(e, "windowName"), if ca_bool(e, "workspaceRoot") { "" } else { rm_line(e, "workspaceName") })
+    let programs: Vec<str> = Vec.new<str>()
+    if e.get("panes") is .Some(panes) {
+        for k in 0..std.num.min(panes.len(), 2u64) {
+            let .Some(p) = panes.at(k) else { continue }
+            let argv: Vec<str> = ca_strings(p, "foreground")
+            if !argv.is_empty() { programs.push(dm_sanitize_line_bounded(rp_base(argv[0u64]), 64u64, true)) }
+        }
+    }
+    let parts: Vec<str> = [
+        if window.is_empty() || workspace.is_empty() { "${window}${workspace}" } else { "${window}/${workspace}" },
+        rm_line(e, "context"), rm_line(e, "cwd"), std.text.join(programs.filter(|p| !p.is_empty()), " | "),
+    ]
+    std.text.join(parts.filter(|p| !p.is_empty()), "  ·  ")
 }
 
 /// Takes the answer of one of this file's pickers. `false` when it was someone else's.
@@ -491,7 +614,7 @@ priv fn rm_picked(mut app: BtApp, wi: u64, answer: AgAnswer) -> bool {
     }
     if answer.id.starts_with(RM_PICK_SESSION) {
         let host: str = answer.id[RM_PICK_SESSION.len()..answer.id.len()].clone()
-        if answer.row is .Some(_) { app.agent.todo.push((win_id, mn_request("zmx.attach.group", answer.item, [("host", host), ("window", window)]))) }
+        if answer.row is .Some(_) { app.agent.todo.push((win_id, mn_request(if answer.item.starts_with("g") { "zmx.attach.group" } else { "zmx.attach" }, answer.item[1u64..answer.item.len()], [("host", host), ("window", window)]))) }
         return true
     }
     false
@@ -675,8 +798,9 @@ priv fn rm_finish(
     let .Some(list) = remote.get("sessions") else { return .Fail("${job.host} runs another agterm") }
     match job.kind {
         .List => {
+            // The far side can't know which name reached it, and must not choose one.
+            if remote.get("host") is .Some(_) { return .Fail("the answer cannot be read") }
             let v: str = remote.encode()
-            // The far side can't know which name reached it.
             let named: std.json.Writer = std.json.Writer.new()
             named.begin_object()
             named.field_str("host", job.host)
@@ -711,19 +835,15 @@ priv fn rm_finish(
             .Id(job.session.clone())
         }
         .Choose => {
-            let items: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
-            for i in 0..list.len() {
-                let .Some(s) = list.at(i) else { continue }
-                if ca_str(s, "parent") is .Some(_) { continue }
-                let more: u64 = if s.get("companions") is .Some(c) { c.len() } else { 0u64 }
-                let (window, workspace): (str, str) = (ca_str(s, "windowName") ?? "", ca_str(s, "workspaceName") ?? "")
-                let place: str = if window.is_empty() { workspace } else { "${window}/${workspace}" }
-                items.push((ca_str(s, "id") ?? "", ca_str(s, "name") ?? "", if more > 0u64 { "${place} +${more}" } else { place }))
-            }
+            let items: Vec<RmItem> = rm_choices(list, job.attention)
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return .Fail("the window to attach into was closed") }
             // "Asking…" has its answer.
-            if bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) { app.wins[wi].model.toast = "" }
-            if items.is_empty() { return .Fail("${job.host} has no sessions to attach") }
-            rm_offer(mut app, job.win_id, "${RM_PICK_SESSION}${job.host}", "Attach from ${job.host}", items.view_of(), mux, now_ns)
+            app.wins[wi].model.toast = ""
+            if items.is_empty() { return .Fail(if job.attention { "no attachable session on ${job.host} reports a status" } else { "nothing to attach on ${job.host}" }) }
+            if items.len() > PK_MAX_ITEMS { return .Fail("${job.host} offers too many sessions") }
+            let shown: CaRes = rm_offer_rows(mut app, job.win_id, "${RM_PICK_SESSION}${job.host}", if job.attention { "Attention on ${job.host}" } else { "Attach from ${job.host}" }, items.view_of(), mux, now_ns)
+            // The window may have got another one while the host was asked.
+            if shown is .Fail(_) { .Fail("another picker or dialog is open in this window") } else { shown }
         }
         _ => {
             let made: CaRes = rm_attach(mut app, job, list, mux, now_ns)
@@ -787,31 +907,40 @@ priv fn rm_attach(
     if ca_str(entry, "parent") is .Some(p) {
         let hits: u64 = 0u64
         for s in app.wins[wi].model.tree.sessions {
-            if s.far is .Some(f) && f.host == job.host && f.session == p {
+            // One moved under another session here takes no companions.
+            if s.parent.is_empty() && s.far is .Some(f) && f.host == job.host && f.session == p {
                 up = s.id.clone()
                 hits += 1u64
             }
         }
-        if hits != 1u64 { up = "" }
+        if hits != 1u64 {
+            up = ""
+            if job.cmd.is_empty() && ca_str(entry, "content") is .Some(_) {
+                return .Fail(if hits == 0u64 { "attach the page's parent session from ${job.host} first" } else { "more than one row here shows the page's parent" })
+            }
+        }
     }
     if !job.cmd.is_empty() { up = match og_parent(app.wins[wi].model.tree, job) { .Ok(p) => p.clone(), .Err(e) => return .Fail(og_unshown(job, job.session, e)) } }
     let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, job.session, e) }) }
     if !job.cmd.is_empty() { og_settle(mut app.wins[wi].model.tree, job, id) }
     le_want_row(mut app, wi, id, mux, now_ns)
     let members: std.json.Writer = std.json.Writer.new()
+    let missing: Vec<str> = Vec.new<str>()
+    let count: u64 = 0u64
     members.begin_array()
     if job.group && entry.get("companions") is .Some(all) {
         for i in 0..all.len() {
             let .Some(c) = all.at(i) else { continue }
             let origin: str = ca_str(c, "id") ?? ""
+            count += 1u64
             members.begin_object()
             members.field_str("origin", origin)
             match rm_entry(list, origin) {
                 .Some(e) => match rm_open(mut app, wi, job.host, e, bt_fresh_id(), id, job.workspace) {
                     .Ok(made) => { le_want_row(mut app, wi, made, mux, now_ns); members.field_str("id", made) }
-                    .Err(why) => members.field_str("error", why),
+                    .Err(why) => { members.field_str("error", why); missing.push("${rm_line(c, "name")} (${why})") }
                 },
-                .None => members.field_str("error", "not attachable"),
+                .None => { members.field_str("error", "not attachable"); missing.push("${rm_line(c, "name")} (not attachable)") }
             }
             members.end_object()
         }
@@ -827,7 +956,10 @@ priv fn rm_attach(
     }
     if !job.cmd.is_empty() { return og_made(app.wins[wi].model.tree, job, id) }
     if !job.group { return .Id(id) }
-    .Result("{\"id\":\"${id}\",\"remoteGroup\":{\"membershipKnown\":true,\"companions\":${std.json.Writer.finish(move members)}}}")
+    let group: str = "{\"id\":\"${id}\",\"remoteGroup\":{\"membershipKnown\":true,\"companions\":${std.json.Writer.finish(move members)}}}"
+    if missing.is_empty() { return .Result(group) }
+    // What came stays.
+    .FailWith("kept ${rm_line(entry, "name")} (${id}) and ${count - missing.len()} companion(s); not attached: ${std.text.join(missing, ", ")}", group)
 }
 
 /// Adds a row for a listed session. Its panes connect when it is first shown.
