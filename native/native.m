@@ -574,6 +574,8 @@ static const size_t kHole = 6;
 // never does. Within the site shown it is taken at once, since a document can change its own address too.
 @property(strong) NSURL *shown;
 @property(copy) NSString *session, *window;
+/// Whether the document on screen is one that the app itself loaded. Of a page of another Mac only that one can ask its Mac.
+@property BOOL given;
 /// The request that the next files answer, and which one it is. While `saving`, the app saves a picture for it.
 @property(copy) void (^files)(id, NSString *);
 @property uint64_t turn;
@@ -595,11 +597,17 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     post(page.host, page.wake, e);
 }
 
-static const void *kLoad = &kLoad;
+static const void *kLoad = &kLoad, *kGiven = &kGiven;
 
 /// Marks a navigation as part of the load `number`.
 static void number_load(WKNavigation *n, uint64_t number) {
     if (n) objc_setAssociatedObject(n, kLoad, @(number), OBJC_ASSOCIATION_RETAIN);
+}
+
+/// The same for a load that the app starts.
+static void give_load(WKNavigation *n, uint64_t number) {
+    number_load(n, number);
+    if (n) objc_setAssociatedObject(n, kGiven, @YES, OBJC_ASSOCIATION_RETAIN);
 }
 
 /// Of which load a navigation is: WebKit can still report the end of one after the app has asked for the next. One without a
@@ -610,6 +618,9 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     return [a.scheme.lowercaseString isEqual:b.scheme.lowercaseString] && [a.host.lowercaseString isEqual:b.host.lowercaseString] &&
            (a.port ?: @0).intValue == (b.port ?: @0).intValue;
 }
+
+/// The most that a page of another Mac may ask at once: `AY_MAX_LINE`.
+static const NSUInteger kMostAsked = 65536;
 
 @implementation AgbPage
 /// Where the page is. One that may go to other sites counts as there once their document shows.
@@ -664,6 +675,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 }
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
     if (self.flags & AgbAccept) [self endFiles:@"document changed"];
+    self.given = n && objc_getAssociatedObject(n, kGiven) != nil;
+    if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
     self.shown = w.URL;
     [self report];
 }
@@ -703,6 +716,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 /// frame goes: change both together.
 - (BOOL)astray:(NSURL *)url {
     if (!(self.flags & AgbAway) || url.isFileURL) return NO;
+    // The port that ssh forwards for this page: the app loads no other address of the loopback.
+    if (self.home && !self.home.isFileURL && same_site(url, self.home)) return NO;
     NSString *host = [url.host.lowercaseString ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
     struct in_addr four;
     struct in6_addr six;
@@ -768,6 +783,8 @@ static BOOL same_site(NSURL *a, NSURL *b) {
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
     [self endFiles:@"page closed"];
     self.shown = nil;
+    self.given = NO;
+    if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
     [self report];
     emit(self, @"failed", @{ @"load" : @(self.load), @"error" : @"the page's process ended" });
 }
@@ -796,6 +813,16 @@ static BOOL same_site(NSURL *a, NSURL *b) {
     if (self.flags & AgbViewer) {
         emit(self, @"view", m.body);
         return reply(@YES, nil);
+    }
+    if (self.flags & AgbAway) {
+        // It is for that Mac, which puts in what is missing. Nothing of it runs here.
+        if (!self.given) return reply(nil, @"this document cannot ask the other Mac");
+        NSData *line = [NSJSONSerialization dataWithJSONObject:m.body options:0 error:nil];
+        if (line.length > kMostAsked) return reply(nil, @"the request is too large");
+        uint64_t rid = g_next_reply++;
+        g_replies[@(rid)] = reply;
+        emit(self, @"asks", @{ @"reply" : @(rid), @"line" : [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding] });
+        return;
     }
     NSMutableDictionary *req = [m.body mutableCopy];
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
@@ -1091,7 +1118,7 @@ static void load_sealed(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
         }
         [open.web.configuration.userContentController removeAllContentRuleLists];
         [open.web.configuration.userContentController addContentRuleList:list];
-        number_load(load(open.web), number);
+        give_load(load(open.web), number);
     };
     if (list) return show();
     NSMutableArray *rules = [NSMutableArray new];
@@ -1113,7 +1140,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     p.load = number;
     NSString *text = str(source, source_len);
     if (kind == 0) {
-        number_load([p.web loadHTMLString:text baseURL:nil], number);
+        give_load([p.web loadHTMLString:text baseURL:nil], number);
     } else if (kind == 3) {
         load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
     } else if (kind == 4) {
@@ -1132,11 +1159,11 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     } else if (kind == 1) {
         p.home = [NSURL fileURLWithPath:text];
         p.grant = [NSURL fileURLWithPath:str(grant, grant_len) isDirectory:![str(grant, grant_len) isEqual:text]];
-        number_load([p.web loadFileURL:p.home allowingReadAccessToURL:p.grant], number);
+        give_load([p.web loadFileURL:p.home allowingReadAccessToURL:p.grant], number);
     } else {
         p.home = [NSURL URLWithString:text];
         if (!p.home) return 0;
-        number_load([p.web loadRequest:[NSURLRequest requestWithURL:p.home]], number);
+        give_load([p.web loadRequest:[NSURLRequest requestWithURL:p.home]], number);
     }
     return 1;
 }
@@ -1192,7 +1219,7 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     AgbPage *p = g_pages[@(ident)];
     if (!p.web.backForwardList.currentItem) return 0;
     p.load = number;
-    number_load([p.web reload], number);
+    if (p.given) give_load([p.web reload], number); else number_load([p.web reload], number);
     return 1;
 }
 
