@@ -643,12 +643,12 @@ palette, or use the CLI:
 - What you type for one Mac does not go to another: no question comes up over a program that runs on this Mac, such as
   an overlay over a session of the other one. One that is out of sight there goes down again, with what was typed in it.
 - None comes up by itself while a page is on screen with its session, over all of it or in one pane, nor for a second and a
-  half after the page has gone. A strip over the other Mac's page says who asks and what, and all you type goes to the page,
+  half after a page lost the keyboard. A strip over the page says who asks and what, and all you type goes to the page,
   until you click **Show** there: then the question lies over the page and has the keys. A click counts only for the strip as
-  it is drawn, and not in its first half second. When something else comes on screen under the question, as when the page
-  closes, a pane is zoomed or the scratch terminal opens, it goes down with what was typed in it, and the strip is back. A
-  question about one pane has no strip while the scratch terminal or a zoom hides that pane. Where a page of this Mac has
-  the keyboard there is no strip either, and the message that something waits shows over the page.
+  it is drawn, and not in the first half second after it came, moved or changed. When something else comes on screen under
+  the question, as when the page closes, a pane is zoomed or the scratch terminal opens, it goes down with what was typed in
+  it, and waits again. A question about one pane has no strip while the scratch terminal or a zoom hides that pane. Nor has
+  one that would lie over a page of this Mac: there the message that something waits shows over the page.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
   no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
@@ -793,8 +793,9 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 ⌘+, ⌘− and ⌘0 zoom the page in focus, and with it every page, from 50% to 300%; `page_zoom` in `config.toml` keeps
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
-Web views lie above all that the app draws, so a page gets holes where a HUD, a floating overlay or a strip of another
-Mac is over it. A click on the HUD goes to the page, and with ⌘ to the link there. One on a strip is for the strip.
+Web views lie above all that the app draws, so a page gets holes where a HUD, a message, a floating overlay or a strip of
+another Mac is over it. A click on the HUD or a message goes to the page, and with ⌘ to the link there. One on a strip is
+for the strip.
 Behind a floating overlay a page is dimmed, and keys, clicks and drops do not reach it.
 
 Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
