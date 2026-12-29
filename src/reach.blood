@@ -30,27 +30,27 @@ priv struct RmEnding {
     priv kept: Option<bool> = .None,
 }
 
-priv fn rh_link(agent: BtAgent, host: str) -> Option<TrLink> { match rm_host(agent, host) { .Some(h) => .Some(agent.remote.hosts[h].state), .None => .None } }
+priv fn rh_link(agent: BtAgent, host: str) -> Option<TrLink> { match rm_host(agent, host) { .Some(h) => .Some(agent.remote.hosts[h].conn.link), .None => .None } }
 
 /// The next `rm_tick` starts a new watcher, and the old one ends at its next report.
 priv fn rh_forget_host(mut agent: BtAgent, host: str) { while rm_host(agent, host) is .Some(k) { rm_drop_host(mut agent, k) } }
 
-/// Copies the state of each host's connection to the rows attached from it, which are drawn without the app at hand.
+/// Gives the state of each host's connection to the rows and the windows attached from it: what they say is never another one.
 priv fn rh_share(mut app: BtApp) {
-    for wi in 0..app.wins.len() {
-        for si in 0..app.wins[wi].model.tree.sessions.len() {
-            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
-            let quiet: bool = rh_quiet(app, far.host)
-            for h in app.agent.remote.hosts {
-                if h.host != far.host || (h.state == far.link && h.error == far.why && h.fails == far.fails && quiet == far.quiet) { continue }
-                far.link = h.state
-                far.why = h.error.clone()
-                far.fails = h.fails
-                far.quiet = quiet
-                app.wins[wi].model.tree.sessions[si].far = .Some(far.clone())
-                app.wins[wi].model.dirty = true
-                tr_touch(mut app.wins[wi].model.tree)
-            }
+    for h in 0..app.agent.remote.hosts.len() {
+        let host: str = app.agent.remote.hosts[h].host.clone()
+        let now: TrConn = TrConn { quiet: rh_quiet(app, host), ..app.agent.remote.hosts[h].conn.clone() }
+        for w in mut app.wins {
+            if !(w.model.tree.mirror is .Some(m) && m.host == host) || w.model.tree.conn == now { continue }
+            w.model.tree.conn = now.clone()
+            w.model.dirty = true
+            tr_touch(mut w.model.tree)
+        }
+        for at in rm_rows(app, host, "") {
+            if app.wins[at.0].model.tree.sessions[at.1].far is .Some(f) && f.conn == now { continue }
+            rm_know(mut app.wins[at.0].model.tree.sessions[at.1], |mut far| { far.conn = now.clone() })
+            app.wins[at.0].model.dirty = true
+            tr_touch(mut app.wins[at.0].model.tree)
         }
     }
 }
@@ -58,10 +58,10 @@ priv fn rh_share(mut app: BtApp) {
 /// What is wrong with a row's connection, "" when nothing is.
 priv fn rh_notice(s: TrSession) -> str {
     let .Some(f) = s.far else { return "" }
-    match f.link {
+    match f.conn.link {
         .Connected => "",
         .Connecting => "Connecting to ${f.host}",
-        .Failed => "Connection lost, retrying: ${f.why}",
+        .Failed => "Connection lost, retrying: ${f.conn.why}",
         .Paused => "SSH agent refused; Retry Connection tries again",
     }
 }
@@ -70,10 +70,10 @@ priv fn rh_notice(s: TrSession) -> str {
 priv fn rh_node(mut w: std.json.Writer, f: TrFar, presents: bool) {
     w.key("presentation")
     w.begin_object()
-    w.field_str("state", match f.link { .Connecting => "connecting", .Connected => "connected", .Failed | .Paused => "failed" })
+    w.field_str("state", match f.conn.link { .Connecting => "connecting", .Connected => "connected", .Failed | .Paused => "failed" })
     w.field_str("mode", if presents { "presenter" } else { "mirror" })
-    if !f.why.is_empty() { w.field_str("error", f.why) }
-    if f.link == .Paused { w.field_bool("paused", true) }
+    if !f.conn.why.is_empty() { w.field_str("error", f.conn.why) }
+    if f.conn.link == .Paused { w.field_bool("paused", true) }
     w.end_object()
 }
 
@@ -88,14 +88,14 @@ priv fn rh_pane_node(mut w: std.json.Writer, m: BtWinModel, s: TrSession, pane: 
         if end != .Gone { w.field_bool("attachEnded", true) }
         return
     }
-    if m.panes[pi].waits && f.link == .Connected {
+    if m.panes[pi].waits && f.conn.link == .Connected {
         w.field_bool("attachWaiting", true)
         return
     }
     w.key("reconnect")
     w.begin_object()
-    w.field_u64("failures", f.fails + rh_retry_of(m.tree, pane).tries)
-    let why: str = if m.panes[pi].far_refused { FR_REFUSED.clone() } else if f.why.starts_with("ssh: ") { f.why[5u64..f.why.len()].clone() } else { f.why.clone() }
+    w.field_u64("failures", f.conn.fails + rh_retry_of(m.tree, pane).tries)
+    let why: str = if m.panes[pi].far_refused { FR_REFUSED.clone() } else if f.conn.why.starts_with("ssh: ") { f.conn.why[5u64..f.conn.why.len()].clone() } else { f.conn.why.clone() }
     if !why.is_empty() { w.field_str("reason", why) }
     w.end_object()
 }
@@ -174,7 +174,21 @@ priv fn rh_due_now(mut app: BtApp, host: str) {
 /// without a word.
 priv const RH_TRY_NS: u64 = FR_LOGIN_NS + 60_000_000_000u64
 
-priv fn rh_trying(h: RmHost, now_ns: u64) -> bool { h.trying is .Some(since) && now_ns.saturating_sub(since) < RH_TRY_NS }
+/// The watcher's try to connect that is under way, and since when. `Again`: the Mac woke or the user asked meanwhile, so the
+/// next one comes at once should this one fail.
+@derive(Copy, Eq, Show)
+priv enum RhTry { No, Since(u64), Again(u64) }
+
+priv fn rh_trying(h: RmHost, now_ns: u64) -> bool {
+    match h.trying { .No => false, .Since(at) | .Again(at) => now_ns.saturating_sub(at) < RH_TRY_NS }
+}
+
+/// Whether the try under way, if there is one, will be followed by the next at once.
+priv fn rh_again(mut h: RmHost, now_ns: u64) -> bool {
+    if !rh_trying(h, now_ns) { return false }
+    if h.trying is .Since(at) { h.trying = .Again(at) }
+    true
+}
 
 /// The longest silence of a watcher that lives. While the host reports, a line comes every ten seconds and the watcher gives up
 /// after four of them; an app that is slow to take one holds the next one up. Else it may be in the middle of a login.
@@ -185,7 +199,7 @@ priv const RH_STILL_NS: u64 = 30_000_000_000u64
 /// Whether the watcher must have ended without a word. One that the ssh agent refused did so on purpose.
 priv fn rh_silent(h: RmHost, now_ns: u64) -> bool {
     let .Some(since) = h.said_ns else { return false }
-    h.state != .Paused && dm_elapsed_ns(since, now_ns) >= (if h.state == .Connected { RH_QUIET_NS } else { RH_TRY_NS })
+    h.conn.link != .Paused && dm_elapsed_ns(since, now_ns) >= (if h.conn.link == .Connected { RH_QUIET_NS } else { RH_TRY_NS })
 }
 
 /// Drops the hosts whose watcher is silent, and the next one starts at once. After a time in which the app itself did nothing,
@@ -216,9 +230,9 @@ priv fn rh_lost(mut app: BtApp, watch: u64, why: str, mux: view BtMux, now_ns: u
 priv fn rh_wake(mut app: BtApp, now_ns: u64) {
     let waits: Vec<str> = Vec.new<str>()
     for i in 0..app.agent.remote.hosts.len() {
-        if app.agent.remote.hosts[i].state != .Failed { continue }
+        if app.agent.remote.hosts[i].conn.link != .Failed { continue }
         // A try under way is not started twice: it may have a question of the ssh agent on the screen.
-        if rh_trying(app.agent.remote.hosts[i], now_ns) { app.agent.remote.hosts[i].woken = true } else { waits.push(app.agent.remote.hosts[i].host.clone()) }
+        if !rh_again(mut app.agent.remote.hosts[i], now_ns) { waits.push(app.agent.remote.hosts[i].host.clone()) }
     }
     for host in waits { rh_forget_host(mut app.agent, host) }
     rh_due_now(mut app, "")
@@ -253,7 +267,7 @@ priv fn rh_pane_ended(mut app: BtApp, wi: u64, pi: u64, status: pty.ExitStatus, 
 /// Whether the ssh agent refused a request to `host` or the login of a pane from there. Until the user asks or the
 /// link is made anew, no word about a status or a badge may bring the agent's question back.
 priv fn rh_quiet(app: BtApp, host: str) -> bool {
-    if rm_host(app.agent, host) is .Some(h) && app.agent.remote.hosts[h].quiet { return true }
+    if rm_host(app.agent, host) is .Some(h) && app.agent.remote.hosts[h].conn.quiet { return true }
     for w in app.wins {
         for p in w.model.panes { if p.far_refused && (rm_pane(w.model.tree, p.id) is .Some((h, _))) && h == host { return true } }
     }
@@ -272,14 +286,14 @@ priv fn rh_reset_refused(mut app: BtApp, host: str) {
 
 /// The user tries again, or a login works: the quiet is over, and what the host was not told meanwhile can go to it.
 priv fn rh_rearm(mut app: BtApp, host: str) {
-    if rm_host(app.agent, host) is .Some(h) { app.agent.remote.hosts[h].quiet = false }
+    if rm_host(app.agent, host) is .Some(h) { app.agent.remote.hosts[h].conn.quiet = false }
     rm_edit(mut app, host, "", |mut far| {
         far.typed_told = false
         far.submit_told = false
         far.cut_told = false
         far.seen_told = 0u64
         // Nor was it told of a split, which goes back to what the host has.
-        if far.quiet { far.layout = "" }
+        if far.conn.quiet { far.layout = "" }
     })
 }
 
@@ -311,14 +325,14 @@ priv fn rh_panel(m: BtWinModel, pi: u64, keys: bool) -> Option<RhPanel> {
                 .Gone => .None,
                 .Missing => .Some(RhPanel { symbol: "xmark.circle", title: "agterm-blood is not installed on ${f.host}", hint: closes, reason: "" }),
                 .Ended => .Some(RhPanel { symbol: "xmark.circle", title: "${sb_session_label(m, s)} on ${f.host} ended", hint: closes, reason: "" }),
-                .Lost if m.panes[pi].waits && f.link == .Connected => .Some(RhPanel { symbol: "hourglass", title: "Waiting for ${f.host} to start this pane", hint: "", reason: "" }),
+                .Lost if m.panes[pi].waits && f.conn.link == .Connected => .Some(RhPanel { symbol: "hourglass", title: "Waiting for ${f.host} to start this pane", hint: "", reason: "" }),
                 .Lost => {
                     // The host may be up, and only the pane's own login refused.
                     let refused: bool = m.panes[pi].far_refused
-                    let paused: bool = refused || f.link == .Paused
+                    let paused: bool = refused || f.conn.link == .Paused
                     let does: str = if paused { "Not retrying" } else { "Reconnecting…" }
                     let offer: str = if paused { "tries again" } else { "retries now" }
-                    let why: str = if refused { "ssh: ${FR_REFUSED}" } else if f.why.is_empty() || f.why.starts_with("ssh: ") { f.why.clone() } else { "ssh: ${f.why}" }
+                    let why: str = if refused { "ssh: ${FR_REFUSED}" } else if f.conn.why.is_empty() || f.conn.why.starts_with("ssh: ") { f.conn.why.clone() } else { "ssh: ${f.conn.why}" }
                     .Some(RhPanel { symbol: "wifi.exclamationmark", title: "Connection to ${f.host} lost", hint: if keys { "${does} · any key or click ${offer}" } else { does }, reason: why })
                 }
             }
@@ -387,7 +401,7 @@ priv fn rh_try_now(mut app: BtApp, host: str, mux: view BtMux, now_ns: u64) need
         .Some(.Connecting) => {}
         .Some(.Connected) => rm_revive(mut app, host, true, mux, now_ns),
         _ => {
-            if rm_host(app.agent, host) is .Some(k) && rh_trying(app.agent.remote.hosts[k], now_ns) { app.agent.remote.hosts[k].woken = true; return }
+            if rm_host(app.agent, host) is .Some(k) && rh_again(mut app.agent.remote.hosts[k], now_ns) { return }
             rh_forget_host(mut app.agent, host)
         }
     }
@@ -405,7 +419,7 @@ priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped)
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
     let daemon: str = tr_pane_far(app.wins[wi].model.tree.sessions[si], pane)
     // The host's status counts also while the row shows one set on this Mac.
-    if daemon.is_empty() || far.link != .Connected || (far.said is .Idle) || far.hushed || rh_quiet(app, far.host) { return }
+    if daemon.is_empty() || far.conn.link != .Connected || (far.said is .Idle) || far.hushed || rh_quiet(app, far.host) { return }
     let running: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) => app.wins[wi].model.panes[pi].running, .None => false }
     if !running { return }
     if typed == .Interrupt { if far.cut_told { return } }
@@ -425,7 +439,7 @@ priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped)
 /// The user looks at the row: its badge on the host has been seen too.
 priv fn rh_seen(mut app: BtApp, wi: u64, si: u64) {
     let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
-    if far.link != .Connected || far.unseen <= far.seen_told || rh_quiet(app, far.host) { return }
+    if far.conn.link != .Connected || far.unseen <= far.seen_told || rh_quiet(app, far.host) { return }
     // One at a time; the next one brings the latest count.
     for j in app.agent.remote.jobs { if (j.kind is .Told) && j.row == "viewed" && j.host == far.host && j.session == far.session { return } }
     rm_know(mut app.wins[wi].model.tree.sessions[si], |mut f| { f.seen_told = f.unseen })
@@ -445,7 +459,7 @@ priv fn rh_owns(s: TrSession, pane: PaneId) -> bool {
 /// The host's status goes off the row, by `reason`, before the host itself ends it.
 priv fn rh_hush(mut app: BtApp, wi: u64, si: u64, reason: str) {
     let s: view TrSession = app.wins[wi].model.tree.sessions[si]
-    if !(s.far is .Some(f) && f.link == .Connected && rh_shown(s)) { return }
+    if !(s.far is .Some(f) && f.conn.link == .Connected && rh_shown(s)) { return }
     rm_know(mut app.wins[wi].model.tree.sessions[si], |mut f| { f.hushed = true })
     rh_ask(mut app, wi, si, reason, "")
 }
@@ -466,7 +480,7 @@ priv fn rh_clear(
     let daemon: str = ca_str(args, "daemon") ?? ""
     if app.wins[at.wi].model.tree.sessions[at.i].far.clone() is .Some(far) {
         if reason == "split" { ec_tell_split(mut app, at.wi, at.i); return .Done }
-        if far.link != .Connected || (reason != "manual" && rh_quiet(app, far.host)) {
+        if far.conn.link != .Connected || (reason != "manual" && rh_quiet(app, far.host)) {
             rh_told(mut app, far.host, far.session, reason)
             rh_untold(mut app, far.host, far.session)
             return .Done
@@ -519,7 +533,7 @@ priv const RH_NAME_CHARS: u64 = 1024u64
 /// Renames an attached session where it runs. An empty name brings back the automatic one.
 priv fn rh_rename(mut app: BtApp, at: CaAt, name: str) -> CaRes needs { std.sys.Env, std.sys.Process } {
     let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { return .Fail("not an attached session") }
-    if far.link != .Connected { return .Fail("the origin of this session is not connected") }
+    if far.conn.link != .Connected { return .Fail("the origin of this session is not connected") }
     if name.char_count() > RH_NAME_CHARS { return .Fail("a session name sent to its origin is limited to ${RH_NAME_CHARS} Unicode code points") }
     let win_id: u64 = app.wins[at.wi].model.win_id
     let job: RmJob = rm_job(mut app.agent, .Rename, win_id, far.host, far.session)

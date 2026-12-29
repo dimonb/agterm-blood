@@ -94,22 +94,14 @@ priv struct RmHost {
     priv host: str,
     /// Names the watcher whose reports count; an older one is refused and ends itself.
     priv watch: u64,
-    priv state: TrLink,
-    priv error: str,
+    priv conn: TrConn = TrConn {},
     /// The last report of the watcher came from the host.
     priv heard: bool = false,
-    /// The ssh agent refused a request, so nothing goes there that the user did not ask for. See `rh_quiet`.
-    priv quiet: bool = false,
-    /// Since when its watcher tries to connect again. When the Mac woke meanwhile and this try fails too, the schedule
-    /// starts over.
-    priv trying: Option<u64> = .None,
-    priv woken: bool = false,
+    priv trying: RhTry = .No,
     /// When its watcher last said anything, see `rh_silent`.
     priv said_ns: Option<u64> = .None,
     /// Another number each time the host answers after it did not, 0 before the first.
     priv link: u64 = 0u64,
-    /// Failures in a row.
-    priv fails: u64 = 0u64,
     /// The run of its app, by its last listing.
     priv run: str = "",
     /// Its questions that this Mac is to show, see `work_here.blood`.
@@ -733,21 +725,21 @@ priv fn rm_report(
         let .Some(h) = app.agent.remote.hosts.find_index(|x| x.watch == id) else { return .Fail(RM_UNWATCHED) }
         app.agent.remote.hosts[h].said_ns = .Some(now_ns)
         if word == "waiting" { return .Done }
-        if word == "trying" { app.agent.remote.hosts[h].trying = .Some(now_ns); return .Done }
+        if word == "trying" { app.agent.remote.hosts[h].trying = .Since(now_ns); return .Done }
         let host: str = app.agent.remote.hosts[h].host.clone()
-        app.agent.remote.hosts[h].state = if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }
-        app.agent.remote.hosts[h].error = why.clone()
+        app.agent.remote.hosts[h].conn = TrConn {
+            link: if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }, why: why.clone(),
+            fails: if ok { 0u64 } else { app.agent.remote.hosts[h].conn.fails + 1u64 }, quiet: app.agent.remote.hosts[h].conn.quiet,
+        }
         let first: bool = ok && !app.agent.remote.hosts[h].heard
         if first {
             app.agent.remote.hosts[h].link = app.agent.remote.next
             app.agent.remote.next += 1u64
         }
         app.agent.remote.hosts[h].heard = ok
-        app.agent.remote.hosts[h].fails = if ok { 0u64 } else { app.agent.remote.hosts[h].fails + 1u64 }
         if ok && root.get("result") is .Some(r) && r.get("remote") is .Some(e) && ca_str(e, "run") is .Some(run) { app.agent.remote.hosts[h].run = run }
-        app.agent.remote.hosts[h].trying = .None
-        let anew: bool = app.agent.remote.hosts[h].woken && word == "failed"
-        app.agent.remote.hosts[h].woken = false
+        let anew: bool = app.agent.remote.hosts[h].trying is .Again(_) && word == "failed"
+        app.agent.remote.hosts[h].trying = .No
         if !ok { rh_reset_refused(mut app, host) }
         wo_lists(mut app, host, root, why.is_empty())
         rm_mirror(mut app, host, root, why.is_empty(), mux, now_ns)
@@ -760,6 +752,7 @@ priv fn rm_report(
         if ok { mk_ask_all(mut app, host, first, now_ns) }
         // Our own ssh came through, so panes that lost theirs can have it back, whatever the app there says.
         if ok { rm_revive(mut app, host, false, mux, now_ns) }
+        rh_share(mut app)
         if anew { rh_forget_host(mut app.agent, host) }
         return .Done
     }
@@ -777,7 +770,7 @@ priv fn rm_report(
     if rm_host(app.agent, job.host) is .Some(h) {
         // Another pane's refused login can have held a pane back just as well.
         if ok { rh_release(mut app, job.host) }
-        if ok && app.agent.remote.hosts[h].quiet { rh_rearm(mut app, job.host) } else if !ok && why == FR_REFUSED { app.agent.remote.hosts[h].quiet = true }
+        if ok && app.agent.remote.hosts[h].conn.quiet { rh_rearm(mut app, job.host) } else if !ok && why == FR_REFUSED { app.agent.remote.hosts[h].conn.quiet = true }
     }
     match job.kind {
         .Told => {
@@ -1125,7 +1118,7 @@ priv fn rm_cwd(cwd: str) -> str {
 /// Whether the user hears of a status the host reports: a wait that began while the row had its reports, not one that
 /// was there before. `now` is what the row showed; `anew` when the status ended and came back unseen.
 priv fn rm_rings(far: TrFar, status: TrStatus, now: TrStatus, anew: bool) -> bool {
-    far.heard && far.link == .Connected && status is .Blocked && (anew || (!(far.said is .Blocked) && !(now is .Blocked)))
+    far.heard && far.conn.link == .Connected && status is .Blocked && (anew || (!(far.said is .Blocked) && !(now is .Blocked)))
 }
 
 /// Takes the listing a row was made from as the first report about it, as far as notifications go: later ones count.
@@ -1149,11 +1142,9 @@ priv fn rm_mirror(
     let remote: Option<std.json.DocNode> = if result is .Some(r) { r.get("remote") } else { .None }
     let list: Option<std.json.DocNode> = if remote is .Some(r) && up { r.get("sessions") } else { .None }
     let held: Vec<str> = if remote is .Some(r) && up { ca_strings(r, "held") } else { Vec.new<str>() }
-    let why: str = ""
-    for h in app.agent.remote.hosts { if h.host == host { why = h.error.clone() } }
     let mirrors: Vec<u64> = Vec.new<u64>()
     for w in app.wins { if w.model.tree.mirror is .Some(m) && m.host == host { mirrors.push(w.model.win_id) } }
-    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, why, mux, now_ns) } }
+    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, mux, now_ns) } }
     if list is .Some(l) {
         ec_follow(mut app, host, l)
         ec_close_gone(mut app, host, l, mux, now_ns)
@@ -1501,7 +1492,7 @@ priv fn rm_tick(
         app.agent.remote.next = std.num.max(app.agent.remote.next, bt_wall_ms())
         let id: u64 = app.agent.remote.next
         app.agent.remote.next += 1u64
-        app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, state: .Connecting, error: "", said_ns: .Some(now_ns) })
+        app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, said_ns: .Some(now_ns) })
         let words: Vec<str> = [app.agent.jobs.exe.clone(), "__watch", ct_socket_path(app.agent.state_dir), "${id}", fr_ssh(host, false, ["__follow"])]
         // Without a watcher it counts as silent after a while, and gets another.
         if !kp_detach([], words.view_of(), "") { rh_lost(mut app, id, "cannot start ssh", mux, now_ns) }

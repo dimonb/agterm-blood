@@ -20,20 +20,29 @@ priv struct TrMirror {
     /// Hidden here, running there.
     priv sessions: Vec<str> = Vec.new<str>(),
     priv workspaces: Vec<str> = Vec.new<str>(),
-    /// `connecting`, `connected`, `disconnected` or `refused`.
-    priv state: str = "connecting",
-    priv reason: str = "",
     /// What was closed from here, the last one at the end, each with the rows it had.
     priv undo: Vec<TrUndo> = Vec.new<TrUndo>(),
     /// What the host can reopen, the last one closed first.
     priv recent: Vec<TrClosed> = Vec.new<TrClosed>(),
-    /// The ssh agent refused, and nothing is tried until the user asks.
-    priv paused: bool = false,
     /// The sessions the host has flagged, by its last list, those hidden here too. `.None` before the first one.
     priv flags: Option<Vec<str>> = .None,
     /// Closed from here with all their companions, and may come back.
     priv gone: Vec<TrUndo> = Vec.new<TrUndo>(),
 }
+
+/// What a remote window says of its connection. `Refused`: the host answers, and that window is closed there.
+@derive(Copy, Eq, Show)
+priv enum MiState { Connecting, Connected, Lost, Refused }
+
+priv fn mi_state(t: TrTree) -> MiState {
+    match t.conn.link { .Connecting => .Connecting, .Connected => if t.shut { .Refused } else { .Connected }, .Failed | .Paused => .Lost }
+}
+
+/// Why it is not connected, "" when nobody said.
+priv fn mi_why(t: TrTree) -> str { if mi_state(t) == .Refused { "that window is closed there" } else { t.conn.why.clone() } }
+
+/// Whether the window's rows can be changed: they are of this Mac, or their host is there to be asked.
+priv fn mi_up(t: TrTree) -> bool { t.mirror is .None || mi_state(t) == .Connected }
 
 /// Requests a remote window passes on: about a session, a workspace, or the window.
 priv const MI_SESSION: str = " session.close session.terminate session.rename session.move session.flag session.context session.status session.tint session.info session.progress session.swap session.page session.companion.page session.duplicate session.restore session.companion.new session.companion.move session.companion.promote session.companion.convert session.companion.duplicate session.split.close session.split.close.pane "
@@ -138,7 +147,7 @@ priv fn mi_route(app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNo
         if !og_focus(app.wins[wi].model, si).is_empty() { more.push(("daemon", og_focus(app.wins[wi].model, si))) }
         drop.push("daemon ")
     }
-    if m.state != "connected" { return .Some(.Err("${m.host} is not connected")) }
+    if !mi_up(app.wins[wi].model.tree) { return .Some(.Err("${m.host} is not connected")) }
     if on_window { more.push(("window", m.window.clone())) }
     // A place named by a prefix or as `active` means one here.
     for (key, place) in [("workspace", true), ("after", beside), ("before", beside), ("parent", false)] {
@@ -372,7 +381,7 @@ priv fn mi_open(
         return .Fail("${job.host} has several open windows, name one with --origin-window: ${said}")
     }
     let .Some(window) = all.at(hits[0u64]) else { return .Fail("no such window") }
-    let m: TrMirror = TrMirror { host: job.host.clone(), window: ca_str(window, "id") ?? "", state: "connected" }
+    let m: TrMirror = TrMirror { host: job.host.clone(), window: ca_str(window, "id") ?? "" }
     let have: str = ""
     for w in app.wins { if w.model.tree.mirror is .Some(o) && o.host == m.host && o.window == m.window { have = w.model.uuid.clone() } }
     // One that was closed here opens again.
@@ -405,6 +414,8 @@ priv fn mi_open(
             for id in app.wins[wi].model.tree.sessions.map(|s| s.id.clone()) { le_want_row(mut app, wi, id, mux, now_ns) }
         }
     }
+    // The host can have a link already, and else the next `rm_tick` starts one.
+    rh_share(mut app)
     .Id(uuid)
 }
 
@@ -420,18 +431,13 @@ priv fn mi_recent(remote: std.json.DocNode) -> Vec<TrClosed> {
 
 /// Brings a remote window in step with its host's listing.
 priv fn mi_sync(
-    mut app: BtApp, wi: u64, remote: Option<std.json.DocNode>, why: str, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, wi: u64, remote: Option<std.json.DocNode>, mux: view BtMux, now_ns: u64,
 ) needs { BtPaneHost, NvSys, std.sys.Clock, std.sys.Random } {
     let .Some(m) = mi_of(app, wi) else { return }
     let win_id: u64 = app.wins[wi].model.win_id
     let window: Option<u64> = if remote is .Some(r) { mi_window(r, m.window) } else { .None }
-    let (state, reason): (str, str) = if remote is .None { ("disconnected", why.clone()) } else if window is .None { ("refused", "that window is closed there") } else { ("connected", "") }
-    let paused: bool = remote is .None && rh_link(app.agent, m.host) == .Some(.Paused)
-    if m.state != state || m.reason != reason || m.paused != paused {
-        m.state = state.clone()
-        m.paused = paused
-        m.reason = reason
-        app.wins[wi].model.tree.mirror = .Some(m.clone())
+    if remote is .Some(_) && app.wins[wi].model.tree.shut != (window is .None) {
+        app.wins[wi].model.tree.shut = window is .None
         app.wins[wi].model.dirty = true
         tr_touch(mut app.wins[wi].model.tree)
     }
@@ -583,7 +589,7 @@ priv fn mi_command(
     match cmd {
         "window.remote.dismiss" => .Result("{\"text\":\"${mk_keep(mut app.wins[wi].model, |_| false)} dismissed\"}"),
         "window.remote.reconnect" => {
-            if m.state == "connected" { return .Id(uuid) }
+            if mi_up(app.wins[wi].model.tree) { return .Id(uuid) }
             rh_try_now(mut app, m.host, mux, now_ns)
             .Id(uuid)
         }
@@ -676,7 +682,11 @@ priv fn mi_detach(
 
 priv fn mi_node(mut w: std.json.Writer, win: BtWinModel, agent: BtAgent) {
     let .Some(m) = win.tree.mirror else { return }
-    mi_head(mut w, m, true)
+    mi_head(mut w, m)
+    w.field_str("state", mi_word(win.tree))
+    if win.tree.conn.link == .Paused { w.field_bool("paused", true) }
+    if !mi_why(win.tree).is_empty() { w.field_str("reason", mi_why(win.tree)) }
+    mi_away(mut w, m)
     mk_node(mut w, win, agent)
     w.end_object()
 }
@@ -684,20 +694,23 @@ priv fn mi_node(mut w: std.json.Writer, win: BtWinModel, agent: BtAgent) {
 /// What a closed remote window showed, which has no connection to tell of.
 priv fn mi_shut_node(mut w: std.json.Writer, mirror: Option<TrMirror>) {
     let .Some(m) = mirror else { return }
-    mi_head(mut w, m, false)
+    mi_head(mut w, m)
+    mi_away(mut w, m)
     w.end_object()
 }
 
-/// What a remote window shows of which Mac, up to the end of its object.
-priv fn mi_head(mut w: std.json.Writer, m: TrMirror, open: bool) {
+priv fn mi_word(t: TrTree) -> str { match mi_state(t) { .Connecting => "connecting", .Connected => "connected", .Lost => "disconnected", .Refused => "refused" } }
+
+/// What a remote window shows of which Mac: the start of its object.
+priv fn mi_head(mut w: std.json.Writer, m: TrMirror) {
     w.key("remote")
     w.begin_object()
     w.field_str("host", m.host)
     w.field_str("catalogID", m.window)
     w.field_str("originWindow", m.window)
-    if open { w.field_str("state", m.state) }
-    if m.paused { w.field_bool("paused", true) }
-    if !m.reason.is_empty() { w.field_str("reason", m.reason) }
+}
+
+priv fn mi_away(mut w: std.json.Writer, m: TrMirror) {
     if !m.sessions.is_empty() { ms_write_strings(mut w, "detachedSessions", m.sessions.view_of()) }
     if !m.workspaces.is_empty() { ms_write_strings(mut w, "detachedWorkspaces", m.workspaces.view_of()) }
 }
@@ -707,12 +720,12 @@ priv const MI_STRIP_PT: f32 = 24.0
 /// The host's name over the sidebar's rows, and what is wrong with the connection.
 priv fn mi_draw(t: TrTree, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
     let .Some(m) = t.mirror else { return }
-    let up: bool = m.state == "connected"
-    let said: str = if up { m.host.clone() } else if m.state == "connecting" { "${m.host}: connecting…" } else { "${m.host}: ${if m.reason.is_empty() { m.state.clone() } else { m.reason.clone() }}" }
+    let (up, why): (bool, str) = (mi_up(t), mi_why(t))
+    let said: str = if up { m.host.clone() } else if mi_state(t) == .Connecting { "${m.host}: connecting…" } else { "${m.host}: ${if why.is_empty() { mi_word(t) } else { why }}" }
     let ink: ui.Color = if up { ch_quiet(pal) } else { ch_tone(pal, 0xFF9F0A, 0xC93400) }
     v.row("side_host", ui.Box { w: .Fill, h: .Fixed { pt: MI_STRIP_PT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         v.describe(0u8, said)
-        ch_symbol(mut v, if up { "cloud" } else if m.paused { "exclamationmark.icloud" } else { "exclamationmark.triangle" }, 14.0, 11.0, ink, false)
+        ch_symbol(mut v, if up { "cloud" } else if t.conn.link == .Paused { "exclamationmark.icloud" } else { "exclamationmark.triangle" }, 14.0, 11.0, ink, false)
         v.text("t", ch_truncate_utf8(ch_sanitize_title(said), (ch_clamp_f32(width - 44.0, 24.0, 2000.0) / 6.0).to_u64()), ch_text_style(mut v, ink, 11.0, ui.FACE_MEDIUM))
     }
 }
