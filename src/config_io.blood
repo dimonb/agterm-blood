@@ -4,6 +4,8 @@
 namespace bterm
 
 priv const CIO_MAX_CONFIG_BYTES: u64 = 1_048_576u64
+/// What a new `config.toml` begins with.
+priv const CFG_FIRST_TEXT: str = "# AgtermBlood settings. A key here wins over the same setting in ghostty.conf; one that is not here is left to that file.\n"
 priv const CIO_ERR_EXISTS: str = "config_exists"
 
 @derive(Copy, Eq, Show)
@@ -40,6 +42,12 @@ priv struct BtConfigStore {
     ghostty_path: Option<str>,
     save_seq: u64,
     transient_err: bool = false,
+    /// The files below `config.toml`.
+    ghostty: GyRead = gy_none(),
+    /// Whether they were read once with a `config.toml` that could be read, which says where they are.
+    known: bool = false,
+    /// Whether `config.toml` was a link to nowhere then.
+    linked: bool = false,
 }
 
 priv fn cio_is_sep(b: u8) -> bool {
@@ -227,6 +235,8 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         layout: cfg.layout.clone(),
         layout_mode: cfg.layout_mode,
         keys,
+        use_ghostty: cfg.use_ghostty,
+        term: cfg.term.clone(),
     }
 }
 
@@ -416,8 +426,8 @@ priv fn cio_load(path: str) -> (BtConfig, BtConfigStore) needs { std.sys.Env, st
     }
 }
 
-/// Polls `store.path` for metadata changes, reloading on valid edits, resetting to `cfg_default()`
-/// when deleted, and returning `.None` with `BtConfigStatus.Error` when the updated file cannot be
+/// Polls `store.path` for metadata changes, reloading on valid edits, resetting to what the Ghostty
+/// files give when deleted, and returning `.None` with `BtConfigStatus.Error` when the updated file cannot be
 /// stat'd, read, or parsed so callers retain their last-known-good configuration.
 priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { std.sys.Fs } {
     if store.path.is_empty() {
@@ -435,7 +445,7 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
                 store.warnings.clear()
                 store.transient_err = false
                 if had_file || (had_err && !was_transient) {
-                    return .Some(cfg_default())
+                    return .Some(cfg_clone(store.ghostty.base))
                 }
             }
             return .None
@@ -470,7 +480,7 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
     let was_transient: bool = store.transient_err
     store.stamp = next_stamp
     store.transient_err = false
-    let parsed: Result<BtConfigLoad, str> = cfg_parse_toml(raw)
+    let parsed: Result<BtConfigLoad, str> = cfg_parse_toml_over(raw, cfg_clone(store.ghostty.base))
     match move parsed {
         .Ok(load) => {
             let BtConfigLoad { config, warnings } = move load
@@ -841,48 +851,24 @@ priv fn cio_write_atomic(mut store: BtConfigStore, text: str, next_status: BtCon
     cio_write_resolved(mut store, target, text, next_status)
 }
 
-/// Renders `cfg` as canonical TOML and writes it atomically to `store.path`.
-/// Refuses to overwrite when `store.status` is `.Error(_)`.
-priv fn cio_save_config(mut store: BtConfigStore, cfg: BtConfig) -> Result<(), str> needs { std.sys.Fs } {
-    if store.status is BtConfigStatus.Error(_) {
-        return .Err("Config has errors; fix config.toml before saving")
-    }
-    let rendered: str = cfg_render_toml(cfg)
-    cio_write_atomic(mut store, rendered, .Loaded)
-}
-
-/// Persists a single field update via `cfg_apply_edit` for a loaded config (preserving user
-/// comments and formatting), or renders `cfg_render_toml(cfg)` when creating a missing default
-/// config. Refuses to overwrite `.Error` configs, externally modified/removed files, or edit errors.
-priv fn cio_save_field(mut store: BtConfigStore, cfg: BtConfig, key_path: str, raw_value: str, as_string: bool) -> Result<(), str> needs { std.sys.Fs } {
+/// Persists a single field update via `cfg_apply_edit`, preserving user comments and formatting. A file
+/// that is not there yet gets this field alone, as every other one would hide what lies below it. Refuses to overwrite `.Error` configs, externally modified/removed files, or edit errors.
+priv fn cio_save_field(mut store: BtConfigStore, key_path: str, raw_value: str, as_string: bool) -> Result<(), str> needs { std.sys.Fs } {
     if store.path.is_empty() {
         return .Err("no config path")
     }
     if store.status is BtConfigStatus.Error(_) {
         return .Err("Config has errors; fix config.toml before saving")
     }
-    let disk_missing: bool = match cio_stat_checked(store.path) {
+    match cio_stat_checked(store.path) {
         .Err(msg) => return .Err(msg),
-        .Present(cur) => {
-            if !store.stamp.exists || cur != store.stamp {
-                return .Err("Config changed on disk; reload before saving")
-            }
-            false
-        },
-        .Missing => {
-            if store.stamp.exists {
-                return .Err("Config was removed on disk; reload before saving")
-            }
-            true
-        },
+        .Present(cur) => if !store.stamp.exists || cur != store.stamp { return .Err("Config changed on disk; reload before saving") },
+        .Missing => if store.stamp.exists { return .Err("Config was removed on disk; reload before saving") },
     }
-    let next_text: str = if (store.status is BtConfigStatus.Default) && disk_missing {
-        cfg_render_toml(cfg)
-    } else {
-        match cfg_apply_edit(store.raw, key_path, raw_value, as_string) {
-            .Ok(edited) => edited,
-            .Err(msg) => return .Err(msg),
-        }
+    let from: str = if store.status is BtConfigStatus.Default { CFG_FIRST_TEXT } else { store.raw.clone() }
+    let next_text: str = match cfg_apply_edit(from, key_path, raw_value, as_string) {
+        .Ok(edited) => edited,
+        .Err(msg) => return .Err(msg),
     }
     cio_write_atomic(mut store, next_text, .Loaded)
 }
@@ -914,7 +900,8 @@ priv fn cio_backup_file(src_path: str, bak_path: str) -> Result<(), str> needs {
 /// saves canonical TOML to `store.path`, and stores import warnings on `store`. When `store.path`
 /// already exists, returns `.Err(CIO_ERR_EXISTS)` unless `allow_overwrite` is `true`, in which case
 /// the existing file is first backed up atomically to `<path>.bak`. The config directory and the keyboard layout, which
-/// Ghostty does not have, stay as in `now`: without the first a running app would lose its keys and hooks.
+/// Ghostty does not have, stay as in `now`: without the first a running app would lose its keys and hooks. So does what
+/// programs may do with the clipboard, unless the file says it.
 priv fn cio_import_ghostty(mut store: BtConfigStore, allow_overwrite: bool, now: BtConfig) -> Result<BtConfig, str> needs { std.sys.Fs } {
     if store.path.is_empty() {
         return .Err("config path is empty")
@@ -943,9 +930,10 @@ priv fn cio_import_ghostty(mut store: BtConfigStore, allow_overwrite: bool, now:
         .Ok(text) => text,
         .TransientErr(msg) | .PermanentErr(msg) => return .Err(msg),
     }
-    let loaded: BtConfigLoad = cfg_import_ghostty(src)
+    let loaded: BtConfigLoad = cfg_import_ghostty(src, now.clipboard_write)
     let BtConfigLoad { config, warnings } = move loaded
     config.config_dir = now.config_dir.clone()
+    config.use_ghostty = now.use_ghostty
     config.layout = now.layout.clone()
     config.layout_mode = now.layout_mode
     let rendered: str = cfg_render_toml(config)
