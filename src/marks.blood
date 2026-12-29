@@ -1,0 +1,313 @@
+/// What a remote window says over its terminals: how the connection to its host is, and which of its actions got no answer.
+///
+/// An action goes to the host with a number of its own. When the answer is lost nobody here knows whether it was done, so it
+/// is marked, and the host is asked by that number as soon as it can be. One the host never got is given up there: should it
+/// still arrive, it is not run.
+namespace bterm
+
+/// An action a remote window sent to its host.
+@derive(Eq, Show)
+priv struct MkMark {
+    priv id: str,
+    /// In agterm's words, as `tree` and an error name it.
+    priv action: str,
+    /// The row it is about, or the workspace.
+    priv session: str = "",
+    priv workspace: str = "",
+    /// The run of the host's app it went to: another one knows nothing of it.
+    priv run: str = "",
+    /// When the host is asked about it once more, as the question got no answer either; 0 while no question failed.
+    priv again_ns: u64 = 0u64,
+}
+
+/// A question that failed while the link stayed up waits this long.
+priv const MK_AGAIN_NS: u64 = 10_000_000_000u64
+
+/// How many actions of other Macs this one remembers.
+priv const MK_KEPT: u64 = 256u64
+
+/// agterm's name for what `cmd` does; "" for one that changes no row, which can be asked again. `flagged`: what it is about
+/// has its flag, for a request that only turns that over.
+priv fn mk_label(cmd: str, args: std.json.DocNode, several: bool, flagged: bool) -> str {
+    let unflags: bool = ca_toggle(ca_str(args, "mode"), "on", "off", flagged) == .Some(false)
+    match cmd {
+        "session.new" | "session.duplicate" => "New Session",
+        "session.companion.new" => "New Companion",
+        "session.companion.duplicate" => "Duplicate as Companion",
+        "session.companion.move" => "Move Companion",
+        "session.companion.promote" => "Make Top-Level Session",
+        "session.companion.convert" => "Convert to Companion",
+        "session.companion.page" => "New Page Companion",
+        "session.page" => "New Page Session",
+        "session.split" => "Show Split",
+        "session.split.close" | "session.split.close.pane" => "Close Split",
+        "session.scratch" => if ca_str(args, "mode") == .Some("off") { "Hide Scratch" } else { "Show Scratch" },
+        "session.swap" => "Swap Panes",
+        "session.rename" => "Rename Session",
+        "session.move" => if several { "Move Sessions" } else { "Move Session" },
+        "session.close" | "session.terminate" => if several { "Close Sessions" } else { "Close Session" },
+        "session.flag" => if nt_clears(args) { "Clear Flagged" } else if unflags { "Unflag Session" } else { "Flag Session" },
+        "session.tint" => "Tint Session",
+        "session.restart" => "Restart Pane",
+        "session.undo" => "Reopen Closed Item",
+        "recent.open" => "Reopen Last Closed Item",
+        "recent.clear" => "Clear Menu",
+        "workspace.new" => "New Workspace",
+        "workspace.rename" => "Rename Workspace",
+        "workspace.move" => "Move Workspace",
+        "workspace.delete" => "Delete Workspace",
+        "workspace.tint" => "Tint Workspace",
+        "workspace.flag" => if unflags { "Unflag All Sessions" } else { "Flag All Sessions" },
+        _ => "",
+    }
+}
+
+/// The mark of an action of window `wi`, `.None` when that shows no other Mac's window or the action needs none.
+priv fn mk_new(app: BtApp, wi: u64, action: str, session: str, workspace: str) -> Option<MkMark> needs { std.sys.Random } {
+    let .Some(m) = mi_of(app, wi) else { return .None }
+    if action.is_empty() { return .None }
+    let run: str = ""
+    for h in app.agent.remote.hosts { if h.host == m.host { run = h.run.clone() } }
+    .Some(MkMark { id: bt_fresh_id(), action: action.clone(), session: session.clone(), workspace: workspace.clone(), run })
+}
+
+/// The request with the number of its action.
+priv fn mk_line(line: str, id: str) -> str {
+    let head: str = "\"args\":{"
+    let cut: u64 = line.find(head) ?? line.len()
+    if cut == line.len() { return line.clone() }
+    let rest: str = line[cut + head.len()..line.len()].clone()
+    "${line[0u64..cut + head.len()]}\"op\":\"${id}\"${if rest.starts_with("}") { "" } else { "," }}${rest}"
+}
+
+/// Whether ssh failed before the host could get the request.
+priv fn mk_unsent(why: str) -> bool {
+    why == FR_REFUSED || why == "cannot start ssh" || why.starts_with("ssh: ") || why.starts_with("Host key verification failed") || why.contains("Permission denied (")
+}
+
+/// The answer to an action was lost. Returns what to say of it; "" when it was never sent.
+priv fn mk_lost(mut app: BtApp, job: RmJob, why: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let .Some(mark) = job.mark.clone() else { return "" }
+    if mk_unsent(why) { return "" }
+    let said: str = "${job.host} did not answer ${mark.action}; its outcome is unknown until ${job.host} can be asked"
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return said }
+    app.wins[wi].model.marks.push(mark.clone())
+    app.wins[wi].model.dirty = true
+    tr_touch(mut app.wins[wi].model.tree)
+    // Due with the next report when it cannot be asked now.
+    if rh_link(app.agent, job.host) == .Some(.Connected) && !mk_ask(mut app, wi, job.host, mark) { mk_unsaid(mut app, job.win_id, mark.id, 1u64) }
+    said
+}
+
+/// Whether the question is on its way.
+priv fn mk_ask(mut app: BtApp, wi: u64, host: str, mark: MkMark) -> bool needs { std.sys.Env, std.sys.Process } {
+    let win_id: u64 = app.wins[wi].model.win_id
+    for j in app.agent.remote.jobs { if (j.kind is .Settle) && j.row == mark.id { return true } }
+    let job: RmJob = rm_job(mut app.agent, .Settle, win_id, host, "")
+    job.conn = 0u64
+    job.row = mark.id.clone()
+    !(rm_send(mut app.agent, move job, mn_request("catalog.op", mark.id, [("run", mark.run.clone())])) is .Fail(_))
+}
+
+/// The host answers, so it is asked about the actions whose answer was lost: with `all`, on a new link, about every one,
+/// else where the last question failed.
+priv fn mk_ask_all(mut app: BtApp, host: str, all: bool, now_ns: u64) needs { std.sys.Env, std.sys.Process } {
+    for wi in 0..app.wins.len() {
+        let here: bool = if app.wins[wi].model.tree.mirror is .Some(m) { m.host == host } else { false }
+        if !here { continue }
+        for k in 0..app.wins[wi].model.marks.len() {
+            let mark: MkMark = app.wins[wi].model.marks[k].clone()
+            if !all && (mark.again_ns == 0u64 || mark.again_ns > now_ns) { continue }
+            app.wins[wi].model.marks[k].again_ns = if mk_ask(mut app, wi, host, mark) { 0u64 } else { now_ns + MK_AGAIN_NS }
+        }
+    }
+}
+
+/// The question about the action `id` got no answer, and is due again at `at_ns`.
+priv fn mk_unsaid(mut app: BtApp, win_id: u64, id: str, at_ns: u64) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    for k in 0..app.wins[wi].model.marks.len() { if app.wins[wi].model.marks[k].id == id { app.wins[wi].model.marks[k].again_ns = at_ns } }
+}
+
+/// What the host said of the action `job.row`. One it cannot tell of keeps its mark.
+priv fn mk_settled(mut app: BtApp, job: RmJob, root: std.json.DocNode) {
+    let said: str = match root.get("result") { .Some(r) => match r.get("receipt") { .Some(e) => ca_str(e, "outcome") ?? "", .None => "" }, .None => "" }
+    if said != "applied" && said != "refused" && said != "fenced" { return }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return }
+    let _ = mk_keep(mut app.wins[wi].model, |m| m.id != job.row)
+}
+
+/// Drops the marks that `stays` does not want. Returns how many went.
+priv fn mk_keep(mut m: BtWinModel, stays: MkMark -> bool) -> u64 {
+    let left: Vec<MkMark> = Vec.new<MkMark>()
+    for k in m.marks { if stays(k) { left.push(k.clone()) } }
+    let gone: u64 = m.marks.len() - left.len()
+    if gone == 0u64 { return 0u64 }
+    m.marks = move left
+    m.dirty = true
+    tr_touch(mut m.tree)
+    gone
+}
+
+/// The host has no such row any more, so what became of the action does not matter.
+priv fn mk_gone(mut m: BtWinModel, sessions: std.json.DocNode, workspaces: Option<std.json.DocNode>) {
+    if m.marks.is_empty() { return }
+    let there: Set<str> = Set.new<str>()
+    for i in 0..sessions.len() { if sessions.at(i) is .Some(s) && ca_str(s, "id") is .Some(id) { let _ = there.insert(id) } }
+    if workspaces is .Some(all) { for i in 0..all.len() { if all.at(i) is .Some(p) && ca_str(p, "id") is .Some(id) { let _ = there.insert(id) } } }
+    let _ = mk_keep(mut m, |k| (k.session.is_empty() || there.contains(k.session)) && (k.workspace.is_empty() || there.contains(k.workspace)))
+}
+
+/// Runs a request. One that another Mac numbered is remembered with what came of it, and not run a second
+/// time, nor after it was given up.
+priv fn mk_run(mut app: BtApp, line: str, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } {
+    let op: str = mk_number(line)
+    if op.is_empty() { return ca_run(mut app, line, mux, now_ns) }
+    for o in app.agent.remote.ops { if o.0 == op { return .Fail(if o.1 == "fenced" { "this request was given up" } else { "this request came before and is not run again" }) } }
+    let res: CaRes = ca_run(mut app, line, mux, now_ns)
+    mk_note(mut app.agent, op, match res { .Fail(_) | .FailWith(_, _) => "refused", .Later => "unknown", _ => "applied" })
+    res
+}
+
+priv fn mk_number(line: str) -> str {
+    if !line.contains("\"op\":\"") { return "" }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { return "" }
+    let .Some(args) = doc.root().get("args") else { return "" }
+    let op: str = ca_str(args, "op") ?? ""
+    if ms_is_uuid(op) { op } else { "" }
+}
+
+priv fn mk_note(mut agent: BtAgent, op: str, outcome: str) {
+    if agent.remote.ops.len() >= MK_KEPT { let _ = agent.remote.ops.try_remove(0u64) }
+    agent.remote.ops.push((op.clone(), outcome.clone()))
+}
+
+/// `catalog.op`: what came of an action, by its number. One that never came to this run of the app is given up now.
+priv fn mk_command(mut agent: BtAgent, target: Option<str>, args: std.json.DocNode) -> CaRes {
+    let op: str = target ?? ""
+    if !ms_is_uuid(op) { return .Fail("catalog.op requires the number of an action") }
+    let outcome: str = ""
+    for o in agent.remote.ops { if o.0 == op { outcome = o.1.clone() } }
+    if outcome.is_empty() {
+        outcome = if ca_str(args, "run") == .Some(agent.run_id.clone()) { "fenced" } else { "unknown" }
+        if outcome == "fenced" { mk_note(mut agent, op, outcome) }
+    }
+    .Result("{\"receipt\":{\"opID\":\"${op}\",\"outcome\":\"${outcome}\"}}")
+}
+
+/// The actions of the window that are on their way or whose outcome is not known, for its `remote` in `tree`.
+priv fn mk_node(mut w: std.json.Writer, m: BtWinModel, agent: BtAgent) {
+    let all: Vec<(MkMark, str)> = Vec.new<(MkMark, str)>()
+    for k in m.marks { all.push((k.clone(), "unknown")) }
+    for j in agent.remote.jobs { if j.win_id == m.win_id && j.mark is .Some(k) { all.push((k.clone(), "pending")) } }
+    if all.is_empty() { return }
+    w.key("operations")
+    w.begin_array()
+    for (k, state) in all {
+        w.begin_object()
+        w.field_str("id", k.id)
+        w.field_str("action", k.action)
+        if !k.session.is_empty() { w.field_str("session", k.session) } else if !k.workspace.is_empty() { w.field_str("workspace", k.workspace) }
+        w.field_str("state", state)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// The rows an action is on its way for.
+priv fn mk_rows(agent: BtAgent) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    for j in agent.remote.jobs { if j.mark is .Some(k) && !k.session.is_empty() { let _ = out.insert(k.session.clone()) } }
+    out
+}
+
+/// The same for one row: what a script waits on.
+priv fn mk_row_node(mut w: std.json.Writer, m: BtWinModel, id: str, sent: Set<str>) {
+    if m.tree.mirror is .None { return }
+    if m.marks.any(|k| k.session == id) { w.field_str("pending", "unknown") } else if sent.contains(id) { w.field_str("pending", "pending") }
+}
+
+@derive(Eq, Show)
+priv struct MkStrip {
+    priv key: str,
+    priv symbol: str,
+    priv text: str,
+    /// Its button; "" for none.
+    priv button: str = "",
+}
+
+/// What is said over the terminals of a remote window, in agterm's words but for the name of the app.
+priv fn mk_strips(m: BtWinModel) -> Vec<MkStrip> {
+    let out: Vec<MkStrip> = Vec.new<MkStrip>()
+    let .Some(r) = m.tree.mirror else { return out }
+    if m.zoom is .Some(_) || m.dash is .Some(_) { return out }
+    let refused: bool = r.state == "refused"
+    if r.paused && !refused {
+        out.push(MkStrip { key: "remote-paused", symbol: "exclamationmark.icloud", text: "The SSH agent refused to sign a login to ${r.host}, so agterm-blood stopped opening new connections to it.", button: "Retry" })
+    } else if r.state != "connected" {
+        let text: str = if refused { r.reason.clone() } else if r.state == "connecting" { "Connecting to ${r.host}…" } else { "Disconnected: ${if r.reason.is_empty() { "the connection closed" } else { r.reason }}. Retrying." }
+        out.push(MkStrip { key: "remote-connection", symbol: if refused { "exclamationmark.icloud" } else { "icloud.slash" }, text })
+    }
+    let n: u64 = m.marks.len()
+    if n > 0u64 { out.push(MkStrip { key: "remote-unknown", symbol: "questionmark.circle", text: "${n} action${if n == 1u64 { "" } else { "s" }} on ${r.host} with an unknown outcome", button: "Dismiss" }) }
+    out
+}
+
+priv const MK_EDGE_PT: f32 = 8.0
+priv const MK_GAP_PT: f32 = 6.0
+priv const MK_CHAR_PT: f32 = 6.6
+priv const MK_LINE_PT: f32 = 16.0
+priv const MK_ICON_PT: f32 = 16.0
+
+priv fn mk_button_w(s: MkStrip) -> f32 { if s.button.is_empty() { 0.0 } else { s.button.char_count().to_f32() * 7.0 + 18.0 } }
+
+/// Where the strips stand in the window. Their lines wrap where it is narrow.
+priv fn mk_rects(m: BtWinModel, strips: [MkStrip]) -> Vec<LyRect> {
+    let out: Vec<LyRect> = Vec.new<LyRect>()
+    let all: LyRect = bt_full_bounds(m)
+    let y: f32 = all.y + MK_EDGE_PT
+    for s in strips {
+        let around: f32 = 20.0 + MK_ICON_PT + MK_GAP_PT + (if s.button.is_empty() { 0.0 } else { mk_button_w(s) + MK_GAP_PT })
+        let line: f32 = s.text.char_count().to_f32() * MK_CHAR_PT
+        let w: f32 = std.f32.max(1.0, std.f32.min(all.w - 2.0 * MK_EDGE_PT, around + line))
+        let lines: f32 = ch_clamp_f32(std.f32.ceil(line / std.f32.max(w - around, 40.0)), 1.0, 4.0)
+        let h: f32 = lines * MK_LINE_PT + 12.0
+        out.push(LyRect { x: all.x + (all.w - w) * 0.5, y, w, h })
+        y += h + MK_GAP_PT
+    }
+    out
+}
+
+/// Whether the pointer is over a strip, which keeps its clicks from the terminal under it.
+priv fn mk_hit(m: BtWinModel, x: f32, y: f32) -> bool {
+    if m.tree.mirror is .None { return false }
+    let strips: Vec<MkStrip> = mk_strips(m)
+    for r in mk_rects(m, strips.view_of()) { if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return true } }
+    false
+}
+
+priv fn mk_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let strips: Vec<MkStrip> = mk_strips(m)
+    if strips.is_empty() { return }
+    let rects: Vec<LyRect> = mk_rects(m, strips.view_of())
+    v.col("remote_strips", ui.Box { w: .Fill, h: .Fill, gap: MK_GAP_PT, align: .Center, pad: ui.Insets { left: 0.0, top: MK_EDGE_PT, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for i in 0..strips.len() {
+            let s: view MkStrip = strips[i]
+            v.row(s.key, ui.Box {
+                w: .Fixed { pt: rects[i].w }, h: .Fixed { pt: rects[i].h }, gap: MK_GAP_PT, align: .Center, pad: ui.Insets.xy(10.0, 6.0),
+                style: v.style(ui.Style { overlay: true, blocks_input: true, radius: 6.0, bg: .Some(ch_bg(pal, 1.0)), border: .Some(ch_ink(pal).with_alpha(0.15)), border_w: 1.0 }),
+            }) { mut v =>
+                v.describe(0u8, s.text)
+                ch_symbol(mut v, s.symbol, MK_ICON_PT, 12.0, ch_ink(pal))
+                v.text_box("t", ch_sanitize_long_middle(s.text, 400u64), .Fill, .Hug, v.style(ui.Style { color: .Some(ch_ink(pal)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+                if !s.button.is_empty() { v.button_box("b", s.button, .Fixed { pt: mk_button_w(s) }, .Fixed { pt: 20.0 }, ch_confirm_button(mut v, pal, .Cancel), .StripPress(s.key == "remote-unknown")) }
+            }
+        }
+    }
+}
+
+/// The button of a strip: Dismiss, or Retry.
+priv fn mk_press(mut app: BtApp, win_id: u64, dismiss: bool) {
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { mi_todo(mut app, wi, if dismiss { "window.remote.dismiss" } else { "window.remote.reconnect" }, "", []) }
+}

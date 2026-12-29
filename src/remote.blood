@@ -31,6 +31,8 @@ priv enum RmKind {
     /// The listing that shows what a `Forward`, a `Rename` or a reattach did. The session it is about is then
     /// selected, when that was asked for.
     Shown,
+    /// What came of the action `row`, whose answer was lost.
+    Settle,
 }
 
 /// A request on its way to a host.
@@ -67,6 +69,13 @@ priv struct RmJob {
     priv each: bool = false,
     /// A script or a page asked for it, so what it brings on screen is no visit of the user's.
     priv scripted: bool = false,
+    /// What a remote window shows of it until it is done.
+    priv mark: Option<MkMark> = .None,
+    /// It makes rows for this window, which then leads in them: those the answer names, or these.
+    priv makes: bool = false,
+    /// What it makes is a new session over the one it names.
+    priv converts: bool = false,
+    priv rows: Vec<str> = Vec.new<str>(),
 }
 
 priv struct RmHost {
@@ -85,6 +94,10 @@ priv struct RmHost {
     priv woken: bool = false,
     /// Another number each time the host answers after it did not, 0 before the first.
     priv link: u64 = 0u64,
+    /// Failures in a row.
+    priv fails: u64 = 0u64,
+    /// The run of its app, by its last listing.
+    priv run: str = "",
 }
 
 priv struct RmState {
@@ -96,6 +109,8 @@ priv struct RmState {
     /// Names of what was detached, for the menu.
     priv names: Vec<(str, str)> = Vec.new<(str, str)>(),
     priv endings: Vec<RmEnding> = Vec.new<RmEnding>(),
+    /// The actions of other Macs' windows and what came of them, the last one at the end.
+    priv ops: Vec<(str, str)> = Vec.new<(str, str)>(),
 }
 
 priv fn rm_new() -> RmState {
@@ -154,6 +169,7 @@ priv fn rm_own_tree(app: BtApp) -> str {
     w.field_str("socketDirectory", kp_dir(app.agent.state_dir))
     w.end_object()
     w.field_u64("presentation", 1u64)
+    w.field_str("run", app.agent.run_id)
     w.key("recent")
     w.begin_array()
     for k in 0..app.agent.recent.len() { rc_write(mut w, app.agent.recent[app.agent.recent.len() - 1u64 - k].saved) }
@@ -247,6 +263,7 @@ priv fn rm_own_tree(app: BtApp) -> str {
                 w.begin_object()
                 w.field_str("pane", if k == 0u64 { "left" } else { "right" })
                 w.field_str("daemon", names[k].0)
+                w.field_str("id", tr_pane_id(m.tree, panes[k]))
                 if names[k].1 is .Some(bar) {
                     w.key("progress")
                     w.begin_object()
@@ -276,11 +293,16 @@ priv fn rm_own_tree(app: BtApp) -> str {
 
 priv fn rm_stacked(tab: LyTab) -> bool { ly_first_split(tab) == .Some(.Vertical) }
 
+/// The helper that sends the request of `job`, with the number of its action.
+priv fn rm_words(agent: BtAgent, job: RmJob, line: str) -> Vec<str> needs { std.sys.Env } {
+    [agent.jobs.exe.clone(), "__fetch", ct_socket_path(agent.state_dir), "${job.id}", fr_ssh(job.host, false, ["__ctl", if job.mark is .Some(k) { mk_line(line, k.id) } else { line.clone() }])]
+}
+
 /// Starts `line` on its way to the app on `job.host`. The answer comes back as `remote.done`.
 priv fn rm_send(mut agent: BtAgent, move job: RmJob, line: str) -> CaRes needs { std.sys.Env, std.sys.Process } {
     if !fr_host_ok(job.host) { return .Fail("invalid host: ${job.host}") }
     if agent.jobs.exe.is_empty() { return .Fail("remote sessions are not available") }
-    let words: Vec<str> = [agent.jobs.exe.clone(), "__fetch", ct_socket_path(agent.state_dir), "${job.id}", fr_ssh(job.host, false, ["__ctl", line.clone()])]
+    let words: Vec<str> = rm_words(agent, job, line)
     if !kp_detach([], words.view_of(), "") { return .Fail("cannot start ssh") }
     let waits: bool = job.conn != 0u64
     agent.remote.jobs.push(move job)
@@ -509,6 +531,8 @@ priv fn rm_report(
             app.agent.remote.next += 1u64
         }
         app.agent.remote.hosts[h].heard = ok
+        app.agent.remote.hosts[h].fails = if ok { 0u64 } else { app.agent.remote.hosts[h].fails + 1u64 }
+        if ok && root.get("result") is .Some(r) && r.get("remote") is .Some(e) && ca_str(e, "run") is .Some(run) { app.agent.remote.hosts[h].run = run }
         app.agent.remote.hosts[h].trying = .None
         let anew: bool = app.agent.remote.hosts[h].woken && word == "failed"
         app.agent.remote.hosts[h].woken = false
@@ -519,6 +543,7 @@ priv fn rm_report(
             rh_rearm(mut app, host)
             rh_due_now(mut app, host)
         }
+        if ok { mk_ask_all(mut app, host, first, now_ns) }
         // Our own ssh came through, so panes that lost theirs can have it back, whatever the app there says.
         if ok { rm_revive(mut app, host, false, mux, now_ns) }
         if anew { rh_forget_host(mut app.agent, host) }
@@ -551,6 +576,7 @@ priv fn rm_report(
         }
         .Terminate => { rh_ended(mut app, job, root, why, ok, mux, now_ns); return .Done }
         .Page => { fp_done(mut app, job, root, why, ok, now_ns); return .Done }
+        .Settle => { if why.is_empty() { mk_settled(mut app, job, root) } else { mk_unsaid(mut app, job.win_id, job.row, now_ns + MK_AGAIN_NS) }; return .Done }
         _ => {}
     }
     if !job.then.is_empty() && (why.is_empty() || (ok && job.each)) {
@@ -569,7 +595,10 @@ priv fn rm_report(
     let conn: u64 = job.conn
     let win_id: u64 = job.win_id
     // What the request did stands, even if the listing after it did not come.
-    let res: CaRes = if !why.is_empty() && !job.reply.is_empty() { .Result(job.reply.clone()) } else if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else { .Fail(og_why(job, why, ok)) }
+    let res: CaRes = if !why.is_empty() && !job.reply.is_empty() { .Result(job.reply.clone()) } else if why.is_empty() { rm_finish(mut app, move job, root, mux, now_ns) } else {
+        let lost: str = if ok { "" } else { mk_lost(mut app, job, why) }
+        .Fail(if lost.is_empty() { og_why(job, why, ok) } else { lost })
+    }
     match res {
         .Later => {}
         _ if conn != 0u64 => app.agent.remote.replies.push((conn, ca_line(res))),
@@ -579,8 +608,8 @@ priv fn rm_report(
     .Done
 }
 
-/// Asks for the listing that shows what `job` did.
-priv fn rm_relist(mut agent: BtAgent, job: RmJob, move kind: RmKind, session: str, reply: str) -> CaRes needs { std.sys.Env, std.sys.Process } {
+/// The request for the listing that shows what `job` did, with all that is known of it.
+priv fn rm_next(mut agent: BtAgent, job: RmJob, move kind: RmKind, session: str, reply: str) -> RmJob {
     let next: RmJob = rm_job(mut agent, move kind, job.win_id, job.host, session)
     next.conn = job.conn
     next.workspace = job.workspace.clone()
@@ -589,9 +618,18 @@ priv fn rm_relist(mut agent: BtAgent, job: RmJob, move kind: RmKind, session: st
     next.reply = reply.clone()
     next.cmd = job.cmd.clone()
     next.row = job.row.clone()
+    next.daemon = job.daemon.clone()
     next.tint = job.tint.clone()
     next.tint_on = job.tint_on
-    match rm_send(mut agent, move next, RM_LIST) {
+    next.mark = job.mark.clone()
+    next.makes = job.makes
+    next.converts = job.converts
+    next.rows = job.rows.clone()
+    next
+}
+
+priv fn rm_relist(mut agent: BtAgent, job: RmJob, move kind: RmKind, session: str, reply: str) -> CaRes needs { std.sys.Env, std.sys.Process } {
+    match rm_send(mut agent, rm_next(mut agent, job, move kind, session, reply), RM_LIST) {
         .Fail(_) if !job.cmd.is_empty() && !reply.is_empty() => .Result(reply.clone()),
         .Fail(e) => .Fail(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, session, e) }),
         _ => .Later,
@@ -642,6 +680,7 @@ priv fn rm_finish(
         .Shown => {
             rm_mirror(mut app, job.host, root, true, mux, now_ns)
             if job.cmd == "session.restart" { rm_revive(mut app, job.host, false, mux, now_ns) }
+            if job.makes && bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) { for id in mi_made(job) { le_want_row(mut app, wi, id, mux, now_ns) } }
             if bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_session(app.wins[wi].model.tree, job.session) is .Some(si) && job.select {
                 sn_open(mut app.wins[wi].model.tree, si)
                 let place: str = app.wins[wi].model.tree.sessions[si].workspace.clone()
@@ -750,6 +789,7 @@ priv fn rm_attach(
     if !job.cmd.is_empty() { up = match og_parent(app.wins[wi].model.tree, job) { .Ok(p) => p.clone(), .Err(e) => return .Fail(og_unshown(job, job.session, e)) } }
     let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => return .Fail(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, job.session, e) }) }
     if !job.cmd.is_empty() { og_settle(mut app.wins[wi].model.tree, job, id) }
+    le_want_row(mut app, wi, id, mux, now_ns)
     let members: std.json.Writer = std.json.Writer.new()
     members.begin_array()
     if job.group && entry.get("companions") is .Some(all) {
@@ -760,7 +800,7 @@ priv fn rm_attach(
             members.field_str("origin", origin)
             match rm_entry(list, origin) {
                 .Some(e) => match rm_open(mut app, wi, job.host, e, bt_fresh_id(), id, job.workspace) {
-                    .Ok(made) => members.field_str("id", made),
+                    .Ok(made) => { le_want_row(mut app, wi, made, mux, now_ns); members.field_str("id", made) }
                     .Err(why) => members.field_str("error", why),
                 },
                 .None => members.field_str("error", "not attachable"),
@@ -1047,7 +1087,7 @@ priv fn rm_grow(mut m: BtWinModel, si: u64, daemon: str, stacked: bool, focus: b
     let .Some(pane) = added else { return false }
     m.tree.sessions[si].split_hidden = false
     if !focus { m.ws.tabs[ti].focused = ly_tab_panes(m.ws.tabs[ti])[0u64] }
-    m.tree.sessions[si].panes.push(TrPane { pane, id: bt_fresh_id(), cwd: "", far: daemon.clone(), font: fz_first(m.tree.sessions[si]) })
+    m.tree.sessions[si].panes.push(TrPane { pane, id: bt_fresh_id(), cwd: "", far: daemon.clone(), retry: RhRetry { lead: focus }, font: fz_first(m.tree.sessions[si]) })
     tr_touch(mut m.tree)
     true
 }
@@ -1106,8 +1146,8 @@ priv fn rm_revive(
                 }
             }
             let _ = bt_spawn_pane(mut app, win_id, d.0, d.1, "", "", true, mux, now_ns)
-            let tries: u64 = rh_retry_of(app.wins[wi].model.tree, d.0).tries
-            rh_set_retry(mut app.wins[wi].model.tree, d.0, RhRetry { tries, up_ns: now_ns })
+            let was: RhRetry = rh_retry_of(app.wins[wi].model.tree, d.0)
+            rh_set_retry(mut app.wins[wi].model.tree, d.0, RhRetry { tries: was.tries, up_ns: now_ns, lead: was.lead })
             app.wins[wi].model.dirty = true
         }
     }
@@ -1127,6 +1167,7 @@ priv fn rm_session(
         app.wins[at.wi].model.tree.sessions[at.i].far = .Some(move far)
         let win_id: u64 = app.wins[at.wi].model.win_id
         let job: RmJob = rm_job(mut app.agent, .Split, win_id, host, session)
+        job.mark = mk_new(app, at.wi, "Show Split", app.wins[at.wi].model.tree.sessions[at.i].id, "")
         let sent: CaRes = rm_send(mut app.agent, move job, mn_request("session.split", session, [("mode", "on"), ("axis", axis.clone()), ("focus", "keep")]))
         if sent is .Fail(_) { rm_asked(mut app, host, session, false) }
         return sent

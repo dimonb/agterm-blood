@@ -51,7 +51,7 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - A window always has a session: `workspace delete` of the workspace that holds all of them, or of the last one, first
 >   starts a new session in the workspace used last of those that stay, else a top-level one. A window whose last session
 >   ends is gone, not kept closed.
-> - Refused: `session lead`, `--op-id` and `--attach-pending`.
+> - Refused: `--op-id` and `--attach-pending`.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another
