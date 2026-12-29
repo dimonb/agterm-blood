@@ -191,18 +191,14 @@ priv fn rot_told(old: std.os.Fd) -> Option<u8> needs { std.sys.Unix, std.sys.Net
 
 /// A holder that takes a while to end once it is told to, and removes its socket last.
 priv fn rot_ends(old: std.os.Fd, path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log } {
-    if rot_told(old) is .None { return }
+    assert rot_told(old) is .Some(_)
     dm_sleep_backoff_ms(200u64)
     dm_unlink(path)
 }
 
-/// One that dies instead.
-priv fn rot_dies(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock } {
-    let made: Result<std.os.Fd, std.sys.IoError> = try mtt_holder(dir)
-    let .Ok(old) = move made else { return }
-    let _ = rot_told(old)
-    std.os.close_quiet(move old)
-}
+/// One that is a process of its own, listens at `path`, and dies of the first word it hears, which it leaves in `told`. Its
+/// socket stays. A caller without a word, who only looks, does not end it.
+priv const ROT_DIES: str = "use Socket; my ($$path, $$told) = @ARGV; socket(S, PF_UNIX, SOCK_STREAM, 0) or die; bind(S, sockaddr_un($$path)) or die; listen(S, 8) or die; while (accept(C, S)) { local $$/; my $$word = <C>; next unless length $$word; open(F, '>', $$told) or die; print F $$word; close F; exit 0 }"
 
 test "a session reopened after a final close starts a new shell once the old one is gone, and not before" {
     provide {
@@ -246,7 +242,7 @@ test "a session reopened after a final close starts a new shell once the old one
 test "a holder that died without a word leaves only its socket behind" {
     provide {
         NvSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.Log.Null,
-        std.tasks.Tasks = std.tasks.PoolTasks,
+        pty.PtySys,
     } {
         let dir: str = mtt_dir("died")?
         defer { let _ = ciot_remove_tree(dir) }
@@ -254,14 +250,19 @@ test "a holder that died without a word leaves only its socket behind" {
         assert zx_end(kp_dir(dir), name, false)
         std.os.close_quiet(mtt_holder(dir)?)
         assert fo_kind("${kp_dir(dir)}/${name}") is .Some(_) && zx_end(kp_dir(dir), name, false) && fo_kind("${kp_dir(dir)}/${name}") is .None
-        // Dead only after it was told. A Mac asks about the process, which is this one here and goes on.
-        if std.os.target_os() == 1u8 { return }
-        scope {
-            let worker = fork { rot_dies(dir) }
-            for _ in 0u64..2_000u64 { if fo_kind("${kp_dir(dir)}/${name}") is .None { dm_sleep_backoff_ms(1u64) } }
-            assert zx_end(kp_dir(dir), name, false) && fo_kind("${kp_dir(dir)}/${name}") is .None
-            std.tasks.Task.join_ok(move worker)
+        // Dead only after it was told.
+        let path: str = "${kp_dir(dir)}/${name}"
+        let holder: pty.Pty = pty.Pty.spawn("/usr/bin/perl", ["-e", ROT_DIES, path.clone(), "${dir}/told"], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        defer { let _ = pty.Pty.kill_and_close(move holder) }
+        let listens: bool = false
+        for _ in 0u64..5_000u64 {
+            if kp_connect(path) is .Some(fd) { std.os.close_quiet(move fd); listens = true; break }
+            dm_sleep_backoff_ms(1u64)
         }
+        assert listens && !std.sys.Fs.exists("${dir}/told")?
+        assert zx_end(kp_dir(dir), name, false) && fo_kind(path) is .None
+        let word: Vec<u8> = std.sys.Fs.read("${dir}/told")?
+        assert hd_frame(word.view_of(), 0u64) is .Some(f) && f.kind == HD_KILL
     }
 }
 
@@ -1015,10 +1016,10 @@ priv fn rot_make(used: str) -> Option<BtApp> needs { ui.WindowHost, std.sys.Rand
 priv fn rot_after(mut app: BtApp, mux: view BtMux, ids: [str], exits: bool) -> str needs { BtHost } {
     if exits {
         for id in ids {
-            let ti: u64 = tr_tab_index(app.wins[0u64].model.ws, app.wins[0u64].model.tree.sessions[snt_i(app, id)].tab) ?? 0u64
+            let ti: u64 = snt_tab(app, id)
             for pane in ly_tab_panes(app.wins[0u64].model.ws.tabs[ti]) { bt_close_pane_force(mut app, 1u64, pane, mux, FWT_S) }
         }
-    } else { let _ = agt_run(mut app, sl_request("session.close", ids, []), mux) }
+    } else { assert agt_run(mut app, sl_request("session.close", ids, []), mux).contains("\"ok\":true") }
     bt_sync_tree(mut app, mux, FWT_S)
     assert ctt_broken(app) == "" && app.wins[0u64].model.closed_in == "" && !app.wins[0u64].model.unasked
     fwt_at(app, 0u64)
