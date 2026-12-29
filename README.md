@@ -648,7 +648,8 @@ palette, or use the CLI:
   it is drawn, and not in the first half second after it came, moved or changed. When something else comes on screen under
   the question, as when the page closes, a pane is zoomed or the scratch terminal opens, it goes down with what was typed in
   it, and waits again. A question about one pane has no strip while the scratch terminal or a zoom hides that pane. Nor has
-  one that would lie over a page of this Mac: there the message that something waits shows over the page.
+  one that would lie over a pane with a page of this Mac, or one about the whole session while such a page has the
+  keyboard: there the message that something waits shows over the page.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
   no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
@@ -794,8 +795,8 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 it. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
 
 Web views lie above all that the app draws, so a page gets holes where a HUD, a message, a floating overlay or a strip of
-another Mac is over it. A click on the HUD or a message goes to the page, and with ⌘ to the link there. One on a strip is
-for the strip.
+another Mac is over it. A click on the HUD or a message goes to the page, and one with ⌘ on the HUD to the
+link there. One on a strip is for the strip.
 Behind a floating overlay a page is dimmed, and keys, clicks and drops do not reach it.
 
 Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
