@@ -15,6 +15,14 @@ priv const FR_REPLY_NS: u64 = 20_000_000_000u64
 /// How long a login may wait for an answer, as for Touch ID. The same as sshd gives it.
 priv const FR_LOGIN_NS: u64 = 120_000_000_000u64
 
+/// How long an ssh that carries files may take: as long as any login, and a second for each megabyte.
+priv fn fr_time_ns(bytes: u64) -> u64 { FR_LOGIN_NS + (bytes / BU_MEGABYTE) * 1_000_000_000u64 }
+
+/// How long one request may take: the login, and then the app there. And how much longer the app here waits for a helper, which
+/// may have to stop its ssh first and to say so.
+priv const FR_FETCH_NS: u64 = FR_LOGIN_NS + 30_000_000_000u64
+priv const FR_SPARE_NS: u64 = 60_000_000_000u64
+
 /// `s` as one word of a shell command.
 priv fn fr_quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
 
@@ -463,21 +471,60 @@ priv enum FrSays {
     Trying,
 }
 
-/// `false` when the app is gone or no longer waits for this.
-priv fn fr_report(socket: str, cmd: str, id: str, says: FrSays, text: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let state: str = match says { .Ok => "ok", .Failed => "failed", .Paused => "paused", .Waiting => "waiting", .Trying => "trying" }
-    let answer: str = fr_ask(socket, mn_request(cmd, "", [("id", id.clone()), ("state", state), ("text", text.clone())])) ?? ""
-    answer.starts_with("{\"ok\":true")
+/// What became of a report.
+@derive(Copy, Eq, Show)
+priv enum FrTaken {
+    Wanted,
+    /// The app is gone, or no longer waits for this.
+    Unwanted,
+    /// The app could not take it, as one that is too long.
+    Refused,
+    /// The app is there and gave no answer in time. It may be busy.
+    Silent,
 }
 
-/// `__fetch SOCKET ID COMMAND`: runs the ssh command and reports what it printed.
+priv fn fr_taken(answer: Option<str>, runs: bool) -> FrTaken {
+    let .Some(line) = answer else { return if runs { .Silent } else { .Unwanted } }
+    if line.starts_with("{\"ok\":true") { return .Wanted }
+    let why: str = match try std.json.Doc.parse(line) { .Ok(doc) => ca_str(doc.root(), "error") ?? "", .Err(_) => "" }
+    if why == RM_UNWATCHED { .Unwanted } else { .Refused }
+}
+
+priv fn fr_tell(socket: str, cmd: str, id: str, says: FrSays, text: str) -> FrTaken needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let state: str = match says { .Ok => "ok", .Failed => "failed", .Paused => "paused", .Waiting => "waiting", .Trying => "trying" }
+    let answer: Option<str> = fr_ask(socket, mn_request(cmd, "", [("id", id.clone()), ("state", state), ("text", text.clone())]))
+    let runs: bool = if answer is .Some(_) { true } else if kp_connect(socket) is .Some(fd) { std.os.close_quiet(move fd); true } else { false }
+    fr_taken(answer, runs)
+}
+
+/// Whether the app took it, and still waits for this.
+priv fn fr_report(socket: str, cmd: str, id: str, says: FrSays, text: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    fr_tell(socket, cmd, id, says, text) == .Wanted
+}
+
+/// What an ssh writes until it closes its output, for `most_ns` and `most` bytes at most. Whether it got to the end.
+priv fn fr_read_all(mut child: std.sys.IoChild, mut got: std.bytes.Bytes, most_ns: u64, most: u64) -> bool needs { std.sys.Clock } {
+    let until: u64 = std.sys.Clock.now() + most_ns
+    while got.len() <= most {
+        let now: u64 = std.sys.Clock.now()
+        if now >= until { return false }
+        let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, until - now)
+        match n { .Ok(count) => { if count == 0u64 { return true } }, .Err(_) => return false }
+    }
+    false
+}
+
+/// `__fetch SOCKET ID COMMAND`: runs the ssh command and reports what it printed, or after `FR_FETCH_NS` that nothing came.
 priv fn fr_fetch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     if words.len() < 3u64 { return 2u8 }
     let (ok, text) = try {
         let child: std.sys.IoChild = fr_shell(words[2u64])?
-        let out: std.sys.Output = child.close()?
-        let line: str = out.stdout.trim().clone()
-        if line.starts_with("{") { (true, line) } else { (false, fr_reason(out.stderr)) }
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        if fr_read_all(mut child, mut got, FR_FETCH_NS, std.u64.MAX) {
+            let line: str = std.text.from_utf8_lossy(got.view_of()).trim().clone()
+            let stderr: str = bu_stderr(move child)
+            if line.starts_with("{") { (true, line) } else { (false, fr_reason(stderr)) }
+        } else { child.abort(); (false, "no answer") }
     } catch { _ => (false, "cannot start ssh") }
     if fr_report(words[0u64], "remote.done", words[1u64], if ok { .Ok } else { .Failed }, text) { 0u8 } else { 1u8 }
 }
@@ -514,6 +561,7 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
             let open: bool = true
             let said: bool = false
             let silent: u64 = 0u64
+            let refuses: bool = false
             while open && wanted {
                 let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, fr_patience(said))
                 match n {
@@ -528,10 +576,15 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
                     if got.view_of()[i] != 0x0Au8 { continue }
                     let line: str = std.text.from_utf8_lossy(got.view_of()[from..i])
                     from = i + 1u64
-                    if !line.starts_with("{") || !wanted { continue }
-                    failures = 0u64
+                    if !line.starts_with("{") || !wanted || refuses { continue }
                     said = true
-                    wanted = fr_report(words[0u64], "remote.state", words[1u64], .Ok, line)
+                    // What the app was too busy to take, the next line says again.
+                    match fr_tell(words[0u64], "remote.state", words[1u64], .Ok, line) {
+                        .Wanted => { failures = 0u64 }
+                        .Unwanted => { wanted = false }
+                        .Refused => { refuses = true; open = false }
+                        .Silent => {}
+                    }
                 }
                 if from > 0u64 {
                     let rem: u64 = got.len() - from
@@ -545,20 +598,20 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
                 match more { .Ok(n) => { if n == 0u64 { break } }, .Err(_) => break }
             }
             let heard: str = std.text.from_utf8_lossy(err.view_of())
-            why = if silent > 0u64 && heard.trim().is_empty() { "no answer for ${silent / 1_000_000_000u64} seconds" } else { fr_reason(heard) }
+            why = if refuses { "the report of the host cannot be read" } else if silent > 0u64 && heard.trim().is_empty() { "no answer for ${silent / 1_000_000_000u64} seconds" } else { fr_reason(heard) }
             refused = !said && fr_refused(heard)
             child.abort()
         } catch { _ => {} }
-        if !wanted || !fr_report(words[0u64], "remote.state", words[1u64], if refused { .Paused } else { .Failed }, why) || refused { return 0u8 }
+        if !wanted || fr_tell(words[0u64], "remote.state", words[1u64], if refused { .Paused } else { .Failed }, why) == .Unwanted || refused { return 0u8 }
         failures += 1u64
         let left: u64 = fr_delay_ms(failures)
         while left > FR_ASK_MS {
             dm_sleep_backoff_ms(FR_ASK_MS)
             left -= FR_ASK_MS
-            if !fr_report(words[0u64], "remote.state", words[1u64], .Waiting, "") { return 0u8 }
+            if fr_tell(words[0u64], "remote.state", words[1u64], .Waiting, "") == .Unwanted { return 0u8 }
         }
         dm_sleep_backoff_ms(left)
         // Another watcher may have taken over meanwhile.
-        if !fr_report(words[0u64], "remote.state", words[1u64], .Trying, "") { return 0u8 }
+        if fr_tell(words[0u64], "remote.state", words[1u64], .Trying, "") == .Unwanted { return 0u8 }
     }
 }

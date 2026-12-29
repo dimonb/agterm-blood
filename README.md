@@ -612,7 +612,8 @@ palette, or use the CLI:
   screen under a panel with ssh's own message. It connects again by itself after 1, 2, 4, 8 and 16 seconds, then every
   30, and after eight failures about every five minutes; when the display wakes or the network changes, at once. So does
   any key, a click on the panel or right-click ▸ Retry Connection. A pane that alone lost its connection comes back at
-  that Mac's next report, some ten seconds later. `tree` has the same under `presentation`.
+  that Mac's next report, some ten seconds later. `tree` has the same under `presentation`. A login that is under way is
+  never started a second time beside the first. A connection that says nothing for 80 seconds is made anew.
 - When the ssh agent refuses to sign, as after a declined Touch ID prompt or one it gave up waiting for, nothing is
   tried again until you ask. A prompt nobody answers for two minutes counts as a lost link and is tried again on the
   schedule. When only the own login of one pane or overlay was refused, the others go on, but that Mac is not told of
@@ -627,7 +628,8 @@ palette, or use the CLI:
   companion's copy and the scratch terminal, which shows and hides in both places. A tint given with it is this Mac's own.
   `session restart` ends and starts the shell there and wants the pane named, with `--pane left|right` or `--pane-id`; the
   pane here connects again at once and takes the lead. All of this needs the connection: nothing starts here instead, and
-  when that Mac gave no answer a message says that nobody knows whether it was done. Nothing is asked twice.
+  when that Mac gave no answer a message says that nobody knows whether it was done. Nothing is asked twice, and nothing
+  waits longer than five minutes for an answer.
 - A question (`ask open`) or a picker (`pick open`) for a session shows on the attached Mac that leads the pane it is about,
   or the main pane when it is about the session, and says "Asked by HOST" there. Where no attached Mac leads, the first one
   that attached the session has it, and when the pane is used on its own Mac it stays there. An open one follows the lead,
@@ -654,6 +656,8 @@ palette, or use the CLI:
   terminal and the split waits for a later report, so that no terminal comes in front and gets keys meant for the page. A
   scratch terminal that you ask for there comes at once, unless you used the page since, and a new split then opens beside
   the page without the keyboard. A page of that Mac that you type in is hidden or closed by it only after a pause of as long.
+  When that Mac ends the pane or the session under your page, what you type in the next second and a half goes to no
+  terminal; a click or a shortcut ends that at once.
 - One Mac has at most 16 questions and pickers open here. One whose request is over 128 KB stays on its Mac.
 - In `tree` a question or picker has `remote` where it was asked and `replica` where it shows, with `waiting` while it has
   no place there yet. A pane has `remote` when the next one goes elsewhere, and a session has `presenters`, the rows on
