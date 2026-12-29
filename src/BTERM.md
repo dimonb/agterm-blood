@@ -54,8 +54,8 @@ blood build --dev bterm.main -o /tmp/bterm
 | `theme_data.blood` | `TD_` | The collection's themes, written by `tools/themes.py` |
 | `theming.blood` | `th_` | Which theme is on screen: the config's, the system's appearance, the theme list's preview; the fonts to pick from |
 | `layout.blood` | `ly_` | Pure arena-backed split-tree and tab workspace state machine keyed by stable IDs |
-| `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, renderer, and Ghostty importer |
-| `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and Ghostty config discovery |
+| `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, and renderer |
+| `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and the import from Ghostty |
 | `redact.blood` | `dm_` | Stdio helpers and URL redaction for logs |
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
 | `transport.blood` | `dm_` / `bt_` | Local PTY launch, `OSC 7` CWD decoding, and shell-integration setup |
