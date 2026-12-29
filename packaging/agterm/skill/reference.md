@@ -2681,8 +2681,9 @@ Chords are spelled in Latin. A layout that cannot type ASCII (Russian, Greek) ma
 physical key position; any other layout matches the character it types, and a chord holding `cmd` the
 character it types while Command is held, as the menu does (on Dvorak - QWERTY ⌘, `cmd+d` is the QWERTY D key).
 
-Custom-command tokens. `{AGT_X}` becomes `"${AGT_X}"` in the `/bin/sh -c` line, whatever quotes it stands in, so
-its value is always one word and never read as shell; `${AGT_X}` stays as written. A remote host can set the
+Custom-command tokens. `{AGT_X}` becomes `"${AGT_X}"` in the `/bin/sh -c` line, bare, inside `"…"` or inside
+`'…'`, so its value is always one word and never read as shell; `${AGT_X}` stays as written. A command with `{AGT_X}`
+inside `$(…)`, backticks or `$'…'` is refused with a diagnostic: use `"$AGT_X"` there. A remote host can set the
 session title (OSC) and working directory (OSC 7), so `AGT_SESSION_NAME`, `AGT_SESSION_PWD` and `AGT_SELECTION`
 are untrusted: a line that hands one on to another shell (`eval`, `sh -c`, `ssh`) has to quote it for that one.
 For a selection as several words use `$AGT_SELECTION` without quotes:
