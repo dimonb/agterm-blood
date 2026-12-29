@@ -52,7 +52,9 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Accepted but not acted on yet: `font` with a target, window or pane. Refused: `--op-id` and
 >   `--attach-pending`.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
-> - `pick open --session` opens on this Mac only, also when another Mac shows the session.
+> - An overlay, program or page, of a session that another Mac shows opens on the session's own Mac only. A `--sound` plays
+>   there too, and `--follow` raises no window on another Mac. A picker for another Mac waits there until its user works in
+>   a session of this one.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another
 >   Mac follows no links between markdown files and takes no dropped files.
 > - `text` in `htmlOverlays` has no `language`.

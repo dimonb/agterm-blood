@@ -1,7 +1,8 @@
 /// The other side of `work.blood`: questions and pickers of another Mac that this one shows, over the rows attached from it.
 /// The host's listing says which there are. A new one opens when its place is free, one that is not listed any more is taken
 /// down, and what the user answered goes to the host. They are read by the same rules as those of a script here, each says
-/// which Mac asks, and none comes up while the user types.
+/// which Mac asks, and none comes up while the user types. A picker has no place of its own, so it also waits until the user
+/// works in a session of the same host: what is typed on after a pause cannot go to another Mac than the one it was meant for.
 namespace bterm
 
 /// The most open questions of one host; more are refused, so that it cannot bury this Mac in dialogs.
@@ -19,6 +20,8 @@ priv struct WoTask {
     priv daemon: str,
     priv args: str,
     priv shown: bool = false,
+    /// The user was told that it waits.
+    priv told: bool = false,
     /// What the host is told of it, "" while the user has done nothing. It is said until the host lists it no more.
     priv given: str = "",
 }
@@ -44,7 +47,7 @@ priv fn wo_heard(mut app: BtApp, host: str, root: std.json.DocNode, up: bool, mu
                 args: match e.get("args") { .Some(a) => a.encode(), .None => "" },
             }
             if kind is .None || next.len() >= WO_MAX || task.args.len() > WK_MAX_BYTES || (!task.daemon.is_empty() && !rm_name_ok(task.daemon)) { task.given = wo_refusal(task) }
-            for t in app.agent.remote.hosts[h].tasks { if t.id == id && t.offer == offer { task.shown = t.shown; task.given = t.given.clone() } }
+            for t in app.agent.remote.hosts[h].tasks { if t.id == id && t.offer == offer { task.shown = t.shown; task.told = t.told; task.given = t.given.clone() } }
             next.push(move task)
         }
     }
@@ -119,8 +122,8 @@ priv fn wo_pane(m: BtWinModel, si: u64, daemon: str) -> Option<PaneId> {
     .None
 }
 
-/// Whether the user is typing in a window, so that nothing may take the keys. The quick terminal counts too: a question makes
-/// it go away.
+/// Whether the user is typing in a window, so that nothing may take the keys. The quick terminal counts too: a question over
+/// the window makes it go away.
 priv fn wo_typing(app: BtApp, now_ns: u64) -> bool needs { ui.WindowHost } {
     for win in app.wins {
         let acted: u64 = win.model.follow.acted_ns
@@ -141,8 +144,7 @@ priv fn wo_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
                 if wo_find(app, host, id) is .Some(_) { continue }
                 app.agent.remote.hosts[h].tasks[k].shown = false
             }
-            let holds: bool = app.agent.remote.hosts[h].holds
-            match wo_open(mut app, host, holds, app.agent.remote.hosts[h].tasks[k].clone(), mux, now_ns) {
+            match wo_open(mut app, h, k, mux, now_ns) {
                 .Some(true) => { app.agent.remote.hosts[h].tasks[k].shown = true }
                 .Some(false) => { app.agent.remote.hosts[h].tasks[k].given = wo_refusal(app.agent.remote.hosts[h].tasks[k]) }
                 .None => {}
@@ -151,35 +153,47 @@ priv fn wo_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
     }
 }
 
-/// Shows one question. `.Some(false)` when it cannot be shown here, `.None` when it has to wait. As in agterm one whose
-/// place is taken goes back to its host, unless that `holds` its questions, and so does one of the `gui` style whose session
-/// is not on screen. A picker waits.
-priv fn wo_open(mut app: BtApp, host: str, holds: bool, t: WoTask, mux: view BtMux, now_ns: u64) -> Option<bool> needs { BtHost } {
+/// Shows the task `k` of the host `h`. `.Some(false)` when it cannot be shown here, `.None` when it has to wait. As in agterm
+/// a question whose session has one already goes back to its host, unless that `holds` its questions, and one of the `gui`
+/// style waits until its session is on screen. The request is read only when there is a place for it.
+priv fn wo_open(mut app: BtApp, h: u64, k: u64, mux: view BtMux, now_ns: u64) -> Option<bool> needs { BtHost } {
+    let host: str = app.agent.remote.hosts[h].host.clone()
+    let t: WoTask = app.agent.remote.hosts[h].tasks[k].clone()
     let rows: Vec<(u64, u64)> = wo_rows(app, host, t.session)
     if rows.is_empty() { return .None }
-    let at: Option<(u64, u64, PaneId)> = .None
+    let (at, best): (Option<(u64, u64, PaneId)>, u64) = (.None, 0u64)
     for r in rows {
         let .Some(pane) = wo_pane(app.wins[r.0].model, r.1, t.daemon) else { continue }
-        if at is .None || wo_leads(app.wins[r.0].model, pane) { at = .Some((r.0, r.1, pane)) }
+        // The one that leads, else one on screen, else the first.
+        let rank: u64 = if wo_leads(app.wins[r.0].model, pane) { 3u64 } else if ak_on_screen(app.wins[r.0].model, r.1) { 2u64 } else { 1u64 }
+        if rank > best { best = rank; at = .Some((r.0, r.1, pane)) }
     }
     let .Some((wi, si, pane)) = at else { return .Some(false) }
+    let m: view BtWinModel = app.wins[wi].model
+    let sid: str = m.tree.sessions[si].id.clone()
+    let asks: bool = m.tree.sessions[si].ask is .Some(_) || (m.ask is .Some(a) && a.session == sid)
+    if !(t.kind is .Pick) && asks { return if app.agent.remote.hosts[h].holds { .None } else { .Some(false) } }
+    if !(t.kind is .Ask) {
+        let active: Option<u64> = tr_active_session(m.tree, m.ws)
+        let near: bool = active is .Some(i) && m.dash is .None && m.tree.sessions[i].far is .Some(f) && f.host == host
+        let seen: bool = ak_on_screen(m, si) && (t.daemon.is_empty() || tr_pane_shown(m.ws, m.tree.sessions[si], pane))
+        if !(if t.kind is .Pick { near } else { seen }) {
+            if !t.told {
+                let (win_id, name): (u64, str) = (m.win_id, sb_session_label(m, m.tree.sessions[si]))
+                app.agent.remote.hosts[h].tasks[k].told = true
+                bt_set_toast(mut app, win_id, "${ch_truncate_utf8(host, 60u64)} asks something in ${ch_truncate_utf8(name, 60u64)}", now_ns)
+            }
+            return .None
+        }
+        if !(m.overlay is BtOverlay.None) || m.ask is .Some(_) || m.pick is .Some(_) || app.wins.any(|w| w.model.is_quick && w.model.is_focused) { return .None }
+    }
+    if (!(t.kind is .Ask) || tr_active_session(m.tree, m.ws) == .Some(si)) && wo_typing(app, now_ns) { return .None }
     let .Ok(doc) = (try std.json.Doc.parse(t.args)) else { return .Some(false) }
     let note: WkNote = WkNote { from: host.clone() }
-    let m: view BtWinModel = app.wins[wi].model
-    let front: bool = tr_active_session(m.tree, m.ws) == .Some(si)
-    let free: bool = m.overlay is BtOverlay.None && m.ask is .None && m.pick is .None
-    let taken: bool = match t.kind {
-        .Pick => false,
-        .Gui => m.ask is .Some(_) || m.pick is .Some(_) || !front || m.zoom is .Some(_) || m.dash is .Some(_),
-        .Ask => m.tree.sessions[si].ask is .Some(_),
-    }
-    if taken { return if holds { .None } else { .Some(false) } }
-    if (front || t.kind is .Pick) && wo_typing(app, now_ns) { return .None }
     if t.kind is .Pick {
         let .Ok((read, rows)) = pk_parse(doc.root(), t.id, now_ns) else { return .Some(false) }
-        if !free { return .None }
         // The host ends it when its time is up.
-        let pick: BtPick = BtPick { session: m.tree.sessions[si].id.clone(), until_ns: 0u64, note, prompt: dm_sanitize_line_bounded(read.prompt, PK_TEXT_MAX, true), ..read.clone() }
+        let pick: BtPick = BtPick { session: sid, until_ns: 0u64, note, came_ns: std.num.max(now_ns, 1u64), prompt: dm_sanitize_line_bounded(read.prompt, PK_TEXT_MAX, true), ..read.clone() }
         pk_show(mut app, wi, move pick, rows.clone(), doc.root(), mux, now_ns)
         return .Some(true)
     }
@@ -189,8 +203,7 @@ priv fn wo_open(mut app: BtApp, host: str, holds: bool, t: WoTask, mux: view BtM
     ask.note = note
     if !t.daemon.is_empty() { ask.pane = .Some(pane) }
     if t.kind is .Gui {
-        if !free { return .None }
-        ask.session = m.tree.sessions[si].id.clone()
+        ask.session = sid
         ak_over_window(mut app, wi, move ask, mux, now_ns)
     } else { app.wins[wi].model.tree.sessions[si].ask = .Some(move ask) }
     app.wins[wi].model.dirty = true
@@ -210,6 +223,15 @@ priv fn wo_plain(mut a: AkAsk) {
         c.label = dm_sanitize_line_bounded(c.label, PK_TEXT_MAX, false)
         c.subtitle = dm_sanitize_line_bounded(c.subtitle, AK_MAX_CONTEXT, false)
     }
+    let text: str = std.text.with_capacity(a.field.value.len())
+    let i: u64 = 0u64
+    while i < a.field.value.len() {
+        let d = std.text.decode_char(a.field.value, i)
+        if d.len == 0u64 { break }
+        i += d.len
+        if !dm_is_bidi_control(d.c) { std.text.push_char(mut text, d.c) }
+    }
+    if text != a.field.value { a.field.set(text) }
 }
 
 /// What this Mac tells `host`: its rows, the panes it leads in them, and what the user did with the host's questions.
@@ -277,7 +299,11 @@ priv fn wo_push(mut app: BtApp) {
 /// When a question that waits for the user to stop typing may come up.
 priv fn wo_due_ns(app: BtApp, now_ns: u64) -> Option<u64> {
     let waits: bool = app.agent.remote.hosts.any(|h| h.tasks.any(|t| !t.shown && t.given.is_empty()))
-    if !waits { return .None }
+    if waits { wo_quiet_ns(app, now_ns) } else { .None }
+}
+
+/// When the user will have typed nothing for long enough, `.None` when that is so by now.
+priv fn wo_quiet_ns(app: BtApp, now_ns: u64) -> Option<u64> {
     let due: Option<u64> = .None
     for w in app.wins {
         let at: u64 = w.model.follow.acted_ns + WO_QUIET_NS
