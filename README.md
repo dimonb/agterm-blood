@@ -38,6 +38,13 @@ State and the socket live in `~/Library/Application Support/agterm-blood`; setti
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
 another file. A second instance on the same directory refuses to start.
 
+`keymap.conf`, `hooks.conf`, `remotes.conf` and `restore-denylist.conf` are read from `~/.config/agterm-blood`, or `config/`
+inside `AGTERM_BLOOD_STATE_DIR`. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
+another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
+it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
+is not plugged in, or has neither `keymap.conf` nor `hooks.conf`, all four files of the default one are used, and the
+diagnostics say so. While the app runs it looks again at each reload of these files or of `config.toml`, and before it opens one to edit.
+
 ## Linux x86-64 (experimental)
 
 With the pinned Blood compiler and matching standard library described above:
@@ -700,11 +707,13 @@ nothing to act on, such as Close Split without a split, and dims the others: pic
 Cmd+Backspace, Cmd+Left and Cmd+Right erase the line and go to its ends; Opt+Backspace, Opt+Left and Opt+Right
 do the same by words. The bytes are the ones Ghostty sends. `[keys]` in `config.toml` rebinds them.
 
-`keymap.conf` and `hooks.conf` in `~/.config/agterm-blood` (`config/` inside `AGTERM_BLOOD_STATE_DIR` when that is
-set) use agterm's formats: `map`, `command`, alternatives with `|`, sequences such as `ctrl+a>g`, `--repeat`,
-`--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, and `on <kind> <shell line>`. The first launch writes
-a `keymap.conf` of comments, with every action and its key; a file that is there is never touched. `agtermctl keymap reload`
-and `hooks reload` apply an edit. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
+`keymap.conf` and `hooks.conf` in the config directory use agterm's formats: `map`, `command`, alternatives with `|`,
+sequences such as `ctrl+a>g`, `--repeat`, `--error-hud`, `--error-pane`, `global-hotkey` for the quick terminal, `open` for
+clicked files, and `on <kind> <shell line>`. The first launch writes both as comments, with every action and its key and every
+kind of event; a file that is there is never touched.
+**File ▸ Edit Keymap…**, **Edit Hooks…** and **Edit Remotes…**, also in the palette, open the file in `$VISUAL`, `$EDITOR` or
+`vi`, as your login shell sets them, over the session on screen, and the end of the editor applies it. `agtermctl keymap reload`
+and `hooks reload` apply an edit made elsewhere. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
 was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
@@ -721,6 +730,19 @@ do not.
 the second pane, and the other one turns it. Over the scratch terminal both only hide that, and an overlay over the whole
 session stops them, with a message; `session.split` acts under either. A double click on the divider makes both panes the same size. `session.swap` and
 **Swap Panes** leave the divider where it is and, while one pane is hidden, the other one on screen.
+
+`open *.md,Makefile [--error-hud …] <shell line>` runs a command of your own on ⌘-click in place of the page that the app
+would show for the file: an image, markdown, HTML, a PDF or text. A selector is an extension, in any case, or a whole file name,
+which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
+with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
+a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
+overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line, and so does a file on another Mac. Each run is the event
+`opener.run`, also for hooks, and `keymap list` has the lines.
+
+Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
+`com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other
+apps and when the app quits; after a crash the app's layout stays. With `keyboard_layout_mode = "lock"`, as at first, a switch to
+another layout inside the app is undone at once; with `"switch-on-focus"` it stays until you leave the app.
 
 ⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
 
@@ -788,8 +810,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   length of the text of a HUD.
 - With no window open and a global hotkey set, the quick terminal starts its shell at once, at home, and keeps it for its next
   show.
-- `open` lines in `keymap.conf`. The action `attach_remote_attention`. The hook
-  kind `opener.run`.
+- The action `attach_remote_attention`. `open` lines for a file on another Mac.
 - No question is ever held for a phone. As in agterm without a paired one, `ask.agent` is checked and then answers `not
   presented`, and the agent asks in its terminal.
 - A copied companion runs the same command lines; ids of the original session inside them stay as they are.
