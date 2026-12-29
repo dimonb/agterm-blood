@@ -1,0 +1,114 @@
+/// The size of the text in one terminal. ⌘+, ⌘− and `font.inc` change the terminal they are for and no other, as in agterm;
+/// the size in the settings is what all others have. That of a session's first pane is saved with the session, and a split,
+/// a scratch terminal and an overlay start from it. Theirs last as long as they do.
+namespace bterm
+
+/// The size in the settings.
+priv fn fz_base(cfg: BtConfig) -> f32 { ch_clamp_f32(cfg.font_size, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32()) }
+
+/// The own size of the session's first pane, 0 for that of the settings.
+priv fn fz_first(s: TrSession) -> f32 { if s.panes.is_empty() { 0.0 } else { s.panes[0u64].font } }
+
+/// A saved size, or 0 when it is none.
+priv fn fz_saved(size: f64) -> f32 { if size >= CFG_MIN_FONT_SIZE && size <= CFG_MAX_FONT_SIZE { size.to_f32() } else { 0.0 } }
+
+/// The own size of `pane`, 0 for that of the settings. The quick terminal has no session.
+priv fn fz_own(m: BtWinModel, pane: PaneId) -> f32 {
+    for s in m.tree.sessions {
+        for p in s.panes { if p.pane == pane { return p.font } }
+        for c in s.covers { if c.pane == pane { return c.font } }
+    }
+    if m.is_quick { m.quick_font } else { 0.0 }
+}
+
+/// The size `pane` has. A sized dashboard shows it with another one for a while.
+priv fn fz_size(m: BtWinModel, cfg: BtConfig, pane: PaneId) -> f32 {
+    let own: f32 = fz_own(m, pane)
+    if own > 0.0 { own } else { fz_base(cfg) }
+}
+
+priv fn fz_metrics(app: BtApp, wi: u64, pane: PaneId) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    bt_metrics_at(app.wins[wi].sh, app.cfg, fz_size(app.wins[wi].model, app.cfg, pane), app.wins[wi].reg_face, app.is_headless)
+}
+
+/// Measures every terminal of the window anew, each at its own size.
+priv fn fz_apply(mut win: BtWin, cfg: BtConfig, is_headless: bool) needs { ui.WindowHost } {
+    // Few sizes for many panes.
+    let known: Vec<(f32, ui.terminal.CellMetrics)> = Vec.new<(f32, ui.terminal.CellMetrics)>()
+    for pi in 0..win.model.panes.len() {
+        let size: f32 = fz_size(win.model, cfg, win.model.panes[pi].id)
+        let at: Option<u64> = .None
+        for k in 0..known.len() { if known[k].0 == size { at = .Some(k) } }
+        if at is .None { known.push((size, bt_metrics_at(win.sh, cfg, size, win.reg_face, is_headless))) }
+        win.model.panes[pi].state.set_metrics(known[at ?? known.len() - 1u64].1, size)
+        win.model.panes[pi].state.dirty = true
+    }
+}
+
+/// Gives `pane` its own size, 0 for that of the settings.
+priv fn fz_put(mut m: BtWinModel, pane: PaneId, size: f32) {
+    for i in 0..m.tree.sessions.len() {
+        for k in 0..m.tree.sessions[i].panes.len() { if m.tree.sessions[i].panes[k].pane == pane { m.tree.sessions[i].panes[k].font = size; return } }
+        for k in 0..m.tree.sessions[i].covers.len() { if m.tree.sessions[i].covers[k].pane == pane { m.tree.sessions[i].covers[k].font = size; return } }
+    }
+    if m.is_quick { m.quick_font = size }
+}
+
+/// The text of `pane` one point larger or smaller; `dir` 0 goes back to the size in the settings.
+priv fn fz_step(mut app: BtApp, wi: u64, pane: PaneId, dir: i32, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let now: f32 = fz_size(app.wins[wi].model, app.cfg, pane)
+    let next: f32 = if dir == 0i32 { 0.0 } else { bt_round_2(ch_clamp_f32(now + dir.to_f32(), CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32())) }
+    fz_put(mut app.wins[wi].model, pane, next)
+    // A sized dashboard puts its cells back at their own size when it closes.
+    if app.wins[wi].model.dash is .Some(d) && d.panes.contains(pane) && !(d.font is .Untouched) { return }
+    let size: f32 = fz_size(app.wins[wi].model, app.cfg, pane)
+    let metrics: ui.terminal.CellMetrics = fz_metrics(app, wi, pane)
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    app.wins[wi].model.panes[pi].state.set_metrics(metrics, size)
+    app.wins[wi].model.panes[pi].state.dirty = true
+    app.wins[wi].model.dirty = true
+    let win_id: u64 = app.wins[wi].model.win_id
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+/// ⌘+, ⌘− and ⌘0: the terminal with the focus. A dashboard does not move that, whichever cell is lit.
+priv fn fz_focused(mut app: BtApp, win_id: u64, dir: i32, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if ly_active_pane(app.wins[wi].model.ws) is .Some(pane) { fz_step(mut app, wi, pane, dir, mux, now_ns) }
+}
+
+/// `font.inc`, `font.dec` and `font.reset`. A page in the terminal's place zooms instead, and all pages with it.
+priv fn fz_command(mut app: BtApp, to: str, args: std.json.DocNode, dir: i32, mux: view BtMux, now_ns: u64) -> CaRes needs { BtPaneHost, std.sys.Fs } {
+    let at: CaAt = match ca_resolve(app, false, to, ca_str(args, "window")) { .Ok(a) => a, .Err(e) => return .Fail(e.clone()) }
+    let (id, win_id): (str, u64) = (app.wins[at.wi].model.tree.sessions[at.i].id.clone(), app.wins[at.wi].model.win_id)
+    let pane: PaneId = match ca_pane(app.wins[at.wi].model, at.i, args, .Main) {
+        .Ok(p) => p,
+        .Err(e) => return .Fail(if ca_str(args, "pane") == .Some("scratch") { "session has no scratch terminal" } else { e.clone() }),
+    }
+    if pg_hides(app.wins[at.wi].model.tree.sessions[at.i], ca_str(args, "pane") ?? "") { pg_zoom(mut app, win_id, dir, mux, now_ns); return .Id(id) }
+    if bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) is .None { return .Fail("session not realized") }
+    fz_step(mut app, at.wi, pane, dir, mux, now_ns)
+    .Id(id)
+}
+
+/// Every terminal has the size of the settings again, also when its window is opened again or its session comes back.
+priv fn fz_clear(mut app: BtApp) {
+    for wi in 0..app.wins.len() {
+        app.wins[wi].model.quick_font = 0.0
+        for i in 0..app.wins[wi].model.tree.sessions.len() {
+            for k in 0..app.wins[wi].model.tree.sessions[i].panes.len() { app.wins[wi].model.tree.sessions[i].panes[k].font = 0.0 }
+            for k in 0..app.wins[wi].model.tree.sessions[i].covers.len() { app.wins[wi].model.tree.sessions[i].covers[k].font = 0.0 }
+        }
+    }
+    for k in 0..app.agent.closed.len() { for i in 0..app.agent.closed[k].sessions.len() { app.agent.closed[k].sessions[i].font = 0.0f64 } }
+    for k in 0..app.agent.recent.len() { for i in 0..app.agent.recent[k].saved.sessions.len() { app.agent.recent[k].saved.sessions[i].font = 0.0f64 } }
+}
+
+priv fn fz_told(m: BtWinModel, own: f32) -> f64 { (if own > 0.0 { own } else { fz_base(m.cfg) }).to_f64() }
+
+/// The sizes in `tree`: that of the first pane, and those of the split and the scratch terminal where there are.
+priv fn fz_node(mut w: std.json.Writer, m: BtWinModel, s: TrSession) {
+    w.field_f64("fontSize", fz_told(m, fz_first(s)))
+    if s.panes.len() > 1u64 { w.field_f64("splitFontSize", fz_told(m, s.panes[1u64].font)) }
+    if tr_cover_of(s, .Scratch) is .Some(k) { w.field_f64("scratchFontSize", fz_told(m, s.covers[k].font)) }
+}
