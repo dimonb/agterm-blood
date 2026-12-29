@@ -580,7 +580,7 @@ path of that file is pasted; the files are in `~/Library/Caches/agterm-blood/pas
 later, at the next such paste.
 
 A drop goes to the pane under the pointer and leaves the keyboard where it was. A question, a palette, the dashboard, a
-page's title strip and the find bar let no drop through.
+page's title strip and the find bar let no drop through. What a page does with one is under [Pages](#pages).
 
 Text of several lines, or with control characters, is pasted with ⌘V or a right click only after a question. A drop asks
 only when the program has no bracketed paste, since the text would run at once; `session.paste` refuses it then. Without
@@ -616,9 +616,9 @@ or a PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for 
 without a line only the end is read, so it may have any length. Any other file is only selected in Finder. A clicked
 HTML file shows only what is in it: no scripts, no other files, no network.
 
-A path in plain text ends at a space; one with spaces can be linked with OSC 8. While the find bar is open, only web
-addresses, `path:line` and OSC 8 links to the web or to a `file:` can be clicked. A file link in a session of another Mac
-opens nothing yet: the file is there. Links in an overlay's program or in the quick terminal only select a file in Finder
+A path in plain text ends at a space; one with spaces can be linked with OSC 8. A link under the find bar cannot be
+clicked, nor a plain path right beside a narrow one. A file link in a session of another Mac opens nothing yet: the file
+is there. Links in an overlay's program or in the quick terminal only select a file in Finder
 or go to the browser.
 
 ## Programs and the clipboard
@@ -660,6 +660,13 @@ that `--target` names, in its first terminal, or with `--pane right` or `scratch
 scratch terminal or overlay starts from it. ⌘0 and `reset` go back to the size in the settings. A change of that one, and Reload
 Config, give it to every terminal, those of closed windows too.
 
+Files never reach a page from a drop or a paste, since its script could read them. Two options allow it. With `--html`,
+`--js` and `--accept-files` the page gets the paths, never the contents: an `agterm:files` event whose `detail` has
+`paths`, `kind` (`drop` or `paste`) and, for a drop, `x` and `y`; a picture without text is saved like one pasted into a
+terminal. With `--url`, `--js`, `--chromeless` and `--file-drops` a drop goes to the page as in a browser, contents and all,
+so only for a site you trust; a pasted file stays refused. One way is left that the app cannot close: when a script asks for the
+clipboard after a click, WebKit shows a small Paste menu of its own, and choosing it gives the page what was copied, files too.
+
 A page can also be a session or a companion of its own, or sit at the bottom of the sidebar. Those are saved: a
 relaunch loads them again from their file or address.
 
@@ -682,8 +689,25 @@ Esc closes picture and PDF pages too. HTML pages, web addresses and page session
 page, ⌘. does the same, ahead of any `keymap.conf` line for it; a markdown page session keeps ⌘. for its list and Find.
 ⌘F over any page never searches the terminal behind it.
 
-A followed log shows at most the last 2 MB of its file. Markdown shows png, jpg, gif and webp pictures from the file's
-own folder; any other picture is its description.
+A followed log shows at most the last 2 MB of its file. Its bar says `first line clipped` when all of that is the end of
+one line, `waiting for file` while the file is missing, and `unreadable data` when it is no text; the page keeps what it
+showed, over a reload too, and goes on once it can. `tree` has the same as `clipped`, `waiting` and `unreadable`.
+
+Code has syntax colors from the theme, in text pages, in diffs and in the fences of markdown (`src/colors.blood`): Swift,
+Python, Rust, JavaScript, TypeScript, JSX and TSX, C, C++ and Objective-C, Kotlin, SQL, shell, JSON, YAML, TOML and INI, Blood,
+and, less exactly, Go, Java, C#, PHP, Ruby, R and GraphQL. These stay plain, since the lexer does not know them: CSS, SCSS and
+LESS, HTML, XML and property lists, Lua, Perl, Visual Basic, WebAssembly text, Dockerfiles and makefiles. So does a text over
+256 KB, one with a great many colored pieces, and one with colors of its own from a program.
+
+Markdown shows png, jpg, gif and webp pictures from the file's own folder, and looks for up to 256 of them; any other picture
+is its description. Its `<details>` sections fold (`src/folds.blood`); other raw HTML shows as text, and a comment that stands by
+itself not at all. With over 128 KB of raw HTML in a file all of it shows as text. Find, the list and
+`[` and `]` open the sections they lead into.
+
+A link in a markdown page opened with `--navigation`, or by a click in a terminal, opens another markdown file in the same page
+(`src/trail.blood`): one named relative to the file on screen, and really in the folder of the first file or below it. Back and
+Forward are in the strip, and in `session overlay navigate`. `session overlay reload` goes back to the first file;
+`--current` reads the one on screen again. From a file right in `/` or the home folder no link opens another.
 
 ## Dashboard
 
@@ -819,10 +843,10 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
-- Files and pictures pasted into or dropped on a session of another Mac.
-- Files dropped on a page, `--width` and `--height`; `--diff` (a `.diff` or `.patch` file opens with
-  `--text`), syntax colors. Italic text and bold code in an info line look like the rest: `ui`
-  has no such fonts.
+- Files and pictures pasted into or dropped on a session of another Mac, or on a page that it shows. In a markdown page of
+  another Mac, links to other files do nothing.
+- `--width` and `--height` of a page; `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold
+  code in an info line look like the rest: `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
   `command` with arguments.
 - `agbloodctl` refuses `session lead`, `--op-id` and `--attach-pending`.

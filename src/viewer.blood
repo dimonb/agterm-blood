@@ -3,7 +3,7 @@
 /// stays off.
 namespace bterm
 
-/// How many lines of a log show at first: change with `log_end` in native.m.
+/// How many lines of a log show at first: change with `kLogLines` in native.m.
 priv const VW_TAIL: u64 = 5000u64
 /// How much of a log's end is read.
 priv const VW_LOG_BYTES: u64 = 2_097_152u64
@@ -29,6 +29,11 @@ priv struct VwState {
     priv mark: u64 = 0u64,
     priv waiting: bool = false,
     priv unreadable: bool = false,
+    /// All that shows of the log is the end of one line, longer than what is read of it.
+    priv clipped: bool = false,
+    /// Of a markdown page: the numbers of the open sections, once it told, and how far down it is scrolled.
+    priv folds: Option<str> = .None,
+    priv y: f64 = 0.0f64,
 }
 
 @derive(Copy, Eq)
@@ -41,6 +46,9 @@ priv fn vw_form(p: PgPage) -> VwForm {
     if name.ends_with(".jsonl") || name.ends_with(".ndjson") { return .Jsonl }
     if name.ends_with(".csv") { .Csv } else if name.ends_with(".tsv") { .Tsv } else { .Plain }
 }
+
+/// How the lines of a log are read: a log of records has a text in each line, and no other kind counts there.
+priv fn vw_log_form(p: PgPage) -> VwForm { if vw_form(p) == .Jsonl { .Jsonl } else { .Plain } }
 
 /// The two counts of a hunk header `@@ -a,b +c,d @@`, which says how many lines of it follow.
 priv fn vw_hunk(line: str) -> (u64, u64) {
@@ -76,12 +84,34 @@ priv fn vw_diff_path(lines: [str], at: u64) -> str {
     if from + 3u64 < head.len() { head[from + 3u64..].clone() } else { head }
 }
 
-/// The lines of a text page as its `<pre>`: numbered from the file's own numbers, line `mark` marked.
-priv fn vw_lines(text: str, tail: u64, mark: u64, form: VwForm) -> str {
+/// Whether the lines from `from` on may be colored.
+priv fn vw_colored(lines: [str], from: u64) -> bool {
+    let size: u64 = 0u64
+    for i in from..lines.len() {
+        size += lines[i].len() + 1u64
+        if size > CO_BYTES || !co_fits(lines[i]) { return false }
+    }
+    true
+}
+
+/// The path in a `--- ` or `+++ ` row of a diff, without the time that `diff -u` writes after a tab.
+priv fn vw_row_path(row: str) -> str {
+    let path: str = row[4u64..row.find("\t") ?? row.len()].clone()
+    if path.len() > 1u64 && path.starts_with("\"") && path.ends_with("\"") { path[1u64..path.len() - 1u64].clone() } else { path }
+}
+
+/// The lines of a text page as its `<pre>`: numbered from the file's own numbers, line `mark` marked, in the colors of the
+/// language that `path` names; an empty one leaves them plain.
+priv fn vw_lines(text: str, tail: u64, mark: u64, form: VwForm, path: str) -> str {
     let lines: Vec<str> = Vec.new<str>()
     for l in text.split("\n") { lines.push(l.clone()) }
     if lines.len() > 0u64 && lines[lines.len() - 1u64].is_empty() { let _ = lines.try_pop() }
     let from: u64 = if tail > 0u64 && lines.len() > tail { lines.len() - tail } else { 0u64 }
+    let colored: bool = !path.is_empty() && (form == .Diff || !co_language(path).is_empty()) && vw_colored(lines.view_of(), from)
+    // A diff has the language of the file it is in, and two texts: each side of a hunk goes on over the lines of the other.
+    let (language, was): (str, str) = (if form == .Diff { "" } else { co_language(path) }, "")
+    let (old, new): (CoReader, CoReader) = (co_reader(language), co_reader(language))
+    let pieces: u64 = 0u64
     let out: std.text.Builder = std.text.Builder.new()
     out.push_str("<pre class=agv style=\"--from:${if tail > 0u64 { 0u64 } else { from }}\">")
     let left: (u64, u64) = (0u64, 0u64)
@@ -89,11 +119,15 @@ priv fn vw_lines(text: str, tail: u64, mark: u64, form: VwForm) -> str {
     for i in from..lines.len() {
         let l: str = lines[i].clone()
         let class: str = ""
+        let code: bool = colored && form != .Diff
         if form == .Diff {
-            if left.0 > 0u64 || left.1 > 0u64 {
+            let inside: bool = left.0 > 0u64 || left.1 > 0u64
+            if inside {
+                // A row without a mark is none that a diff has, and shows as it is.
+                code = colored && !language.is_empty() && (l.starts_with(" ") || l.starts_with("+") || l.starts_with("-"))
                 if l.starts_with("+") { class = " class=a"; left.1 = left.1.saturating_sub(1u64) }
                 else if l.starts_with("-") { class = " class=d"; left.0 = left.0.saturating_sub(1u64) }
-                else if l.starts_with("\\") { class = " class=n" }
+                else if l.starts_with("\\") { class = " class=n"; code = false }
                 else { left = (left.0.saturating_sub(1u64), left.1.saturating_sub(1u64)) }
             } else if l.starts_with("\\") {
                 class = " class=n"
@@ -101,14 +135,36 @@ priv fn vw_lines(text: str, tail: u64, mark: u64, form: VwForm) -> str {
                 class = " class=h"
                 left = vw_hunk(l)
                 in_head = false
+                pieces += old.pieces + new.pieces
+                old = co_reader(language)
+                new = co_reader(language)
             } else if l.starts_with("diff --git ") || (l.starts_with("--- ") && !in_head) {
                 class = " class=f data-p=\"${pg_escape(vw_diff_path(lines.view_of(), i)).replace("\"", "&quot;")}\""
                 in_head = true
             }
+            if !inside && l.starts_with("--- ") { was = co_language(vw_row_path(l)); language = was.clone() }
+            if !inside && l.starts_with("+++ ") {
+                language = co_language(vw_row_path(l))
+                if language.is_empty() { language = was.clone() }
+            }
         }
         out.push_str("<i${class}${if i + 1u64 == mark { " id=at" } else { "" }}>")
-        out.push_str(pg_escape(l))
+        if !code {
+            out.push_str(pg_escape(l))
+        } else if form == .Diff {
+            let row: str = l[1u64..].clone()
+            out.push_str(l[0u64..1u64])
+            if class == " class=d" { co_line(mut old, row, mut out) } else {
+                if class.is_empty() { co_skip(mut old, row) }
+                co_line(mut new, row, mut out)
+            }
+        } else {
+            // Each line of JSON Lines is a text of its own.
+            if form == .Jsonl { new.lexer.reset() }
+            co_line(mut new, l, mut out)
+        }
         out.push_str("</i>")
+        if pieces + old.pieces + new.pieces > CO_PIECES { return vw_lines(text, tail, mark, form, "") }
     }
     out.push_str("</pre>")
     std.text.Builder.finish(move out)
@@ -127,15 +183,13 @@ priv fn vw_attr(tag: str, name: str) -> str {
 /// The pictures of a page that `vw_pictures` looks for beside its file, as the page names them.
 priv fn vw_sources(html: str) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
-    let rest: str = html.clone()
+    let end: u64 = 0u64
     loop {
-        let at: u64 = rest.find("<img ") ?? rest.len()
-        if at == rest.len() { break }
-        rest = rest[at..].clone()
-        let end: u64 = rest.find(">") ?? rest.len()
-        let src: str = vw_attr(rest[0u64..end].clone(), "src")
+        let at: u64 = html.find_from("<img ", end) ?? html.len()
+        if at == html.len() { break }
+        end = html.find_from(">", at) ?? html.len()
+        let src: str = vw_attr(html[at..end].clone(), "src")
         if vw_beside(src) { out.push(src) }
-        rest = rest[end..].clone()
     }
     out
 }
@@ -146,21 +200,23 @@ priv fn vw_beside(src: str) -> bool { !src.is_empty() && !src.starts_with("/") &
 priv fn vw_pictures(html: str, source: str, clicked: bool) -> str needs { NvSys } {
     let folder: str = source[0u64..source.rfind("/") ?? 0u64].clone()
     let out: std.text.Builder = std.text.Builder.new()
-    let (rest, shown, bytes): (str, u64, u64) = (html.clone(), 0u64, 0u64)
+    let (from, shown, bytes): (u64, u64, u64) = (0u64, 0u64, 0u64)
+    // A missing one takes its time too, so each counts once.
+    let missing: Set<str> = Set.new<str>()
     loop {
-        let at: u64 = rest.find("<img ") ?? rest.len()
-        out.push_str(rest[0u64..at])
-        if at == rest.len() { break }
-        rest = rest[at..].clone()
-        let end: u64 = rest.find(">") ?? rest.len()
-        let tag: str = rest[0u64..end].clone()
-        rest = if end < rest.len() { rest[end + 1u64..].clone() } else { "" }
+        let at: u64 = html.find_from("<img ", from) ?? html.len()
+        out.push_str(html[from..at])
+        if at == html.len() { break }
+        let end: u64 = html.find_from(">", at) ?? html.len()
+        let tag: str = html[at..end].clone()
+        from = std.num.min(end + 1u64, html.len())
         let (src, alt): (str, str) = (vw_attr(tag, "src"), pg_escape(vw_attr(tag, "alt")))
         let data: str = ""
-        if !folder.is_empty() && shown < VW_PICTURES && vw_beside(src) {
+        if !folder.is_empty() && shown + missing.len() < VW_PICTURES && vw_beside(src) && !missing.contains(src) {
             let path: str = ""
             std.enc.push_percent_decode_lossy(mut path, src)
             data = vw_take(NvSys.picture(nv(folder).view_of(), nv(path).view_of(), if clicked { 1u64 } else { 0u64 }, VW_PICTURE_BYTES - std.num.min(bytes, VW_PICTURE_BYTES)))
+            if data.is_empty() { missing.insert(src) }
         }
         if data.is_empty() { out.push_str(alt); continue }
         shown += 1u64
@@ -197,8 +253,36 @@ priv fn vw_run(mut app: BtApp, at: PgAt, call: str) -> Result<str, str> needs { 
     let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
     let .Ok(doc) = move parsed else { return .Err("the page could not be read") }
     if ca_str(doc.root(), "error") is .Some(why) { return .Err(why) }
-    vw_note(mut app, at, doc.root())
+    // While a new document is on its way, this is the state of the one before it.
+    if p.state == "loaded" { vw_note(mut app, at, doc.root()) }
     .Ok(ca_str(doc.root(), "text") ?? "")
+}
+
+/// The end of a log, or why it does not show: `refused` for a file that must not be read.
+priv struct VwRead { priv text: str = "", priv look: VwState, priv refused: str = "" }
+
+/// Reads the log of a page. One that is missing or is no text shows as an empty page that says so, and goes on once it can.
+priv fn vw_read(p: PgPage) -> VwRead needs { NvSys } {
+    // The mark comes first: what is written after it is read again.
+    let mark: u64 = vw_mark(p)
+    let code: u64 = if p.clicked { NvSys.path_open(nv(p.source).view_of(), 3u64, VW_LOG_BYTES) } else { NvSys.file_tail(nv(p.source).view_of(), VW_LOG_BYTES, p.tail) }
+    let is: u64 = li_code(code)
+    let look: VwState = VwState { mark, waiting: is != LI_FILE && is != LI_FALSE, unreadable: is == LI_FALSE, clipped: code & LI_CLIPPED != 0u64, ..p.look.clone() }
+    VwRead { text: vw_take(code >> 8u64), look, refused: if is == LI_BARRED || is == LI_AWAY { li_refused(code, p) } else { "" } }
+}
+
+/// The file of a clicked page may lead elsewhere by now.
+priv fn vw_mark(p: PgPage) -> u64 needs { NvSys } {
+    if p.clicked { NvSys.path_mark(nv(p.source).view_of()) } else { NvSys.file_mark(nv(p.source).view_of()) }
+}
+
+/// What the bar of a log says is amiss, in agterm's words.
+priv fn vw_amiss(v: VwState) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    if v.clipped { out.push("first line clipped") }
+    if v.waiting { out.push("waiting for file") }
+    if v.unreadable { out.push("unreadable data") }
+    std.text.join(out, " · ")
 }
 
 /// Whether the page has text of its own to look through, and it is there.
@@ -233,7 +317,8 @@ priv fn vw_note(mut app: BtApp, at: PgAt, e: std.json.DocNode) {
         query: ca_str(e, "query") ?? "", matches: ca_u64(e, "matches") ?? 0u64, current: ca_u64(e, "current") ?? 0u64,
         following: ca_bool(e, "following"), wrap: ca_bool(e, "wrap"), expand: ca_bool(e, "expand"), lines: ca_u64(e, "lines") ?? 0u64,
         changes: ca_u64(e, "changes") ?? 0u64, change: ca_u64(e, "change") ?? 0u64,
-        parts: ca_u64(e, "parts") ?? 0u64, part: ca_u64(e, "part") ?? 0u64, path: ca_str(e, "path") ?? "", ..old
+        parts: ca_u64(e, "parts") ?? 0u64, part: ca_u64(e, "part") ?? 0u64, path: ca_str(e, "path") ?? "",
+        folds: if p.kind == .Markdown { ca_str(e, "folds") } else { .None }, y: ca_f64(e, "y") ?? 0.0f64, ..old
     }, ..p })
 }
 
@@ -243,7 +328,20 @@ priv fn vw_start(mut app: BtApp, at: PgAt) needs { NvSys } {
     if !(p.kind == .Text || p.kind == .Markdown) || p.note { return }
     let form: str = if p.kind == .Markdown { "" } else { match vw_form(p) { .Plain => "plain", .Diff => "diff", .Jsonl => "jsonl", .Csv => "csv", .Tsv => "tsv" } }
     let expand: bool = !p.log && p.look.expand
-    let _ = vw_run(mut app, at, "V.start({form:'${form}',log:${p.log},follow:${p.look.following},wrap:${p.look.wrap},expand:${expand},query:${vw_quote(p.look.query)}})")
+    // Loaded again it is as it was left. A document that is new here starts where a link or a step led to.
+    let stop: TlStop = if p.look.folds is .Some(_) { TlStop { path: "", y: .Some(p.look.y), folds: p.look.folds.clone() } } else { tl_stop(p) ?? TlStop { path: "" } }
+    let _ = vw_run(mut app, at, "V.start({form:'${form}',log:${p.log},follow:${p.look.following},wrap:${p.look.wrap},expand:${expand},query:${vw_quote(p.look.query)},note:${vw_quote(vw_amiss(p.look))},links:${tl_links(p)},at:${tl_place(stop)}})")
+}
+
+/// Whether a log could be read.
+priv fn vw_good(v: VwState) -> bool { !v.waiting && !v.unreadable }
+
+/// A log that cannot be read now: what the page showed stays until there is something to show again, and the bar says why.
+priv fn vw_keep(mut app: BtApp, at: PgAt, p: PgPage, now: VwState) needs { NvSys } {
+    let look: VwState = VwState { clipped: p.look.clipped, ..now.clone() }
+    let say: str = vw_quote(vw_amiss(look))
+    pg_set(mut app, at, PgPage { look, ..p.clone() })
+    let _ = vw_run(mut app, at, "V.say(${say})")
 }
 
 /// Reads a followed log again when its file has changed.
@@ -252,17 +350,13 @@ priv fn vw_poll(mut app: BtApp) needs { NvSys } {
         let .Some(at) = pg_find(app, app.agent.page_live[n].0) else { continue }
         let .Some(p) = pg_get(app, at) else { continue }
         if !p.log || !p.look.following || p.state != "loaded" { continue }
-        // The file of a clicked page may lead elsewhere by now.
-        let mark: u64 = if p.clicked { NvSys.path_mark(nv(p.source).view_of()) } else { NvSys.file_mark(nv(p.source).view_of()) }
-        if mark == p.look.mark { continue }
-        let look: VwState = p.look.clone()
-        if mark == 0u64 { pg_set(mut app, at, PgPage { look: VwState { mark, waiting: true, ..look }, ..p }); continue }
-        let code: u64 = if p.clicked { NvSys.path_open(nv(p.source).view_of(), 3u64, VW_LOG_BYTES) } else { 0u64 }
-        let text: str = vw_take(if p.clicked { code >> 8u64 } else { NvSys.file_tail(nv(p.source).view_of(), VW_LOG_BYTES) })
-        let binary: bool = if p.clicked { code & 255u64 != LI_FILE } else { text.contains("\0") }
-        let html: str = vw_lines(text, p.tail, 0u64, .Plain)
-        pg_set(mut app, at, PgPage { look: VwState { mark, waiting: false, unreadable: binary, ..look }, ..p })
-        if !binary { let _ = vw_run(mut app, at, "V.fill(${vw_quote(html)})") }
+        if vw_mark(p) == p.look.mark { continue }
+        let read: VwRead = vw_read(p)
+        if !vw_good(read.look) { vw_keep(mut app, at, p, read.look); continue }
+        let html: str = vw_quote(vw_lines(read.text, p.tail, 0u64, vw_log_form(p), p.source))
+        let say: str = vw_quote(vw_amiss(read.look))
+        pg_set(mut app, at, PgPage { look: read.look.clone(), ..p })
+        let _ = vw_run(mut app, at, "V.fill(${html},${say})")
     }
 }
 
@@ -349,6 +443,7 @@ priv fn vw_text_node(mut w: std.json.Writer, p: PgPage) {
         w.field_u64("tail", p.tail)
         w.field_bool("following", p.look.following)
         w.field_u64("lines", p.look.lines)
+        if p.look.clipped { w.field_bool("clipped", true) }
         if p.look.waiting { w.field_bool("waiting", true) }
         if p.look.unreadable { w.field_bool("unreadable", true) }
     }
