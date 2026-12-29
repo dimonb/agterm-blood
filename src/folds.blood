@@ -1,0 +1,299 @@
+/// The sections of a markdown page that open and close: the `<details>` of the file's raw HTML, by the rules of agterm's
+/// `MarkdownDisclosure`. Nothing of that HTML gets into the page. The tags are read here and written anew without their
+/// attributes, everything else of it shows as text, and WebKit opens and closes a section without any script.
+namespace bterm
+
+@derive(Copy, Eq, Show)
+priv enum MfKind { Open, Summary, Close, Text }
+
+/// A piece of raw HTML. `text` is what a summary or a text says, `open` whether a section starts open, and `named` whether a
+/// summary of its own follows.
+@derive(Eq, Show)
+priv struct MfToken { priv kind: MfKind, priv text: str = "", priv open: bool = false, priv named: bool = false }
+
+/// How many sections are open around a place, and whether the innermost has shown nothing yet, so that a summary can still
+/// name it.
+@derive(Copy, Eq, Show)
+priv struct MfState { priv depth: u64 = 0u64, priv awaiting: bool = false }
+
+/// What a section without a summary is called.
+priv const MF_NAME: str = "Details"
+/// The attributes of a longer tag are not read, or a file of tags that never end would hold up the app.
+priv const MF_LONGEST: u64 = 512u64
+/// With more raw HTML than this a file shows it as text, or reading it would hold up the app.
+priv const MF_MOST: u64 = 131_072u64
+/// Tags whose content is an example and folds nothing.
+priv const MF_VERBATIM: [str; 5] = ["pre", "code", "script", "style", "textarea"]
+
+/// Whether `word`, in small letters, stands in `s` at `at`, in letters of either case.
+priv fn mf_is(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for i in 0..word.len() {
+        let b: u8 = s.byte(at + i)
+        if (if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// The end of the tag at `at`, when it is `<name …>`; a `>` in quotes is not its end.
+priv fn mf_opening(s: str, at: u64, name: str) -> Option<u64> {
+    let i: u64 = at + 1u64 + name.len()
+    if s.byte(at) != 60u8 || !mf_is(s, at + 1u64, name) || i >= s.len() || !(s.byte(i) == 62u8 || std.bytes.is_space(s.byte(i))) { return .None }
+    mf_tag_end(s, i)
+}
+
+/// The end of the tag whose attributes start at `at`.
+priv fn mf_tag_end(s: str, at: u64) -> Option<u64> {
+    let (i, quote): (u64, u8) = (at, 0u8)
+    while i < std.num.min(s.len(), at + MF_LONGEST) {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 { if b == quote { quote = 0u8 } } else if b == 62u8 { return .Some(i + 1u64) } else if b == 34u8 || b == 39u8 { quote = b }
+        i += 1u64
+    }
+    .None
+}
+
+/// The end of the tag at `at`, when it is `</name>`.
+priv fn mf_closing(s: str, at: u64, name: str) -> Option<u64> {
+    if !mf_is(s, at, "</") || !mf_is(s, at + 2u64, name) { return .None }
+    let i: u64 = at + 2u64 + name.len()
+    while i < s.len() && std.bytes.is_space(s.byte(i)) { i += 1u64 }
+    if i < s.len() && s.byte(i) == 62u8 { .Some(i + 1u64) } else { .None }
+}
+
+/// The end of the comment at `at`, or of the whole text when it never ends; `.None` when there is none.
+priv fn mf_comment(s: str, at: u64) -> Option<u64> {
+    if !mf_is(s, at, "<!--") { return .None }
+    let end: u64 = s.find_from("-->", at + 4u64) ?? s.len()
+    .Some(std.num.min(end + 3u64, s.len()))
+}
+
+/// Without its comments. One that never ends stays, or it would hide the rest.
+priv fn mf_uncommented(s: str) -> str {
+    if !s.contains("<!--") { return s.clone() }
+    let out: std.text.Builder = std.text.Builder.new()
+    let at: u64 = 0u64
+    loop {
+        let from: u64 = s.find_from("<!--", at) ?? s.len()
+        let end: u64 = if from == s.len() { from } else { s.find_from("-->", from + 4u64) ?? s.len() }
+        if end == s.len() { break }
+        out.push_str(s[at..from])
+        at = end + 3u64
+    }
+    out.push_str(s[at..])
+    std.text.Builder.finish(move out)
+}
+
+/// The text that a piece of HTML shows, empty for none.
+priv fn mf_text(s: str) -> str {
+    let kept: str = mf_uncommented(s)
+    let (from, to, blank): (u64, u64, bool) = (0u64, kept.len(), true)
+    for i in 0..kept.len() { if !std.bytes.is_space(kept.byte(i)) { blank = false; break } }
+    if blank { return "" }
+    while kept.byte(from) == 10u8 || kept.byte(from) == 13u8 { from += 1u64 }
+    while kept.byte(to - 1u64) == 10u8 || kept.byte(to - 1u64) == 13u8 { to -= 1u64 }
+    kept[from..to].clone()
+}
+
+/// Whether the attributes of a tag have `open`, not as a part of another name or in the value of one.
+priv fn mf_opens(attributes: str) -> bool {
+    let (i, quote, starts): (u64, u8, bool) = (0u64, 0u8, false)
+    while i < attributes.len() {
+        let b: u8 = attributes.byte(i)
+        if quote != 0u8 { if b == quote { quote = 0u8 } } else if b == 34u8 || b == 39u8 { quote = b } else if starts && mf_is(attributes, i, "open") {
+            let end: u64 = i + 4u64
+            if end == attributes.len() || std.bytes.is_space(attributes.byte(end)) || attributes.byte(end) == 61u8 || attributes.byte(end) == 47u8 { return true }
+        }
+        starts = quote == 0u8 && std.bytes.is_space(b)
+        i += 1u64
+    }
+    false
+}
+
+/// What a summary says: its text without tags, in one line.
+priv fn mf_label(html: str) -> str {
+    let s: str = mf_uncommented(html)
+    let bare: std.text.Builder = std.text.Builder.new()
+    let (from, i): (u64, u64) = (0u64, 0u64)
+    while i < s.len() {
+        let name: u64 = if mf_is(s, i, "</") { i + 2u64 } else { i + 1u64 }
+        if s.byte(i) == 60u8 && name < s.len() && std.text.is_ascii_alpha(s.byte(name)) && mf_tag_end(s, name) is .Some(end) {
+            bare.push_str(s[from..i])
+            from = end
+            i = end
+        } else {
+            i += 1u64
+        }
+    }
+    bare.push_str(s[from..])
+    let flat: str = std.text.Builder.finish(move bare)
+    let out: str = std.text.join(std.text.split_whitespace(flat.replace("\u{b}", " ")), " ")
+    for (entity, letter) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&nbsp;", " "), ("&amp;", "&")] { out = out.replace(entity, letter) }
+    if out.is_empty() { MF_NAME } else { out }
+}
+
+/// Splits a block of raw HTML, at `state` before it and after it. Outside any section a `<details>` counts only at the start
+/// of a line, and a closing tag is text.
+priv fn mf_tokens(s: str, mut state: MfState) -> Vec<MfToken> {
+    let out: Vec<MfToken> = Vec.new<MfToken>()
+    let (cursor, i): (u64, u64) = (0u64, 0u64)
+    // Whether nothing shows yet of what follows `cursor`, and of the line.
+    let (bare, fresh): (bool, bool) = (true, true)
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b != 60u8 {
+            if b == 10u8 { fresh = true } else if !std.bytes.is_space(b) { bare = false; fresh = false }
+            i += 1u64
+            continue
+        }
+        if mf_comment(s, i) is .Some(end) { i = end; continue }
+        if mf_verbatim(s, i) is .Some(end) { i = end; bare = false; fresh = false; continue }
+        let at: u64 = i
+        if mf_opening(s, i, "details") is .Some(end) && (state.depth > 0u64 || fresh) {
+            mf_flush(mut out, s[cursor..i].clone(), mut state)
+            out.push(MfToken { kind: .Open, open: mf_opens(s[i + 8u64..end - 1u64].clone()) })
+            state = MfState { depth: state.depth + 1u64, awaiting: true }
+            cursor = end
+        } else if mf_closing(s, i, "details") is .Some(end) && state.depth > 0u64 {
+            mf_flush(mut out, s[cursor..i].clone(), mut state)
+            out.push(MfToken { kind: .Close })
+            state = MfState { depth: state.depth - 1u64, awaiting: false }
+            cursor = end
+        } else if mf_opening(s, i, "summary") is .Some(inner) {
+            let (end, after): (u64, u64) = mf_summary_end(s, inner)
+            if state.awaiting && bare {
+                out.push(MfToken { kind: .Summary, text: mf_label(s[inner..end].clone()) })
+                state.awaiting = false
+                cursor = after
+            } else {
+                i = after - 1u64
+            }
+        }
+        let took: bool = cursor > at
+        i = std.num.max(cursor, i + 1u64)
+        bare = took
+        fresh = took
+    }
+    mf_flush(mut out, s[cursor..].clone(), mut state)
+    out
+}
+
+/// The end of an example at `i`: a tag of `MF_VERBATIM` and all up to its closing one.
+priv fn mf_verbatim(s: str, i: u64) -> Option<u64> {
+    for name in MF_VERBATIM {
+        let .Some(from) = mf_opening(s, i, name) else { continue }
+        for j in from..s.len() { if mf_closing(s, j, name) is .Some(end) { return .Some(end) } }
+        return .Some(s.len())
+    }
+    .None
+}
+
+/// Where the text of a summary ends, and what follows starts: at its closing tag, or without one at the next section.
+priv fn mf_summary_end(s: str, from: u64) -> (u64, u64) {
+    let i: u64 = from
+    while i < s.len() {
+        if mf_comment(s, i) is .Some(end) { i = end; continue }
+        if mf_closing(s, i, "summary") is .Some(end) { return (i, end) }
+        for lead in ["<details", "</details"] {
+            let end: u64 = i + lead.len()
+            if mf_is(s, i, lead) && end < s.len() && (std.bytes.is_space(s.byte(end)) || s.byte(end) == 62u8) { return (i, i) }
+        }
+        i += 1u64
+    }
+    (s.len(), s.len())
+}
+
+priv fn mf_flush(mut out: Vec<MfToken>, piece: str, mut state: MfState) {
+    let text: str = mf_text(piece)
+    if text.is_empty() { return }
+    out.push(MfToken { kind: .Text, text })
+    state.awaiting = false
+}
+
+/// The HTML of a block's pieces. Only these tags are written, and all text is escaped.
+priv fn mf_html(tokens: [MfToken]) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    for t in tokens {
+        match t.kind {
+            .Open => { out.push_str(if t.open { "<details open>" } else { "<details>" }); if !t.named { out.push_str("<summary>${MF_NAME}</summary>") } }
+            .Summary => { out.push_str("<summary>"); out.push_str(pg_escape(t.text)); out.push_str("</summary>") }
+            .Close => out.push_str("</details>\n"),
+            .Text => { out.push_str("<p>"); out.push_str(pg_escape(t.text)); out.push_str("</p>\n") }
+        }
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// A block of raw HTML with sections or comments in it: where it is in the file, and its pieces.
+priv struct MfBlock { priv from: u64, priv to: u64, priv tokens: Vec<MfToken> }
+
+/// The blocks of a markdown file that show otherwise than as the text they are.
+priv fn mf_blocks(text: str) -> Vec<MfBlock> {
+    let out: Vec<MfBlock> = Vec.new<MfBlock>()
+    let (state, bytes): (MfState, u64) = (MfState {}, 0u64)
+    // The block and the piece that opened the section in question.
+    let last: (u64, u64) = (0u64, 0u64)
+    md.parse_events(text, .Gfm) { batch, mut _ =>
+        for e in batch.events {
+            match e {
+                .Raw { text: span } => {
+                    if span.end <= span.start { continue }
+                    bytes += span.end - span.start
+                    if bytes > MF_MOST { continue }
+                    let raw: str = std.text.from_utf8_lossy(batch.text[span.start..span.end - 1u64])
+                    let before: MfState = state
+                    let tokens: Vec<MfToken> = mf_tokens(raw, mut state)
+                    let plain: bool = !raw.contains("<!--")
+                    for t in tokens { if t.kind != .Text { plain = false } }
+                    if plain { continue }
+                    if before.awaiting && tokens.len() > 0u64 && tokens[0u64].kind == .Summary { out[last.0].tokens[last.1].named = true }
+                    for i in 0..tokens.len() {
+                        if tokens[i].kind != .Open { continue }
+                        last = (out.len(), i)
+                        if i + 1u64 < tokens.len() && tokens[i + 1u64].kind == .Summary { tokens[i].named = true }
+                    }
+                    let at: md.Span = batch.source_span(md.Span { start: span.start, end: span.end - 1u64 })
+                    out.push(MfBlock { from: at.start, to: at.end, tokens })
+                }
+                .Para { .. } | .Heading { .. } | .Code { .. } | .Table { .. } | .Rule | .Item { .. } | .Quote { .. } => state.awaiting = false,
+                _ => {},
+            }
+        }
+    }
+    if bytes > MF_MOST { out.clear() }
+    out
+}
+
+priv fn mf_plain(text: str) -> str { md.to_html_with(text, md.Options { flavor: .Gfm }) }
+
+/// The HTML of a markdown file, its sections in place. The renderer has no word for them, so a comment that names its number
+/// stands for each block meanwhile, with a hash of the file, which the file itself cannot hold. Were one not found again, the
+/// file shows as if it had none.
+priv fn mf_page(text: str) -> str {
+    if !text.contains("<") { return mf_plain(text) }
+    let blocks: Vec<MfBlock> = mf_blocks(text)
+    if blocks.is_empty() { return mf_plain(text) }
+    let mark: str = "agterm-section-${std.enc.hex_32(std.crypto.sha256(text))}"
+    let marked: std.text.Builder = std.text.Builder.new()
+    let at: u64 = 0u64
+    for i in 0..blocks.len() {
+        if blocks[i].from < at || blocks[i].to < blocks[i].from || blocks[i].to > text.len() { return mf_plain(text) }
+        marked.push_str(text[at..blocks[i].from])
+        marked.push_str("<!--${mark}-${i}-->")
+        at = blocks[i].to
+    }
+    marked.push_str(text[at..])
+    let html: str = mf_plain(std.text.Builder.finish(move marked))
+    let out: std.text.Builder = std.text.Builder.new()
+    at = 0u64
+    for i in 0..blocks.len() {
+        let stands: str = "<p>&lt;!--${mark}-${i}--&gt;</p>"
+        let from: u64 = html.find_from(stands, at) ?? html.len()
+        if from == html.len() { return mf_plain(text) }
+        out.push_str(html[at..from])
+        out.push_str(mf_html(blocks[i].tokens.view_of()))
+        at = from + stands.len()
+    }
+    out.push_str(html[at..])
+    std.text.Builder.finish(move out)
+}
