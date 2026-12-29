@@ -966,7 +966,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.web.placing = NO;
 }
 
-/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard, 6 paste.
+/// `op`: 0 reload, 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
@@ -992,7 +992,6 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
             return 1;
         }
         case 5: return [p.web.window makeFirstResponder:p.web];
-        case 6: [p.web paste:nil]; return 1;
     }
     return 0;
 }
@@ -1400,6 +1399,20 @@ uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint
     }
 }
 
+uint64_t agb_path_real(const uint8_t *path, size_t path_len) {
+    g_read = nil;
+    @autoreleasepool {
+        OFFLINE;
+        struct stat st;
+        NSString *real = nil, *named = str(path, path_len);
+        Mounts m = mounts_now(nil);
+        BOOL is = walk(named, &m, &real, &st) == kFile && lstat(named.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
+        mounts_free(&m);
+        if (is) g_read = [real dataUsingEncoding:NSUTF8StringEncoding];
+        return g_read.length;
+    }
+}
+
 /// Reads the markdown file at `path`, to which one opened from `origin` has a link. It must be in the folder of that file or
 /// below it, both looked up to where they really are, and not in one that is / or the home folder. Whoever wrote the
 /// page chose the path, so it is looked up as a clicked one is. `clicked`: a program in a terminal chose the folder too.
@@ -1417,8 +1430,11 @@ uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t
         mounts_free(&m);
         if (why != kFile) return (uint64_t)why;
         NSString *root = from.stringByDeletingLastPathComponent;
-        NSString *home = realpath(NSHomeDirectory().fileSystemRepresentation, at) ? str((const uint8_t *)at, strlen(at)) : NSHomeDirectory();
-        if ([root isEqualToString:@"/"] || [root caseInsensitiveCompare:home] == NSOrderedSame) return kOutside;
+        // By what they are, as one folder can have two paths.
+        struct stat in, whole;
+        if (stat(root.fileSystemRepresentation, &in) != 0) return kNothing;
+        for (NSString *wide in @[ @"/", NSHomeDirectory() ])
+            if (stat(wide.fileSystemRepresentation, &whole) == 0 && whole.st_dev == in.st_dev && whole.st_ino == in.st_ino) return kOutside;
         int fd = open_own(str(path, path_len), most, trusted, &st, &why, &real);
         // Where a file is that was not opened is nobody's business.
         if (real && !([real hasPrefix:[root stringByAppendingString:@"/"]] && [@[ @"md", @"markdown" ] containsObject:real.pathExtension.lowercaseString])) {

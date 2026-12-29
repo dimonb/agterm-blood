@@ -52,6 +52,9 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   `--op-id` and `--attach-pending`.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
+> - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another
+>   Mac follows no links between markdown files and takes no dropped files.
+> - `text` in `htmlOverlays` has no `language`.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 
 agterm is a native macOS terminal. It exposes a programmatic control channel over a local unix
