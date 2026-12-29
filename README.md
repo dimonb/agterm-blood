@@ -760,6 +760,11 @@ directory, id and name of the terminal under it, which is the pane it is over, o
 terminal while that shows and else the pane with the focus; the selection is that of the overlay. From the quick terminal,
 which has no session, it is about the session of the window in front, as if chosen in the palette there.
 
+`{AGT_X}` in the line of a command is `"${AGT_X}"` for the shell, whatever quotes it stands in: always one word, and never
+read as shell, since a title, a directory or a selection can hold anything. agterm puts the value itself there.
+A line that hands it on to another shell, with `eval`, `sh -c` or `ssh`, has to quote it for that one.
+What another Mac lists is taken only with proper ids for its windows, workspaces and sessions; any other listing is refused.
+
 `AGT_SESSION_PWD` is the pane's directory, and the command starts there when that is a directory on this Mac, else in the
 home folder. For a session of another Mac it is a path there, at first the one which that Mac lists for the session.
 `AGT_SESSION_HOST` is the host of a session of another Mac. It is empty for a session of this Mac, and for a scratch terminal

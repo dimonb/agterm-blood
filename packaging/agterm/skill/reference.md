@@ -2681,10 +2681,11 @@ Chords are spelled in Latin. A layout that cannot type ASCII (Russian, Greek) ma
 physical key position; any other layout matches the character it types, and a chord holding `cmd` the
 character it types while Command is held, as the menu does (on Dvorak - QWERTY ⌘, `cmd+d` is the QWERTY D key).
 
-Custom-command tokens (expanded into the `/bin/sh -c` line, raw — prefer the quoted `$AGT_*` env form
-for untrusted content). A remote host can set the session title (OSC) and working directory (OSC 7),
-so `{AGT_SESSION_NAME}` and `{AGT_SESSION_PWD}` are as untrusted as `{AGT_SELECTION}`; use the quoted
-`$AGT_*` form for any of them:
+Custom-command tokens. `{AGT_X}` becomes `"${AGT_X}"` in the `/bin/sh -c` line, whatever quotes it stands in, so
+its value is always one word and never read as shell; `${AGT_X}` stays as written. A remote host can set the
+session title (OSC) and working directory (OSC 7), so `AGT_SESSION_NAME`, `AGT_SESSION_PWD` and `AGT_SELECTION`
+are untrusted: a line that hands one on to another shell (`eval`, `sh -c`, `ssh`) has to quote it for that one.
+For a selection as several words use `$AGT_SELECTION` without quotes:
 
 - `{AGT_SESSION_NAME}` / `$AGT_SESSION_NAME` — the session's display name (the focused pane's terminal title, remote-settable via OSC).
 - `{AGT_SESSION_PWD}` / `$AGT_SESSION_PWD` — the working directory of the pane the command fired from,
