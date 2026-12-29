@@ -1648,9 +1648,10 @@ static NSData *log_end(int fd, off_t size, uint64_t most, uint64_t lines, BOOL *
 }
 
 /// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it
-/// read: text for `agb_page_take`, the others for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
+/// read, for `agb_page_take`; a picture or a PDF also for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
 /// of which the last `most` bytes are read, 4 whatever is in the file. Returns 1 for a good one, else why not, and `kClipped`
-/// with it for a log that `log_end` calls so. The length of what was read is in the bits from the eighth on. A clicked log shows `kLogLines` lines.
+/// with it for a log that `log_end` calls so. The length of what was read is in the bits from the eighth on. A clicked log shows
+/// `kLogLines` lines.
 uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint64_t most) {
     g_read = nil;
     @autoreleasepool {

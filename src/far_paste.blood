@@ -10,16 +10,18 @@ priv struct SpPaste {
     priv daemon: str,
     /// The pane's own id here: two rows can show the same one of the other Mac.
     priv pane: str,
+    /// The session with the panel, which outlives a pane of a split.
+    priv row: str,
     /// All that goes into the pane, in its order: files by their paths here, and web addresses.
     priv items: Vec<str>,
-    /// The connection of `session.paste` that waits, and what it is told; 0 for a paste by the user.
+    /// The connection of `session.paste` that waits, and what it is told; 0 for a paste by the user or a page.
     priv conn: u64,
     priv id: str,
     priv win: u64,
     priv since_ns: u64,
 }
 
-/// agterm's limits, for one paste.
+/// The limits for one paste, about those of agterm.
 priv const SP_LIMITS: BuLimits = BuLimits { bytes: 100_000_000u64, parts: 10_000u64 }
 /// How long a paste may take, besides a second for each megabyte, and after which time its helper counts as gone.
 priv const SP_TIME_NS: u64 = 15_000_000_000u64
@@ -80,7 +82,8 @@ priv fn sp_start(mut app: BtApp, wi: u64, pane: PaneId, items: [str], png: [u8],
     job.conn = 0u64
     let words: Vec<str> = [app.agent.jobs.exe.clone(), "__sendpaste", ct_socket_path(app.agent.state_dir), "${job.id}", folder.clone(), fr_ssh(host, false, ["__paste"])]
     if !sp_write("${folder}/list", std.bytes.of_str(list).view_of()) || !kp_detach([], words.view_of(), "") { fp_remove(folder); return "cannot start ssh" }
-    app.agent.pastes.push(SpPaste { job: job.id, host: host.clone(), daemon, pane: tr_pane_id(app.wins[wi].model.tree, pane), items: move all, conn, id: id.clone(), win: app.wins[wi].model.win_id, since_ns: now_ns })
+    let row: str = match li_under_pane(app.wins[wi].model.tree, pane) { .Some(si) => app.wins[wi].model.tree.sessions[si].id.clone(), .None => "" }
+    app.agent.pastes.push(SpPaste { job: job.id, host: host.clone(), daemon, pane: tr_pane_id(app.wins[wi].model.tree, pane), row, items: move all, conn, id: id.clone(), win: app.wins[wi].model.win_id, since_ns: now_ns })
     app.agent.remote.jobs.push(move job)
     if li_under_pane(app.wins[wi].model.tree, pane) is .Some(si) && app.wins[wi].model.tree.sessions[si].hud is .None && tr_cover_of(app.wins[wi].model.tree.sessions[si], .Overlay) is .None {
         app.wins[wi].model.tree.sessions[si].hud = .Some(TrHud { message: sp_copying(host), detail: "", position: 4u64, background: "", ink: "", spinner: "dots", hide_after: 0.0f64, until_ns: 0u64, font_pt: hu_points(app.wins[wi].model.cfg, .None) })
@@ -123,8 +126,7 @@ priv fn sp_paths(items: [str], paths: [str]) -> str {
     let (out, n): (Vec<str>, u64) = (Vec.new<str>(), 0u64)
     for i in items {
         if !i.starts_with("/") { out.push(i.clone()); continue }
-        let own: str = if i.len() > 1u64 && i.ends_with("/") { i[0u64..i.len() - 1u64].clone() } else { i.clone() }
-        if n >= paths.len() || !paths[n].starts_with("/") || !paths[n].ends_with("/${n}/${pg_file_name(own)}") || paths[n].len() > LI_MAX_LINK || dr_controls(paths[n]) { return "" }
+        if n >= paths.len() || !paths[n].starts_with("/") || !paths[n].ends_with("/${n}/${pg_file_name(bt_strip_trailing_slashes(i))}") || paths[n].len() > LI_MAX_LINK || dr_controls(paths[n]) { return "" }
         out.push(paths[n].clone())
         n += 1u64
     }
@@ -154,17 +156,17 @@ priv fn sp_pane(app: BtApp, p: SpPaste) -> Option<(u64, PaneId)> {
     .None
 }
 
-/// Ends paste `i`: its panel goes, and who asked hears why it failed, if it did.
+/// Ends paste `i`: its panel goes, unless another pane of the row still waits, and who asked hears why it failed, if it did.
 priv fn sp_end(mut app: BtApp, i: u64, why: str, now_ns: u64) {
     let .Some(p) = app.agent.pastes.try_remove(i) else { return }
-    if sp_pane(app, p) is .Some((wi, pane)) && li_under_pane(app.wins[wi].model.tree, pane) is .Some(si) {
-        if app.wins[wi].model.tree.sessions[si].hud is .Some(h) && !h.far && h.message == sp_copying(p.host) {
-            app.wins[wi].model.tree.sessions[si].hud = .None
-            app.wins[wi].model.dirty = true
-        }
+    let shared: bool = false
+    for o in app.agent.pastes { if o.win == p.win && o.row == p.row { shared = true } }
+    if !shared && ca_there(app, p.win, p.row) is .Some(at) && app.wins[at.wi].model.tree.sessions[at.i].hud is .Some(h) && !h.far && h.message == sp_copying(p.host) {
+        app.wins[at.wi].model.tree.sessions[at.i].hud = .None
+        app.wins[at.wi].model.dirty = true
     }
     if p.conn != 0u64 { app.agent.remote.replies.push((p.conn, ca_line(if why.is_empty() { .Id(p.id.clone()) } else { .Fail(why.clone()) }))) }
-    else if p.id.is_empty() && !why.is_empty() { bt_set_toast(mut app, p.win, "Not pasted: ${why}", now_ns) }
+    else if !why.is_empty() { bt_set_toast(mut app, p.win, "Not pasted: ${why}", now_ns) }
 }
 
 /// A helper that was stopped says nothing. Its pane can be pasted into again after a while.
@@ -217,7 +219,7 @@ priv fn sp_sent(folder: str, command: str) -> Result<str, str> needs { std.sys.P
 /// `__paste`: takes files from stdin, on the Mac of the session, and prints where they are.
 priv fn sp_paste_main() -> u8 needs { std.sys.Env, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Fs, std.Log } {
     let root: str = dr_folder()
-    if bu_root(root) { try { dr_sweep(root, std.sys.Clock.wall())? } catch { e => dm_report_io("old pasted files were not removed", e) } }
+    if bu_root(root) { try { dr_sweep(root, std.sys.Clock.wall(), DR_KEEP_NS)? } catch { e => dm_report_io("old pasted files were not removed", e) } }
     let t: BuTaker = BuTaker { folder: "${root}/${bt_fresh_id()}", most: SP_LIMITS }
     let why: str = sp_receive(mut t)
     if !why.is_empty() {

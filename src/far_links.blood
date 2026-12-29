@@ -24,9 +24,9 @@ priv struct FlForward {
     priv heard_ns: u64,
 }
 
-/// How long ssh may take to open the way, as in agterm, and how often the helper looks.
+/// How long ssh may take to open the way, as in agterm, and what it prints then.
 priv const FL_OPEN_NS: u64 = 15_000_000_000u64
-priv const FL_LOOK_NS: u64 = 100_000_000u64
+priv const FL_OPEN: str = "agterm-blood-open"
 /// How often the helper asks whether the way is still wanted, and after which silence it counts as gone.
 priv const FL_BEAT_NS: u64 = 2_000_000_000u64
 priv const FL_GONE_NS: u64 = 60_000_000_000u64
@@ -53,10 +53,11 @@ priv fn fl_moved(url: str, port: u64) -> str {
 }
 
 /// The ssh command that leads port `local` of this Mac to `port` of `name` on `host`. Its login is its own: a shared one would
-/// keep the way open after it.
+/// keep the way open after it. ssh runs the local command once it listens on the port, so no other program that does is taken
+/// for it.
 priv fn fl_ssh(host: str, name: str, local: u64, port: u64) -> str needs { std.sys.Env } {
     let ssh: str = std.sys.Env.var_non_empty("AGTERM_BLOOD_SSH") ?? "ssh"
-    let how: str = "-T -N -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
+    let how: str = "-T -N -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes -o PermitLocalCommand=yes -o ${fr_quote("LocalCommand=echo ${FL_OPEN}")} -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
     "exec ${fr_quote(ssh)} ${how} -L ${fr_quote("${name}:${local}:${name}:${port}")} -- ${fr_quote(host)}"
 }
 
@@ -129,23 +130,23 @@ priv fn fl_tick(mut app: BtApp, now_ns: u64) {
     }
 }
 
-/// A port of this Mac that nothing uses just now.
+/// A port of this Mac that nothing uses just now, 0 for none.
 priv fn fl_free(name: str) -> u64 needs { std.sys.Net } {
+    for _ in 0u64..8u64 {
+        let port: u64 = fl_listens(if name == "[::1]" { std.sys.SocketAddr.localhost_v6(0u16) } else { std.sys.SocketAddr.localhost(0u16) })
+        // `localhost` is both, and a browser may try the other one first.
+        if name != "localhost" || port == 0u64 || fl_listens(std.sys.SocketAddr.localhost_v6(port.to_u16())) == port { return port }
+    }
+    0u64
+}
+
+/// The port at which it was possible to listen for a moment, else 0.
+priv fn fl_listens(at: std.sys.SocketAddr) -> u64 needs { std.sys.Net } {
     try {
-        let fd: std.os.Fd = std.sys.Net.listen(if name == "[::1]" { std.sys.SocketAddr.localhost_v6(0u16) } else { std.sys.SocketAddr.localhost(0u16) }, std.sys.ListenOptions {})?
+        let fd: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move fd)
         std.sys.Net.local_port(fd)?.to_u64()
     } catch { std.sys.IoError { .. } => 0u64 }
-}
-
-/// Whether something takes connections there.
-priv fn fl_open(name: str, port: u64) -> bool needs { std.sys.Net } {
-    let to: std.sys.SocketAddr = if name == "[::1]" { std.sys.SocketAddr.localhost_v6(port.to_u16()) } else { std.sys.SocketAddr.localhost(port.to_u16()) }
-    try {
-        let fd: std.os.Fd = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))?
-        std.sys.Net.close_quiet(move fd)
-        true
-    } catch { std.sys.IoError { .. } => false }
 }
 
 /// `__forward SOCKET ID NAME PORT HOST`: keeps the ssh that forwards a port, for as long as the app at SOCKET wants it.
@@ -158,14 +159,17 @@ priv fn fl_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sy
         let child: std.sys.IoChild = fr_shell(fl_ssh(words[4u64], name, local, port))?
         let until: u64 = std.sys.Clock.now() + FL_OPEN_NS
         let (ready, wanted, ended): (bool, bool, bool) = (false, true, false)
-        while wanted && !ended {
-            ended = try { child.wait_within(if ready { FL_BEAT_NS } else { FL_LOOK_NS })? is .Some(_) } catch { std.sys.IoError { .. } => true }
-            if ended { continue }
-            if !ready {
-                ready = fl_open(name, local)
-                if !ready { if std.sys.Clock.now() > until { break }; continue }
-            }
+        let room: std.bytes.Bytes = std.bytes.Bytes.new()
+        while !ready && !ended {
+            let now: u64 = std.sys.Clock.now()
+            if now >= until { break }
+            let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut room, until - now)
+            match n { .Ok(count) => { ended = count == 0u64 }, .Err(_) => break }
+            ready = std.text.from_utf8_lossy(room.view_of()).contains(FL_OPEN)
+        }
+        while ready && wanted && !ended {
             wanted = fr_report(socket, "remote.forward", id, .Ok, "${local}")
+            if wanted { ended = try { child.wait_within(FL_BEAT_NS)? is .Some(_) } catch { std.sys.IoError { .. } => true } }
         }
         if ended { fr_reason(bu_stderr(move child)) } else { child.abort(); if wanted { "no answer" } else { "" } }
     } catch { std.sys.IoError { .. } => "cannot start ssh" }

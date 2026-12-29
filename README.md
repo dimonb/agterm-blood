@@ -636,26 +636,27 @@ plain files, also of a script. `session.paste` answers once the paths are in the
   `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
 
 A program in the terminal picks the text of a link, so the app does not trust it (`src/links.blood`). A path that could
-mount a disk of another machine, as in `/net` or `/home`, is not looked at, not even behind a symbolic link; neither is
+mount a disk of another machine, as in `/net` or on a Mac `/home`, is not looked at, not even behind a symbolic link; neither is
 a file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture
 or a PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF; of a log clicked
 without a line only the end is read, so it may have any length. Any other file is only selected in Finder. A clicked
 HTML file shows only what is in it: no scripts, no other files, no network.
 
 A path in plain text ends at a space; one with spaces can be linked with OSC 8. A link under the find bar cannot be
-clicked, nor a plain path right beside a narrow one. Links in an overlay's
-program or in the quick terminal only select a file in Finder or go to the browser.
+clicked, nor a plain path right beside a narrow one. Links in an overlay's program or in the quick terminal only select a file
+in Finder or go to the browser.
 
 In a session of another Mac a file is looked for there, as a click in that pane would there, and copied here for the page: a
 picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once more,
 in a folder that only you can read, and goes with its page. ⌘R fetches the file again; a log shows its end as it was then and does
 not follow, and links between markdown files do nothing. No other file opens, and none is selected in Finder. When there is no
-page, a message says why; it is never the other Mac's own text.
+page, a message says why, in this Mac's words; when the connection fails, with the last line of what ssh wrote.
 
 An address with `localhost`, a name under it, `127.0.0.1` or `[::1]` means that other Mac when it is clicked in one of its
 sessions: ssh forwards a free port of this Mac to it, and the address opens with that port. All rows from one Mac share a forward,
 a remote window has its own, and it ends with the last row that used it, the window or the app. While it is open, every program on
-this Mac can use the port. Any other address opens as it is.
+this Mac can use the port, and cookies, which know no ports, are shared with the `localhost` pages of this Mac. Any other address
+opens as it is.
 
 ## Camera, microphone and other permissions
 
@@ -823,8 +824,8 @@ which goes first; one that a later line repeats moves to that line. The line run
 with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
 a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
 overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. A file on another Mac is copied here whole, whatever is
-in it, and the line gets the copy, with that Mac in `$AGT_SESSION_HOST`; a change to the copy stays here, and it is removed when it
-is over an hour old. Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
+in it, and the line gets the copy, with that Mac in `$AGT_SESSION_HOST`; a change to the copy stays here. Copies over an hour old are
+removed at the next such click and when the app starts or quits. A log over 4 MB shows its end as a page instead. Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
 
 Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
 `com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other

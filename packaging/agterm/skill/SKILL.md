@@ -54,7 +54,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - `pick open --session` opens on this Mac only, also when another Mac shows the session.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another
->   Mac follows no links between markdown files and takes no dropped files.
+>   Mac follows no links between markdown files and takes no dropped files. A log clicked in a session of another Mac shows its end
+>   as it was then: `session overlay follow on` is refused for it, and `session overlay reload` reads it again.
 > - `text` in `htmlOverlays` has no `language`.
 > - Bugs go to https://github.com/dimonb/agterm-blood/issues, not to agterm. `agtermctl version` names the CLI in use as `client:`.
 
