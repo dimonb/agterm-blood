@@ -1,0 +1,338 @@
+/// The reader of a Files page, on real folders and with the git of this machine.
+namespace bterm
+
+priv bundle FgtHost = { FgSys, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.Log.Null }
+
+/// Runs `script` in a new folder, which it is given as `$1` too, and returns where that really is.
+priv fn fgt_dir(script: str) -> str needs { FgtHost } fails { std.sys.IoError } {
+    let dir: str = ts_dir_in("/tmp")?
+    fgt_run(dir, script)
+    dir
+}
+
+/// Runs a script in `dir`, with nobody's git config.
+priv fn fgt_run(dir: str, script: str) needs { FgtHost } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    cmd.args = ["-euc", "export HOME=/nowhere GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b\ngit() { command git -c init.defaultBranch=main -c protocol.file.allow=always \"$@\"; }\n${script}", "sh", dir.clone()]
+    cmd.cwd = dir.clone()
+    let said: Result<std.sys.Output, str> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err("${e}") }
+    let why: str = match said { .Ok(out) => if out.status is .Code { code: 0 } { "" } else { "${out.stderr}" }, .Err(why) => why.clone() }
+    assert why == ""
+}
+
+
+/// The listing in one line, in the order of the paths: each with the letter of its mark, `/` after a folder, `#` after a
+/// repository and `~` before what is ignored. Then what it compares with and what it says.
+priv fn fgt_list(dir: str, open: [str] = [], ignored: bool = false) -> str needs { FgtHost } {
+    let ask: FgAsk = FgAsk { root: dir.clone(), ignored }
+    for f in open { ask.open.push(f.clone()) }
+    let made: FgListing = match fg_list(ask) { .Ok(l) => l, .Err(why) => return "no: ${why}" }
+    let .Some(nodes) = made.nodes else { return "same" }
+    let out: Vec<str> = Vec.new<str>()
+    for i in 1u64..nodes.nodes.len() {
+        let n: FtNode = nodes.nodes[i]
+        if n.kind == .Folder && n.count > 0u64 { continue }
+        let end: str = match n.kind { .File => "", .Folder => "/", .Repo => "#" }
+        out.push("${ft_path(nodes, i)}${end}${if n.mark == .None { "" } else { "=${ft_letter(n.mark)}" }}${if n.ignored { "~" } else { "" }}")
+    }
+    out.sort()
+    let said: str = "${made.base}${if made.note.is_empty() { "" } else { "|${made.note}" }}"
+    "${std.text.join(out, " ")}${if said.is_empty() { "" } else { " (${said})" }}"
+}
+
+test "outside git only the open folders are read, and a link is a file" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir("mkdir -p a/deep .git/hooks b; touch a/x a/deep/y z .hidden; ln -s /etc etc; ln -s a loop")?
+        assert fgt_list(dir) == ".hidden a/ b/ etc loop z"
+        assert fgt_list(dir, ["a", "etc", "loop"]) == ".hidden a/deep/ a/x b/ etc loop z"
+        assert fgt_list(dir, ["a/deep"]) == ".hidden a/ b/ etc loop z"
+        assert fgt_list("${dir}/none") == "no: ${FG_UNREAD}"
+        assert ts_gone(dir)
+    }
+}
+
+test "what git lists has its marks" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir(r#"git init -q; echo '*.log
+out' > .gitignore; echo a > a; echo b > b; echo c > c; printf '1\n2\n3\n4\n5\n' > old; echo k > kept; git add .; git commit -qm x
+            echo more >> a; rm b; git mv old new; echo n > n; git add n; echo u > u; mkdir -p out/deep; touch x.log out/y out/deep/z; git rm -q --cached kept; mkdir sub; cd sub; git init -q"#)?
+        let shown: str = ".gitignore a=M b=D c kept=M n=A new=R sub#=U u=U"
+        assert fgt_list(dir) == "${shown} (HEAD)"
+        assert fgt_list(dir, ["out"], true) == ".gitignore a=M b=D c kept=M n=A new=R out/deep/~ out/y~ sub#=U u=U x.log~ (HEAD)"
+        assert fgt_list(dir, [], true) == ".gitignore a=M b=D c kept=M n=A new=R out/~ sub#=U u=U x.log~ (HEAD)"
+        // An ignored folder that is opened itself has nothing git would list.
+        assert fgt_list("${dir}/out") == "deep/ y"
+        assert fgt_list("${dir}/.git") == "no: ${dir}/.git is git's own folder, not a checkout"
+        assert ts_gone(dir)
+    }
+}
+
+test "a repository without commits, one in conflict, and one that has a main branch elsewhere" {
+    provide { FgtHost } {
+        let bare: str = fgt_dir("git init -q; touch a; git add a; touch b")?
+        assert fgt_list(bare) == "a=A b=U"
+        assert ts_gone(bare)
+        let dir: str = fgt_dir("git init -q up; cd up; echo a > a; echo b > b; git add .; git commit -qm x; cd ..; git clone -q up here; cd here; git checkout -qb side; echo 1 > a; git commit -qam y; echo 2 > c; git add c")?
+        assert fgt_list("${dir}/here") == "a=M b c=A (main)"
+        fgt_run("${dir}/here", "git add .; git commit -qm z; git checkout -qb other main; echo 3 > a; git commit -qam w; git merge -q side > /dev/null 2>&1 || true")
+        assert fgt_list("${dir}/here").starts_with("a=! b c=A")
+        assert ts_gone(dir)
+    }
+}
+
+test "names that git or a disk may have come back as they are" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir(r#"git init -q; mkdir 'two words'; touch -- "$(printf 'line\nend')" "$(printf 'tab\tin')" 'two words/-x' '--help' "$(printf '100644 0123456789012345678901234567890123456789 0\tq')" '<b>&amp;'"#)?
+        let nodes: FtNodes = match fg_list(FgAsk { root: dir.clone() }) { .Ok(made) => made.nodes.clone() ?? FtNodes {}, .Err(_) => FtNodes {} }
+        for name in ["line\nend", "tab\tin", "two words/-x", "--help", "<b>&amp;"] { assert ft_find(nodes, name) != 0u64 }
+        // This one is made to look like a tracked file, and then shows by the end of its name.
+        assert ft_find(nodes, "q") != 0u64
+        assert ts_gone(dir)
+    }
+}
+
+/// Which of the programs in `dir` ran.
+priv fn fgt_ran(dir: str) -> str needs { FgtHost } {
+    let out: Vec<str> = Vec.new<str>()
+    for name in ["fsmonitor", "hook", "clean", "process", "textconv", "diff", "pager", "ssh", "ext", "subclean", "inner", "nameless", "named"] {
+        if fg_real("${dir}/ran-${name}").0 != NV_IN_NOTHING { out.push(name.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+test "nothing that a repository names runs while it is read" {
+    provide { FgtHost } {
+        // Each of these would leave a file behind.
+        let dir: str = fgt_dir(r#"mark() { printf '#!/bin/sh\ntouch %s/ran-%s\ncat\n' "$1" "$2" > "$1/$2"; chmod +x "$1/$2"; }
+            for n in fsmonitor hook clean process textconv diff pager ext subclean inner nameless named; do mark "$1" $n; done
+            printf '#!/bin/sh\ntouch %s/ran-ssh\nexit 1\n' "$1" > "$1/ssh"; chmod +x "$1/ssh"
+            mkdir up; cd up; git init -q; echo s > s; git add s; git commit -qm s; cd ..
+            mkdir r; cd r; git init -q; printf '* filter=evil diff=evil\no filter=other\nn filter=\np -filter\n' > .gitattributes; echo a > a; echo b > b.lfs; echo o > o; echo n > n; echo p > p; seq 99 > lost; git add .; git commit -qm x
+            git submodule --quiet add ../up mod; git commit -qm m; cp lost found; echo 100 >> found; git add found; rm lost
+            # A clone that lacks what tells whether one file was renamed to the other.
+            sha=$(git rev-parse HEAD:lost); rm -f ".git/objects/$(echo $sha | cut -c1-2)/$(echo $sha | cut -c3-)"
+            echo "[filter \"other\"] clean = $1/inner" > .git/more
+            git config include.path more
+            git config core.fsmonitor "$1/fsmonitor"; mkdir .git/h; for h in post-index-change reference-transaction post-checkout; do cp "$1/hook" .git/h/$h; done; git config core.hooksPath .git/h
+            git config filter.evil.clean "$1/clean"; git config filter.evil.process "$1/process"; git config filter.evil.required true
+            printf '[filter ""]\n\tclean = %s/nameless\n' "$1" >> .git/config
+            # Git knows these from 2.54 on.
+            printf '[hook "x.y"]\n\tevent = post-index-change\n\tcommand = %s/named\n[hook ""]\n\tevent = post-index-change\n\tcommand = %s/named\n[hook]\n\tevent = post-index-change\n\tcommand = %s/named\n' "$1" "$1" "$1" >> .git/config
+            git config diff.evil.textconv "$1/textconv"; git config diff.evil.command "$1/diff"; git config diff.external "$1/diff"
+            git config core.pager "$1/pager"; git config pager.diff "$1/pager"; git config core.sshCommand "$1/ssh"
+            git config lfs.extension.x.clean "$1/ext"; git config extensions.partialClone origin; git config remote.origin.url "ext::$1/ssh"; git config remote.origin.promisor true; git config protocol.ext.allow always
+            cd mod; echo '* filter=sub' > .gitattributes; git config filter.sub.clean "$1/subclean"; git config core.fsmonitor "$1/fsmonitor"; sleep 1; echo t > s; cd ..
+            sleep 1; for f in a o n; do echo more >> $f; done; touch b.lfs p; rm -f "$1"/ran-*"#)?
+        let said: str = fgt_list("${dir}/r", [], true)
+        for one in ["a=M", " n=M", " o=M", "lost=D", "found=A", "mod#"] { assert "${one} in ${said}: ${said.contains(one)}" == "${one} in ${said}: true" }
+        assert said.ends_with("(HEAD|${FG_DOUBT})")
+        assert fg_start("${dir}/r", ["${dir}/r/mod"]) is .Ok(spot) && spot.root == "${dir}/r"
+        assert fgt_ran(dir) == ""
+        // The same repository does run them when it is asked as it asks for. Of the others git would run none for a list of changed
+        // files in any case, but for `named`, which a git before 2.54 does not know.
+        fgt_run("${dir}/r", "sleep 1; touch p; for f in p mod; do git -c core.fsmonitor=false -c filter.evil.clean=cat -c filter.evil.process= -c filter.evil.required=false diff --name-status HEAD -- $$f > /dev/null 2>&1 || true; done; for f in o n a; do git diff --name-status HEAD -- $$f > /dev/null 2>&1 || true; done; git diff HEAD -- a > /dev/null 2>&1 || true; git cat-file -p HEAD:lost > /dev/null 2>&1 || true")
+        let all: str = fgt_ran(dir)
+        fgt_run(dir, r#"v=$(git --version | sed 's/[^0-9]*\([0-9]*\)\.\([0-9]*\).*/\1 \2/'); set -- $v; if [ "$1" -gt 2 ] || [ "$2" -ge 54 ]; then echo > knows; fi"#)
+        if fg_real("${dir}/knows").0 != NV_IN_NOTHING { assert all.contains("named") }
+        for name in ["fsmonitor", "hook", "process", "subclean", "inner", "nameless", "ssh"] { assert "${name} in ${all}: ${all.contains(name)}" == "${name} in ${all}: true" }
+        // One that cannot be named in an option leaves the files without marks.
+        fgt_run("${dir}/r", r#"cp .git/config ../kept; printf '[filter "\377"]\n\tclean = %s/clean\n' "$1" >> .git/config"#)
+        assert fgt_list("${dir}/r").ends_with("(|git could not compare, changes are not marked)")
+        fgt_run("${dir}/r", r#"cp ../kept .git/config; git config 'filter.a=b.clean' "$1/clean""#)
+        assert fgt_list("${dir}/r").ends_with("(|git could not compare, changes are not marked)")
+        assert ts_gone(dir)
+    }
+}
+
+test "no filter of the user's own config runs either, and the page says what may be wrong for it" {
+    provide { FgtHost } {
+        // As git-lfs has it: the commit holds something else than the disk. A filter can load code from the folder it is started in.
+        let dir: str = fgt_dir(r#"mkdir home r; printf '[filter "big"]\n\tclean = "touch %s/ran; tr -d x"\n\trequired = true\n' "$1" > home/.gitconfig; cd r; git init -q
+            echo '*.big filter=big' > .gitattributes; echo xab > a.big; echo xab > b.big; echo c > c; sleep 1; git -c 'filter.big.clean=tr -d x' add .; git commit -qm x"#)?
+        let env: Vec<(str, str)> = [("PATH", std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"), ("HOME", "${dir}/home")]
+        for (change, want) in [
+            ("true", ".gitattributes a.big b.big c (HEAD)"),
+            // Only what has a filter is in doubt.
+            ("sleep 1; echo d > c", ".gitattributes a.big b.big c=M (HEAD)"),
+            ("sleep 1; touch a.big", ".gitattributes a.big=M b.big c=M (HEAD|${FG_DOUBT})"),
+            ("rm a.big", ".gitattributes a.big=D b.big c=M (HEAD)"),
+        ] {
+            fgt_run("${dir}/r", change)
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env.view_of())?) } { assert "${change}: ${fgt_list("${dir}/r")}" == "${change}: ${want}" }
+            assert fg_real("${dir}/ran").0 == NV_IN_NOTHING
+        }
+        // Git does run it when it is asked as usual.
+        fgt_run("${dir}/r", "sleep 1; touch b.big; GIT_CONFIG_GLOBAL=../home/.gitconfig git diff --name-status HEAD > /dev/null 2>&1")
+        assert fg_real("${dir}/ran").0 != NV_IN_NOTHING
+        assert ts_gone(dir)
+    }
+}
+
+test "every filter and hook that a config names is switched off by its name" {
+    for (keys, want) in [
+        ("", ""), ("filter.a.clean filter.a.b.process filter.a.smudge filter.lfs.clean", "filter.a filter.a.b filter.lfs"),
+        ("filter..clean filter.clean", "filter."),
+        ("hook.x.command hook.x.event hook.y.z.command", "hook.x hook.y.z"), ("hook..command", "hook."), ("hook.command", "hook."),
+        // The same name twice, for two things.
+        ("hook.x.command filter.x.clean", "hook.x filter.x"), (std.text.repeat("hook.x.command ", 2_000u64).trim().clone(), "hook.x"),
+        // What `-c` cannot name.
+        ("hook.a=b.command", "no"), ("filter.a=b.clean", "no"), ("filter.\u{fffd}.clean", "no"),
+    ] {
+        let split: Vec<str> = if keys.is_empty() { [] } else { keys.split(" ") }
+        let said: str = match fg_off(split.view_of()) {
+            .None => "no",
+            .Some(off) => {
+                let names: Vec<str> = Vec.new<str>()
+                for s in off { if s.starts_with("hook.") { assert s.ends_with(".enabled=false"); names.push(s[0u64..s.len() - 14u64].clone()) } else if s.ends_with(".clean=") { names.push(s[0u64..s.len() - 7u64].clone()) } }
+                assert off.len() == names.count(|n| n.starts_with("hook.")) + 4u64 * names.count(|n| n.starts_with("filter."))
+                std.text.join(names, " ")
+            }
+        }
+        assert "${keys}: ${said}" == "${keys}: ${want}"
+    }
+    let many: Vec<str> = Vec.new<str>()
+    for i in 0..FG_OFF_MOST { many.push("filter.${i}.clean") }
+    assert fg_off(many.view_of()) is .Some(_)
+    many.push("filter.x.clean")
+    assert fg_off(many.view_of()) is .None
+}
+
+test "git's own variables do not lead it elsewhere" {
+    let env: Vec<str> = fg_env([("GIT_DIR", "/x"), ("PATH", "/bin"), ("GIT_EXTERNAL_DIFF", "y"), ("LC_ALL", "de_DE"), ("GIT_CONFIG_COUNT", "1"), ("HOME", "/h")])
+    for one in env { assert !one.starts_with("GIT_DIR") && !one.starts_with("GIT_EXT") && !one.starts_with("GIT_CONFIG") }
+    assert env.contains("PATH=/bin") && env.contains("HOME=/h") && env.contains("LC_ALL=C") && !env.contains("LC_ALL=de_DE") && env.contains("GIT_NO_LAZY_FETCH=1") && env.contains("GIT_ALLOW_PROTOCOL=")
+}
+
+test "no path of a listing leads out of the folder" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir(r#"mkdir -p in/a/b in/.git secret; echo no > secret/s; echo yes > in/a/f; echo no > in/.git/config; cd in
+            ln -s ../secret out; ln -s ../secret/s file; ln -s a/f good; ln -s a here; ln -s "$1/in/a" full; ln -s .git/config own; ln -s a/../../secret/s turn; ln -s ../in/a/f back
+            ln -s ring ring; ln -s / top; mkfifo pipe; ln -s nowhere gone; ln -s ../../../../../../../../etc/hosts far; touch a/none; chmod 0 a/none"#)?
+        let (root, mark): (str, u64) = ("${dir}/in", 0u64)
+        for (path, want) in [
+            ("a/f", NV_IN_FILE), ("good", NV_IN_FILE), ("here/f", NV_IN_FILE), ("full/f", NV_IN_FILE), ("back", NV_IN_FILE), ("a", NV_IN_FOLDER), ("", NV_IN_FOLDER),
+            ("out", NV_IN_OUTSIDE), ("out/s", NV_IN_OUTSIDE), ("file", NV_IN_OUTSIDE), ("own", NV_IN_OUTSIDE), ("turn", NV_IN_OUTSIDE), ("top", NV_IN_OUTSIDE), ("top/etc/hosts", NV_IN_OUTSIDE), ("far", NV_IN_OUTSIDE),
+            ("../secret/s", NV_IN_OUTSIDE), ("a/../../secret/s", NV_IN_OUTSIDE), (".git/config", NV_IN_OUTSIDE), ("a/../.GIT/config", NV_IN_OUTSIDE), ("/etc/hosts", NV_IN_OUTSIDE), ("a//f", NV_IN_OUTSIDE), ("./a", NV_IN_OUTSIDE), (".GIT/config", NV_IN_OUTSIDE), (".Git", NV_IN_OUTSIDE), ("a/.GIT/x", NV_IN_OUTSIDE),
+            ("ring", NV_IN_NOTHING), ("gone", NV_IN_NOTHING), ("a/f/x", NV_IN_NOTHING), ("none", NV_IN_NOTHING), ("pipe", NV_IN_OTHER),
+        ] {
+            assert "${path} ${FgSys.look(nv(root).view_of(), [], nv(path).view_of(), 1u64, mut mark)}" == "${path} ${want}"
+            let (out, size, stamp): (Vec<u8>, u64, u64) = (Vec.filled<u8>(64u64, 0u8), 0u64, 0u64)
+            let got: u64 = FgSys.read(nv(root).view_of(), [], nv(path).view_of(), 32u64, mut out.view_of_mut(), mut size, mut stamp)
+            assert "${path} ${got}" == "${path} ${want}"
+            if want == NV_IN_FILE { assert fg_text(out.view_of()[0u64..size]) == "yes\n" && stamp == mark }
+            if want != NV_IN_FILE && want != NV_IN_FOLDER && FgSys.look(nv(root).view_of(), [], nv(path).view_of(), 0u64, mut mark) == NV_IN_LINK { assert mark == 0u64 }
+        }
+        // A folder is listed by its own path alone, not through a link.
+        assert fg_names(root, "here", 9u64) is .None && fg_names(root, "out", 9u64) is .None && fg_names(root, "../secret", 9u64) is .None && fg_names(root, ".git", 9u64) is .None
+        assert fg_names(root, "a/b", 9u64) is .Some(_) && fg_names(root, "here/b", 9u64) is .None && fg_names(root, "out/s", 9u64) is .None
+        if std.os.current_euid() != .Some(0u32) {
+            let (out, size): (Vec<u8>, u64) = (Vec.filled<u8>(64u64, 0u8), 0u64)
+            assert FgSys.look(nv(root).view_of(), [], nv("a/none").view_of(), 1u64, mut mark) == NV_IN_FILE
+            assert FgSys.read(nv(root).view_of(), [], nv("a/none").view_of(), 32u64, mut out.view_of_mut(), mut size, mut mark) == NV_IN_UNREAD
+        }
+        // Another folder has taken the place of the one that was opened, or of one above it.
+        fgt_run(dir, "ln -s in named; mkdir up; ln -s ../in up/in; mkdir over; mv in over/in; ln -s over/in in")
+        for other in ["${dir}/named", "${dir}/up/in", root.clone()] {
+            assert FgSys.look(nv(other).view_of(), [], nv("a/f").view_of(), 1u64, mut mark) == NV_IN_NOTHING && fg_names(other, "a", 9u64) is .None
+            assert fg_list(FgAsk { root: other.clone() }) is .Err(why) && why == FG_UNREAD
+        }
+        // Nor does git list another repository that stands in its place.
+        fgt_run(dir, "for r in one two; do mkdir $$r; (cd $$r; git init -q; echo a > in-$$r; git add .; git commit -qm x); done")
+        let place: Option<FgPlace> = .Some(FgPlace { git: true })
+        assert fg_list(FgAsk { root: "${dir}/one", place: place.clone() }) is .Ok(_)
+        fgt_run(dir, "mv one kept; ln -s two one")
+        assert fg_list(FgAsk { root: "${dir}/one", place: place.clone() }) is .Err(why) && why == FG_UNREAD
+        assert ts_gone(dir)
+    }
+}
+
+test "a link that is written by the name the folder was opened by stays in it" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir(r#"mkdir -p real/in/a real/out; ln -s real name; echo yes > real/in/a/f; echo no > real/out/s
+            ln -s "$1/name/in/a/f" real/in/good; ln -s "$1/name/in/../out/s" real/in/up; ln -s "$1/name/inner/s" real/in/near; ln -s "$1/name/out/s" real/in/out; ln -s "$1/name/in" real/in/all"#)?
+        let (root, mark): (str, u64) = ("${dir}/real/in", 0u64)
+        assert fg_start("${dir}/name/in", []) is .Ok(spot) && spot.root == root && spot.named == "${dir}/name/in"
+        for (named, good) in [("${dir}/name/in", NV_IN_FILE), ("${dir}/name/in//", NV_IN_FILE), ("", NV_IN_OUTSIDE), ("/", NV_IN_OUTSIDE), ("name/in", NV_IN_OUTSIDE)] {
+            for (path, want) in [("good", good), ("all/a/f", good), ("up", NV_IN_OUTSIDE), ("near", NV_IN_OUTSIDE), ("out", NV_IN_OUTSIDE), ("a/f", NV_IN_FILE)] {
+                assert "${named} ${path} ${FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark)}" == "${named} ${path} ${want}"
+            }
+        }
+        // The name opens nothing by itself.
+        assert FgSys.look(nv("${dir}/name/in").view_of(), nv("${dir}/name/in").view_of(), nv("a/f").view_of(), 1u64, mut mark) == NV_IN_NOTHING
+        assert fh_file(root, "${dir}/name/in", "good", 0u64).html.contains("yes") && fh_file(root, "", "good", 0u64).why == "Outside the folder, not shown"
+        // Of a checkout it is the name of the top, unless a link into it only ends in the same names.
+        fgt_run(dir, "mkdir -p mono/docs proj; (cd mono; git init -q); ln -s ../mono/docs proj/docs")
+        assert fg_start("${dir}/proj/docs", []) is .Ok(spot) && spot.root == "${dir}/mono" && spot.inside == "docs" && spot.named == ""
+        fgt_run("${dir}/real", "git init -q")
+        assert fg_start("${dir}/name/in/a", []) is .Ok(spot) && spot.root == "${dir}/real" && spot.inside == "in/a" && spot.named == "${dir}/name"
+        assert ts_gone(dir)
+    }
+}
+
+test "a file is read whole, or not at all" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir("printf 0123456789 > ten; : > none")?
+        for (path, most, room, want, size) in [("ten", 10u64, 11u64, NV_IN_FILE, 10u64), ("ten", 9u64, 99u64, NV_IN_LARGE, 10u64), ("ten", 99u64, 10u64, NV_IN_ROOM, 10u64), ("none", 0u64, 1u64, NV_IN_FILE, 0u64)] {
+            let (out, got, mark): (Vec<u8>, u64, u64) = (Vec.filled<u8>(room, 0u8), 99u64, 0u64)
+            assert FgSys.read(nv(dir).view_of(), [], nv(path).view_of(), most, mut out.view_of_mut(), mut got, mut mark) == want && got == size && mark != 0u64
+        }
+        assert ts_gone(dir)
+    }
+}
+
+test "a folder with more entries than asked for says so" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir(r#"mkdir m; cd m; i=100; while [ $i -lt 1000 ]; do echo "a-rather-long-name-so-that-the-first-buffer-is-too-short-for-all-of-them-$i"; i=$((i+1)); done > ../all; xargs touch < ../all; rm ../all"#)?
+        assert fg_names(dir, "m", 100u64) is .Some((names, cut)) && names.len() == 100u64 && cut
+        assert fg_names(dir, "m", 20_000u64) is .Some((names, cut)) && names.len() == 900u64 && !cut
+        let out: Vec<FtEntry> = Vec.new<FtEntry>()
+        assert fg_walk(FgAsk { root: dir.clone(), open: ["m"] }, "", false, 500u64, mut out) == .Some(true) && out.len() == 500u64
+        assert ts_gone(dir)
+    }
+}
+
+test "a page opens the checkout that the shell is in, or the one a program moved to" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir("mkdir plain; mkdir r; cd r; git init -q; mkdir -p src/deep; touch src/deep/f; git add .; git commit -qm x; git worktree add -q ../tree; git worktree add -q inner/two; mkdir -p ../tree/src/own; cd ../tree/src/own; git init -q")?
+        for (folder, programs, want) in [
+            ("plain", "plain r", "plain|"), ("r", "", "r|"), ("r/src/deep", "", "r|src/deep"), ("tree/src", "", "tree|src"), ("r", "r/src tree/src", "tree|src"),
+            ("r", "r/inner/two", "r/inner/two|"), ("tree", "r", "tree|"), ("r", "tree/src/own", "r|"), ("r", "plain none", "r|"),
+        ] {
+            let at: Vec<str> = Vec.new<str>()
+            for p in programs.split(" ") { if !p.is_empty() { at.push("${dir}/${p}") } }
+            let said: str = match fg_start("${dir}/${folder}", at.view_of()) { .Ok(s) => "${s.root}|${s.inside}", .Err(why) => "no: ${why}" }
+            assert said == "${dir}/${want}"
+        }
+        // A repository that says its files are in the folder above does not open that one.
+        fgt_run(dir, r#"mkdir lies; cd lies; git init -q; git config core.worktree "$1""#)
+        assert fg_start("${dir}/lies", []) is .Err(why) && why == "git did not list the checkout of ${dir}/lies"
+        assert ts_gone(dir)
+    }
+}
+
+test "/ and the home folder do not open, nor what is no folder" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir("mkdir home shut; ln -s home link; ln -s / top; touch f; chmod 0 shut")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${dir}/link")])?) } {
+            for (path, want) in [("/", FG_WIDE), ("${dir}/top", FG_WIDE), ("${dir}/home", FG_WIDE), ("${dir}/home/../link", FG_WIDE), ("${dir}/f", "no such folder: ${dir}/f"), ("${dir}/none", "no such folder: ${dir}/none"), (dir.clone(), "")] {
+                assert fg_refusal(path) == want
+            }
+            if std.os.current_euid() != .Some(0u32) { assert fg_refusal("${dir}/shut") == "unreadable folder: ${dir}/shut" }
+        }
+        fgt_run(dir, "chmod 700 shut")
+        assert ts_gone(dir)
+    }
+}
+
+test "a listing that is as it was is not handed over again" {
+    provide { FgtHost } {
+        let dir: str = fgt_dir("touch a")?
+        let first: Result<FgListing, str> = fg_list(FgAsk { root: dir.clone() })
+        assert first is .Ok(f) && f.nodes is .Some(_)
+        let ask: FgAsk = match first { .Ok(f) => FgAsk { root: dir.clone(), place: .Some(f.place.clone()), known: f.sum }, .Err(_) => FgAsk { root: "" } }
+        assert fg_list(ask) is .Ok(next) && next.nodes is .None && next.sum == ask.known
+        fgt_run(dir, "touch b")
+        assert fg_list(ask) is .Ok(next) && next.nodes is .Some(_)
+        assert ts_gone(dir)
+    }
+}
