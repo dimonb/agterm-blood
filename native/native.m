@@ -1358,7 +1358,7 @@ static BOOL spin(BOOL *done, NSTimeInterval seconds) {
 }
 
 // 0 idle, 1 removing, 2 removed and not yet told.
-static uint64_t g_clear;
+static uint64_t g_clear = NV_CLEAR_IDLE;
 
 /// Starts removing the saved store, which can take WebKit seconds. Returns how many pages keep the store in
 /// use; it starts only at 0.
@@ -1366,16 +1366,16 @@ uint64_t agb_browser_clear(void) {
     uint64_t open = 0;
     for (AgbPage *p in g_pages.objectEnumerator) open += (p.flags & NV_PERSISTENT) != 0;
     if (open) return open;
-    g_clear = 1;
+    g_clear = NV_CLEAR_BUSY;
     [saved_store() removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast
-        completionHandler:^{ g_clear = 2; }];
+        completionHandler:^{ g_clear = NV_CLEAR_DONE; }];
     return 0;
 }
 
 /// Where the removal is. Reading the end of it makes it idle again.
 uint64_t agb_browser_clearing(void) {
     uint64_t now = g_clear;
-    if (now == 2) g_clear = 0;
+    if (now == NV_CLEAR_DONE) g_clear = NV_CLEAR_IDLE;
     return now;
 }
 
@@ -1948,7 +1948,7 @@ static CGImageRef picture_of_text(NSString *text, NSColor *ink) CF_RETURNS_RETAI
     return out;
 }
 
-/// Decodes a file (kind 0) or draws a line of text in `color` (kind 1) and answers with its pixels. `out`
+/// Decodes a file or draws a line of text in `color`, by `kind`, one of `NV_PIC_*`, and answers with its pixels. `out`
 /// gets the pixels' width and height and the picture's own. With `tile`, a small picture is repeated an
 /// odd number of times in one, which leaves the middle and every edge where they were.
 uint64_t agb_picture_load(uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *color, size_t color_len,
@@ -1957,7 +1957,7 @@ uint64_t agb_picture_load(uint64_t kind, const uint8_t *source, size_t source_le
     if (cap < 4) return 0;
     CGImageRef image = NULL;
     size_t own_w = 0, own_h = 0;
-    if (kind == 1) {
+    if (kind == NV_PIC_TEXT) {
         NSString *hex = str(color, color_len);
         if (![hex hasPrefix:@"#"]) hex = [@"#" stringByAppendingString:hex];
         image = picture_of_text(str(source, source_len), ns_color(hex, NSColor.whiteColor));
@@ -2311,9 +2311,9 @@ static void teach_drops(Class c) {
         BOOL some = [drag.draggingPasteboard availableTypeFromArray:dragged_types()] != nil;
         AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
         int takes = drop_at(view, drag, &at);
-        BOOL hangs = takes == 2 && d.folders;
+        BOOL hangs = takes == NV_DROP_FOLDERS && d.folders;
         drag_hangs(d, hangs, at);
-        return hangs || (takes == 1 && some) ? NSDragOperationCopy : NSDragOperationNone;
+        return hangs || (takes == NV_DROP_ANY && some) ? NSDragOperationCopy : NSDragOperationNone;
     };
     // The files are looked at once for a drag: `over` runs with each move of the mouse.
     NSDragOperation (^enter)(NSView *, id<NSDraggingInfo>) = ^NSDragOperation(NSView *view, id<NSDraggingInfo> drag) {
@@ -2328,7 +2328,7 @@ static void teach_drops(Class c) {
         NSPoint at;
         AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
         int takes = drop_at(view, drag, &at);
-        NSDictionary *what = takes == 1 || (takes == 2 && d.folders) ? dragged(drag.draggingPasteboard) : nil;
+        NSDictionary *what = takes == NV_DROP_ANY || (takes == NV_DROP_FOLDERS && d.folders) ? dragged(drag.draggingPasteboard) : nil;
         if (!what) {
             drag_hangs(d, NO, at);
             return NO;
@@ -2909,8 +2909,8 @@ static UNUserNotificationCenter *note_center(void) {
 /// Keeps what macOS allows. A count from before it did shows once it does.
 static void note_answer(UNUserNotificationCenter *center, UNNotificationSettings *settings) {
     UNAuthorizationStatus s = settings.authorizationStatus;
-    uint64_t now = s == UNAuthorizationStatusDenied ? 2 : s == UNAuthorizationStatusNotDetermined ? 0 : 1;
-    if (atomic_exchange(&g_allowed, now) == now || now != 1) return;
+    uint64_t now = s == UNAuthorizationStatusDenied ? NV_NOTES_REFUSED : s == UNAuthorizationStatusNotDetermined ? NV_NOTES_UNASKED : NV_NOTES_ALLOWED;
+    if (atomic_exchange(&g_allowed, now) == now || now != NV_NOTES_ALLOWED) return;
     dispatch_async(dispatch_get_main_queue(), ^{ if (g_badge) [center setBadgeCount:(NSInteger)g_badge withCompletionHandler:nil]; });
 }
 
@@ -2930,7 +2930,7 @@ static void note_ask(UNUserNotificationCenter *center) {
     }];
 }
 
-/// What macOS says about this app's notifications: 0 it was not asked yet, 1 allowed, 2 refused. The answer is asked
+/// What macOS says about this app's notifications, one of `NV_NOTES_*`. The answer is asked
 /// for each time and waited for up to `wait_ms`; without a wait it is the last one.
 uint64_t agb_notes_allowed(uint64_t wait_ms) {
     UNUserNotificationCenter *center = note_center();
@@ -2956,7 +2956,7 @@ uint64_t agb_note(const uint8_t *title, size_t title_len, const uint8_t *body, s
     else if (play.length) content.sound = [UNNotificationSound soundNamed:[play containsString:@"."] ? play : [play stringByAppendingString:@".aiff"]];
     if (!key.length) key = NSUUID.UUID.UUIDString;
     UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:key content:content trigger:nil];
-    if (atomic_load(&g_allowed) == 1) { [center addNotificationRequest:request withCompletionHandler:nil]; return 1; }
+    if (atomic_load(&g_allowed) == NV_NOTES_ALLOWED) { [center addNotificationRequest:request withCompletionHandler:nil]; return 1; }
     if (!g_waiting) g_waiting = [NSMutableDictionary new];
     if (g_waiting.count < 64 || g_waiting[key]) g_waiting[key] = request;
     note_ask(center);
@@ -2971,7 +2971,7 @@ void agb_badge(uint64_t count, uint64_t quitting) {
     UNUserNotificationCenter *center = note_center();
     if (!center) return;
     g_badge = count;
-    if (count && atomic_load(&g_allowed) != 1) { note_ask(center); return; }
+    if (count && atomic_load(&g_allowed) != NV_NOTES_ALLOWED) { note_ask(center); return; }
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [center setBadgeCount:(NSInteger)count withCompletionHandler:^(NSError *error) { dispatch_semaphore_signal(done); }];
     if (quitting) dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC));
@@ -3101,7 +3101,7 @@ uint64_t agb_dark(void) {
 }
 
 void agb_dark_test(uint64_t want) {
-    NSApp.appearance = want ? [NSAppearance appearanceNamed:want == 1 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua] : nil;
+    NSApp.appearance = want ? [NSAppearance appearanceNamed:want == NV_DARK_LIGHT ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua] : nil;
 }
 
 /// The installed font families whose regular face has letters of one width, by name, one to a line. Reading the traits of

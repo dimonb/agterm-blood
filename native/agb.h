@@ -94,6 +94,40 @@ enum : uint64_t {
     NV_HOST_LOOPBACK = 2,
 };
 
+/// What `agb_picture_load` makes a picture of.
+enum : uint64_t {
+    NV_PIC_FILE = 0,
+    NV_PIC_TEXT = 1,
+};
+
+/// What an area of `agb_drops` takes.
+enum : uint64_t {
+    NV_DROP_NONE = 0,
+    NV_DROP_ANY = 1,
+    NV_DROP_FOLDERS = 2,
+};
+
+/// What `agb_notes_allowed` says.
+enum : uint64_t {
+    NV_NOTES_UNASKED = 0,
+    NV_NOTES_ALLOWED = 1,
+    NV_NOTES_REFUSED = 2,
+};
+
+/// Where the removal of `agb_browser_clear` is.
+enum : uint64_t {
+    NV_CLEAR_IDLE = 0,
+    NV_CLEAR_BUSY = 1,
+    NV_CLEAR_DONE = 2,
+};
+
+/// The appearance that `agb_dark_test` gives.
+enum : uint64_t {
+    NV_DARK_SYSTEM = 0,
+    NV_DARK_LIGHT = 1,
+    NV_DARK_DARK = 2,
+};
+
 /// The most bytes that a page of another Mac may ask at once.
 enum : uint64_t {
     NV_MOST_ASKED = 65536,
