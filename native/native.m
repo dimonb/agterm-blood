@@ -851,13 +851,7 @@ static uint64_t host_kind(NSURL *url) {
         emit(self, @"asks", @{ @"reply" : @(rid), @"line" : [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding] });
         return;
     }
-    NSDictionary *req = m.body;
-    // `AY_BARRED` and `ay_run` say the same for a page that another Mac shows: change both together.
-    NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
-    if ([@[ @"session.overlay.page", @"window.input", @"insert", @"insert.submit", @"job.done", @"install.done" ] containsObject:cmd]) {
-        return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
-    }
-    NSString *line = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+    NSString *line = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:m.body options:0 error:nil] encoding:NSUTF8StringEncoding];
     uint64_t rid = g_next_reply++;
     g_replies[@(rid)] = reply;
     emit(self, @"request", @{ @"reply" : @(rid), @"line" : line });
