@@ -66,11 +66,13 @@ priv fn kpt_print(mut t: vt.Terminal, lines: u64, text: str) { for i in 1u64..=l
 
 test "a terminal keeps all its lines at any width it comes to, after a reset too, and none when it is to keep none" {
     for cols in [20u64, 80u64, 120u64, 239u64, 240u64, 241u64, 300u64, 500u64, 1_100u64, 4_096u64] {
-        for lines in [100u64, 3_000u64] {
+        for lines in [100u64, if cols > 1_000u64 { 1_000u64 } else { 3_000u64 }] {
             // Made as the holder makes its own, and as a window does.
-            let grown: vt.Terminal = vt.Terminal.with_config(vt.Config { size: kpt_size(80u64), scrollback: .Lines(lines) })
-            hd_room_for(mut grown, kpt_size(cols), lines)
-            grown.resize_with_pixels(kpt_size(cols), .None)
+            let s: HdScreen = kpt_screen()
+            s.rows = lines
+            s.term = vt.Terminal.with_config(vt.Config { size: kpt_size(80u64), scrollback: .Lines(lines) })
+            hd_resize(mut s, kpt_size(cols), .None)
+            let grown: vt.Terminal = move s.term
             let made: vt.Terminal = vt.Terminal.with_config(vt.Config { size: kpt_size(cols), scrollback: .Lines(hd_lines(kpt_size(cols), lines)) })
             for reset in [false, true] {
                 if reset { grown.feed_str("\x1bc"); made.feed_str("\x1bc") }
@@ -85,6 +87,24 @@ test "a terminal keeps all its lines at any width it comes to, after a reset too
     none.resize_with_pixels(kpt_size(300u64), .None)
     kpt_print(mut none, 100u64, "x")
     assert none.scrollback_len() == 0u64
+}
+
+test "a window's terminals have room for all lines, a new one and one that gets its place" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.cfg.scrollback_lines = 50_000u64
+        let win: u64 = app.wins[0u64].model.win_id
+        bt_sync_window_layout(mut app, win, mux, FWT_S, true)
+        let pi: u64 = ts_pane(app, "a", 0u64)
+        let size: vt.GridSize = app.wins[0u64].model.panes[pi].state.term.size()
+        assert app.wins[0u64].model.panes[pi].state.term.primary.max_bytes >= vt.default_scrollback_bytes(size.rows, size.cols, 50_000u64)
+        let wide: vt.GridSize = kpt_size(500u64)
+        let made: ui.terminal.PaneState = bt_pane_state(app, 0u64, app.wins[0u64].model.panes[pi].id, wide)
+        assert made.term.primary.max_bytes >= vt.default_scrollback_bytes(24u64, 500u64, hd_lines(wide, 50_000u64))
+    }
 }
 
 test "a pane that is narrow for a moment loses no history" {
@@ -119,19 +139,33 @@ test "packed history reads as before, and a new width unpacks it" {
     assert s.term.scrollback_stats().cold_pages == 0u64 && hd_plain(s.term, s.rows, .None) == text
 }
 
-test "a page is packed when it is due and nothing comes, or when that has been so for a second" {
-    let due: u64 = 5_000_000_000u64
-    for (now_ns, busy, want) in [
-        (due - 1u64, false, false), (due, false, true), (due, true, false), (due + HD_PACK_LATE_NS - 1u64, true, false), (due + HD_PACK_LATE_NS, true, true),
-    ] { assert hd_may_pack(due, now_ns, busy) == want }
-    assert !hd_may_pack(0u64, due, false) && !hd_may_pack(0u64, due, true)
+test "old history is packed a page at a time, later while something comes, and then the holder has nothing to wake up for" {
+    let s: HdScreen = kpt_screen()
+    s.term = vt.Terminal.with_config(vt.Config { size: kpt_size(200u64), scrollback: .Lines(3_000u64) })
+    kpt_print(mut s.term, 3_000u64, "x")
+    assert hd_pack(mut s, 0u64, 1u64, false) == 0u64
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("more\r\n"), false)
+    let due: u64 = hd_pack(mut s, 0u64, 1u64, false)
+    assert due == 1u64 + HD_PACK_AFTER_NS
+    for (now_ns, busy) in [(due - 1u64, false), (due, true), (due + HD_PACK_LATE_NS - 1u64, true)] { assert hd_pack(mut s, due, now_ns, busy) == due }
+    assert s.term.scrollback_stats().cold_pages == 0u64
+    let now: u64 = due + HD_PACK_LATE_NS
+    due = hd_pack(mut s, due, now, true)
+    assert due == now + HD_PACK_STEP_NS && s.term.scrollback_stats().cold_pages == 1u64
+    due = hd_pack(mut s, due, due, false)
+    assert s.term.scrollback_stats().cold_pages == 2u64
+    for _ in 0..100u64 { if due != 0u64 { due = hd_pack(mut s, due, due, false) } }
+    assert due == 0u64 && s.term.scrollback_stats().cold_pages > 10u64
+    // A new width unpacks it.
+    hd_resize(mut s, kpt_size(150u64), .None)
+    assert hd_pack(mut s, 0u64, now, false) == now + HD_PACK_AFTER_NS
 }
 
 test "history under a full-screen program follows the width of the window, and the program's modes stay its own" {
     let s: HdScreen = kpt_screen()
-    let _ = hd_screen_feed(mut s, std.bytes.of_str("a line of thirty characters...\r\n$$ vim\x1b[=5;1u\x1b[?1049h\x1b[?6hfile"), false)
-    s.term.resize_with_pixels(vt.GridSize { rows: 5u64, cols: 40u64 }, .None)
-    let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b[?7l"), false)
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("a line of thirty characters...\r\n$$ vim\x1b[=5;1u\x1b[?1049h\x1b[?6h\x1b[?7lfile"), false)
+    // It wraps nothing, and the lines under it are not cut all the same.
+    for cols in [15u64, 40u64] { hd_resize(mut s, vt.GridSize { rows: 5u64, cols }, .None) }
     for again in [false, true] {
         let t: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 5u64, cols: 40u64 }, scrollback: .Lines(100u64) })
         t.feed_str(hd_replay(mut s, false, again))
@@ -140,6 +174,15 @@ test "history under a full-screen program follows the width of the window, and t
         t.feed_str("\x1b[?1049l")
         assert kpt_plain(t) == "a line of thirty characters...\n$$ vim" && t.kitty_flags().bits() == 5u8
     }
+}
+
+test "the end of a full-screen program brings back the margins and the origin mode from before it, in a new window too" {
+    let s: HdScreen = kpt_screen()
+    let _ = hd_screen_feed(mut s, std.bytes.of_str("\x1b[2;4r\x1b[?6h\x1b[?1049h\x1b[?6lfile"), false)
+    let t: vt.Terminal = vt.Terminal.with_config(vt.Config { size: s.term.size(), scrollback: .Lines(100u64) })
+    t.feed_str(hd_replay(mut s, false, false))
+    for x in ["\x1b[?1049l", "\x1b[Htop"] { t.feed_str(x); s.term.feed_str(x) }
+    assert t.modes().origin && kpt_plain(t) == "\ntop" && kpt_plain(s.term) == "\ntop"
 }
 
 test "the holder answers a program's queries only from its own terminal" {

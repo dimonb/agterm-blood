@@ -98,7 +98,8 @@ priv const HD_PTY_TOKEN: u64 = 3u64
 /// 2 ms, and only while nothing comes from the program or the user.
 priv const HD_PACK_AFTER_NS: u64 = 3_000_000_000u64
 priv const HD_PACK_STEP_NS: u64 = 10_000_000u64
-/// A program that never pauses gets a page packed all the same, this long after it was due.
+/// While a program or the user makes only short pauses a page is packed this long after it was due. Output without any pause
+/// has none packed: it soon pushes the old pages out.
 priv const HD_PACK_LATE_NS: u64 = 1_000_000_000u64
 /// An escape that goes on for longer is no control sequence waiting for its end.
 priv const HD_MAX_CSI: u64 = 64u64
@@ -291,18 +292,18 @@ priv struct HdScreen {
     priv loose: bool = false,
 }
 
-/// How many lines to ask a terminal of this size for to have at least `lines`. The library counts no more than 240
-/// columns.
+/// How many lines to ask a terminal of this size for to have at least `lines`, as far as they fit in the 1 GiB that the library
+/// gives a terminal at most. It counts no more than 240 columns.
 priv fn hd_lines(size: vt.GridSize, lines: u64) -> u64 {
     if lines == 0u64 || size.cols <= 240u64 { return lines }
     let fit: u64 = vt.PAGE_CELLS / std.num.min(size.cols, vt.MAX_COLS)
-    let pages: u64 = (std.num.min(lines, vt.MAX_SCROLLBACK_LINES) + size.rows) / fit + 2u64
+    let pages: u64 = (std.num.min(lines, vt.MAX_SCROLLBACK_LINES) + std.num.min(size.rows, vt.MAX_ROWS)) / fit + 2u64
     pages * vt.PAGE_CELL_BYTES / vt.row_budget_bytes(240u64) + 1u64
 }
 
 /// Call this before `t` gets a new size. A terminal turns its limit of lines into bytes once, for the width it is made with,
 /// and a wider one would keep only a part of them. The limit never shrinks: a pane that is narrow for a moment, as in the
-/// dashboard, has more rows then and would lose the oldest.
+/// dashboard, has more rows then and would lose many of the oldest.
 priv fn hd_room_for(mut t: vt.Terminal, size: vt.GridSize, lines: u64) {
     let bytes: u64 = vt.default_scrollback_bytes(size.rows, size.cols, hd_lines(size, lines))
     if !t.primary.has_scrollback || bytes <= t.primary.max_bytes { return }
@@ -311,8 +312,29 @@ priv fn hd_room_for(mut t: vt.Terminal, size: vt.GridSize, lines: u64) {
     t.scrollback_bytes = bytes
 }
 
+/// Gives the holder's terminal a new size.
+priv fn hd_resize(mut s: HdScreen, size: vt.GridSize, px: Option<vt.PixelSize>) {
+    hd_room_for(mut s.term, size, s.rows)
+    // A full-screen program that wraps no lines means its own. Without wrapping the library cuts those of the screen under it.
+    let wraps: bool = s.term.modes().autowrap
+    if s.term.is_alt_screen() { s.term.modes.autowrap = true }
+    s.term.resize_with_pixels(size, px)
+    s.term.modes.autowrap = wraps
+    s.loose = true
+}
+
 /// Whether to pack a page that is due at `due`, 0 for none. `busy`: something came from the program or the user a moment ago.
 priv fn hd_may_pack(due: u64, now_ns: u64, busy: bool) -> bool { due != 0u64 && now_ns >= if busy { due + HD_PACK_LATE_NS } else { due } }
+
+/// Packs a page of old history if it is time. Returns when the next is due, 0 for none before something comes.
+priv fn hd_pack(mut s: HdScreen, due: u64, now_ns: u64, busy: bool) -> u64 {
+    let at: u64 = if s.loose && due == 0u64 { now_ns + HD_PACK_AFTER_NS } else { due }
+    s.loose = false
+    if !hd_may_pack(at, now_ns, busy) { return at }
+    if s.term.compress_cold_scrollback(1u64).has_more { return now_ns + HD_PACK_STEP_NS }
+    let _ = std.mem.trim_heap()
+    0u64
+}
 
 /// What the program announced while no window was attached, ready to be sent: the first window that comes gets it.
 priv struct HdMissed {
@@ -692,9 +714,7 @@ priv fn hd_fit(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: V
     let same: bool = screen.term.rows() == size.rows && screen.term.cols() == size.cols
     // A hello knows no pixels, and a change in them alone would make the program draw everything again.
     if px is .None && same { px = screen.term.pixel_size() }
-    hd_room_for(mut screen.term, size, screen.rows)
-    screen.term.resize_with_pixels(size, px)
-    if !same { screen.loose = true }
+    hd_resize(mut screen, size, px)
     if held.len() > 0u64 { try { held[0u64].resize(size, px)? } catch { err => dm_report_io("holder: cannot resize the terminal", err) } }
     if repaint && (!same || peers[i].strayed) {
         let brief: bool = peers[i].brief
@@ -1168,14 +1188,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
         }
         if alone { break }
         if again { continue }
-        if screen.loose {
-            screen.loose = false
-            if pack_ns == 0u64 { pack_ns = now_ns + HD_PACK_AFTER_NS }
-        }
-        if hd_may_pack(pack_ns, now_ns, settle_ns != 0u64) {
-            pack_ns = if screen.term.compress_cold_scrollback(1u64).has_more { now_ns + HD_PACK_STEP_NS } else { 0u64 }
-            if pack_ns == 0u64 { let _ = std.mem.trim_heap() }
-        }
+        pack_ns = hd_pack(mut screen, pack_ns, now_ns, settle_ns != 0u64)
         if held.len() > 0u64 {
             if held[0u64].wait_handle().as_raw_fd() is .Some(fd) {
                 let sends: bool = held[0u64].has_pending_tx()
