@@ -169,7 +169,7 @@ def try_all(app):
     review = app.ask("review", "open", f"{app.home}/note.txt", "--target", app.ask("session", "new", "--json")["id"], "--json")["id"]
     shown = next(p for p in app.pages().values() if p.get("review") == review)
     same("the page of a review", app.call(shown["id"], "t.echo"), ("no_service", "no page with that id takes calls"))
-    for cmd in ("open", "show", "note", "submit", "cancel", "result"):
+    for cmd in ("open", "show", "note", "answer", "submit", "cancel", "result"):
         assert "not available to a page" in json.dumps(call("ask", cmd=f"review.{cmd}", args={"review": {"id": review}})), f"a page ran review.{cmd}"
     app.ask("review", "cancel", review, "--json")
     call("cut")
