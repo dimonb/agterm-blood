@@ -334,8 +334,25 @@ priv fn jb_place(host: str, cwd: str, home: str) -> str needs { std.sys.Fs } {
     if here { cwd.clone() } else { home.clone() }
 }
 
-/// The values a custom command started in `pane` sees, empty without a session. The selection is that of `pane` itself.
-priv fn jb_command_vars(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
+/// What a command started in a pane is about. Without a session its id, name, host and workspace are empty.
+priv struct JbAbout {
+    priv session: str,
+    priv name: str,
+    priv cwd: str,
+    priv host: str,
+    priv workspace: str,
+    priv workspace_name: str,
+    priv window: str,
+    priv window_name: str,
+    /// `left`, `right` or `scratch`.
+    priv pane: str,
+    priv pane_id: str,
+    priv selection: str,
+    priv socket: str,
+}
+
+/// The selection is that of `pane` itself.
+priv fn jb_about(app: BtApp, wi: u64, pane: PaneId) -> JbAbout {
     let m: view BtWinModel = app.wins[wi].model
     let (session, name, workspace, place): (str, str, str, str) = ("", "", "", "")
     let (cwd, host, role): (str, str, str) = ("", "", "left")
@@ -353,35 +370,46 @@ priv fn jb_command_vars(app: BtApp, wi: u64, pane: PaneId) -> Vec<(str, str)> {
         else if tr_tab_index(m.ws, s.tab) is .Some(ti) { role = tr_pane_role(m.ws.tabs[ti], under) }
     } else if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) { cwd = m.panes[pi].cwd.clone() }
     let picked: str = match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => m.panes[pi].state.term.selected_text(), .None => "" }
+    JbAbout {
+        session, name, cwd, host, workspace, workspace_name: place, window: m.uuid.clone(), window_name: dm_sanitize_title(tb_window_name(m)),
+        pane: role, pane_id: tr_pane_id(m.tree, under), selection: picked, socket: ct_socket_path(app.agent.state_dir),
+    }
+}
+
+/// The same as the variables of the command, in the order of `SR_VARS`, which the first keymap.conf lists.
+priv fn jb_env(a: JbAbout) -> Vec<(str, str)> {
     [
-        ("AGT_SESSION_ID", session), ("AGT_SESSION_NAME", name), ("AGT_SESSION_PWD", cwd), ("AGT_SESSION_HOST", host),
-        ("AGT_WORKSPACE_ID", workspace), ("AGT_WORKSPACE_NAME", place), ("AGT_WINDOW_ID", m.uuid.clone()), ("AGT_WINDOW_NAME", dm_sanitize_title(tb_window_name(m))),
-        ("AGT_PANE", role), ("AGT_PANE_ID", tr_pane_id(m.tree, under)), ("AGT_SELECTION", picked), ("AGT_SOCKET", ct_socket_path(app.agent.state_dir)),
+        ("AGT_SESSION_ID", a.session.clone()), ("AGT_SESSION_NAME", a.name.clone()), ("AGT_SESSION_PWD", a.cwd.clone()), ("AGT_SESSION_HOST", a.host.clone()),
+        ("AGT_WORKSPACE_ID", a.workspace.clone()), ("AGT_WORKSPACE_NAME", a.workspace_name.clone()), ("AGT_WINDOW_ID", a.window.clone()), ("AGT_WINDOW_NAME", a.window_name.clone()),
+        ("AGT_PANE", a.pane.clone()), ("AGT_PANE_ID", a.pane_id.clone()), ("AGT_SELECTION", a.selection.clone()), ("AGT_SOCKET", a.socket.clone()),
     ]
+}
+
+/// Starts `shell`, the line of `run`, in `cwd`. `false`, and the user is told, when it cannot.
+priv fn jb_launch(mut app: BtApp, run: KfCommand, shell: str, a: JbAbout, env: [(str, str)], cwd: str) -> bool needs { NvSys, ui.desktop.Host, std.Log, std.sys.Process, std.sys.Env } {
+    let job: u64 = jb_start(mut app.agent, shell, env, cwd, "", run.error_hud)
+    if job == 0u64 { bn_failed(app, "command-failure:${run.name}", "Command failed", "${run.name} (cannot start)"); return false }
+    app.agent.jobs.commands.push(JbCommand {
+        job, name: run.name.clone(), session: a.session.clone(), error_hud: run.error_hud, position: run.position.clone(), error_pane: run.error_pane.clone(), role: a.pane.clone(),
+    })
+    true
 }
 
 /// Starts the custom command `at` for a pane. The answer names what kept it from starting.
 priv fn bt_run_command(mut app: BtApp, wi: u64, pane: PaneId, at: u64) -> Result<(), str> needs { NvSys, ui.desktop.Host, std.Log, std.sys.Process, std.sys.Env, std.sys.Fs } {
     if at >= app.keymap.commands.len() { return .Err("no such command") }
-    let vars: Vec<(str, str)> = jb_command_vars(app, wi, pane)
-    let .Some(shell) = kf_expand(app.keymap.commands[at].shell) else { return .Err("cannot start ${app.keymap.commands[at].name}") }
-    let error_hud: bool = app.keymap.commands[at].error_hud
-    let cwd: str = jb_place(vars[3u64].1, vars[2u64].1, app.home)
-    let job: u64 = jb_start(mut app.agent, shell, vars.view_of(), cwd, "", error_hud)
-    let name: str = app.keymap.commands[at].name.clone()
-    if job == 0u64 {
-        bn_failed(app, "command-failure:${name}", "Command failed", "${name} (cannot start)")
-        return .Err("cannot start ${name}")
-    }
-    po_ran(mut app.agent, name)
-    app.agent.jobs.commands.push(JbCommand { job, name, session: vars[0u64].1.clone(), error_hud, position: app.keymap.commands[at].position.clone(), error_pane: app.keymap.commands[at].error_pane.clone(), role: vars[8u64].1.clone() })
+    let run: KfCommand = app.keymap.commands[at].clone()
+    let .Some(shell) = kf_expand(run.shell) else { return .Err("cannot start ${run.name}") }
+    let a: JbAbout = jb_about(app, wi, pane)
+    let cwd: str = jb_place(a.host, a.cwd, app.home)
+    if !jb_launch(mut app, run, shell, a, jb_env(a).view_of(), cwd) { return .Err("cannot start ${run.name}") }
+    po_ran(mut app.agent, run.name)
     .Ok(())
 }
 
-/// What the `open` line sees of a click in `pane`: the pane, but not what is selected there, and the file.
-priv fn jb_opener_vars(app: BtApp, wi: u64, pane: PaneId, path: str, line: u64) -> Vec<(str, str)> {
-    let vars: Vec<(str, str)> = jb_command_vars(app, wi, pane)
-    for v in mut vars { if v.0 == "AGT_SELECTION" { v.1 = "" } }
+/// What an `open` line sees of a click: the pane, but not what is selected there, and the file.
+priv fn jb_opener_env(a: JbAbout, path: str, line: u64) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = jb_env(JbAbout { selection: "", ..a.clone() })
     vars.push(("AGT_PATH", path.clone()))
     vars.push(("AGT_LINE", if line > 0u64 { "${line}" } else { "" }))
     vars
@@ -390,14 +418,11 @@ priv fn jb_opener_vars(app: BtApp, wi: u64, pane: PaneId, path: str, line: u64) 
 /// Runs the `open` line `at` on a clicked file, for the pane it was clicked in. `line` is 0 when the link named none, `host`
 /// the Mac that `path` is a copy from. `false` when it did not start.
 priv fn bt_run_opener(mut app: BtApp, wi: u64, pane: PaneId, at: u64, path: str, line: u64, host: str = "") -> bool needs { NvSys, ui.desktop.Host, std.Log, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    let vars: Vec<(str, str)> = jb_opener_vars(app, wi, pane, path, line)
-    let run: view KfCommand = app.keymap.openers[at].run
-    let (name, shell, error_hud): (str, str, bool) = (run.name.clone(), run.shell.clone(), run.error_hud)
-    let (position, error_pane): (str, str) = (run.position.clone(), run.error_pane.clone())
-    let job: u64 = jb_start(mut app.agent, shell, vars.view_of(), app.home, "", error_hud)
-    if job == 0u64 { bn_failed(app, "command-failure:${name}", "Command failed", "${name} (cannot start)"); return false }
-    app.agent.jobs.commands.push(JbCommand { job, name: name.clone(), session: vars[0u64].1.clone(), error_hud, position, error_pane })
-    bt_emit(mut app, "opener.run", vars[6u64].1, vars[4u64].1, vars[0u64].1, bt_payload([("name", vars[1u64].1.clone()), ("pane", vars[8u64].1.clone()), ("path", path.clone()), ("selector", name), ("host", host.clone())]))
+    let run: KfCommand = app.keymap.openers[at].run.clone()
+    let a: JbAbout = jb_about(app, wi, pane)
+    let home: str = app.home.clone()
+    if !jb_launch(mut app, run, run.shell, a, jb_opener_env(a, path, line).view_of(), home) { return false }
+    bt_emit(mut app, "opener.run", a.window, a.workspace, a.session, bt_payload([("name", a.name.clone()), ("pane", a.pane.clone()), ("path", path.clone()), ("selector", run.name.clone()), ("host", host.clone())]))
     true
 }
 
@@ -411,17 +436,18 @@ priv fn bt_run_hooks(mut app: BtApp, now_ns: u64) needs { NvSys, ui.desktop.Host
     if app.agent.jobs.seen == app.agent.seq { return bt_start_hooks(mut app, now_ns) }
     for e in app.agent.events {
         if e.seq <= app.agent.jobs.seen { continue }
+        if !app.agent.jobs.hooks.any(|h| !h.retired && h.hook.kind == e.kind) { continue }
+        let (status, host): (str, str) = ("", "")
+        let doc: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(e.payload)
+        if move doc is .Ok(d) {
+            status = ca_str(d.root(), "status") ?? ""
+            host = ca_str(d.root(), "host") ?? ""
+        }
         for k in 0..app.agent.jobs.hooks.len() {
             if app.agent.jobs.hooks[k].retired || app.agent.jobs.hooks[k].hook.kind != e.kind { continue }
-            let (status, host): (str, str) = ("", "")
-            let doc: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(e.payload)
-            if move doc is .Ok(d) {
-                status = ca_str(d.root(), "status") ?? ""
-                host = ca_str(d.root(), "host") ?? ""
-            }
             app.agent.jobs.hooks[k].queue.push(JbTurn {
                 env: [
-                    ("AGT_EVENT_KIND", e.kind.clone()), ("AGT_EVENT_STATUS", status), ("AGT_EVENT_HOST", host), ("AGT_SESSION_ID", e.session.clone()),
+                    ("AGT_EVENT_KIND", e.kind.clone()), ("AGT_EVENT_STATUS", status.clone()), ("AGT_EVENT_HOST", host.clone()), ("AGT_SESSION_ID", e.session.clone()),
                     ("AGT_WORKSPACE_ID", e.workspace.clone()), ("AGT_WINDOW_ID", e.window.clone()), ("AGT_SOCKET", ct_socket_path(app.agent.state_dir)),
                 ],
                 input: ca_event_json(e),
