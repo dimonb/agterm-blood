@@ -13,6 +13,7 @@
 
 /// One of `NV_CHECK_*`.
 uint64_t agb_file_check(const uint8_t *file, size_t file_len, const uint8_t *dir, size_t dir_len) {
+    AGB_POOL;
     NSString *f = [NSURL fileURLWithPath:str(file, file_len)].URLByResolvingSymlinksInPath.path;
     if (![[NSFileManager.defaultManager attributesOfItemAtPath:f error:nil].fileType isEqual:NSFileTypeRegular]) return NV_CHECK_FILE;
     if (dir_len == 0) return NV_CHECK_FINE;
@@ -450,6 +451,7 @@ uint64_t agb_path_mark(const uint8_t *path, size_t path_len) {
 
 /// Changes whenever the file does; 0 while there is no such file.
 uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
+    AGB_POOL;
     struct stat st;
     if (stat(str(path, path_len).fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
     return mark_of(&st);

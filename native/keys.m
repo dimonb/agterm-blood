@@ -33,6 +33,7 @@ static uint64_t key_typing(const UCKeyboardLayout *layout, uint32_t scalar) {
 
 /// `key_typing` in the layout in use now.
 uint64_t agb_typed_key(uint64_t scalar) {
+    AGB_POOL;
     TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
     if (!source) return 0;
     CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
@@ -51,6 +52,7 @@ uint64_t agb_composed(const uint8_t *text, size_t len) {
 
 /// What the key types in the layout in use now with nothing held, 0 for a key that types nothing alone.
 uint64_t agb_key_base(uint64_t vk) {
+    AGB_POOL;
     TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
     if (!source) return 0;
     CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
@@ -70,12 +72,14 @@ static BOOL g_own_focus;
 static BOOL g_layout_moved;
 
 void agb_own_layouts(void) {
+    AGB_POOL;
     if (g_own_layouts) return;
     g_own_layout = @"com.apple.keylayout.Russian";
     g_own_layouts = @{@"com.apple.keylayout.US" : @"U.S.", @"com.apple.keylayout.Russian" : @"Russian", @"com.apple.keylayout.German" : @"German"};
 }
 
 uint64_t agb_layout_test(uint64_t focus, const uint8_t *ident, size_t len) {
+    AGB_POOL;
     if (!g_own_layouts) return 0;
     g_own_focus = focus != 0;
     if (len) g_own_layout = str(ident, len);
@@ -97,6 +101,7 @@ static NSArray *layout_sources(void) {
 }
 
 uint64_t agb_layout(void) {
+    AGB_POOL;
     NSString *ident = g_own_layout;
     if (!g_own_layouts) {
         if (agb_hidden()) return agb_answer(nil);
@@ -109,6 +114,7 @@ uint64_t agb_layout(void) {
 }
 
 uint64_t agb_layouts(void) {
+    AGB_POOL;
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     if (g_own_layouts) {
         for (NSString *ident in [g_own_layouts.allKeys sortedArrayUsingSelector:@selector(compare:)])
@@ -124,6 +130,7 @@ uint64_t agb_layouts(void) {
 }
 
 uint64_t agb_layout_pick(const uint8_t *ident, size_t len) {
+    AGB_POOL;
     NSString *want = str(ident, len);
     if (g_own_layouts) {
         if (!g_own_layouts[want]) return 0;
@@ -139,6 +146,7 @@ uint64_t agb_layout_pick(const uint8_t *ident, size_t len) {
 }
 
 uint64_t agb_layout_moved(void) {
+    AGB_POOL;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         g_layout_moved = YES;
@@ -158,6 +166,7 @@ uint64_t agb_layout_moved(void) {
 }
 
 uint64_t agb_layout_focus(void) {
+    AGB_POOL;
     if (g_own_layouts) return g_own_focus;
     if (!NSApp.isActive) return 0;
     for (NSWindow *w in NSApp.windows) if (w.isKeyWindow) return 1;
@@ -167,6 +176,7 @@ uint64_t agb_layout_focus(void) {
 /// The window library knows the function keys up to F12 and leaves out the rest, F13 to F20. This puts a press of one in
 /// its queue as the library would, under the code AppKit has for it. A page with the keyboard keeps its keys.
 void agb_function_keys(void) {
+    AGB_POOL;
     Method next = class_getInstanceMethod(object_getClass(NSApp), @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
     if (!next) return;
     typedef NSEvent *(*Next)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
