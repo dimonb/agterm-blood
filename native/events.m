@@ -19,6 +19,11 @@ uint64_t agb_answer(NSData *data) {
     return data.length;
 }
 
+void agb_give(const uint8_t *data, size_t len) {
+    AGB_POOL;
+    agb_answer([NSData dataWithBytes:data length:len]);
+}
+
 /// The answer, which is then gone from there. nil without one.
 NSData *agb_take_answer(void) {
     NSData *data = CFBridgingRelease(t_answer);

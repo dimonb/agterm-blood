@@ -1,0 +1,433 @@
+/// The tree of a Files page: what a folder held when it was read, arranged by folders, and what of it shows under the open
+/// ones, the filter and the selected row. As in agterm (`FileTree`). No disk and no git here: `src/folder_read.blood` makes the
+/// listing, on a thread of its own, and hands it over whole.
+namespace bterm
+
+/// More files than this a filter does not show.
+priv const FT_MATCHES: u64 = 500u64
+
+/// A repository of its own inside the folder is one row, which nobody looks into.
+@derive(Copy, Eq, Show)
+priv enum FtKind { File, Folder, Repo }
+
+/// What git says of a file that differs from the commit that the folder is compared with.
+@derive(Copy, Eq, Show)
+priv enum FtMark { None, Modified, Added, Deleted, Renamed, Untracked, Conflict }
+
+/// One entry of a listing, by its path from the folder.
+priv struct FtEntry { priv path: str, priv kind: FtKind = .File, priv mark: FtMark = .None, priv ignored: bool = false }
+
+/// One entry of the tree. The path is `len` bytes of `FtNodes.text` from `at` on, and the name the last `name` bytes of it.
+@derive(Copy)
+priv struct FtNode {
+    priv at: u64,
+    priv len: u64,
+    priv name: u64,
+    priv parent: u64 = 0u64,
+    /// The entries of a folder stand side by side.
+    priv first: u64 = 0u64,
+    priv count: u64 = 0u64,
+    priv kind: FtKind = .Folder,
+    priv mark: FtMark = .None,
+    priv ignored: bool = false,
+    /// A folder with a marked file somewhere in it.
+    priv holds: bool = false,
+}
+
+/// A listing by folders, the first node being the folder itself. It is a few long buffers and not a text for each file, so that
+/// the main thread takes a large one over, and drops the one before it, at no cost.
+priv struct FtNodes {
+    priv text: str = "",
+    priv nodes: Vec<FtNode> = Vec.new<FtNode>(),
+    /// The paths of all that is no folder, in small letters and each ended by a NUL, which no path has: for the filter. And
+    /// where each begins, with its node.
+    priv low: str = "",
+    priv files: Vec<(u64, u64)> = Vec.new<(u64, u64)>(),
+    /// There are more than `FT_MOST`.
+    priv cut: bool = false,
+}
+
+/// A row as it shows. Its place in the list is all that a message about it says.
+@derive(Copy)
+priv struct FtRow { priv node: u64, priv depth: u64, priv open: bool }
+
+priv struct FtTree {
+    priv nodes: FtNodes = FtNodes {},
+    /// The whole folder is known, as git lists it. Without git only what is in the open folders is.
+    priv whole: bool = false,
+    priv open: Set<str> = Set.new<str>(),
+    priv filter: str = "",
+    /// How many files the filter found, one more than `FT_MATCHES` when it stopped there.
+    priv matches: u64 = 0u64,
+    priv rows: Vec<FtRow> = Vec.new<FtRow>(),
+    /// The path of the selected row, "" for none.
+    priv picked: str = "",
+}
+
+priv fn ft_letter(m: FtMark) -> str {
+    match m { .None => "", .Modified => "M", .Added => "A", .Deleted => "D", .Renamed => "R", .Untracked => "U", .Conflict => "!" }
+}
+
+priv fn ft_word(k: FtKind) -> str { match k { .File => "file", .Folder => "folder", .Repo => "repository" } }
+
+// ---- Paths
+
+/// The longest path that a Mac opens is shorter. Git's index can have any.
+priv const FT_PATH_MOST: u64 = 1024u64
+
+/// How many entries a tree has at most, with the folders that only the paths of files name: those can be many times the files.
+priv const FT_MOST: u64 = 500_000u64
+
+/// Whether a path is one that a folder can hold: names alone, none of them git's own folder.
+priv fn ft_plain(path: str) -> bool {
+    if path.is_empty() || path.len() >= FT_PATH_MOST || path.contains("\u{0}") { return false }
+    for name in std.text.split_views(path, "/") {
+        if name.is_empty() || name == "." || name == ".." || std.text.eq_ignore_ascii_case(name, ".git") { return false }
+    }
+    true
+}
+
+/// The folder a path is in, "" for the top.
+priv fn ft_parent(path: str) -> str { path[0u64..path.rfind("/") ?? 0u64].clone() }
+
+/// The folders a path is in, the closest first.
+priv fn ft_parents(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let end: u64 = path.rfind("/") ?? 0u64
+    while end > 0u64 {
+        out.push(path[0u64..end].clone())
+        end = path[0u64..end].rfind("/") ?? 0u64
+    }
+    out
+}
+
+/// Whether `path` is something in `folder`.
+priv fn ft_in(path: str, folder: str) -> bool { path.len() > folder.len() && path.byte(folder.len()) == '/' && path.starts_with(folder) }
+
+/// Paths by their folders: what is in a folder comes right after it, before `a.txt` beside a folder `a`.
+priv fn ft_order(a: str, b: str) -> Ordering {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let (x, y): (u8, u8) = (a.byte(i), b.byte(i))
+        if x == y { continue }
+        if x == '/' { return .Less }
+        if y == '/' { return .Greater }
+        return x.cmp(y)
+    }
+    a.len().cmp(b.len())
+}
+
+// ---- A listing by folders
+
+/// Arranges a listing. Of a file and a folder by one name, as when one took the place of the other, the one on disk stays.
+priv fn ft_nodes(move entries: Vec<FtEntry>, most: u64 = FT_MOST) -> FtNodes {
+    entries.retain(|e| ft_plain(e.path))
+    let order: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+    for i in 0..entries.len() { order.push(i) }
+    // Of one path twice the first counts.
+    order.sort_by(|a, b| ft_order(entries[a].path, entries[b].path).then(a.cmp(b)))
+    let text: str = ""
+    let made: Vec<FtNode> = [FtNode { at: 0u64, len: 0u64, name: 0u64 }]
+    // The folders that the entry at hand is in, from the top.
+    let way: Vec<u64> = [0u64]
+    // A file that has entries below it all the same.
+    let shut: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < order.len() && made.len() < most {
+        let e: view FtEntry = entries[order[i]]
+        let next: u64 = i + 1u64
+        while next < order.len() && entries[order[next]].path == e.path { next += 1u64 }
+        let (folder, ignored, file): (bool, bool, Option<u64>) = (next < order.len() && ft_in(entries[order[next]].path, e.path), false, .None)
+        for k in i..next {
+            let it: view FtEntry = entries[order[k]]
+            if it.kind == .Folder { folder = true; ignored = ignored || it.ignored }
+            else if file is .None || (file is .Some(f) && entries[f].mark == .Deleted && it.mark != .Deleted) { file = .Some(order[k]) }
+        }
+        i = next
+        while way.len() > 1u64 && !ft_in(e.path, ft_text(text, made[way[way.len() - 1u64]])) { let _ = way.try_pop() }
+        if file is .Some(f) && entries[f].mark != .None { for w in way { made[w].holds = true } }
+        if shut is .Some(s) && ft_in(e.path, entries[s].path) { continue }
+        shut = .None
+        if file is .Some(f) && entries[f].mark == .Deleted && folder { file = .None }
+        let at: u64 = text.len()
+        text.push(e.path)
+        // The folders on the way that no entry of their own named.
+        let from: u64 = { let last: FtNode = made[way[way.len() - 1u64]]; if last.len == 0u64 { 0u64 } else { last.len + 1u64 } }
+        loop {
+            let end: u64 = e.path.find_from("/", from) ?? e.path.len()
+            if end == e.path.len() { break }
+            made.push(FtNode { at, len: end, name: end - from, parent: way[way.len() - 1u64], holds: file is .Some(f) && entries[f].mark != .None })
+            way.push(made.len() - 1u64)
+            from = end + 1u64
+        }
+        let node: FtNode = FtNode { at, len: e.path.len(), name: e.path.len() - from, parent: way[way.len() - 1u64] }
+        if file is .Some(f) {
+            made.push(FtNode { kind: entries[f].kind, mark: entries[f].mark, ignored: entries[f].ignored, ..node })
+            if folder { shut = .Some(f) }
+        } else {
+            made.push(FtNode { ignored, ..node })
+            way.push(made.len() - 1u64)
+        }
+    }
+    FtNodes { cut: i < order.len(), ..ft_ranged(move text, made.view_of()) }
+}
+
+/// The path of a node.
+priv fn ft_text(text: str, n: FtNode) -> str { text[n.at..n.at + n.len].clone() }
+
+/// Puts the entries of each folder side by side: folders and repositories first, then by name without regard to case.
+priv fn ft_ranged(move text: str, made: [FtNode]) -> FtNodes {
+    let n: u64 = made.len()
+    let names: Vec<str> = Vec.with_capacity<str>(n)
+    for m in made { names.push(std.text.lower(text[m.at + m.len - m.name..m.at + m.len])) }
+    // The children of each, one after the other: `from[i]` is where those of `i` begin.
+    let from: Vec<u64> = Vec.filled<u64>(n + 1u64, 0u64)
+    for i in 1u64..n { from[made[i].parent + 1u64] += 1u64 }
+    for i in 0..n { from[i + 1u64] += from[i] }
+    let put: Vec<u64> = from.clone()
+    let kids: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 1u64..n { let p: u64 = made[i].parent; kids[put[p]] = i; put[p] += 1u64 }
+    for i in 0..n {
+        if from[i + 1u64] - from[i] < 2u64 { continue }
+        let of: Vec<u64> = kids.slice(from[i], from[i + 1u64])
+        of.sort_by(|a, b| {
+            let (x, y): (bool, bool) = (made[a].kind == .File, made[b].kind == .File)
+            if x != y { return if y { Ordering.Less } else { Ordering.Greater } }
+            names[a].cmp(names[b]).then(text[made[a].at..made[a].at + made[a].len].cmp(text[made[b].at..made[b].at + made[b].len]))
+        })
+        for k in 0..of.len() { kids[from[i] + k] = of[k] }
+    }
+    let nodes: Vec<FtNode> = Vec.with_capacity<FtNode>(n)
+    let (old, new): (Vec<u64>, Vec<u64>) = (Vec.with_capacity<u64>(n), Vec.filled<u64>(n, 0u64))
+    nodes.push(made[0u64])
+    old.push(0u64)
+    let at: u64 = 0u64
+    while at < nodes.len() {
+        let i: u64 = old[at]
+        nodes[at].first = nodes.len()
+        nodes[at].count = from[i + 1u64] - from[i]
+        for k in from[i]..from[i + 1u64] {
+            new[kids[k]] = nodes.len()
+            nodes.push(FtNode { parent: at, ..made[kids[k]] })
+            old.push(kids[k])
+        }
+        at += 1u64
+    }
+    let low: std.text.Builder = std.text.Builder.new()
+    let (files, size): (Vec<(u64, u64)>, u64) = (Vec.new<(u64, u64)>(), 0u64)
+    for i in 1u64..n {
+        if made[i].kind == .Folder { continue }
+        let line: str = std.text.lower(text[made[i].at..made[i].at + made[i].len])
+        files.push((size, new[i]))
+        low.push_str(line)
+        low.push_str("\u{0}")
+        size += line.len() + 1u64
+    }
+    FtNodes { text: move text, nodes: move nodes, low: std.text.Builder.finish(move low), files: move files }
+}
+
+priv fn ft_path(n: FtNodes, i: u64) -> str { ft_text(n.text, n.nodes[i]) }
+
+priv fn ft_name(n: FtNodes, i: u64) -> str { let m: FtNode = n.nodes[i]; n.text[m.at + m.len - m.name..m.at + m.len].clone() }
+
+/// The node of a path, 0 standing for none.
+priv fn ft_find(n: FtNodes, path: str) -> u64 {
+    if path.is_empty() || n.nodes.is_empty() { return 0u64 }
+    let (at, end): (u64, u64) = (0u64, 0u64)
+    loop {
+        end = path.find_from("/", end) ?? path.len()
+        let (here, next): (FtNode, u64) = (n.nodes[at], 0u64)
+        for k in here.first..here.first + here.count {
+            let m: FtNode = n.nodes[k]
+            if m.len == end && n.text[m.at..m.at + end] == path[0u64..end] { next = k; break }
+        }
+        if next == 0u64 || end == path.len() { return next }
+        at = next
+        end += 1u64
+    }
+}
+
+// ---- What shows
+
+/// The place of the selected row, `.None` when it is not in sight.
+priv fn ft_at(t: FtTree) -> Option<u64> {
+    if t.picked.is_empty() { return .None }
+    let node: u64 = ft_find(t.nodes, t.picked)
+    if node == 0u64 { .None } else { t.rows.find_index(|r| r.node == node) }
+}
+
+/// The selected node, `.None` when it is not in sight.
+priv fn ft_picked(t: FtTree) -> Option<FtNode> { match ft_at(t) { .Some(at) => .Some(t.nodes.nodes[t.rows[at].node]), .None => .None } }
+
+/// The files whose paths hold the filter, with the folders they are in, by node; and how many files there are, at most one more
+/// than `FT_MATCHES`.
+priv fn ft_kept(n: FtNodes, filter: str) -> (Vec<bool>, u64) {
+    let kept: Vec<bool> = Vec.filled<bool>(n.nodes.len(), false)
+    let (needle, from, k, count): (str, u64, u64, u64) = (std.text.lower(filter), 0u64, 0u64, 0u64)
+    while k < n.files.len() && count <= FT_MATCHES {
+        let hit: u64 = n.low.find_from(needle, from) ?? n.low.len()
+        if hit == n.low.len() { return (move kept, count) }
+        // The last file that begins at or before it.
+        while k + 1u64 < n.files.len() && n.files[k + 1u64].0 <= hit { k += 1u64 }
+        count += 1u64
+        if count <= FT_MATCHES {
+            let at: u64 = n.files[k].1
+            while at != 0u64 && !kept[at] { kept[at] = true; at = n.nodes[at].parent }
+        }
+        k += 1u64
+        if k < n.files.len() { from = n.files[k].0 }
+    }
+    (move kept, count)
+}
+
+/// Finds anew what shows.
+priv fn ft_fill(mut t: FtTree) {
+    let filtered: bool = !t.filter.is_empty()
+    let (kept, matches): (Vec<bool>, u64) = if filtered { ft_kept(t.nodes, t.filter) } else { (Vec.new<bool>(), 0u64) }
+    let rows: Vec<FtRow> = Vec.new<FtRow>()
+    // Each folder on the way, with the next entry to look at in it.
+    let way: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    if !t.nodes.nodes.is_empty() { way.push((0u64, 0u64)) }
+    while way.len() > 0u64 {
+        let depth: u64 = way.len() - 1u64
+        let (folder, i): (u64, u64) = way[depth]
+        if i >= t.nodes.nodes[folder].count {
+            let _ = way.try_pop()
+        } else {
+            way[depth] = (folder, i + 1u64)
+            let node: u64 = t.nodes.nodes[folder].first + i
+            let n: FtNode = t.nodes.nodes[node]
+            if !filtered || kept[node] {
+                let open: bool = n.kind == .Folder && (filtered || t.open.contains(ft_text(t.nodes.text, n)))
+                rows.push(FtRow { node, depth, open })
+                if open { way.push((node, 0u64)) }
+            }
+        }
+    }
+    t.rows = move rows
+    t.matches = matches
+}
+
+/// The first row that is no folder, for a filter.
+priv fn ft_first(t: FtTree) -> str {
+    for r in t.rows { if t.nodes.nodes[r.node].kind != .Folder { return ft_path(t.nodes, r.node) } }
+    t.picked.clone()
+}
+
+priv fn ft_on_file(t: FtTree) -> bool { ft_picked(t) is .Some(n) && n.kind != .Folder }
+
+/// Shows a newer listing. A selected row that is gone gives way to the one that takes its place.
+priv fn ft_take(mut t: FtTree, move nodes: FtNodes, whole: bool) {
+    let was: Option<u64> = ft_at(t)
+    t.nodes = move nodes
+    t.whole = whole
+    ft_fill(mut t)
+    if !t.filter.is_empty() { if !ft_on_file(t) { t.picked = ft_first(t) }; return }
+    if ft_at(t) is .Some(_) { return }
+    t.picked = if t.rows.is_empty() { "" } else { ft_path(t.nodes, t.rows[std.num.min(was ?? 0u64, t.rows.len() - 1u64)].node) }
+}
+
+/// Searches the names for `text`, or shows the tree again, in which the row that was found stays in view.
+priv fn ft_filter(mut t: FtTree, text: str) {
+    if text == t.filter { return }
+    t.filter = text.clone()
+    ft_fill(mut t)
+    if text.is_empty() { let picked: str = t.picked.clone(); ft_reveal(mut t, picked) }
+    else if !ft_on_file(t) { t.picked = ft_first(t) }
+}
+
+/// How many files the filter found, "" without one.
+priv fn ft_said(t: FtTree) -> str {
+    if t.filter.is_empty() { "" } else if t.matches == 0u64 { "no matches" } else if t.matches > FT_MATCHES { "first ${FT_MATCHES} matches" }
+    else if t.matches == 1u64 { "1 match" } else { "${t.matches} matches" }
+}
+
+/// Opens the folders that `path` is in.
+priv fn ft_uncover(mut t: FtTree, path: str) {
+    for folder in ft_parents(path) { let _ = t.open.insert(folder.clone()) }
+    ft_fill(mut t)
+}
+
+/// Selects `path` with the folders open that it is in.
+priv fn ft_reveal(mut t: FtTree, path: str) {
+    t.picked = path.clone()
+    ft_uncover(mut t, path)
+}
+
+/// Steps the selection by `step` rows; with a filter over the found files alone.
+priv fn ft_move(mut t: FtTree, step: i64) {
+    let steps: Vec<u64> = Vec.new<u64>()
+    let at: Option<u64> = .None
+    let picked: Option<u64> = ft_at(t)
+    for i in 0..t.rows.len() {
+        if !t.filter.is_empty() && t.nodes.nodes[t.rows[i].node].kind == .Folder { continue }
+        if picked == .Some(i) { at = .Some(steps.len()) }
+        steps.push(i)
+    }
+    if steps.is_empty() { return }
+    let to: u64 = match at { .Some(k) => std.num.clamp(k.to_i64() + step, 0i64, steps.len().to_i64() - 1i64).to_u64(), .None => 0u64 }
+    t.picked = ft_path(t.nodes, t.rows[steps[to]].node)
+}
+
+/// Opens or closes a folder. With a filter all folders of what it found are open, and stay so.
+priv fn ft_set_open(mut t: FtTree, folder: str, open: bool) {
+    if !t.filter.is_empty() { return }
+    if open { let _ = t.open.insert(folder.clone()) } else { let _ = t.open.remove(folder) }
+    ft_fill(mut t)
+}
+
+/// Opens the selected folder, or goes to the first entry of an open one.
+priv fn ft_step_in(mut t: FtTree) {
+    let .Some(at) = ft_at(t) else { return }
+    let n: FtNode = t.nodes.nodes[t.rows[at].node]
+    if n.kind != .Folder || !t.filter.is_empty() { return }
+    if !t.rows[at].open { let path: str = t.picked.clone(); ft_set_open(mut t, path, true) } else if n.count > 0u64 { ft_move(mut t, 1i64) }
+}
+
+/// Closes the selected folder, or goes to the one that the selected row is in.
+priv fn ft_step_out(mut t: FtTree) {
+    let .Some(at) = ft_at(t) else { return }
+    if !t.filter.is_empty() { return }
+    let path: str = t.picked.clone()
+    if t.rows[at].open { ft_set_open(mut t, path, false); return }
+    let folder: str = ft_parent(path)
+    if !folder.is_empty() { t.picked = folder }
+}
+
+/// Whether `path` is gone, and not only in a folder that was not read.
+priv fn ft_lacks(t: FtTree, path: str) -> bool {
+    ft_find(t.nodes, path) == 0u64 && (t.whole || ft_parents(path).all(|f| t.open.contains(f)))
+}
+
+/// Why there is nothing of an entry to show, "" for a file on disk.
+priv fn ft_refusal(n: FtNode) -> str {
+    if n.kind == .Repo { "A repository of its own, not part of this one" } else if n.mark == .Deleted { "Deleted" } else { "" }
+}
+
+// ---- Looks
+
+/// The symbol for the files with these endings, or with these whole names. As in agterm.
+priv const FT_SYMBOLS: [(str, str); 11] = [
+    ("swift", " swift "),
+    ("terminal", " sh bash zsh fish "),
+    ("chevron.left.forwardslash.chevron.right", " go c h cc cpp hpp m mm rs py rb js mjs ts tsx jsx java kt lua pl php sql zig blood html htm css scss xml vue "),
+    ("curlybraces", " json jsonl ndjson yml yaml toml "),
+    ("tablecells", " csv tsv "),
+    ("doc.text", " md markdown txt rst log license "),
+    ("doc.richtext", " pdf "),
+    ("photo", " png jpg jpeg gif webp svg ico icns heic "),
+    ("plus.forwardslash.minus", " diff patch "),
+    ("gearshape", " conf cfg ini plist env mk makefile dockerfile lock entitlements xcconfig gitignore .gitignore .gitattributes .editorconfig .env "),
+    ("archivebox", " zip tar gz tgz xz bz2 dmg "),
+]
+
+priv fn ft_symbol(kind: FtKind, open: bool, name: str) -> str {
+    if kind == .Folder { return if open { "folder.fill" } else { "folder" } }
+    if kind == .Repo { return "shippingbox" }
+    let low: str = std.text.ascii_lower_str(name)
+    for word in [li_ending(low), low] {
+        if word.is_empty() || word.contains(" ") { continue }
+        for (symbol, names) in FT_SYMBOLS { if names.contains(" ${word} ") { return symbol.clone() } }
+    }
+    "doc"
+}

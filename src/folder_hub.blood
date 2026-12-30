@@ -1,0 +1,243 @@
+/// The thread that reads folders and files for Files pages, and the way there and back. The main thread asks and goes on: a
+/// disk that does not answer, a big repository or a long file holds up nothing but the page that shows it.
+///
+/// There is one such thread for the whole app, and none in `--serve`. A read that hangs cannot be ended, so nobody waits for
+/// it: a page says after `FH_WAIT_NS` that its folder does not answer, and `fh_end` lets the app quit without the thread.
+namespace bterm
+
+/// How long an answer may take before the page says that none comes. Longer than git may take over one call.
+priv const FH_WAIT_NS: u64 = 8_000_000_000u64
+
+/// How long the app waits at its end for what the thread is at.
+priv const FH_LEAVE_NS: u64 = 300_000_000u64
+
+priv const FH_SILENT: str = "the folder does not answer"
+priv const FH_NO_THREAD: str = "this system has no thread left to read folders with"
+
+/// What is asked for.
+priv enum FhWhat {
+    /// Where a page for a pane opens: the shell's folder and those of the programs in it, see `fg_start`.
+    Start { folder: str, programs: Vec<str> },
+    /// Whether a page can open for this folder.
+    Check(str),
+    List(FgAsk),
+    /// The file `path` of the folder `root`, which was opened as `named`, unless it still has the mark `known`.
+    File { root: str, named: str, path: str, known: u64 },
+    /// Whether `path` stays in the folder `root`, wherever its links lead.
+    Inside { root: str, named: str, path: str },
+}
+
+/// A question. `page` is the number of the Files page, or of a page that is still to open, and comes back with `turn`. `host`
+/// is the window to wake.
+priv struct FhAsk { priv page: u64, priv turn: u64, priv host: u64, priv what: FhWhat }
+
+/// A file made ready to show: a sealed document in `html`, or what is in a picture or a PDF, or in `why` the reason that there is
+/// nothing to show. All are empty when it is `same` as the page has it.
+priv struct FhDoc {
+    priv kind: PgKind,
+    /// Another one whenever the file has changed, 0 when nobody can tell.
+    priv mark: u64 = 0u64,
+    priv html: str = "",
+    priv data: Vec<u8> = Vec.new<u8>(),
+    priv why: str = "",
+    priv same: bool = false,
+}
+
+priv enum FhGot {
+    Place(Result<FgSpot, str>),
+    List(Result<FgListing, str>),
+    File(FhDoc),
+    Inside(bool),
+}
+
+priv struct FhAnswer { priv page: u64, priv turn: u64, priv took_ns: u64, priv got: FhGot }
+
+/// The two ways between the main thread and the reader.
+priv struct FhHub { priv asks: std.sync.Channel<FhAsk>, priv answers: std.sync.Channel<FhAnswer>, priv on: bool }
+
+priv fn fh_new(on: bool) -> FhHub { FhHub { asks: std.sync.Channel.unbounded<FhAsk>(), answers: std.sync.Channel.unbounded<FhAnswer>(), on } }
+
+priv fn fh_release(move hub: FhHub) {
+    let FhHub { asks, answers, .. } = move hub
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+}
+
+/// Whether there is a thread to spare. The window, the terminals and the control socket each keep one of their own.
+priv fn fh_has_thread() -> bool needs { std.tasks.Tasks } { std.tasks.Tasks.width() >= 4u64 }
+
+/// The thread: answers one question after the other until the app ends. Of several that wait for the same page and the same
+/// thing it does the last alone.
+priv fn fh_main(hub: view FhHub) needs { FgHost, DmHostPostSys } {
+    let wait: Vec<FhAsk> = Vec.new<FhAsk>()
+    loop {
+        if std.sync.Channel.is_closed(hub.asks) { break }
+        if wait.is_empty() {
+            let next: Option<FhAsk> = try { .Some(std.sync.Channel.recv(hub.asks)?) } catch { std.sync.ChannelClosed { .. } => .None }
+            match move next { .Some(ask) => wait.push(move ask), .None => break }
+        }
+        let _ = std.sync.Channel.drain(hub.asks, mut wait)
+        let ask: FhAsk = match wait.try_remove(0u64) { .Some(a) => a, .None => continue }
+        if std.sync.Channel.is_closed(hub.asks) { break }
+        if wait.any(|w| fh_replaces(w, ask)) { continue }
+        let host: u64 = ask.host
+        let _ = std.sync.Channel.send(hub.answers, fh_answer(ask))
+        let _ = dm_wake_ui(host)
+    }
+    std.sync.Channel.close(hub.answers)
+}
+
+/// Whether the answer to `old` is of no use once `new` is asked.
+priv fn fh_replaces(new: FhAsk, old: FhAsk) -> bool {
+    new.page == old.page && (match new.what { .List(_) => old.what is .List(_), .File { .. } => old.what is .File { .. }, _ => false })
+}
+
+/// What the pages have asked for and nobody has sent yet, with all that the app knows of the reader.
+priv struct FhDesk {
+    /// There is a reader.
+    priv on: bool = false,
+    priv asks: Vec<FhAsk> = Vec.new<FhAsk>(),
+    /// The next number, of a page or of a question.
+    priv next: u64 = 1u64,
+    /// Pages that open once their folder was looked at.
+    priv opening: Vec<FvOpening> = Vec.new<FvOpening>(),
+}
+
+priv fn fh_number(mut d: FhDesk) -> u64 {
+    let n: u64 = d.next
+    d.next += 1u64
+    n
+}
+
+/// Sends off what was asked for.
+priv fn fh_send(mut d: FhDesk, hub: view FhHub) {
+    if !hub.on || d.asks.is_empty() { return }
+    for ask in std.mem.replace(mut d.asks, Vec.new<FhAsk>()) { let _ = std.sync.Channel.send(hub.asks, ask.clone()) }
+}
+
+/// Takes in the answers that came. `true` when there was one.
+priv fn fh_take(mut app: BtApp, hub: view FhHub, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    if !hub.on { return false }
+    let some: bool = false
+    loop {
+        match std.sync.Channel.try_recv(hub.answers) {
+            .Ok(got) => { some = true; fv_answer(mut app, move got, mux, now_ns) }
+            .Err(_) => return some,
+        }
+    }
+}
+
+/// The end of the app: stops the thread. `false` when a read holds it, and then only the end of the process stops it.
+priv fn fh_end(hub: view FhHub) -> bool needs { std.sys.Clock } {
+    std.sync.Channel.close(hub.asks)
+    if !hub.on { return true }
+    let until: u64 = std.sys.Clock.now() + FH_LEAVE_NS
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= until { return false }
+        match std.sync.Channel.recv_timeout(hub.answers, until - now) { .Ok(_) => {}, .Err(why) => if why is .Closed { return true } }
+    }
+}
+
+/// Does what is asked. Everything in here may take long.
+priv fn fh_answer(ask: FhAsk) -> FhAnswer needs { FgHost } {
+    let from: u64 = std.sys.Clock.now()
+    let got: FhGot = match ask.what {
+        .Start { folder, programs } => .Place(fg_start(folder, programs.view_of())),
+        .Check(folder) => { let why: str = fg_refusal(folder); .Place(if why.is_empty() { .Ok(FgSpot { root: fg_real(folder).1, named: folder.clone() }) } else { .Err(why) }) }
+        .List(of) => .List(fg_list(of)),
+        .File { root, named, path, known } => .File(fh_file(root, named, path, known)),
+        .Inside { root, named, path } => { let mark: u64 = 0u64; .Inside(FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark) != NV_IN_OUTSIDE) }
+    }
+    FhAnswer { page: ask.page, turn: ask.turn, took_ns: dm_elapsed_ns(from, std.sys.Clock.now()), got: move got }
+}
+
+// ---- A file
+
+/// How a file shows, by its name: as itself, or as text, HTML too.
+priv fn fh_kind(path: str) -> PgKind {
+    for kind in [PgKind.Image, PgKind.Markdown, PgKind.Pdf] { if pg_ends_as(path, kind) { return kind } }
+    .Text
+}
+
+/// The page that a file of a folder makes, as the viewer knows it.
+priv fn fh_page(root: str, path: str) -> PgPage {
+    let page: PgPage = PgPage { kind: fh_kind(path), source: "${root}/${path}", folder: root.clone() }
+    PgPage { look: vw_first(page, false), ..page }
+}
+
+priv const FH_UNREAD: str = "The file could not be read"
+
+/// Reads a file and makes the document that shows it, or says why there is none.
+priv fn fh_file(root: str, named: str, path: str, known: u64) -> FhDoc needs { FgSys } {
+    let p: PgPage = fh_page(root, path)
+    let (media, mark, seen): (bool, u64, u64) = (pg_is(p.kind).media, 0u64, 0u64)
+    let there: u64 = FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark)
+    if there == NV_IN_FILE && known != 0u64 && mark == known { return FhDoc { kind: p.kind, mark, same: true } }
+    let data: Vec<u8> = Vec.new<u8>()
+    let read: u64 = fh_read(root, named, path, if media { LI_MAX_MEDIA } else { LI_MAX_TEXT }, mut data, mut seen)
+    let none: FhDoc = FhDoc { kind: p.kind, mark: if there == NV_IN_FILE { mark } else { 0u64 } }
+    match read {
+        NV_IN_FILE => {}
+        NV_IN_OUTSIDE => return FhDoc { why: "Outside the folder, not shown", ..none },
+        NV_IN_LARGE => return FhDoc { why: "Too large to show", ..none },
+        _ => return FhDoc { why: FH_UNREAD.clone(), ..none },
+    }
+    let kind: str = fh_magic(data.view_of())
+    if media {
+        let fits: bool = if p.kind == .Pdf { kind == "pdf" } else { !kind.is_empty() && kind != "pdf" }
+        return if fits { FhDoc { kind: p.kind, mark: seen, data: move data } } else { FhDoc { why: "Not what its name says", ..none } }
+    }
+    let text: str = try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { .. } => "\u{0}" }
+    if text.contains("\u{0}") { return FhDoc { why: "Not a text file", ..none } }
+    let html: str = if p.kind == .Markdown {
+        let made: str = co_fences(mf_page(text))
+        vw_with_pictures(made, p.source, fh_pictures(p, named, path, made))
+    } else { vw_lines(text, 0u64, 0u64, vw_form(p), p.source) }
+    FhDoc { kind: p.kind, mark: seen, html: li_sealed(pg_dressed(p.kind, html)) }
+}
+
+/// What a file is by its first bytes: `png`, `jpeg`, `gif`, `webp`, `pdf`, or "" for anything else.
+priv fn fh_magic(b: [u8]) -> str {
+    for (kind, at, sign) in FH_SIGNS {
+        if b.len() < at + sign.len() { continue }
+        let fits: bool = for i in 0..sign.len() { if b[at + i] != sign.byte(i) { break false } } else { true }
+        // The first and the second byte of these two are no text.
+        if fits && kind == "png" { fits = b[0u64] == 0x89u8 }
+        if fits && kind == "webp" { fits = b.len() >= 12u64 && b[0u64] == 0x52u8 && b[1u64] == 0x49u8 && b[2u64] == 0x46u8 && b[3u64] == 0x46u8 }
+        if fits { return kind.clone() }
+    }
+    if b.len() >= 3u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xD8u8 && b[2u64] == 0xFFu8 { "jpeg" } else { "" }
+}
+
+priv const FH_SIGNS: [(str, u64, str); 5] = [("png", 1u64, "PNG\r\n\u{1a}\n"), ("gif", 0u64, "GIF87a"), ("gif", 0u64, "GIF89a"), ("webp", 8u64, "WEBP"), ("pdf", 0u64, "%PDF-")]
+
+/// Reads all of a file that is at most `most` bytes long. Returns what is there, as `FgSys.read` does.
+priv fn fh_read(root: str, named: str, path: str, most: u64, mut out: Vec<u8>, mut mark: u64) -> u64 needs { FgSys } {
+    let room: u64 = 65_536u64
+    // A file that grows while it is read is given up after a while.
+    for _ in 0u64..4u64 {
+        let size: u64 = 0u64
+        out = Vec.filled<u8>(room, 0u8)
+        let what: u64 = FgSys.read(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), most, mut out.view_of_mut(), mut size, mut mark)
+        if what == NV_IN_FILE { out.truncate(size); return what }
+        if what != NV_IN_ROOM { return what }
+        room = size + 4096u64
+    }
+    NV_IN_UNREAD
+}
+
+/// The pictures of a markdown file that lie beside it, for `vw_with_pictures`: none from outside of the folder.
+priv fn fh_pictures(p: PgPage, named: str, path: str, html: str) -> Map<str, str> needs { FgSys } {
+    let read: Map<str, str> = Map.new<str, str>()
+    let (folder, left): (str, u64) = (ft_parent(path), VW_PICTURE_BYTES)
+    for beside in vw_beside(html, p.source) {
+        let (data, mark): (Vec<u8>, u64) = (Vec.new<u8>(), 0u64)
+        let what: u64 = fh_read(p.folder, named, if folder.is_empty() { beside.clone() } else { "${folder}/${beside}" }, vw_room(left), mut data, mut mark)
+        let kind: str = if what == NV_IN_FILE { fh_magic(data.view_of()) } else { "" }
+        if kind.is_empty() || kind == "pdf" { read.insert(beside.clone(), ""); continue }
+        left -= std.num.min(left, vw_size(kind, data.len()))
+        read.insert(beside.clone(), std.text.concat(vw_address(kind), std.enc.base64_str(data.view_of(), .Standard)))
+    }
+    read
+}

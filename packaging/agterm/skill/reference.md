@@ -237,7 +237,7 @@ session not laid out yet),
 `paneOverlays` (the panes covered by their own pane-scoped overlay — `["left"]`, `["right"]` or
 `["left","right"]`, omitted when neither is; the read side of `session overlay open --pane`, reported
 independently of the session-wide `overlay` flag, which a pane overlay never sets),
-`htmlOverlays` (the pages in the overlay slots, see `session overlay open --html`, `--url`, `--image`, `--markdown`, `--text` and `--pdf`, plus `document` for a ⌘-clicked `.html` file; `overlay` and
+`htmlOverlays` (the pages in the overlay slots, see `session overlay open --html`, `--url`, `--image`, `--markdown`, `--text`, `--pdf` and `--folder`, plus `document` for a ⌘-clicked `.html` file; `overlay` and
 `paneOverlays` count them as covers too),
 `hud` (the message panel occupying the session-wide overlay slot — the read side of `session hud`; omitted
 when none is up. A
@@ -1475,6 +1475,18 @@ error keeps those names for compatibility.
   picture over 100 megapixels (`image too large`). The file is read synchronously, so one on slow or network
   storage stalls the app until it is read. On a session another Mac presents it opens there (Remote
   sessions). Read back `image` in `htmlOverlays`.
+- `session overlay open --folder DIR [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
+  - show a folder as a tree with the picked file beside it, read-only. DIR is shown exactly as named, a worktree or the main
+  checkout. Refused: `/`, the home folder, a missing or unreadable one, the page flags, `--block`, `--page`, `--companion`, a
+  session of another Mac, and any request from a page. Wire `folder`. Read back `htmlOverlays[].fileTree`: `{root, path?, kind?,
+  ignored?, base?, error?}`, `path` and `kind` (`file`, `folder`, `repository`) the selected row, `base` the branch the marks
+  compare with or `HEAD`, `error` why the picked file is not shown; the shown file is the page's `page`, with `text` or
+  `markdownView`. `search`, `wrap`, `files`, `changes` and `expand` act on that file. The user opens the same page with File ▸
+  Files (`open_files`, no default key).
+- `session overlay open-file PATH [--pane left|right] [--target] [--window W]`
+  - show a file of the folder page, or select a folder in it; PATH is relative to the folder shown. Returns the path in
+  `result.text` once the file shows. A page cannot send it. Refused `the overlay is not a folder page`, `no such file in the folder shown: PATH`,
+  `the page was changed meanwhile` when the user picked something else first, and `the folder does not answer`.
 - `session overlay open --pdf FILE [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
   - show a `.pdf` file in macOS's PDF view, the page a user's ⌘-click on its path opens. The document runs no
   script, reads no other file, loads nothing from the network and gets no bridge; a web link in it opens in the
@@ -2889,7 +2901,7 @@ For a selection as several words use `$AGT_SELECTION` without quotes. The tokens
 - Plus the other `$AGT_*` context vars the runner exports.
 
 Built-in action names for `map` include: `new_window`, `new_workspace`, `new_session`,
-`open_directory`, `rename_session`, `duplicate_session`, `new_companion`, `duplicate_companion`, `convert_companion`, `close_session`, `reopen_recent`, `undo_close`, `clear_status`, `snooze_1h` … `snooze_1w` (`1h`, `4h`, `8h`, `1d`, `2d`, `1w`), `go_to_snoozed`, `increase_font_size`,
+`open_directory`, `open_files`, `rename_session`, `duplicate_session`, `new_companion`, `duplicate_companion`, `convert_companion`, `close_session`, `reopen_recent`, `undo_close`, `clear_status`, `snooze_1h` … `snooze_1w` (`1h`, `4h`, `8h`, `1d`, `2d`, `1w`), `go_to_snoozed`, `increase_font_size`,
 `decrease_font_size`, `reset_font_size`, `toggle_split`, `toggle_horizontal_split`, `toggle_scratch`, `reload_page`, `toggle_sidebar`,
 `focus_workspace`, `toggle_workspace_filter`, `edit_flagged_sessions`, `edit_focused_workspaces`, `quick_terminal`,
 `session_palette`, `command_palette`, `custom_command_palette`, `dashboard`, `attach_remote`, `attach_remote_attention`, `new_remote_session`, and the navigation actions (`previous_session`, `next_session`,

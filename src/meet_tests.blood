@@ -82,13 +82,14 @@ test "a pane is realized when its holder answers, with the screen it sent, and n
         // It asks for the rest once, and shown it first takes the size of its place.
         let pane: PaneId = app.wins[0u64].model.panes[pi].id
         app.wins[0u64].model.win_h += 100.0
+        app.wins[0u64].model.win_w -= 100.0
         mt_fetch(mut app, 0u64, pane, true, mux, 0u64)
         assert app.wins[0u64].model.panes[pi].have == .Coming
         assert app.wins[0u64].model.panes[pi].state.term.size() == bt_pane_grid(app, 0u64, 1u64, pane) && app.wins[0u64].model.panes[pi].state.term.rows() > grid.rows
         let now: vt.GridSize = app.wins[0u64].model.panes[pi].state.term.size()
         assert app.wins[0u64].model.panes[pi].state.term.primary.max_bytes >= vt.default_scrollback_bytes(now.rows, now.cols, app.cfg.scrollback_lines)
         mt_whole(mut app, app.wins[0u64].model.panes[pi].mux_id, false, mux, 0u64)
-        assert app.wins[0u64].model.panes[pi].have == .All
+        assert app.wins[0u64].model.panes[pi].have == .All && app.wins[0u64].model.panes[pi].wide.cols == now.cols
         mt_fetch(mut app, 0u64, pane, true, mux, 0u64)
         assert app.wins[0u64].model.panes[pi].have == .All
         std.os.close_quiet(move h)
@@ -310,6 +311,24 @@ test "a command waits for the history it needs, and says so when that does not c
             assert mt_before(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"b\",\"args\":${args}}", mux) is .None
             assert app.wins[0u64].model.panes[mtt_pane(app)].have == .All
         }
+        // One that lacks lines since it is wider asks for them once more, but not for a command that the screen answers.
+        for (args, asks) in [("{}", false), ("{\"all\":true}", true)] {
+            app.wins[0u64].model.panes[mtt_pane(app)].wide = MtWide { cols: 1u64, short: true }
+            if asks { app.held.push(BtMuxEvent.Whole { mux_id, brief: false }) }
+            assert mt_before(mut app, "{\"cmd\":\"session.text\",\"target\":\"b\",\"args\":${args}}", mux) is .None
+            assert app.wins[0u64].model.panes[mtt_pane(app)].have == .All && app.wins[0u64].model.panes[mtt_pane(app)].wide.short != asks
+        }
+        // A search shows the session, so first its pane is as wide as the window has become, and then it may lack lines.
+        let lines: u64 = app.cfg.scrollback_lines
+        app.cfg.scrollback_lines = 10u64
+        kpt_print(mut app.wins[0u64].model.panes[mtt_pane(app)].state.term, 100u64, "x")
+        let cols: u64 = app.wins[0u64].model.panes[mtt_pane(app)].state.term.cols()
+        app.wins[0u64].model.panes[mtt_pane(app)].wide = MtWide { cols }
+        app.wins[0u64].model.win_w += 100.0
+        app.held.push(BtMuxEvent.Whole { mux_id, brief: false })
+        assert mt_before(mut app, "{\"cmd\":\"session.search\",\"target\":\"b\",\"args\":{}}", mux) is .None
+        assert app.wins[0u64].model.panes[mtt_pane(app)].wide.cols > cols && app.wins[0u64].model.panes[mtt_pane(app)].have == .All
+        app.cfg.scrollback_lines = lines
         // A request that is refused, or that ends a search, needs no history.
         for (cmd, args) in [("session.text", "{\"all\":true,\"lines\":3}"), ("session.search", "{\"to\":\"close\"}")] {
             app.wins[0u64].model.panes[mtt_pane(app)].have = .Screen
@@ -376,4 +395,283 @@ test "only a command that works with a terminal connects first" {
     let t: vt.Terminal = vt.Terminal.new(5u64, 20u64)
     t.feed_str("a\r\nb\r\n\r\n")
     assert mt_rows(t) == 2u64
+}
+
+/// How often a holder was asked for the whole history.
+priv fn mtt_asks(mux: view BtMux) -> u64 {
+    let .Active { shared, .. } = mux else { assert false; return 0u64 }
+    bt_hub_with(shared) { mut st =>
+        let n: u64 = 0u64
+        for cmd in st.cmds { if cmd is .History { .. } { n += 1u64 } }
+        n
+    }
+}
+
+/// A holder's screen of 60 columns with 200 lines that take two rows each there, and the first session's pane with the 100 rows
+/// that a window of that width gets.
+priv fn mtt_narrow(mut app: BtApp, mux: view BtMux) -> HdScreen needs { BtPaneHost } {
+    app.cfg.scrollback_lines = 100u64
+    ts_columns(mut app, "a", 60u64, mux)
+    let pi: u64 = ts_pane(app, "a", 0u64)
+    let size: vt.GridSize = app.wins[0u64].model.panes[pi].state.term.size()
+    let s: HdScreen = HdScreen { term: vt.Terminal.with_config(vt.Config { size, scrollback: .Lines(1_000u64) }), rows: 100u64 }
+    kpt_print(mut s.term, 200u64, "x".repeat(70u64))
+    app.wins[0u64].model.panes[pi].state.term.feed_str(hd_replay(mut s, false, false))
+    app.wins[0u64].model.panes[pi].wide = MtWide { cols: 60u64 }
+    app.wins[0u64].model.panes[pi].held = true
+    s
+}
+
+test "a pane that lacks lines asks once its width is still, not at the steps of a drag, and not while the user is scrolled up" {
+    provide { TsApp } {
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
+        defer ts_end(move app)
+        let _ = mtt_narrow(mut app, mux)
+        let pi: u64 = ts_pane(app, "a", 0u64)
+        // One that goes narrow and comes back lacks nothing.
+        let now_ns: u64 = FWT_S
+        for cols in [40u64, 60u64] { ts_columns(mut app, "a", cols, mux, now_ns) }
+        assert mt_wide_ms(app, now_ns) is .None
+        for cols in 61u64..=100u64 {
+            now_ns += 100_000_000u64
+            ts_columns(mut app, "a", cols, mux, now_ns, cols % 2u64 == 0u64)
+            assert !mt_widen(mut app, mux, now_ns) && (bt_links_due_ms(app, now_ns) is .Some(_))
+        }
+        now_ns += MT_WIDE_NS * 2u64
+        // Not for a pane nobody sees, and nothing is taken from a user who is up in the history, has marked text or is in a program.
+        assert ly_select_tab(mut app.wins[0u64].model.ws, 1u64) && !mt_widen(mut app, mux, now_ns) && ly_select_tab(mut app.wins[0u64].model.ws, 0u64)
+        app.wins[0u64].model.panes[pi].state.term.scroll(vt.ScrollTarget.Delta(5i64))
+        assert !mt_widen(mut app, mux, now_ns) && (mt_wide_ms(app, now_ns) is .None)
+        app.wins[0u64].model.panes[pi].state.term.scroll(vt.ScrollTarget.Bottom)
+        app.wins[0u64].model.panes[pi].state.selection = .Some(vt.Selection { anchor: vt.AbsPoint.new(0u64, 0u64), focus: vt.AbsPoint.new(0u64, 3u64), kind: .Char })
+        assert !mt_widen(mut app, mux, now_ns)
+        app.wins[0u64].model.panes[pi].state.selection = .None
+        app.wins[0u64].model.panes[pi].state.overlay = ui.terminal.Overlay.Find(ui.terminal.FindBar { query: "", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false })
+        assert !mt_widen(mut app, mux, now_ns)
+        app.wins[0u64].model.panes[pi].state.overlay = .None
+        app.wins[0u64].model.panes[pi].state.term.feed_str("\x1b[?1049h")
+        assert !mt_widen(mut app, mux, now_ns) && mtt_asks(mux) == 0u64
+        app.wins[0u64].model.panes[pi].state.term.feed_str("\x1b[?1049l")
+        assert mt_widen(mut app, mux, now_ns) && !mt_widen(mut app, mux, now_ns) && mtt_asks(mux) == 1u64
+        assert app.wins[0u64].model.panes[pi].have == .Coming && app.wins[0u64].model.panes[pi].wide.cols == 100u64
+        // One that saw all its program wrote has nothing to ask for, and what the user cleared stays away.
+        for cleared in [false, true] {
+            let _ = mtt_narrow(mut app, mux)
+            app.wins[0u64].model.panes[pi].have = .All
+            if cleared { ts_columns(mut app, "a", 90u64, mux, now_ns); let _ = bt_exec_in(mut app, 0u64, .ClearScrollback, mux, now_ns, false) } else { app.wins[0u64].model.panes[pi].wide = MtWide {} }
+            ts_columns(mut app, "a", 100u64, mux, now_ns)
+            assert !mt_widen(mut app, mux, now_ns + MT_WIDE_NS * 2u64) && mtt_asks(mux) == 1u64
+        }
+        // Nor has one with fewer rows than a holder sends at most.
+        ts_columns(mut app, "a", 60u64, mux, now_ns)
+        app.wins[0u64].model.panes[pi].state.clear_scrollback()
+        app.wins[0u64].model.panes[pi].wide = MtWide { cols: 60u64 }
+        ts_columns(mut app, "a", 100u64, mux, now_ns)
+        assert !mt_widen(mut app, mux, now_ns + MT_WIDE_NS * 2u64) && app.wins[0u64].model.panes[pi].wide.cols == 100u64
+    }
+}
+
+test "a user who scrolls up before the history comes stays at the lines they read, and gets the ones that were missing" {
+    provide { TsApp } {
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        let s: HdScreen = mtt_narrow(mut app, mux)
+        let pi: u64 = ts_pane(app, "a", 0u64)
+        let mux_id: u64 = app.wins[0u64].model.panes[pi].mux_id
+        ts_columns(mut app, "a", 100u64, mux)
+        assert mt_widen(mut app, mux, FWT_S * 3u64)
+        let size: vt.GridSize = app.wins[0u64].model.panes[pi].state.term.size()
+        hd_resize(mut s, size, .None)
+        app.wins[0u64].model.panes[pi].state.term.scroll(vt.ScrollTarget.Delta(7i64))
+        // A line of the program reaches the window before the answer, and is in that too; another comes behind it.
+        let told: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+        let _ = hd_screen_feed(mut s, std.bytes.of_str("before\r\n"), false)
+        told.push(BtMuxEvent.Output { mux_id, bytes: rlt_bytes("before\r\n") })
+        told.push(BtMuxEvent.Output { mux_id, bytes: rlt_bytes(hd_replay(mut s, false, true)) })
+        told.push(BtMuxEvent.Whole { mux_id, brief: false })
+        told.push(BtMuxEvent.Output { mux_id, bytes: rlt_bytes("after\r\n") })
+        let _ = hd_screen_feed(mut s, std.bytes.of_str("after\r\n"), false)
+        bt_apply_mux_events(mut app, move told, mux, FWT_S * 3u64)
+        assert app.wins[0u64].model.panes[pi].have == .All && app.wins[0u64].model.panes[pi].state.term.primary.scroll_offset == 9u64
+        assert app.wins[0u64].model.panes[pi].state.term.scrollback_len() >= 100u64
+        assert kpt_plain(app.wins[0u64].model.panes[pi].state.term) == kpt_plain(s.term)
+    }
+}
+
+/// What the holder sends a pane that asked again, and that this is all.
+priv fn mtt_answer(mut s: HdScreen, mux_id: u64) -> Vec<BtMuxEvent> {
+    [BtMuxEvent.Output { mux_id, bytes: rlt_bytes(hd_replay(mut s, false, true)) }, BtMuxEvent.Whole { mux_id, brief: false }]
+}
+
+test "a pane that grows once more while its history comes asks again, and one cleared meanwhile stays cleared" {
+    provide { TsApp } {
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
+        defer ts_end(move app)
+        let s: HdScreen = mtt_narrow(mut app, mux)
+        let pi: u64 = ts_pane(app, "a", 0u64)
+        let mux_id: u64 = app.wins[0u64].model.panes[pi].mux_id
+        let now_ns: u64 = FWT_S
+        for (cols, wider, asks) in [(65u64, 100u64, 1u64), (0u64, 0u64, 2u64)] {
+            if cols > 0u64 { ts_columns(mut app, "a", cols, mux, now_ns) }
+            now_ns += MT_WIDE_NS * 2u64
+            assert mt_widen(mut app, mux, now_ns) && mtt_asks(mux) == asks
+            hd_resize(mut s, app.wins[0u64].model.panes[pi].state.term.size(), .None)
+            if wider > 0u64 { ts_columns(mut app, "a", wider, mux, now_ns) }
+            bt_apply_mux_events(mut app, mtt_answer(mut s, mux_id), mux, now_ns)
+        }
+        assert !mt_widen(mut app, mux, now_ns + MT_WIDE_NS * 2u64) && app.wins[0u64].model.panes[pi].state.term.scrollback_len() >= 100u64
+        // The holder does not hear of a clear.
+        ts_columns(mut app, "a", 105u64, mux, now_ns)
+        now_ns += MT_WIDE_NS * 2u64
+        assert mt_widen(mut app, mux, now_ns)
+        let _ = bt_exec_in(mut app, 0u64, .ClearScrollback, mux, now_ns, false)
+        bt_apply_mux_events(mut app, mtt_answer(mut s, mux_id), mux, now_ns)
+        assert app.wins[0u64].model.panes[pi].have == .All && app.wins[0u64].model.panes[pi].state.term.scrollback_len() == 0u64
+        // Of a connection made again comes the screen alone. The history is asked for at once, also for a pane nobody sees, and goes.
+        app.wins[0u64].model.panes[pi].have = .Coming
+        let _ = bt_exec_in(mut app, 0u64, .ClearScrollback, mux, now_ns, false)
+        let _ = ly_select_tab(mut app.wins[0u64].model.ws, 1u64)
+        let _ = ly_set_unread(mut app.wins[0u64].model.ws, app.wins[0u64].model.panes[pi].id, false)
+        now_ns += FWT_S * 10u64
+        let asked: u64 = mtt_asks(mux)
+        mt_whole(mut app, mux_id, true, mux, now_ns)
+        assert app.wins[0u64].model.panes[pi].have == .Coming && mtt_asks(mux) == asked + 1u64
+        bt_apply_mux_events(mut app, [BtMuxEvent.Output { mux_id, bytes: rlt_bytes("done\r\n") }], mux, now_ns)
+        assert app.wins[0u64].model.ws.tabs[0u64].unread
+        bt_apply_mux_events(mut app, mtt_answer(mut s, mux_id), mux, now_ns)
+        assert app.wins[0u64].model.panes[pi].have == .All && !app.wins[0u64].model.panes[pi].wide.cleared && app.wins[0u64].model.panes[pi].state.term.scrollback_len() == 0u64
+    }
+}
+
+test "a pane of another Mac asks nobody for its history, and taking a lead back does not forget that lines are missing" {
+    provide { TsApp } {
+        for far in [true, false] {
+            let .Some(mux) = ts_mux() else { assert false; return }
+            defer bt_mux_release(move mux)
+            let .Some(app) = ts_app(["a"]) else { assert false; return }
+            defer bt_consume_app(move app)
+            let _ = mtt_narrow(mut app, mux)
+            let pi: u64 = ts_pane(app, "a", 0u64)
+            if far { app.wins[0u64].model.panes[pi].held = false; app.wins[0u64].model.panes[pi].wide = MtWide {} } else { ts_columns(mut app, "a", 80u64, mux) }
+            for leads in [false, true] { le_said(mut app, 0u64, pi, leads, mux, FWT_S) }
+            if far { ts_columns(mut app, "a", 80u64, mux) }
+            assert mt_widen(mut app, mux, FWT_S * 3u64) != far && mtt_asks(mux) == (if far { 0u64 } else { 1u64 })
+            assert app.wins[0u64].model.panes[pi].have == (if far { MtHave.All } else { MtHave.Coming })
+            // A history that came with the lead has the pane's width, and one on its way the width it was asked for.
+            for (have, cols) in [(MtHave.Coming, 200u64), (MtHave.All, if far { 200u64 } else { 80u64 })] {
+                app.wins[0u64].model.panes[pi].have = have
+                app.wins[0u64].model.panes[pi].wide = MtWide { cols: 200u64 }
+                for leads in [false, true] { le_said(mut app, 0u64, pi, leads, mux, FWT_S) }
+                assert app.wins[0u64].model.panes[pi].wide.cols == cols
+            }
+        }
+    }
+}
+
+test "output of a pane nobody sees is news until the history it asked for once more begins" {
+    provide { TsApp } {
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
+        defer ts_end(move app)
+        let s: HdScreen = mtt_narrow(mut app, mux)
+        let pi: u64 = ts_pane(app, "a", 0u64)
+        let mux_id: u64 = app.wins[0u64].model.panes[pi].mux_id
+        for (first, news) in [("", false), ("done\r\n", true), ("\x1b[?2026hdone\x1b[?2026l", true)] {
+            app.wins[0u64].model.panes[pi].wide = MtWide { cols: 1u64, short: true }
+            mt_again(mut app.wins[0u64].model.panes[pi], mux)
+            let _ = ly_select_tab(mut app.wins[0u64].model.ws, 1u64)
+            let _ = ly_set_unread(mut app.wins[0u64].model.ws, app.wins[0u64].model.panes[pi].id, false)
+            // One piece from the socket can hold the end of the one and the beginning of the other.
+            let text: str = "${first}${hd_replay(mut s, false, true)}"
+            let half: u64 = text.len() / 2u64
+            for part in [text[0u64..half].clone(), text[half..text.len()].clone()] { bt_apply_mux_events(mut app, [BtMuxEvent.Output { mux_id, bytes: rlt_bytes(part) }], mux, FWT_S) }
+            bt_apply_mux_events(mut app, [BtMuxEvent.Whole { mux_id, brief: false }], mux, FWT_S)
+            assert app.wins[0u64].model.ws.tabs[0u64].unread == news
+        }
+    }
+}
+
+/// The numbers that the lines of b's pane start with, oldest first.
+priv fn mtt_numbers(app: BtApp) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for line in hd_plain(app.wins[0u64].model.panes[mtt_pane(app)].state.term, 100_000u64, .None).split("\n") {
+        let n: Option<u64> = try std.num.parse_u64(line.split(" ")[0u64])
+        if n is .Some(i) { out.push(i) }
+    }
+    out
+}
+
+/// Turns of the main loop until b's pane has `lines` numbered lines, for `ms` at most.
+priv fn mtt_turns(mut app: BtApp, mux: view BtMux, ms: u64, lines: u64) needs { BtHost, ui.terminal.KittyTransferSys } {
+    let since: u64 = std.sys.Clock.now()
+    while dm_elapsed_ns(since, std.sys.Clock.now()) < ms * 1_000_000u64 {
+        rlt_turn(mut app, mux)
+        let _ = mt_step(mut app, mux)
+        if mtt_numbers(app).len() >= lines { return }
+    }
+}
+
+test "a pane that got its history while narrow has all lines of its holder once it is wide, and none twice" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        std.sys.Fs.make_dir_all(kp_dir(dir))?
+        let path: str = kp_socket(dir, "0123456789abcdef")
+        // Lines of 151 characters: 2,000 at once, and then one every few milliseconds.
+        let script: str = "i=10000; while :; do i=$$((i+1)); echo \"$$i ${"x".repeat(145u64)}\"; [ $$i -lt 12000 ] || sleep 0.005; [ $$i -lt 30000 ] || exit; done"
+        let words: Vec<str> = [path.clone(), "1000", dir.clone(), "/bin/sh", "-c", script]
+        let .Some(app) = mtt_app(dir) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.cfg.scrollback_lines = 1_000u64
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let waker: std.sys.Waker = poller.waker(bt_MUX_WAKER_TOKEN)?
+        defer std.sys.Waker.release(move waker)
+        let shared: BtMuxHub = bt_hub_new(bt_wait_new(move poller))
+        let parent_tid: u64 = std.perf.thread_id()
+        scope {
+            let holder = fork { hd_main(words.view_of()) }
+            let worker = fork { bt_mux_worker_main(parent_tid, bt_hub_share(shared)) }
+            let mux: BtMux = BtMux.Active { shared: bt_hub_share(shared), waker: waker.share() }
+            // The window of an app that is gone now was wide.
+            let .Some(old) = let_open(path) else { assert false; return }
+            let_hello(mut old, 24u64, 200u64, 0u8, HD_CLAIMS, "0123456789abcdef")
+            let printed: bool = let_hears(mut old, "12001 ", "L")
+            let LetWin { wire, .. } = move old
+            ts_drop(move wire)
+            app.wins[0u64].model.win_w = 600.0
+            let _ = ly_select_tab(mut app.wins[0u64].model.ws, 1u64)
+            bt_realize_tab(mut app, 1u64, 1u64, mux, std.sys.Clock.now())
+            rlt_settle(mut app, mux)
+            let narrow: Vec<u64> = mtt_numbers(app)
+            ts_columns(mut app, "b", 180u64, mux, std.sys.Clock.now())
+            mtt_turns(mut app, mux, 5_000u64, 1_000u64)
+            // What the shell prints after the answer.
+            mtt_turns(mut app, mux, 200u64, 100_000u64)
+            let got: Vec<u64> = mtt_numbers(app)
+            let gaps: u64 = 0u64
+            for i in 1u64..got.len() { if got[i] != got[i - 1u64] + 1u64 { gaps += 1u64 } }
+            bt_mux_release(move mux)
+            bt_mux_signal_shutdown(shared, waker)
+            std.tasks.Task.join_ok(move worker)
+            if let_open(path) is .Some(end) {
+                let_say(mut end, HD_KILL, [])
+                let LetWin { wire, .. } = move end
+                ts_drop(move wire)
+            }
+            let _ = std.tasks.Task.join_ok(move holder)
+            assert printed && narrow.len() > 100u64 && narrow.len() < 700u64
+            // Older lines than it had, and not only new ones.
+            assert got.len() >= 1_000u64 && got[0u64] < narrow[0u64]
+            assert gaps == 0u64
+        }
+        bt_hub_release(move shared)
+    } }
 }

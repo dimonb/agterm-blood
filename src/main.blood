@@ -349,19 +349,22 @@ priv fn bt_apply_mux_events(
                 if bt_mux_at(app, mux_id) is .Some((wi, pi)) {
                     let (win_id, pane_id): (u64, PaneId) = (app.wins[wi].model.win_id, app.wins[wi].model.panes[pi].id)
                     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                    let up: u64 = app.wins[wi].model.panes[pi].state.term.primary.scroll_offset
+                    let old: bool = mt_is_old(mut app.wins[wi].model.panes[pi], bytes.view_of())
                     app.wins[wi].model.panes[pi].state.feed_local_deferred(
                         bytes.view_of(),
                         now_ns,
                         app.kitty_limits,
                         mut actions,
                     )
+                    mt_heard(mut app.wins[wi].model.panes[pi], up)
                     ap_hear(mut app.wins[wi].model.panes[pi], bytes.view_of())
                     let is_active_tab: bool = match ly_find_pane(app.wins[wi].model.ws, pane_id) {
                         .Some(loc) => loc.tab_idx == app.wins[wi].model.ws.active,
                         .None => true,
                     }
                     // A history that arrives is nothing new.
-                    if !is_active_tab && app.wins[wi].model.panes[pi].have != .Coming && now_ns >= app.wins[wi].model.panes[pi].quiet_until_ns {
+                    if !is_active_tab && !old && now_ns >= app.wins[wi].model.panes[pi].quiet_until_ns {
                         if ly_set_unread(mut app.wins[wi].model.ws, pane_id, true) {
                             app.wins[wi].model.dirty = true
                         }
@@ -455,7 +458,7 @@ priv fn bt_tick_windows(
             let pid: PaneId = app.wins[wi].model.panes[pi].id
             let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
             let off: bool = !app.wins[wi].model.panes[pi].state.cursor_blink_on
-            app.wins[wi].model.panes[pi].state.tick(now_ns, mut actions)
+            mt_tick(mut app.wins[wi].model.panes[pi], app.cfg.scrollback_lines, now_ns, mut actions)
             if off { bl_stay_on(mut app.wins[wi].model.panes[pi].state, now_ns) }
             if actions.len() > 0u64 {
                 acted = true
@@ -538,10 +541,11 @@ priv fn bt_tell_quiet(mut app: BtApp, mux: view BtMux) {
     app.quiet = move quiet
 }
 
-/// Until a connection to a holder, a first one or one made again, or a question between two Macs needs the loop.
+/// Until a connection to a holder, a first one or one made again, a pane that is to ask for its history once more, or a
+/// question between two Macs needs the loop.
 priv fn bt_links_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
     let due: Option<u64> = .None
-    for one in [mt_due_ms(app, now_ns), rl_due_ms(app, now_ns), wk_due_ms(app, now_ns)] { if one is .Some(ms) { due = .Some(std.num.min(due ?? ms, ms)) } }
+    for one in [mt_due_ms(app, now_ns), mt_wide_ms(app, now_ns), rl_due_ms(app, now_ns), wk_due_ms(app, now_ns)] { if one is .Some(ms) { due = .Some(std.num.min(due ?? ms, ms)) } }
     due
 }
 
@@ -553,6 +557,7 @@ priv fn bt_compute_due_ms(app: BtApp, calm: bool, now_ns: u64) -> (u64, bool) {
     if app.leader.until_ns != 0u64 { own = dm_clamp_deadline_ms(own, now_ns, .Some(app.leader.until_ns + 1u64)) }
     if bt_links_due_ms(app, now_ns) is .Some(ms) { own = std.num.min(own, ms) }
     if rw_due_ms(app, now_ns) is .Some(ms) { own = std.num.min(own, ms) }
+    if fv_due_ms(app, now_ns) is .Some(ms) { own = std.num.min(own, ms) }
     // A page that follows a log is as fresh as this wait is short.
     let idle: u64 = if !app.agent.page_live.is_empty() { bt_IDLE_POLL_MS / 2u64 } else if calm { bt_CALM_POLL_MS } else { bt_IDLE_POLL_MS }
     if own <= idle { (own, false) } else { (idle, true) }
@@ -731,6 +736,7 @@ priv fn bt_settle_turn(
         if app.agent.checked_ns == now_ns && !app.agent.unsaved { pace.touched = false }
     }
     vw_poll(mut app, now_ns)
+    fv_tick(mut app, now_ns)
     pj_tick(mut app, now_ns)
     if whole || rw_due_ms(app, now_ns) == .Some(0u64) { rw_settle(mut app, mux, now_ns) }
     ed_settle(mut app, mux, now_ns)
@@ -761,6 +767,7 @@ priv fn bt_run_app_inner(
     parsed: DmArgs,
     mux: view BtMux,
     ctl: view BtCtl,
+    reader: view FhHub,
 ) -> u8 needs { BtHost, ui.terminal.KittyTransferSys, std.sys.Stdio, std.sys.Poll } {
     let now0: u64 = std.sys.Clock.now()
     app.last_cfg_poll_ns = now0
@@ -805,6 +812,7 @@ priv fn bt_run_app_inner(
             bt_apply_mux_events(mut app, move mux_events, mux, now_ns)
         }
         if NvSys.events() != 0u64 { app.news = true }
+        if fh_take(mut app, reader, mux, now_ns) { app.news = true }
         if !app.serving && ap_follow(mut app, mux, now_ns) { app.news = true }
         if !app.agent.remote.hosts.is_empty() && NvSys.woken() == 1u64 {
             app.news = true
@@ -831,6 +839,7 @@ priv fn bt_run_app_inner(
         if !app.quitting && mt_step(mut app, mux) { pace.turn = .Busy; app.news = true }
         if bt_turn_over(app) { continue }
         if pace.turn == .Busy { bt_tell_quiet(mut app, mux) }
+        fh_send(mut app.agent.folders, reader)
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
         if app.serving { NvSys.nap(std.num.min(bt_links_due_ms(app, now_ns) ?? bt_SERVE_NAP_MS, bt_SERVE_NAP_MS)) } else { pace.turn = bt_wait_turn(mut app, mux, pace.turn == .Calm, mut polled) }
         let ev_now_ns: u64 = std.sys.Clock.now()
@@ -907,10 +916,10 @@ priv fn bt_run_app_inner(
 
 /// Runs the app without a control socket.
 priv fn bt_run_plain(
-    mut app: BtApp, parsed: DmArgs, mux: view BtMux,
+    mut app: BtApp, parsed: DmArgs, mux: view BtMux, reader: view FhHub,
 ) -> u8 needs { BtHost, ui.terminal.KittyTransferSys, std.sys.Stdio, std.sys.Poll } {
     let ctl: BtCtl = BtCtl.None
-    let rc: u8 = bt_run_app_inner(mut app, parsed, mux, ctl)
+    let rc: u8 = bt_run_app_inner(mut app, parsed, mux, ctl, reader)
     bt_ctl_release(move ctl)
     rc
 }
@@ -918,11 +927,11 @@ priv fn bt_run_plain(
 /// Runs the app with its control socket. Refuses to start beside another instance on the same state
 /// directory, before reading or writing anything there.
 priv fn bt_run_with_control(
-    mut app: BtApp, parsed: DmArgs, mux: view BtMux, hub: view BtMuxHub,
+    mut app: BtApp, parsed: DmArgs, mux: view BtMux, hub: view BtMuxHub, reader: view FhHub,
 ) -> u8
     needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
 {
-    if app.agent.state_dir.is_empty() { return bt_run_plain(mut app, parsed, mux) }
+    if app.agent.state_dir.is_empty() { return bt_run_plain(mut app, parsed, mux, reader) }
     let (lock, listener) = match ct_acquire(app.agent.state_dir) {
         .Owned { lock, listener } => (move lock, move listener),
         .Failed(why) => {
@@ -965,7 +974,7 @@ priv fn bt_run_with_control(
                 bt_ctl_worker_main(parent_tid, shared.share(), bt_hub_share(hub))
             }
             let ctl: BtCtl = BtCtl.Active { shared: shared.share(), waker: waker.share() }
-            rc = bt_run_app_inner(mut app, parsed, mux, ctl)
+            rc = bt_run_app_inner(mut app, parsed, mux, ctl, reader)
             bt_ctl_release(move ctl)
             ct_signal_shutdown(shared, waker)
             std.tasks.Task.join_ok(move server)
@@ -987,7 +996,7 @@ priv fn bt_no_worker(why: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Runs the app beside the worker that has its terminals. Without that one there is nothing to run.
-priv fn bt_run_with_worker(mut app: BtApp, parsed: DmArgs) -> u8
+priv fn bt_run_with_worker(mut app: BtApp, parsed: DmArgs, reader: view FhHub) -> u8
     needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
 {
     // The UI thread keeps the only one while it waits in AppKit or in a nap, so the worker would never get to run.
@@ -1008,7 +1017,7 @@ priv fn bt_run_with_worker(mut app: BtApp, parsed: DmArgs) -> u8
         let worker = fork { bt_mux_worker_main(parent_tid, bt_hub_share(hub)) }
         if bt_mux_no_thread(hub) { rc = bt_no_worker("cannot start a thread for the terminals") } else {
             let mux: BtMux = BtMux.Active { shared: bt_hub_share(hub), waker: waker.share() }
-            rc = bt_run_with_control(mut app, parsed, mux, hub)
+            rc = bt_run_with_control(mut app, parsed, mux, hub, reader)
             bt_mux_release(move mux)
             bt_mux_signal_shutdown(hub, waker)
         }
@@ -1037,7 +1046,7 @@ priv fn bt_consume_app(move app: BtApp) needs { ui.WindowHost, pty.PtySys, std.o
 }
 
 priv fn bt_run_app(parsed: DmArgs) -> u8
-    needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
+    needs { BtHost, FgSys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
 {
     let is_demo: bool = parsed.mode is DmMode.Demo
     let serving: bool = parsed.serve
@@ -1104,19 +1113,35 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         ),
         agent: bt_agent_new(if is_demo || (is_headless && !serving) { "" } else { ct_state_dir(home) }, parsed.headless_mode is DmHeadlessMode.Sidebar),
     }
-    let rc: u8 = if is_demo {
+    let reader: FhHub = fh_new(!is_demo && !is_headless && fh_has_thread())
+    app.agent.folders.on = reader.on
+    let rc: u8 = 1u8
+    if is_demo {
         // Its panes have no program, so there is nothing to read.
         let mux: BtMux = BtMux.None
-        let rc: u8 = bt_run_plain(mut app, parsed, mux)
+        rc = bt_run_plain(mut app, parsed, mux, reader)
         bt_mux_release(move mux)
-        rc
-    } else { bt_run_with_worker(mut app, parsed) }
-    bt_consume_app(move app)
+        bt_consume_app(move app)
+    } else if !reader.on {
+        rc = bt_run_with_worker(mut app, parsed, reader)
+        bt_consume_app(move app)
+    } else {
+        scope {
+            // The environment itself may be read by one thread alone.
+            let reads = fork { provide { std.sys.Env.Snapshot } { fh_main(reader) } }
+            rc = bt_run_with_worker(mut app, parsed, reader)
+            bt_consume_app(move app)
+            // Last, when all is saved and let go.
+            if !fh_end(reader) { FgSys.leave(rc.to_u64()) }
+            std.tasks.Task.join_ok(move reads)
+        }
+    }
+    fh_release(move reader)
     rc
 }
 
 priv fn dm_run(parsed: DmArgs) -> u8
-    needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
+    needs { BtHost, FgSys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
 {
     if parsed.error is .Some(msg) {
         dm_write_stderr(std.text.concat("agterm-blood: ", std.text.concat(msg, "\n")))
@@ -1150,6 +1175,7 @@ pub fn main() -> u8 {
         ui.WindowHost,
         ui.desktop.DesktopSys,
         DmHostPostSys,
+        FgSys,
         NvSys,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {

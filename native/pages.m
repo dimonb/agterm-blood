@@ -75,6 +75,8 @@ static NSString *const kFilesScript = @"(()=>{const h=webkit.messageHandlers.agt
 @property(nonatomic) BOOL leavesDrops;
 /// Command-Return is the page's own key.
 @property(nonatomic) BOOL submits;
+/// Tab leaves the page, and calls this.
+@property(nonatomic, copy) void (^onTab)(void);
 @property(nonatomic) BOOL draggedIn;
 @property(nonatomic, strong) AgbMenuPaste *menuPaste;
 @property(nonatomic, weak) NSView *shell;
@@ -219,6 +221,11 @@ static __weak NSWindow *g_used;
     else if ((event.keyCode == kVK_Tab || event.keyCode == kVK_Escape) && self.pressed != event.keyCode) return;
     if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
     self.refused = NO;
+    // Only Find and the filter of a list are typed into in such a page, and Tab has no place to go from either.
+    if (self.onTab && event.keyCode == kVK_Tab && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) {
+        if (!event.isARepeat) self.onTab();
+        return;
+    }
     [super keyDown:event];
 }
 - (void)keyUp:(NSEvent *)event {
@@ -737,6 +744,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.web.quiet = (flags & NV_PANEL) != 0;
         p.web.leavesDrops = (flags & NV_DROPS) != 0;
         p.web.submits = (flags & NV_REVIEW) != 0;
+        if (flags & NV_FILES) p.web.onTab = ^{ if (page) emit(page, @"tree", nil); };
         if ((flags & NV_ACCEPT) && (flags & NV_SCRIPT)) p.web.onFiles = ^BOOL(NSPasteboard *board, BOOL drop, NSPoint at) { return [page takeFiles:board drop:drop at:at]; };
         p.web.cancels = (flags & (NV_ESC | NV_VIEWER)) != 0;
         p.web.onCancel = ^{
@@ -932,8 +940,9 @@ static void leave_pointer(AgbPage *p) {
     set_arrow(p.web.shell);
 }
 
-/// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one.
-void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, float strip, uint64_t shown, uint64_t focus) {
+/// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one, and `left` the width
+/// beside the web view that the app draws in, below the strip.
+void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, float strip, float left, uint64_t shown, uint64_t focus) {
     AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     NSView *root = p.box.superview;
@@ -941,7 +950,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     CGFloat top = root.isFlipped ? y : root.bounds.size.height - y - h;
     p.box.frame = NSMakeRect(x, top, w, h);
     p.box.layer.cornerRadius = radius;
-    p.web.frame = NSMakeRect(0, 0, w, MAX(0, h - strip));
+    p.web.frame = NSMakeRect(left, 0, MAX(0, w - left), MAX(0, h - strip));
     p.strip.frame = NSMakeRect(0, h - strip, w, strip);
     BOOL had = agb_holds_keys(p.box);
     if ((!shown || focus == NV_KEYS_TAKE) && had) [root.window makeFirstResponder:p.web.shell];
