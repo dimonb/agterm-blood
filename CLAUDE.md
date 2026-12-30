@@ -14,6 +14,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - `blood test --seeds A:N` runs only tests with `(seed: u64)` and skips all others: never use it as the whole check
 - `make test-tsan` reports races in `ui_metal_render_frame` (library `ui`) in one window-drag test on `master` too; only other reports matter
 - `python3 tools/same-answers.py <old build> <new build> [seed]` (~1 min) asks two built apps the same 3000 requests and compares the answers: run it after a change to commands that must not alter any; one run at a time, it opens many web views
+- `python3 tools/try-calls.py build/agterm-blood build/agbloodctl` (~1 min, macOS) calls methods of a page in a hidden app: run it after a change to `native/calls.m` or `src/page_calls.blood`, for a test has no web view
 - Property tests use `pkg/verify`; `ctt_app` and `ctt_broken` in `src/control_tests.blood` give a whole app without processes and check that it is consistent
 - `make lint` fails on `master` too (~90 old findings): compare with the base commit, only new findings matter
 - New tests start from `src/kit_tests.blood`: `provide { TsApp }`, `ts_app`, `ts_split`, `ts_window`, `ts_attach` for a row of another Mac, `ts_end` checks the whole app at the end. A test that cannot run on this system says `std.r#test.skip("why")`, never `return`: skipped tests are counted

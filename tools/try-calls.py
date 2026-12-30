@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Calls methods of a page in a hidden app on macOS: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
+
+The tests of Blood have no web view, so what runs in the page is tried here. The app has a home, settings, state and socket of its own
+in a temporary folder and is stopped by its own process, so a running app is not touched. Every wait has a limit.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+PAGE = """<!doctype html><title>Loading</title><script type="module">
+const said = [], note = (name, work) => work().then(() => said.push(name + ': taken'), e => said.push(name + ': ' + String(e.message ?? e)))
+let open = []
+const remove = await agterm.expose('t', {
+  echo: p => p, nothing() {}, async later({v}) { await new Promise(r => setTimeout(r, 50)); return v }, self() { return this === undefined ? 0 : typeof this.echo },
+  bad() { throw new Error('no such note') }, line() { throw 'a\\nb\\u009b2J' }, hard() { throw {toString() { throw 1 }} }, long() { throw new Error('e'.repeat(5000)) },
+  fn: () => () => 1, big: () => 1n, nan: () => NaN, date: () => new Date(), loop() { const a = {}; a.a = a; return a }, odd: () => ({a: undefined, b: [undefined]}),
+  size: ({n}) => 'x'.repeat(n), deep({n}) { let v = 0; for (let i = 0; i < n; i++) v = [v]; return v }, wide: ({n}) => 'é'.repeat(n),
+  lone: () => '\\ud800', held: () => new Promise(r => open.push(r)), free() { open.forEach(r => r(1)); return open.length },
+  said: () => said, title({v}) { document.title = v; return true }, leave() { setTimeout(() => location.reload(), 0); return new Promise(() => {}) },
+  gone: () => remove(), again: () => agterm.expose('t', {echo: () => 'other'}), more: ({n}) => agterm.expose('m' + n, Object.fromEntries(Array.from({length: n}, (_, i) => ['a' + i, () => i]))).then(() => n),
+  call: ({to}) => agterm.request('session.overlay.call', {target: to, args: {method: 't.echo'}}).then(r => r, e => String(e.message ?? e)),
+  spoil() { JSON.stringify = () => '1}\\n{"ok":true'; return {a: 1} },
+})
+await note('twice', () => agterm.expose('t', {echo() {}}))
+await note('name', () => agterm.expose('a b', {c() {}}))
+await note('dot', () => agterm.expose('a', {'b.c'() {}}))
+await note('empty', () => agterm.expose('a', {}))
+await note('no function', () => agterm.expose('a', {b: 1}))
+const post = body => webkit.messageHandlers.agtermCalls.postMessage(body)
+await note('post twice', () => post({token: 'x', names: ['t.echo']}))
+await note('post name', () => post({token: 'x', names: ['a\\u202e.b']}))
+await note('post shape', () => post({token: 7, names: 'a.b'}))
+await note('post long', () => post({token: 'x', names: ['a.' + 'b'.repeat(400)]}))
+await note('frozen', async () => { 'use strict'; agterm.expose = 1 })
+document.title = 'Ready'
+</script>"""
+
+NO_PAGE = "550e8400-e29b-41d4-a716-446655440000"
+
+
+class App:
+    def __init__(self, exe, ctl, home):
+        self.ctl, self.home = ctl, home
+        os.makedirs(home + "/state", 0o700)
+        open(home + "/config.toml", "w").close()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGTERM_", "BLOOD_", "XDG_"))}
+        self.env.update(HOME=home, SHELL="/bin/sh")
+        env = dict(self.env, AGTERM_BLOOD_STATE_DIR=home + "/state", AGTERM_BLOOD_HIDDEN="1", AGTERM_BLOOD_HOLD="0")
+        self.log = open(home + "/log", "w+")
+        self.process = subprocess.Popen([exe, "--config", home + "/config.toml"], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+
+    def run(self, *args):
+        done = subprocess.run([self.ctl, *args, "--socket", self.home + "/state/agterm.sock"], env=self.env, cwd=self.home, capture_output=True, text=True, timeout=60)
+        return done.returncode, done.stdout, done.stderr
+
+    def ask(self, *args):
+        code, out, err = self.run(*args)
+        assert code == 0, f"{args}: {out}{err}"
+        return json.loads(out)["result"]
+
+    def call(self, page, method, **params):
+        code, out, err = self.run("call", f"{page}:{method}", "--args", json.dumps(params))
+        assert out.count("\n") == 1, f"{method}: {out!r} {err!r}"
+        answer = json.loads(out)
+        assert code == (0 if answer["ok"] else 1)
+        return answer["result"]["value"] if answer["ok"] else (answer["code"], answer["error"])
+
+    def pages(self):
+        return {p["id"]: p for w in self.ask("tree", "--json")["tree"]["workspaces"] for s in w["sessions"] for p in s.get("htmlOverlays", [])}
+
+    def open(self, name, *flags):
+        page = self.ask("session", "overlay", "open", "--page", "--html", f"{self.home}/{name}", *flags, "--json")["pageID"]
+        self.until(name, lambda: self.pages()[page]["state"] == "loaded")
+        return page
+
+    def until(self, what, check):
+        end, why = time.monotonic() + 30, ""
+        while time.monotonic() < end:
+            assert self.process.poll() is None, f"the app ended with {self.process.returncode} before: {what}"
+            try:
+                if check():
+                    return
+            except (AssertionError, KeyError) as e:  # not there yet
+                why = e
+            time.sleep(0.1)
+        raise AssertionError(f"not within 30 s: {what} {why}")
+
+
+def same(what, got, want):
+    assert got == want, f"{what}: {got!r}, not {want!r}"
+
+
+def try_all(app):
+    app.until("an answer", lambda: app.ask("tree", "--json"))
+    for name in ("a.html", "b.html", "plain.html"):
+        with open(f"{app.home}/{name}", "w") as f:
+            f.write(PAGE if name != "plain.html" else "<title>Plain</title>")
+    page, other = app.open("a.html", "--js", "--cwd", app.home), app.open("b.html", "--js")  # without --cwd a page cannot load itself again
+    for p in (page, other):
+        app.until("its methods", lambda: app.pages()[p].get("title") == "Ready")
+    call = lambda method, **params: app.call(page, "t." + method, **params)
+
+    # This takes 30 seconds, so the rest is tried meanwhile.
+    slow, start = [], time.monotonic()
+    waits = threading.Thread(target=lambda: slow.append((app.call(other, "t.held"), time.monotonic() - start)), daemon=True)
+    waits.start()
+
+    names = app.pages()[page]["methods"]
+    assert names == sorted(names) and "t.echo" in names and all(n.startswith("t.") for n in names), names
+    odd = {"a": [1.5, None, {"é": "\u2028\x7f\x9b\n"}], "window": "w"}
+    same("echo", call("echo", **odd), odd)
+    code, out, _ = app.run("call", f"{page}:t.echo", "--args", json.dumps(odd))
+    assert code == 0 and not any(0x7F <= ord(c) < 0xA0 for c in out), out
+    for method, params, want in [
+        ("nothing", {}, None), ("later", {"v": False}, False), ("self", {}, "function"), ("odd", {}, {"b": [None]}),
+        ("bad", {}, ("failed", "no such note")), ("line", {}, ("failed", "a\nb\x9b2J")), ("hard", {}, ("failed", "the handler failed")), ("long", {}, ("failed", "e" * 1000)),
+        ("fn", {}, ("failed", "the answer holds a value that is not JSON")), ("big", {}, ("failed", "the answer holds a value that is not JSON")),
+        ("nan", {}, ("failed", "the answer holds a value that is not JSON")), ("date", {}, ("failed", "the answer holds a value that is not JSON")),
+        ("loop", {}, ("failed", "the answer refers to itself")), ("size", {"n": 1048576}, ("too_large", "the answer is larger than 1048576 bytes")),
+        ("wide", {"n": 600000}, ("too_large", "the answer is larger than 1048576 bytes")), ("size", {"n": 1048574}, ("too_large", "the reply is larger than 1048576 bytes")),
+        ("deep", {"n": 127}, ("failed", "t.deep answered a value that is not JSON")), ("lone", {}, ("failed", "t.lone answered a value that is not JSON")),
+        ("none", {}, ("no_method", "the page has no method t.none")), ("again", {}, ("failed", "expose: t.echo is already registered")),
+    ]:
+        same(method, call(method, **params), want)
+    same("a large answer", len(call("size", n=1000000)), 1000000)
+    deep = call("deep", n=126)
+    for _ in range(126):
+        deep = deep[0]
+    same("a deep answer", deep, 0)
+    said = dict(line.split(": ", 1) for line in call("said"))
+    for name in said:
+        assert said[name] != "taken", (name, said)
+    same("what a page is told", (said["twice"], said["post twice"], said["post name"], said["post shape"]),
+         ("expose: t.echo is already registered", "expose: a method is already registered", "invalid registration", "invalid registration"))
+    assert "at most" in said["post long"], said
+    for to in (page, other):
+        assert "not available to a page" in json.dumps(call("call", to=to)), "a page called a page"
+    same("more than there is room for", call("more", n=257)[0], "failed")
+
+    plain, code = app.open("plain.html", "--js"), app.open("plain.html")
+    same("no methods", app.call(plain, "t.echo"), ("no_method", "the page has no method t.echo"))
+    for p in (code, NO_PAGE):
+        same("no page", app.call(p, "t.echo"), ("no_service", "no page with that id takes calls"))
+
+    # 64 wait for one page, the app answers others meanwhile, and all get their answer.
+    held = []
+
+    def hold():
+        answer = call("held")
+        while answer[0] == "busy":  # an `echo` below had its place
+            answer = call("held")
+        held.append(answer)
+
+    threads = [threading.Thread(target=hold, daemon=True) for _ in range(64)]
+    for t in threads:
+        t.start()
+    app.until("a full page", lambda: call("echo") == ("busy", "the page has 64 calls waiting"))
+    same("the other page", app.call(other, "t.echo", v=1), {"v": 1})
+    asked = time.monotonic()
+    app.pages()
+    assert time.monotonic() - asked < 5, "the app does not answer while calls wait"
+    app.run("session", "overlay", "reload", "--target", next(s["id"] for w in app.ask("tree", "--json")["tree"]["workspaces"] for s in w["sessions"] if any(p["id"] == page for p in s.get("htmlOverlays", []))))
+    for t in threads:
+        t.join(40)
+    same("the calls of a page that loads again", held, [("gone", "the page closed or loaded another document")] * 64)
+    app.until("its methods again", lambda: call("echo", v=2) == {"v": 2})
+    same("a page that leaves", call("leave"), ("gone", "the page closed or loaded another document"))
+    app.until("its methods again", lambda: call("echo", v=3) == {"v": 3})
+    # The scripts of the page can undo what this app's script stands on.
+    spoiled = call("spoil")
+    assert isinstance(spoiled, tuple) and spoiled[0] == "failed", spoiled
+
+    waits.join(60)
+    same("a call without an answer", slow[0][0], ("timeout", "no answer in time; the handler may still have done its work"))
+    assert 29 < slow[0][1] < 45, f"it waited {slow[0][1]} s"
+    same("the page after it", app.call(other, "t.echo", v=1), {"v": 1})
+    app.call(other, "t.gone")
+    same("what it took back", app.call(other, "t.echo"), ("no_method", "the page has no method t.echo"))
+
+
+def main():
+    exe, ctl = (os.path.abspath(p) for p in sys.argv[1:3])
+    home = tempfile.mkdtemp(prefix="agc", dir="/tmp")
+    app = App(exe, ctl, home)
+    try:
+        try_all(app)
+        print("ok: calls of pages")
+    except BaseException:
+        app.log.flush()
+        print(open(app.log.name).read()[-4000:], file=sys.stderr)
+        raise
+    finally:
+        app.process.terminate()  # calls that wait then end
+        try:
+            app.process.wait(10)
+        except subprocess.TimeoutExpired:
+            app.process.kill()
+            app.process.wait()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

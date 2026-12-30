@@ -1,0 +1,312 @@
+/// Tests of `session.overlay.call`. A page that runs is only on a screen: `tools/try-calls.py` calls one in a hidden app.
+namespace bterm
+
+priv const PGC_PAGE: str = "550e8400-e29b-41d4-a716-446655440000"
+priv const PGC_OTHER: str = "550e8400-e29b-41d4-a716-446655440001"
+
+/// An app with a session `a` that has a page over it, number 1, and `b` with one, number 2. Both are loaded and offer `notes.add`.
+priv fn pgc_app() -> Option<BtApp> needs { ui.WindowHost, std.sys.Random } {
+    let .Some(app) = ts_app(["a", "b"]) else { return .None }
+    for (i, id) in [(0u64, PGC_PAGE), (1u64, PGC_OTHER)] {
+        pr_put(mut app.wins[0u64].model.tree, i, app.wins[0u64].model.tree.sessions[i].panes[0u64].pane, id, PgPage { view: i + 1u64, flags: NV_SCRIPT | NV_BRIDGE, ..vwt_page(.Html, "/a.html", "") })
+        assert pc_offered(mut app, i + 1u64, "t${i}", ["notes.add"]) == ""
+    }
+    .Some(move app)
+}
+
+priv fn pgc_at(i: u64) -> PgAt { .Cover { wi: 0u64, i, k: 0u64 } }
+
+priv fn pgc_ask(page: str, method: str) -> str { "{\"cmd\":\"session.overlay.call\",\"target\":\"${page}\",\"args\":{\"method\":\"${method}\"}}" }
+
+/// What a call that is refused at once says.
+priv fn pgc_no(code: str, why: str) -> str { ca_line(.Coded(code.clone(), why.clone())) }
+
+/// Asks as the connection `conn` at `now_ns` and returns what came at once, "" when the caller waits. No page is there to hear it.
+priv fn pgc_call(mut app: BtApp, page: str, conn: u64, now_ns: u64) -> str {
+    let ready: Result<(u64, str), CaNo> = try pc_ready(app, PcCall { page: page.clone(), method: "notes.add", params: "{}" })
+    match ready {
+        .Ok((view, _)) => {
+            app.agent.asking = conn
+            let _ = pc_wait(mut app, view, "notes.add", now_ns)
+            app.agent.asking = 0u64
+            ""
+        }
+        .Err(.Coded(code, why)) => pgc_no(code, why),
+        .Err(no) => ca_why(no),
+    }
+}
+
+/// A page reports something.
+priv fn pgc_event(mut app: BtApp, json: str, mux: view BtMux) needs { BtHost } {
+    let .Ok(doc) = (try std.json.Doc.parse(json)) else { assert false; return }
+    pg_event(mut app, ca_str(doc.root(), "kind") ?? "", doc.root(), mux, 0u64)
+}
+
+/// The answers that came since the last time, each with its connection.
+priv fn pgc_told(mut app: BtApp) -> Vec<(u64, str)> { std.mem.replace(mut app.agent.remote.replies, Vec.new<(u64, str)>()) }
+
+priv const PGC_GONE: str = "the page closed or loaded another document"
+
+test "a request for a page is read whole, and all that it may not have is named" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let (to, m): (str, str) = ("\"target\":\"${PGC_PAGE}\"", "\"method\":\"notes.add\"")
+        for (more, why) in [
+            ("${to},\"args\":{${m}},\"window\":null", "window is not accepted"), ("${to},\"args\":{${m}},\"z\":1,\"op\":2", "op is not accepted"), (to.clone(), "args must be a JSON object"),
+            ("${to},\"args\":null", "args must be a JSON object"), ("${to},\"args\":[1]", "args must be a JSON object"), ("${to},\"args\":{${m},\"window\":null}", "window is not accepted"),
+            ("${to},\"args\":{}", "a method string is required"), ("${to},\"args\":{\"method\":7}", "a method string is required"), ("\"args\":{${m}}", "target must be a full page UUID"),
+            ("\"target\":\"active\",\"args\":{${m}}", "target must be a full page UUID"), ("\"target\":\"550e8400\",\"args\":{${m}}", "target must be a full page UUID"),
+            ("${to},\"args\":{${m},\"params\":[1]}", "params must be a JSON object"), ("${to},\"args\":{${m},\"params\":\"{}\"}", "params must be a JSON object"), ("${to},\"args\":{${m},\"params\":0}", "params must be a JSON object"),
+        ] { assert "${more}: ${agt_run(mut app, "{\"cmd\":\"session.overlay.call\",${more}}", mux)}" == "${more}: ${pgc_no("invalid_args", "session.overlay.call: ${why}")}" }
+        for name in ["", ".", "a", "a.", ".b", "a.b.c", "a. b", " a.b", "a.b\\n", "a:b.c", "a.b\\u0000", "a.\\u202eb", "a.b\\u200b", "a.b\\u00a0", "a\\u3000.b", "a.b\\ufeff"] {
+            assert agt_run(mut app, pgc_ask(PGC_PAGE, name), mux) == pgc_no("invalid_args", "session.overlay.call: method must be group.method")
+        }
+        for name in ["a.b", "é.ж", "a-1.b_2", "комментарии.ответить"] { assert pc_is_method(name) }
+        // The parameters are the page's: a key that means something to other commands does nothing here, and all of them arrive.
+        let given: str = "{\"window\":\"w\",\"after\":1,\"op\":[1.5,12345678901234567890],\"é\":null}"
+        for (params, want) in [(given.clone(), given.clone()), ("null", "{}"), ("{}", "{}")] {
+            let .Ok(doc) = (try std.json.Doc.parse("{\"cmd\":\"session.overlay.call\",\"target\":\"${std.text.ascii_upper_str(PGC_PAGE)}\",\"args\":{${m},\"params\":${params}}}")) else { assert false; return }
+            let .Ok(c) = (try pc_read(doc.root())) else { assert false; return }
+            assert c.page == PGC_PAGE && c.method == "notes.add" && c.params == want
+        }
+    }
+}
+
+test "only a loaded page of this Mac that offers the method is called" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let .Some(good) = pg_get(app, pgc_at(0u64)) else { assert false; return }
+        let none: str = "no page with that id takes calls"
+        assert pgc_call(mut app, "550e8400-e29b-41d4-a716-44665544ffff", 5u64, 0u64) == pgc_no("no_service", none)
+        for (p, code, why) in [
+            (PgPage { flags: NV_BRIDGE, ..good.clone() }, "no_service", none.clone()), (PgPage { flags: NV_SCRIPT, ..good.clone() }, "no_service", none.clone()),
+            (PgPage { flags: good.flags | NV_PANEL, ..good.clone() }, "no_service", none.clone()), (PgPage { kind: .Url, ..good.clone() }, "no_service", none.clone()),
+            (PgPage { kind: .Markdown, ..good.clone() }, "no_service", none.clone()), (PgPage { far: .Some(PgFar { host: "box" }), ..good.clone() }, "no_service", none.clone()),
+            (PgPage { state: .Loading(""), ..good.clone() }, "not_ready", "the page is still loading"), (PgPage { state: .Loading(""), view: 0u64, ..good.clone() }, "not_ready", "the page is waiting for its web view"),
+            (PgPage { state: .Failed("no such file"), ..good.clone() }, "failed", "no such file"), (PgPage { state: .Failed(""), ..good.clone() }, "failed", "the page failed to load"),
+        ] {
+            pg_set(mut app, pgc_at(0u64), p.clone())
+            assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == pgc_no(code, why)
+        }
+        pg_set(mut app, pgc_at(0u64), good.clone())
+        assert agt_run(mut app, pgc_ask(PGC_PAGE, "notes.drop"), mux) == pgc_no("no_method", "the page has no method notes.drop")
+        // A page in the sidebar.
+        app.wins[0u64].model.tree.panel = .Some(TrPanel { id: PGC_PAGE.replace("0000", "0002"), page: PgPage { view: 3u64, ..good.clone() }, height: 100u64, collapsed: false })
+        assert pgc_call(mut app, PGC_PAGE.replace("0000", "0002"), 5u64, 0u64) == pgc_no("no_service", none) && pc_offered(mut app, 3u64, "p", ["a.b"]) == "invalid registration"
+        app.wins[0u64].model.tree.panel = .None
+        // One that another Mac shows.
+        app.agent.remote.away.push(AwItem { id: "x", session: "a", pane: "", command: "", cwd: "", hold: false, follow: false, percent: 0u64, points: TrPoints {}, color: "", to: OfTo {}, since_ns: 0u64, web: AyWeb { page: .Some(good.clone()), id: PGC_PAGE.replace("0000", "0003") } })
+        assert pgc_call(mut app, PGC_PAGE.replace("0000", "0003"), 5u64, 0u64) == pgc_no("no_service", "the page is shown on another device")
+        app.agent.remote.away.clear()
+        assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == "" && app.agent.calls.waits.len() == 1u64
+    }
+}
+
+test "a page that is gone before the call reaches it is said to be" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        // There is no web view in a test.
+        assert agt_run(mut app, pgc_ask(PGC_PAGE, "notes.add"), mux) == pgc_no("gone", PGC_GONE) && app.agent.calls.waits.is_empty()
+    }
+}
+
+test "each caller hears its own answer, once, whatever comes of the call" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        for conn in [11u64, 12u64, 13u64] { assert pgc_call(mut app, PGC_PAGE, conn, 0u64) == "" }
+        let (first, second, third): (u64, u64, u64) = (app.agent.calls.waits[0u64].n, app.agent.calls.waits[1u64].n, app.agent.calls.waits[2u64].n)
+        pc_came(mut app, second, "", "", "{\"a\":[1.50,null]}")
+        assert pgc_told(mut app) == [(12u64, "{\"ok\":true,\"result\":{\"value\":{\"a\":[1.50,null]}}}")]
+        pc_came(mut app, second, "", "", "2")
+        pc_came(mut app, 999u64, "", "", "2")
+        assert pgc_told(mut app).is_empty()
+        // `false` is a value too, and so is nothing.
+        pc_came(mut app, first, "", "", "false")
+        pc_came(mut app, third, "", "", "null")
+        assert pgc_told(mut app) == [(11u64, "{\"ok\":true,\"result\":{\"value\":false}}"), (13u64, "{\"ok\":true,\"result\":{\"value\":null}}")]
+        for (code, error, want, why) in [
+            ("failed", "no such note", "failed", "no such note"), ("failed", "", "failed", "the call failed"), ("no_method", "notes.add is no longer registered", "no_method", "notes.add is no longer registered"),
+            ("busy", "the page has 64 calls unfinished", "busy", "the page has 64 calls unfinished"), ("too_large", "", "too_large", "the answer is larger than 1048576 bytes"),
+            ("not_json", "", "failed", "notes.add answered a value that is not JSON"), ("gone", "", "gone", PGC_GONE.clone()), ("", "", "failed", "the call failed"),
+        ] {
+            assert pgc_call(mut app, PGC_PAGE, 21u64, 0u64) == ""
+            pgc_event(mut app, "{\"kind\":\"called\",\"page\":1,\"call\":${app.agent.calls.waits[0u64].n},\"code\":\"${code}\",\"error\":\"${error}\"}", mux)
+            assert pgc_told(mut app) == [(21u64, pgc_no(want, why))] && app.agent.calls.waits.is_empty()
+        }
+    }
+}
+
+test "a reply is shorter than a mebibyte with all that is around the value" {
+    provide { TsApp } {
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let around: u64 = "{\"ok\":true,\"result\":{\"value\":\"\"}}".len()
+        for (size, fits) in [(1_048_575u64 - around, true), (1_048_576u64 - around, false)] {
+            assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == ""
+            pc_came(mut app, app.agent.calls.waits[0u64].n, "", "", "\"${"x".repeat(size)}\"")
+            let told: Vec<(u64, str)> = pgc_told(mut app)
+            assert told.len() == 1u64 && app.agent.calls.waits.is_empty()
+            if fits { assert told[0u64].1.len() == 1_048_575u64 && told[0u64].1.starts_with("{\"ok\":true") } else { assert told[0u64].1 == pgc_no("too_large", "the reply is larger than 1048576 bytes") }
+        }
+    }
+}
+
+test "64 callers wait for a page and 128 for all, and one more is told so" {
+    provide { TsApp } {
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        for i in 0u64..64u64 { assert pgc_call(mut app, PGC_PAGE, 100u64 + i, 0u64) == "" }
+        assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == pgc_no("busy", "the page has 64 calls waiting")
+        // The other page is not held up, up to the limit of all.
+        for i in 0u64..64u64 { assert pgc_call(mut app, PGC_OTHER, 200u64 + i, 0u64) == "" }
+        assert pgc_call(mut app, PGC_OTHER, 5u64, 0u64) == pgc_no("busy", "128 page calls are already waiting") && pgc_told(mut app).is_empty()
+        pc_came(mut app, app.agent.calls.waits[70u64].n, "", "", "1")
+        assert pgc_told(mut app).len() == 1u64 && pgc_call(mut app, PGC_OTHER, 6u64, 0u64) == ""
+        pc_end(mut app, |_| true, .Coded("gone", ""))
+        assert pgc_told(mut app).len() == 128u64
+        // Answers that are still being written count.
+        app.agent.calls.held = 128u64
+        assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == pgc_no("busy", "128 page calls are already waiting")
+        app.agent.calls.held = 127u64
+        assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == ""
+    }
+}
+
+test "a caller waits 30 seconds, and no longer" {
+    provide { TsApp } {
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let s: u64 = 1_000_000_000u64
+        assert pc_due_ns(app) is .None
+        assert pgc_call(mut app, PGC_PAGE, 5u64, 10u64 * s) == "" && pgc_call(mut app, PGC_OTHER, 6u64, 12u64 * s) == ""
+        // The app wakes for it.
+        assert pc_due_ns(app) == .Some(40u64 * s) && wk_due_ns(app, 13u64 * s) == .Some(40u64 * s)
+        let n: u64 = app.agent.calls.waits[0u64].n
+        pc_tick(mut app, 40u64 * s - 1u64)
+        assert pgc_told(mut app).is_empty()
+        pc_tick(mut app, 40u64 * s)
+        assert pgc_told(mut app) == [(5u64, pgc_no("timeout", "no answer in time; the handler may still have done its work"))] && pc_due_ns(app) == .Some(42u64 * s)
+        // Its answer comes too late.
+        pc_came(mut app, n, "", "", "1")
+        assert pgc_told(mut app).is_empty() && pgc_call(mut app, PGC_PAGE, 7u64, 40u64 * s) == ""
+    }
+}
+
+test "a page that closes, loads or leaves its document ends its calls and offers nothing" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for how in ["document", "reload", "close"] {
+            let .Some(app) = pgc_app() else { assert false; return }
+            defer ts_end(move app)
+            assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == "" && pgc_call(mut app, PGC_OTHER, 6u64, 0u64) == ""
+            match how {
+                "document" => pgc_event(mut app, "{\"kind\":\"document\",\"page\":1}", mux),
+                "reload" => { let _ = pg_reload(mut app, pgc_at(0u64)) }
+                _ => { let _ = app.wins[0u64].model.tree.sessions[0u64].covers.try_remove(0u64); pc_tick(mut app, 1u64) }
+            }
+            assert pgc_told(mut app) == [(5u64, pgc_no("gone", PGC_GONE))]
+            // The other page goes on.
+            assert app.agent.calls.waits.len() == 1u64 && app.agent.calls.offers.len() == 1u64 && app.agent.calls.offers[0u64].view == 2u64
+            if how == "document" { assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == pgc_no("no_method", "the page has no method notes.add") }
+            if how == "close" { assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == pgc_no("no_service", "no page with that id takes calls") }
+        }
+    }
+}
+
+test "a page offers its methods once each, takes back its own, and no more than there is room for" {
+    provide { TsApp } {
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let twice: str = "expose: a method is already registered"
+        assert pc_offered(mut app, 1u64, "x", ["notes.list", "notes.add"]) == twice && pc_offered(mut app, 1u64, "x", ["a.b", "a.b"]) == twice
+        assert app.agent.calls.offers.len() == 2u64
+        // Another page has names of its own, and does not take back those of this one.
+        assert pc_offered(mut app, 1u64, "x", ["notes.list"]) == "" && pc_offered(mut app, 2u64, "x", ["notes.list"]) == "" && pc_offered(mut app, 2u64, "x", []) == ""
+        let .Some(p) = pg_get(app, pgc_at(0u64)) else { assert false; return }
+        assert pc_methods(app.agent.calls.offers, p) == ["notes.add", "notes.list"]
+        // A document that comes back registers as before.
+        assert pc_offered(mut app, 1u64, "x", ["notes.list"]) == "" && pc_offered(mut app, 1u64, "x", []) == "" && pc_methods(app.agent.calls.offers, p) == ["notes.add"]
+        assert pc_offered(mut app, 1u64, "t0", []) == "" && pc_offered(mut app, 1u64, "y", ["notes.add"]) == "" && pc_offered(mut app, 1u64, "t0", []) == "" && pc_methods(app.agent.calls.offers, p) == ["notes.add"]
+        assert pc_methods(app.agent.calls.offers, PgPage { state: .Loading(""), ..p.clone() }).is_empty()
+        // The page can send what its script would not.
+        for bad in ["", "a", "a.b.c", "a b.c", "a:b.c", "a.b\u{1b}", "a.\u{202e}b", "a.${"b".repeat(199u64)}"] { assert pc_offered(mut app, 1u64, "z", ["fine.one", bad.clone()]) == "invalid registration" }
+        assert pc_offered(mut app, 1u64, "", ["a.b"]) == "invalid registration" && pc_offered(mut app, 0u64, "z", ["a.b"]) != "" && pc_offered(mut app, 9u64, "z", ["a.b"]) == "the page is closed"
+        assert pc_offered(mut app, 1u64, "z", ["a.${"b".repeat(198u64)}"]) == ""
+        let many: Vec<str> = Vec.new<str>()
+        for i in 0u64..254u64 { many.push("m.n${i}") }
+        let one_more: Vec<str> = many.clone()
+        one_more.push("m.last")
+        // `notes.add` and the long one are there.
+        assert pc_offered(mut app, 1u64, "m", one_more) == "expose: a page offers at most 256 methods" && pc_offered(mut app, 1u64, "m", many) == "" && pc_offered(mut app, 1u64, "o", ["a.c"]) != ""
+        // The limit is each page's own.
+        assert pc_offered(mut app, 2u64, "o", ["a.c"]) == ""
+        app.agent.calls.offers.clear()
+    }
+}
+
+test "tree has the methods of a page that can be called now" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        assert pc_offered(mut app, 1u64, "x", ["a.z", "a.b"]) == ""
+        let tree: str = cmt_tree(mut app, mux)
+        assert tree.contains("\"methods\":[\"a.b\",\"a.z\",\"notes.add\"]") && tree.contains("\"methods\":[\"notes.add\"]")
+        let .Some(p) = pg_get(app, pgc_at(0u64)) else { assert false; return }
+        for state in [PgState.Loading(""), PgState.Failed("x")] {
+            pg_set(mut app, pgc_at(0u64), PgPage { state: state.clone(), ..p.clone() })
+            assert !cmt_tree(mut app, mux).contains("a.z")
+        }
+        app.agent.calls.offers.clear()
+        assert !cmt_tree(mut app, mux).contains("methods")
+    }
+}
+
+test "no page calls another, or itself, here or on another Mac" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        for page in [PGC_PAGE, PGC_OTHER] {
+            assert ca_line(ca_answer(try pg_request(mut app, pgc_at(0u64), pgc_ask(page, "notes.add"), mux, 0u64))) == "{\"ok\":false,\"error\":\"session.overlay.call is not available to a page\"}"
+        }
+        // The page of a session here that another Mac shows.
+        let .Some(p) = pg_get(app, pgc_at(1u64)) else { assert false; return }
+        app.agent.remote.away.push(AwItem { id: "x", session: "a", pane: "", command: "", cwd: "", hold: false, follow: false, percent: 0u64, points: TrPoints {}, color: "", to: OfTo {}, since_ns: 0u64, web: AyWeb { page: .Some(p), id: "w" } })
+        assert ca_line(ca_answer(try ay_run(mut app, 0u64, pgc_ask(PGC_OTHER, "notes.add"), mux, 0u64))) == "{\"ok\":false,\"error\":\"session.overlay.call is not available to a page\"}"
+        app.agent.remote.away.clear()
+        assert app.agent.calls.waits.is_empty()
+    }
+}
+
+test "a value of a page is let through only as JSON on one line that every reader takes" {
+    if !(std.os.target() is .MacOs) { std.r#test.skip("only macOS shows pages") }
+    provide { NvSys } {
+        let deep: str = "${"[".repeat(126u64)}${"]".repeat(126u64)}"
+        for text in ["1", "-0", "1.50", "12345678901234567890", "1e+05", "null", "false", "\"\"", "\"a\\\"[,]\\\\\"", "\"é\u{9b}\u{2028}\"", "[]", "{\"a\":[1,{\"b\":\",]\"}]}", "{\"a\":1,\"a\":2}", deep.clone()] {
+            assert nv_text(NvSys.value_test(nv(text).view_of())) == text
+        }
+        // A second line would end the reply.
+        assert nv_text(NvSys.value_test(nv("{\"a\":\r\n[1,\t2]}\n").view_of())) == "{\"a\":  [1, 2]} "
+        for text in ["", " ", "[1,]", "[1, ]", "{\"a\":1,}", "[1,,2]", "[\u{feff}1]", "1 2", "1}\n{\"ok\":true}", "NaN", "Infinity", "undefined", "01", "'a'", "\"a", "\"a\nb\"", "\"\\ud800\"", "{a:1}", "[1]//", "1\0", "[${deep}]"] {
+            assert "${text}: ${NvSys.value_test(nv(text).view_of())}" == "${text}: 0"
+        }
+        // What it lets through the command line can read inside a reply.
+        assert (try std.json.Value.parse("{\"ok\":true,\"result\":{\"value\":${deep}}}")) is .Ok(_)
+    }
+}

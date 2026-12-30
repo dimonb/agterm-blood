@@ -31,8 +31,9 @@ static NSString *const kTagScript = @"(()=>{"
     "for(const i of f.elements){if(!i.name||i.disabled)continue;if(i.type==='radio'&&!i.checked)continue;if(i.name in x)return;"
     "x[i.name]=i.type==='checkbox'?i.checked:i.type==='number'?i.valueAsNumber:i.value}send(f,x)},true)})()";
 
+/// With what `agb_calls_script` adds.
 static NSString *const kRequestScript = @"Object.defineProperty(window,'agterm',{value:Object.freeze({"
-    "request:(cmd,o={})=>webkit.messageHandlers.agterm.postMessage({cmd,target:o.target,args:o.args||{}})})})";
+    "request:(cmd,o={})=>webkit.messageHandlers.agterm.postMessage({cmd,target:o.target,args:o.args||{}}),...%@})})";
 
 /// Hands files to a page opened with `--accept-files`, whose script hears of them as an event. The page keeps a request open
 /// for the next ones: a script run in the page for it would count as a press of the user there. As in agterm: the first
@@ -462,6 +463,7 @@ static uint64_t host_kind(NSURL *url) {
     return YES;
 }
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
+    if (agb_calls_taken(self.flags)) emit(self, @"document", nil);
     if (self.flags & NV_ACCEPT) [self endFiles:@"document changed"];
     self.given = n && objc_getAssociatedObject(n, kGiven) != nil;
     self.own = !(n && objc_getAssociatedObject(n, kNote));
@@ -565,6 +567,7 @@ static uint64_t host_kind(NSURL *url) {
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e in:n]; }
 - (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self failed:e in:n]; }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
+    if (agb_calls_taken(self.flags)) emit(self, @"document", nil);
     [self endFiles:@"page closed"];
     self.shown = nil;
     self.given = self.own = NO;
@@ -583,8 +586,20 @@ static uint64_t host_kind(NSURL *url) {
 - (void)webView:(WKWebView *)w requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)o initiatedByFrame:(WKFrameInfo *)f
     type:(WKMediaCaptureType)t decisionHandler:(void (^)(WKPermissionDecision))done { done(WKPermissionDecisionDeny); }
 
+/// What the page offers for calls, or takes back. The app answers, which has the list.
+- (void)offers:(WKScriptMessage *)m reply:(void (^)(id, NSString *))reply {
+    NSString *why;
+    NSMutableDictionary *offer = [agb_calls_offer(m, &why) mutableCopy];
+    if (!offer) return reply(nil, why);
+    uint64_t rid = g_next_reply++;
+    g_replies[@(rid)] = reply;
+    offer[@"reply"] = @(rid);
+    emit(self, @"offers", offer);
+}
+
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)m
     replyHandler:(void (^)(id, NSString *))reply {
+    if ([m.name isEqual:@"agtermCalls"]) return [self offers:m reply:reply];
     if ([m.name isEqual:@"agtermFiles"]) {
         if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
         [self endFiles:@"document changed"];
@@ -696,7 +711,8 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             add_script(ucc, kTagScript, own);
             if (flags & NV_SCRIPT) {
                 [ucc addScriptMessageHandlerWithReply:p contentWorld:theirs name:@"agterm"];
-                add_script(ucc, kRequestScript, theirs);
+                if (agb_calls_taken(flags)) [ucc addScriptMessageHandlerWithReply:p contentWorld:theirs name:@"agtermCalls"];
+                add_script(ucc, [NSString stringWithFormat:kRequestScript, agb_calls_script(flags)], theirs);
             }
         }
         if ((flags & NV_ACCEPT) && (flags & NV_SCRIPT)) {
@@ -1065,6 +1081,12 @@ uint64_t agb_browser_clearing(void) {
 
 // For the other native files.
 WKWebView *agb_page_web(uint64_t ident) { return ((AgbPage *)g_pages[@(ident)]).web; }
+
+BOOL agb_page_tell(uint64_t ident, NSString *kind, NSDictionary *more) {
+    AgbPage *p = g_pages[@(ident)];
+    if (p) emit(p, kind, more);
+    return p != nil;
+}
 
 /// The page that lies in front at a point of a window, nil when the app's own view does. One behind a floating overlay leaves it to
 /// that view.
