@@ -44,9 +44,7 @@ priv struct BtAgent {
     priv unread: bool = false,
     priv frozen: bool = false,
     priv checked_ns: u64,
-    priv answers: Vec<AgAnswer>,
-    /// Finished `ask.open` dialogs: id, `ask.result` object, and the id of the window that had it.
-    priv asked: Vec<(str, str, str)>,
+    priv answered: Vec<AnDone> = Vec.new<AnDone>(),
     priv mail: Vec<MsMail>,
     /// This program, which also runs as the shell holders. Empty when shells end with the app.
     priv holder: str,
@@ -124,20 +122,6 @@ priv struct BtAgent {
     priv behind: u64 = 0u64,
 }
 
-/// A finished picker, kept for `pick.result`. `row` is the item's index; `.None` with `custom` empty
-/// means cancelled.
-priv struct AgAnswer {
-    priv id: str,
-    priv item: str,
-    priv label: str,
-    priv row: Option<u64>,
-    priv custom: str,
-    /// The id of the window it was open in.
-    priv window: str = "",
-}
-
-priv const AG_ANSWER_CAP: u64 = 32u64
-
 priv fn bt_fresh_id() -> str needs { std.sys.Random } {
     try { std.Uuid.v4()?.text() } catch { _ => std.Uuid.nil().text() }
 }
@@ -150,7 +134,7 @@ priv fn bt_wall_ms() -> u64 needs { std.sys.Clock } {
 priv fn bt_agent_new(state_dir: str, demo_sidebar: bool) -> BtAgent needs { std.sys.Random } {
     BtAgent {
         state_dir: state_dir.clone(), demo_sidebar, run_id: bt_fresh_id(), events: Vec.new<AgEvent>(), seq: 0u64,
-        restore: Vec.new<SsWindow>(), saved: "", checked_ns: 0u64, answers: Vec.new<AgAnswer>(), asked: Vec.new<(str, str, str)>(), mail: Vec.new<MsMail>(),
+        restore: Vec.new<SsWindow>(), saved: "", checked_ns: 0u64, mail: Vec.new<MsMail>(),
         holder: "", kept: Vec.new<str>(), hidden: false, jobs: jb_new(),
     }
 }
@@ -660,24 +644,22 @@ priv fn bt_closes_on_exit(mut app: BtApp, win_id: u64, pane: PaneId, mux_id: u64
 }
 
 /// Asks in a dialog for a new name of a session or workspace that the sidebar has no row for, starting from the one it has.
-priv fn bt_ask_name(mut m: BtWinModel, workspace: bool, id: str, name: str) {
-    bt_field_start(mut m, name)
-    m.field.select_all()
-    m.overlay = if workspace {
+priv fn bt_ask_name(mut app: BtApp, wi: u64, workspace: bool, id: str, name: str) {
+    ov_open(mut app, wi, if workspace {
         BtOverlay.Prompt { label: "Workspace name", asks: .WorkspaceName { id: id.clone(), was: name.clone() } }
     } else {
         BtOverlay.Prompt { label: "Session name", asks: .SessionName { id: id.clone(), was: name.clone() } }
-    }
-    m.dirty = true
+    })
+    bt_field_start(mut app.wins[wi].model, name)
+    app.wins[wi].model.field.select_all()
 }
 
 /// Asks in a dialog for a new name of the window, starting from what its bar calls it.
-priv fn bt_ask_window_name(mut m: BtWinModel) {
-    let was: str = rn_clean(tb_window_name(m))
-    bt_field_start(mut m, was)
-    m.field.select_all()
-    m.overlay = BtOverlay.Prompt { label: "Window name", asks: .WindowName { was } }
-    m.dirty = true
+priv fn bt_ask_window_name(mut app: BtApp, wi: u64) {
+    let was: str = rn_clean(tb_window_name(app.wins[wi].model))
+    bt_field_start(mut app.wins[wi].model, was)
+    app.wins[wi].model.field.select_all()
+    ov_open(mut app, wi, .Prompt { label: "Window name", asks: .WindowName { was } })
 }
 
 priv fn bt_rename_window(mut m: BtWinModel, name: str) {
@@ -696,10 +678,10 @@ priv fn bt_answer_prompt(mut app: BtApp, win_id: u64, now_ns: u64) {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let text: str = app.wins[wi].model.field.value.clone()
     let asks: BtPromptFor = match app.wins[wi].model.overlay { .Prompt { asks, .. } => asks.clone(), _ => return }
-    let blank: bool = if asks is .Caller { text.trim().is_empty() } else { text.is_empty() }
+    let blank: bool = if asks is .Caller(_) { text.trim().is_empty() } else { text.is_empty() }
     if blank && !(asks is .SessionName { .. }) && !(asks is .WindowName { .. }) { return }
     match asks {
-        .Caller => { let _ = bt_answer_pick(mut app, win_id, std.u64.MAX, now_ns) }
+        .Caller(_) => { let _ = bt_answer_pick(mut app, win_id, std.u64.MAX, now_ns); return }
         .SessionName { id, was } => rn_take(mut app, wi, false, id, was, text),
         .WorkspaceName { id, was } => rn_take(mut app, wi, true, id, was, text),
         .WindowName { was } => {
@@ -708,8 +690,7 @@ priv fn bt_answer_prompt(mut app: BtApp, win_id: u64, now_ns: u64) {
             if name != was && !name.is_empty() { bt_rename_window(mut app.wins[wi].model, name) }
         }
     }
-    app.wins[wi].model.overlay = BtOverlay.None
-    app.wins[wi].model.dirty = true
+    ov_close(mut app, wi)
 }
 
 /// Names a session or workspace. What another Mac runs is named there.
@@ -778,47 +759,6 @@ priv fn bt_exec_session_action(
         }
         _ => {}
     }
-}
-
-/// Answers the window's open picker from its row, or from the typed text when no row matches.
-/// `false` when the palette shows the app's own commands. An answer that comes when the time is up is none.
-priv fn bt_answer_pick(mut app: BtApp, win_id: u64, row: u64, now_ns: u64) -> bool {
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
-    if app.wins[wi].model.pick is .Some(p) && p.until_ns > 0u64 && now_ns >= p.until_ns { pk_end(mut app, wi); return true }
-    let query: str = if bt_field_shown(app.wins[wi].model) { app.wins[wi].model.field.value.trim().clone() } else { "" }
-    let hit: Option<u64> = if row < app.wins[wi].model.palette_filtered.len() { .Some(app.wins[wi].model.palette_filtered[row]) } else { .None }
-    let answer: AgAnswer = match app.wins[wi].model.pick {
-        .None => return false,
-        .Some(p) => match hit {
-            .Some(i) => AgAnswer { id: p.id.clone(), item: p.ids[i].clone(), label: p.labels[i].clone(), row: hit, custom: "" },
-            .None => {
-                if !p.allow_custom || query.is_empty() { return true }
-                AgAnswer { id: p.id.clone(), item: "", label: "", row: .None, custom: query }
-            }
-        },
-    }
-    bt_finish_pick(mut app, wi, move answer)
-    true
-}
-
-priv fn bt_finish_pick(mut app: BtApp, wi: u64, move answer: AgAnswer) {
-    let from: str = match app.wins[wi].model.pick { .Some(p) => p.note.from.clone(), .None => "" }
-    if !from.is_empty() { wo_give(mut app, from, answer.id, pk_result(answer)) } else if !rm_picked(mut app, wi, answer) {
-        let window: str = app.wins[wi].model.uuid.clone()
-        app.agent.answers.push(AgAnswer { window, ..answer })
-        if app.agent.answers.len() > AG_ANSWER_CAP { let _ = app.agent.answers.try_remove(0u64) }
-    }
-    app.wins[wi].model.pick = .None
-    app.wins[wi].model.overlay = BtOverlay.None
-    app.wins[wi].model.dirty = true
-}
-
-/// Tells the caller of an open `pick.open` that the user chose nothing. What is on the screen by now stays there.
-priv fn bt_cancel_pick(mut app: BtApp, wi: u64) {
-    let id: str = match app.wins[wi].model.pick { .Some(p) => p.id.clone(), .None => return }
-    let kept: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
-    bt_finish_pick(mut app, wi, AgAnswer { id, item: "", label: "", row: .None, custom: "" })
-    app.wins[wi].model.overlay = move kept
 }
 
 priv const BT_NOTIFIED_CAP: u64 = 256u64
@@ -1059,7 +999,6 @@ priv fn bt_settle_covers(
             app.wins[at].model.dirty = true
         }
     }
-    if !pk_shown(app.wins[at].model) { bt_cancel_pick(mut app, at) }
 }
 
 /// What the events of a closed session tell. `host` and `origin`: with a session of another Mac, that Mac and its id there.
@@ -1089,7 +1028,7 @@ priv fn bt_drop_closed(mut app: BtApp, wi: u64) needs { std.sys.Clock } {
     for s in app.wins[wi].model.tree.sessions {
         if tr_tab_index(app.wins[wi].model.ws, s.tab) is .None {
             closed.push(bt_gone(s, s.label))
-            if s.ask is .Some(a) && a.note.from.is_empty() { bt_ask_keep(mut app.agent, a.id, ak_plain("cancelled"), win) }
+            if s.ask is .Some(a) && a.note.from.is_empty() { an_keep(mut app.agent, false, a.id, win, ak_plain("cancelled")) }
         }
     }
     let was: SnBefore = if closed.is_empty() { SnBefore { held: Vec.new<str>(), hidden: true } } else { sn_before(app.wins[wi].model.tree) }

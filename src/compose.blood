@@ -35,19 +35,57 @@ priv struct CmState {
 /// The unfinished text of a field, "" without one.
 priv fn cm_text(f: ui.TextField) -> str { f.marked_line[f.marked.start()..f.marked.end()].clone() }
 
-/// The unfinished text of a place.
-priv fn cm_text_at(m: BtWinModel, place: CmPlace) -> str {
+/// Reads the field of a place, `none` when it is gone. This and `cm_edit` find the field of a place; a new place
+/// also needs its line in `cm_open` and `cm_cursor`.
+priv fn cm_read<R>(m: BtWinModel, place: CmPlace, move none: R, read: (ui.TextField) -> R) -> R {
     match place {
-        .Shell => "",
-        .List(no) => if no == m.field_no { cm_text(m.field) } else { "" },
-        .Row => cm_text(m.rename_field),
-        .Ask(mark) => match ak_marked(m, mark) {
-            .Some(at) => match ak_of(m, at) { .Some(a) => cm_text(a.field), .None => "" },
-            .None => "",
-        },
-        .Find(pane) => match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => cm_text(m.panes[pi].find.field), .None => "" },
+        .Shell => {}
+        .List(no) => if no == m.field_no { return read(m.field) },
+        .Row => return read(m.rename_field),
+        .Ask(mark) => if ak_marked(m, mark) is .Some(at) && ak_of(m, at) is .Some(a) { return read(a.field) },
+        .Find(pane) => if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) { return read(m.panes[pi].find.field) },
+    }
+    none
+}
+
+/// Changes the field of a place, by the rule of what it takes, and does what the change means there.
+priv fn cm_edit(mut m: BtWinModel, place: CmPlace, edit: (mut ui.TextField, TfRule) -> TfDid) needs { NvSys } {
+    match place {
+        .Shell => return,
+        .List(no) => {
+            if no != m.field_no { return }
+            let rule: TfRule = bt_field_rule(m)
+            bt_field_did(mut m, edit(mut m.field, rule))
+        }
+        .Row => rn_did(mut m, edit(mut m.rename_field, RN_RULE)),
+        .Ask(mark) => {
+            let .Some(at) = ak_marked(m, mark) else { return }
+            let .Some(ask) = ak_take(mut m, at) else { return }
+            let a: AkAsk = move ask
+            a.lines.goal = .None
+            let rule: TfRule = ak_rule(a)
+            let _ = ak_did(mut a, edit(mut a.field, rule))
+            ak_put(mut m, at, move a)
+        }
+        .Find(pane) => {
+            let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pane) else { return }
+            let _ = fi_did(mut m, pi, edit(mut m.panes[pi].find.field, FI_RULE))
+        }
+    }
+    m.dirty = true
+}
+
+/// Whether the field of a place still takes text: what lost the keys may be closed by now.
+priv fn cm_open(m: BtWinModel, place: CmPlace) -> bool {
+    match place {
+        .List(_) => bt_field_shown(m) && !pl_menu_shown(m),
+        .Find(pane) => match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => fi_open(m.panes[pi].state), .None => false },
+        .Shell | .Row | .Ask(_) => true,
     }
 }
+
+/// The unfinished text of a place.
+priv fn cm_text_at(m: BtWinModel, place: CmPlace) -> str { cm_read(m, place, move "", |f| cm_text(f)) }
 
 /// Whether the field that has the keys has unfinished text.
 priv fn cm_composing(m: BtWinModel) -> bool { !cm_text_at(m, fr_text(m)).is_empty() }
@@ -57,24 +95,12 @@ priv fn cm_mark(mut f: ui.TextField, text: str, ev: ui.engine.HostEvent) {
     f.preedit(text, std.num.max(ev.a, 0i32).to_u64(), std.num.max(ev.b, 0i32).to_u64())
 }
 
-priv fn cm_mark_at(mut m: BtWinModel, place: CmPlace, text: str, ev: ui.engine.HostEvent) {
-    match place {
-        .Shell => return,
-        .List(no) => if no == m.field_no { cm_mark(mut m.field, text, ev) },
-        .Row => cm_mark(mut m.rename_field, text, ev),
-        .Ask(mark) => {
-            let .Some(at) = ak_marked(m, mark) else { return }
-            let .Some(ask) = ak_take(mut m, at) else { return }
-            let a: AkAsk = move ask
-            // As in agterm, what the field would refuse is not shown in it either.
-            let refused: bool = ak_forbidden(text, a.input is .Multiline) || ak_grown(a, text) > AK_MAX_TEXT
-            cm_mark(mut a.field, if refused { "" } else { text }, ev)
-            a.lines.goal = .None
-            ak_put(mut m, at, move a)
-        }
-        .Find(pane) => if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) { cm_mark(mut m.panes[pi].find.field, text, ev) },
-    }
-    m.dirty = true
+/// The same in a place. As in agterm, what the field would refuse is not shown in it either.
+priv fn cm_mark_at(mut m: BtWinModel, place: CmPlace, text: str, ev: ui.engine.HostEvent) needs { NvSys } {
+    cm_edit(mut m, place, |mut f, rule| {
+        cm_mark(mut f, if tf_refuses(f, rule, text) { "" } else { text }, ev)
+        .Kept
+    })
 }
 
 /// Finishes what an input method began in a place, as native fields do when they lose the keys. The input method forgets it
@@ -88,60 +114,19 @@ priv fn cm_settle(mut win: BtWin, place: CmPlace, now_ns: u64) needs { NvSys } {
 
 /// Puts finished text into the field of a place, in the place of what is unfinished there.
 priv fn cm_put(mut win: BtWin, place: CmPlace, text: str, now_ns: u64) needs { NvSys } {
-    match place {
-        .Shell => return,
-        .List(no) => {
-            if no != win.model.field_no { return }
-            bt_palette_insert(mut win, text, now_ns)
-            win.model.field.unmark()
-        }
-        .Row => {
-            rn_insert(mut win, text, now_ns)
-            win.model.rename_field.unmark()
-        }
-        .Ask(mark) => {
-            let .Some(at) = ak_marked(win.model, mark) else { return }
-            let .Some(ask) = ak_take(mut win.model, at) else { return }
-            let a: AkAsk = move ask
-            let _ = ak_insert(mut a, ln_text(text), now_ns)
-            a.field.unmark()
-            ak_put(mut win.model, at, move a)
-        }
-        .Find(pane) => {
-            let .Some(pi) = bt_find_pane_idx(win.model.panes.view_of(), pane) else { return }
-            if fi_open(win.model.panes[pi].state) { fi_insert(mut win, pi, text, now_ns) }
-            win.model.panes[pi].find.field.unmark()
-        }
-    }
-    win.model.dirty = true
-}
-
-/// Finishes the name in a sidebar row.
-priv fn cm_settle_row(mut win: BtWin, now_ns: u64) {
-    let text: str = cm_text(win.model.rename_field)
-    if text.is_empty() { return }
-    rn_insert(mut win, text, now_ns)
-    win.model.rename_field.unmark()
-    win.model.dirty = true
-    if win.compose.at is .Some(_) { win.compose.settled = text }
+    let open: bool = cm_open(win.model, place)
+    cm_edit(mut win.model, place, |mut f, rule| {
+        let did: TfDid = if open { tf_put(mut f, rule, if rule.many { ln_text(text) } else { text }, now_ns) } else { .Kept }
+        f.unmark()
+        did
+    })
 }
 
 /// The same for the field that has the keys.
 priv fn cm_finish(mut win: BtWin, now_ns: u64) needs { NvSys } { cm_settle(mut win, fr_text(win.model), now_ns) }
 
 /// Whether the button was pressed in the field that has the keys and is still down.
-priv fn cm_pressed(m: BtWinModel) -> bool {
-    match fr_text(m) {
-        .Shell => false,
-        .List => m.field.pointer.down,
-        .Row => m.rename_field.pointer.down,
-        .Ask(_) => match ak_shown(m) {
-            .Some(at) => match ak_of(m, at) { .Some(a) => a.field.pointer.down, .None => false },
-            .None => false,
-        },
-        .Find(_) => match fi_typed(m) { .Some(pi) => m.panes[pi].find.field.pointer.down, .None => false },
-    }
-}
+priv fn cm_pressed(m: BtWinModel) -> bool { cm_read(m, fr_text(m), move false, |f| f.pointer.down) }
 
 /// What an event means for unfinished text, before a field or a terminal gets it. `true` for one that ends here: unfinished
 /// text, and while there is some the keys that would end the field.
@@ -156,7 +141,7 @@ priv fn cm_event(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, text: str, no
     let presses: bool = ev.kind == ui.engine.EV_DOWN || (ev.kind == ui.engine.EV_MOVE && cm_pressed(app.wins[wi].model))
     if (ev.kind != ui.engine.EV_KEY && !presses) || !cm_composing(app.wins[wi].model) { return false }
     // The rows of a list stay as they are until the click on one is over, see `cm_clicked`.
-    if ev.kind == ui.engine.EV_DOWN && app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+    if ev.kind == ui.engine.EV_DOWN && app.wins[wi].model.overlay is .Palette(_) {
         let (x, y): (f32, f32) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
         if !(app.wins[wi].scene.rect_of(ch_palette_field_id()) is .Some(r) && r.contains(x, y)) { return false }
     }
@@ -212,7 +197,7 @@ priv fn cm_told(mut win: BtWin, place: CmPlace, ev: ui.engine.HostEvent, text: s
 /// After a click in a list. One that did not close it finishes the text now.
 priv fn cm_clicked(mut app: BtApp, win_id: u64, now_ns: u64) needs { NvSys } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    if app.wins[wi].model.overlay is BtOverlay.Palette { .. } { cm_finish(mut app.wins[wi], now_ns) }
+    if app.wins[wi].model.overlay is .Palette(_) { cm_finish(mut app.wins[wi], now_ns) }
 }
 
 /// Before an action of the app, from a key or a menu: finishes the text. As in agterm the one that would close a question does
@@ -254,16 +239,10 @@ priv fn cm_off(mut win: BtWin) needs { NvSys } {
 /// asks for another one.
 priv fn cm_sketch(mut win: BtWin, field: ui.Id, after: bool) -> bool {
     let place: CmPlace = fr_text(win.model)
-    let (text, from, to, rev): (str, u64, u64, u64) = match place {
-        .List(_) => cm_copy(win.model.field),
-        .Row => cm_copy(win.model.rename_field),
-        .Ask(mark) => match ak_marked(win.model, mark) {
-            .Some(at) => match ak_of(win.model, at) { .Some(a) if !(a.input is .Multiline) => cm_copy(a.field), _ => ("", 0u64, 0u64, 0u64) },
-            .None => ("", 0u64, 0u64, 0u64),
-        },
-        .Find(_) => match fi_typed(win.model) { .Some(pi) => cm_copy(win.model.panes[pi].find.field), .None => ("", 0u64, 0u64, 0u64) },
-        .Shell => ("", 0u64, 0u64, 0u64),
-    }
+    // A field of several lines draws it itself.
+    let rows: bool = place is .Ask(mark) && ak_marked(win.model, mark) is .Some(at) && ak_of(win.model, at) is .Some(a) && a.input is .Multiline
+    let nothing: (str, u64, u64, u64) = ("", 0u64, 0u64, 0u64)
+    let (text, from, to, rev): (str, u64, u64, u64) = if rows { nothing } else { cm_read(win.model, place, move nothing, |f| cm_copy(f)) }
     let ready: bool = !field.is_none() && win.scene.focused() == field
     let known: bool = win.compose.drawn == field.bits && win.compose.rev == rev
     if after {

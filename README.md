@@ -180,7 +180,8 @@ of a question is a field with a caret, a selection, undo and the clipboard; one 
 question takes no answer for half a second after it comes into sight, and none from the keyboard for half a second after
 it gets the keys other than by a click on it: the key may have been meant for the shell. What is typed goes into its
 field at once. `ask.result`, `ask.cancel`, `pick.result` and `pick.cancel` with a `window` know only what was open in
-that one.
+that one, and the last 32 answers of each kind are kept. An answer that comes after the `timeout` is none: the question or
+picker is cancelled, as in agterm.
 
 `version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
 A binary from `make build` has no bundle and tells only its version.
@@ -265,7 +266,7 @@ changes nothing, save that an amount out of range, such as a font size, becomes 
 count. While `ghostty.conf` cannot be read, a reload leaves what it said before. While any of the files cannot, a link
 to one leads to nowhere, one included without `?` is missing or the config directory is away, a reload makes
 `clipboard-read` and `clipboard-write` no looser, and after a start programs have to ask, unless a `config.toml` that
-can be read says otherwise.
+can be read says otherwise. While `config.toml` is a link to nowhere, Settings saves nothing into it and says so.
 
 **File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
 `agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included.
