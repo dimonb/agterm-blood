@@ -1554,7 +1554,7 @@ error keeps those names for compatibility.
   open the same list.
 - `session overlay wrap on|off|toggle [--pane left|right] [--target] [--window W]`
   - wrap the long lines of the text, log or diff page in the addressed slot, unwrap them, or toggle; returns
-  `result.text` `wrapped` or `unwrapped`. A page opens unwrapped and keeps its choice until it closes. Refused
+  `result.text` `wrapped` or `unwrapped`. A page opens unwrapped, a review of text wrapped, and keeps its choice until it closes. Refused
   `no text page` for any other page, and, from a presenting agterm too old for live text pages, `remote page: wrap it
   on the Mac that shows it`. Wire `mode`. Read back `htmlOverlays[].text.wrap`, true while wrapped and omitted
   otherwise. The page's Wrap button and `w` toggle the same state.
@@ -2248,7 +2248,8 @@ no `--revision`.
   `review result ID [--wait]`: the answer of an ended one. agterm keeps the newest 32.
 - `review show ID --content`: the text under review instead, as opened. With `--json` it is `content`, and `pictures: true`
   says that the review holds picture files its markdown names. Refused after the end.
-- `review note ID (--file | --lines N[-M]) TEXT`: writes a note; empty text removes it.
+- `review note ID (--file | --lines N[-M]) TEXT`: writes a note; empty text removes it. Exits 1 with
+  `the review could not be saved` when the disk refuses it; the note is then in the review, but only in memory.
 - `--tag TEXT` is the opener's own word for the review, given back as `tag` by `review show` and `tree`.
 - `review submit ID`, `review cancel ID`: end it. The user ends their own review: submit one only when they asked.
 

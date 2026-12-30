@@ -165,6 +165,7 @@ priv fn rw_settle(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost }
         if rw_shown(app, id) is .Some(at) {
             if at is .Cover { wi, i, k } { rw_note(mut app, n, wi, i, k) }
             rw_draw(mut app, at, n)
+            rw_look(mut app, at, n, now_ns)
         } else if wk_session(app, place.session) is .Some(_) && now_ns >= app.agent.reviews.open[n].desk.retry_ns {
             let _ = rw_place(mut app, n, mux, now_ns)
         }
@@ -207,18 +208,14 @@ priv fn rw_event(mut app: BtApp, at: PgAt, e: std.json.DocNode, mux: view BtMux,
     let mine: bool = app.agent.reviews.open[n].desk.editor is .Some(ed) && ed.id == editor
     if ca_str(e, "text") is .Some(text) { rd_typed(mut app.agent.reviews.open[n], editor, text, now_ns) }
     let what: str = ca_str(e, "do") ?? ""
+    // `asks` is of a key.
+    if (what == "cancel" || what == "submit") && rw_early(mut app, at, n, !ca_bool(e, "asks"), now_ns) { return }
     match what {
         "write" => {
             let a: RvAnchor = RvAnchor { first: ca_u64(e, "first") ?? 0u64, last: ca_u64(e, "last") ?? 0u64 }
-            let same: bool = app.agent.reviews.open[n].desk.editor is .Some(ed) && ed.anchor == a
-            if !same && rd_leave(mut app.agent.reviews, n) { let _ = rd_open(mut app.agent.reviews, n, a) }
+            let _ = rd_open(mut app.agent.reviews, n, a)
         }
         "save" if mine => { let _ = rd_save(mut app.agent.reviews, n) }
-        "leave" if mine => {
-            let _ = rd_leave(mut app.agent.reviews, n)
-            // The page waits for an answer also when nothing it shows is another now.
-            app.agent.reviews.open[n].desk.told = ""
-        }
         "undo" if mine => rd_undo(mut app.agent.reviews, n),
         "delete" if mine => rd_delete(mut app.agent.reviews, n),
         "key" => app.agent.reviews.open[n].desk.ask = .None,
@@ -234,16 +231,40 @@ priv fn rw_event(mut app: BtApp, at: PgAt, e: std.json.DocNode, mux: view BtMux,
     app.news = true
 }
 
-/// Takes in what is in the open note of the review `id`, which its page may not have told to the end.
-priv fn rw_hear(mut app: BtApp, id: str, now_ns: u64) needs { NvSys } {
-    let .Some(n) = rv_find(app.agent.reviews, id) else { return }
-    if app.agent.reviews.open[n].desk.editor is .None { return }
-    let .Some(at) = rw_shown(app, id) else { return }
-    if app.agent.reviews.open[n].desk.told.is_empty() || !(pg_get(app, at) is .Some(p) && p.view == app.agent.reviews.open[n].desk.told_view && p.load == app.agent.reviews.open[n].desk.told_load) { return }
-    let .Ok(said) = (try vw_run(mut app, at, "R.last()")) else { return }
+/// Notes since when the page of the review `n` is in sight and has the keys.
+priv fn rw_look(mut app: BtApp, at: PgAt, n: u64, now_ns: u64) {
+    let .Some(p) = pg_get(app, at) else { return }
+    let (seen, was_seen, was_keyed): (bool, u64, u64) = {
+        let desk: view RvDesk = app.agent.reviews.open[n].desk
+        (pg_shown(p) && !desk.told.is_empty() && desk.told_view == p.view && desk.told_load == p.load, desk.seen_ns, desk.keyed_ns)
+    }
+    let keyed: bool = seen && (p.keys || (p.told is .Some(t) && t.keys))
+    app.agent.reviews.open[n].desk.seen_ns = if !seen { 0u64 } else if was_seen > 0u64 { was_seen } else { now_ns }
+    app.agent.reviews.open[n].desk.keyed_ns = if !keyed { 0u64 } else if was_keyed > 0u64 { was_keyed } else { now_ns }
+}
+
+/// Whether it is too early for a click, or for a key, to be the user's answer: a review comes up without the user, and what was
+/// meant for the terminal under it must not end it. The rule is that of `fr_early`.
+priv fn rw_early(mut app: BtApp, at: PgAt, n: u64, clicked: bool, now_ns: u64) -> bool {
+    rw_look(mut app, at, n, now_ns)
+    let desk: view RvDesk = app.agent.reviews.open[n].desk
+    let since: u64 = if clicked { desk.seen_ns } else { desk.keyed_ns }
+    since > 0u64 && dm_elapsed_ns(since, now_ns) < FR_SETTLE_NS
+}
+
+/// Takes in what is in the open note of the review `id`, which its page may not have told to the end. Returns why it could not.
+priv fn rw_hear(mut app: BtApp, id: str, now_ns: u64) -> str needs { NvSys } {
+    let .Some(n) = rv_find(app.agent.reviews, id) else { return "" }
+    if app.agent.bare_pages || app.agent.reviews.open[n].desk.editor is .None { return "" }
+    let .Some(at) = rw_shown(app, id) else { return "" }
+    if app.agent.reviews.open[n].desk.told.is_empty() || !(pg_get(app, at) is .Some(p) && p.view == app.agent.reviews.open[n].desk.told_view && p.load == app.agent.reviews.open[n].desk.told_load) { return "" }
+    let said: str = match try vw_run(mut app, at, "R.last()") { .Ok(text) => text.clone(), .Err(.Why(why)) | .Err(.With(why, _)) => return "the text being typed is not saved: ${why}" }
+    // With no note open in the page any more there is nothing to hear.
+    if said.is_empty() { return "" }
     let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(said)
-    let .Ok(doc) = move parsed else { return }
+    let .Ok(doc) = move parsed else { return "the text being typed is not saved: the page could not be read" }
     if ca_str(doc.root(), "text") is .Some(text) { rd_typed(mut app.agent.reviews.open[n], ca_u64(doc.root(), "id") ?? 0u64, text, now_ns) }
+    ""
 }
 
 // ---- Its end
@@ -279,7 +300,7 @@ priv fn rw_cancel(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64) needs {
 priv fn rw_leaves(mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
     let .Some(n) = rw_of(app, at) else { return false }
     let id: str = app.agent.reviews.open[n].review.id.clone()
-    rw_cancel(mut app, id, mux, now_ns)
+    if !rw_early(mut app, at, n, false, now_ns) { rw_cancel(mut app, id, mux, now_ns) }
     true
 }
 
@@ -289,14 +310,14 @@ priv fn rw_unsaved(mut app: BtApp, uuid: str, now_ns: u64) -> str needs { NvSys,
     let (ids, out): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
     for e in app.agent.reviews.open { if uuid.is_empty() || e.place.window == uuid { ids.push(e.review.id.clone()) } }
     for id in ids {
-        rw_hear(mut app, id, now_ns)
+        let unheard: str = rw_hear(mut app, id, now_ns)
         let .Some(n) = rv_find(app.agent.reviews, id) else { continue }
         if rw_shown(app, id) is .Some(.Cover { wi, i, k }) { rw_note(mut app, n, wi, i, k) }
         let stored: bool = rd_store(mut app.agent.reviews, n)
         if stored && !app.agent.reviews.open[n].unsaved.is_empty() { rv_save(mut app.agent.reviews, n) }
         rw_changed(mut app, n)
         let e: view RvEntry = app.agent.reviews.open[n]
-        let problem: str = if stored { e.unsaved.clone() } else { e.desk.refusal.clone() }
+        let problem: str = if !unheard.is_empty() { unheard } else if stored { e.unsaved.clone() } else { e.desk.refusal.clone() }
         if !problem.is_empty() { out.push("The last change of the review “${ch_quotable(e.review.title)}” is not saved: ${problem}.") }
     }
     std.text.join(out, "\n")

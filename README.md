@@ -976,16 +976,19 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 
 | Key | Does |
 |---|---|
-| `j`, `k`, arrows | next and previous line or note; Space and the page keys go by a screen |
-| Return, `a`, a click on a line | write a note there, or change the one that is there |
+| `j`, `k`, arrows | next and previous line, or the one under the mouse; Space and the page keys go by a screen |
+| Return, a click | write a note on the line, or change the note |
+| `a` | write a note on the line under the mouse, else on the current one |
 | `A` | write a note on the whole file |
 | `n`, `p` | next and previous note |
 | `m`, `s` | the list of the notes; hide or show them |
 | ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
 | Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
 
-Once a note is written, a key that ends the review asks for a second press within 3 seconds, and so does Cancel. The other
-keys are those of the [viewer](#pages), with `t` for the list of headings.
+Once a note is written, a key that ends the review asks for a second press within 3 seconds, and so does Cancel. In its
+first half second a review takes no answer: the key may have been meant for the terminal under it. While a note is open, the
+keys of a review only bring the keyboard back to it. The other keys are those of the [viewer](#pages), with `t` for the list
+of headings; records and tables are reviewed as the plain lines of their file, without `e`.
 
 What the user types is saved half a second later, in `reviews` in the state directory, in folders that only this user can
 read. A review waits while its page is hidden, its window closed or the app not running, and comes back with its notes, its
@@ -994,8 +997,8 @@ pane, with its window when that is deleted, and by `session overlay close`. When
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
-note that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as `reviews`; the events are
-`review.opened`, `review.changed` and `review.ended`.
+note that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
+`reviews`; the events are `review.opened`, `review.changed` and `review.ended`.
 
 ## Dashboard
 
