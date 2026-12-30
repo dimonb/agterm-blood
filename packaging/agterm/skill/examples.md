@@ -157,6 +157,8 @@ safely-interpolated values (a UUID-shaped session id) belong in it.
 
 ## Keep a forking agent session reattaching across restarts (a SessionStart hook)
 
+Not needed in AgtermBlood on a Mac: without a pin it brings Claude Code back to the conversation that was open. A pin wins over that.
+
 `claude --resume <id> --fork-session` mints a NEW claude session on every agterm restart, so restoring it
 verbatim never reattaches the session you were in. Fix it by rewriting the override to the LIVE session id
 on every start, from a Claude Code `SessionStart` hook — it runs inside the session's shell, where

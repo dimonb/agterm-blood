@@ -654,7 +654,8 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   target copying its split axis and ratio, and start another copy of each pane's foreground program in that
   program's working directory; a pane where a shell holds the foreground gets a plain login shell in its
   directory. Each program becomes the pane's creation command, as `session new --command` sets one, so the pane
-  closes when it exits. Every pane is checked before anything is created; a refused pane is named
+  closes when it exits. Claude Code is copied as `claude --resume ID --fork-session`: a conversation of its own that starts as
+  the one that is open. Every pane is checked before anything is created; a refused pane is named
   (`left pane: vim is on the restore denylist; nothing was created`): a denylisted program, an unreadable
   foreground or working directory, unreplayable arguments or one containing a backslash, a program started by a
   name that its own PATH or directory no longer holds, a pane under a visible
@@ -917,6 +918,8 @@ error keeps those names for compatibility.
   the reply carries the requested argv as `restart.replayedArgv`. That is the program as it runs now, not the line that
   started it, so redirections and the rest of a pipeline are not reconstructed, and of its environment only the
   variables named in `restore-envlist.conf` (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file).
+  Claude Code goes on in the conversation it has now: `replayedArgv` is then `claude --resume ID` with its other options, without
+  a first message and without what chose the conversation. The same line is noted for the next launch.
   A replay is refused with nothing changed when a shell holds the pane (the pane's own shell running a
   builtin or a loop included), when the program cannot be read (`sudo`, `top`), when its directory is
   unavailable or when it is in `restore-denylist.conf`; pass `--command` then. In fish and tcsh it is refused too, as is
@@ -1204,7 +1207,8 @@ error keeps those names for compatibility.
   It exists for NON-IDEMPOTENT commands — `claude --resume <id> --fork-session` mints a NEW session on every
   restart, so restoring it verbatim never reattaches the session the user was in. A Claude Code
   `SessionStart` hook that rewrites the override to the live session id on every start makes the next
-  restart reattach instead of fork (see examples.md). Ownership flips to whoever sets it: write once and
+  restart reattach instead of fork (see examples.md); AgtermBlood on a Mac needs no hook, as without a pin it brings Claude Code
+  back to the conversation that was open. Ownership flips to whoever sets it: write once and
   forget, and it stays pinned to a stale id — that is the deliberate hook-driven tradeoff.
   `--pane` (default `left`) picks the pane; `--pane right` errors when the session has no split, and
   `scratch` is rejected (`the scratch terminal is never restored`). `--pane-id` (the shell's
@@ -3380,6 +3384,8 @@ line, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file; read at launch), as
 `/bin/sh -c 'export NAME="${AGTERM_KEPT_NAME?}"; exec "$0" "$@"' program ...` in a shell that has the values under those names. They are saved as plain text in a file that only the user can read, so name
 none that holds a secret. A program is not run again when these variables are over 4096 bytes together or not valid UTF-8. macOS does not tell the variables of its own programs, a script's
 shell included: those run again without them.
+
+Claude Code runs again as `claude --resume ID` with the conversation that was open, its other options kept and nothing sent.
 
 For a PER-SESSION, per-pane override that pins (or suppresses) what a pane restores, use
 `session restore` (in the session section above): it wins over the captured foreground, bypasses the
