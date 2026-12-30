@@ -265,7 +265,7 @@ changes nothing, save that an amount out of range, such as a font size, becomes 
 count. While `ghostty.conf` cannot be read, a reload leaves what it said before. While any of the files cannot, a link
 to one leads to nowhere, one included without `?` is missing or the config directory is away, a reload makes
 `clipboard-read` and `clipboard-write` no looser, and after a start programs have to ask, unless a `config.toml` that
-can be read says otherwise.
+can be read says otherwise. While `config.toml` is a link to nowhere, Settings saves nothing into it and says so.
 
 **File ▸ Edit ghostty.conf…** opens the file as Edit Keymap… does, and applies it when it changed. **Reload Config** and
 `agbloodctl config reload` read all of the files again and answer how many mistakes there are, `config.toml` included.
