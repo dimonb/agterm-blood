@@ -610,7 +610,8 @@ omitted when expanded; a workspace opened to reveal a session still reports its 
   does not resolve errors unless `--pane` is also given. For a non-idempotent command like
   `claude --resume … --fork-session` (which mints a new session on every restart), a Claude Code
   `SessionStart` hook rewrites the override to the live id on every start so the next restart reattaches
-  instead of forking. The pinned value is shell code stored in the state file and readable via `tree`, so
+  instead of forking; AgtermBlood on a Mac needs no hook, as without a pin it brings Claude Code back to the conversation
+  that was open. The pinned value is shell code stored in the state file and readable via `tree`, so
   it must not carry secrets. See examples.md.
 - `session background image <path> [--opacity F] [--fit contain|cover|stretch|none] [--position P] [--repeat]` ·
   `session background text <text> [--color #rrggbb] [--opacity F] [--fit ...] [--position ...]` ·
