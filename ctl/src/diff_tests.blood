@@ -93,7 +93,7 @@ test "nothing that a repository names runs while its changes are read" {
             for n in fsmonitor hook clean process textconv diff pager subclean inner nameless named; do mark "$1" $n; done
             printf '#!/bin/sh\ntouch %s/ran-ssh\nexit 1\n' "$1" > "$1/ssh"; chmod +x "$1/ssh"
             mkdir up; cd up; git init -q; echo s > s; git add s; git commit -qm s; cd ..
-            mkdir r; cd r; git init -q; printf '* filter=evil diff=evil\no filter=other\nn filter=\n' > .gitattributes; echo a > a; echo o > o; echo n > n; seq 99 > lost; git add .; git commit -qm x
+            mkdir r; cd r; git init -q; printf '* filter=evil diff=evil\no filter=other\nn filter=\np -filter\n' > .gitattributes; echo a > a; echo o > o; echo n > n; echo p > p; seq 99 > lost; git add .; git commit -qm x
             git -c protocol.file.allow=always submodule --quiet add ../up mod; git commit -qm m; cp lost found; echo 100 >> found; git add found; rm lost
             echo "[filter \"other\"] clean = $1/inner" > .git/more
             git config include.path more
@@ -105,7 +105,7 @@ test "nothing that a repository names runs while its changes are read" {
             git config core.pager "$1/pager"; git config pager.diff "$1/pager"; git config core.sshCommand "$1/ssh"
             git config extensions.partialClone origin; git config remote.origin.url "ext::$1/ssh"; git config remote.origin.promisor true; git config protocol.ext.allow always
             cd mod; echo '* filter=sub' > .gitattributes; git config filter.sub.clean "$1/subclean"; git config core.fsmonitor "$1/fsmonitor"; sleep 1; echo t > s; cd ..
-            for f in a o n; do echo more >> $f; done; rm -f "$1"/ran-*"#)?
+            sleep 1; for f in a o n; do echo more >> $f; done; touch p; rm -f "$1"/ran-*"#)?
         let env: std.sys.EnvMap = std.sys.EnvMap.from([
             ("PATH", std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"), ("HOME", "/nowhere"), ("GIT_EXTERNAL_DIFF", "${dir}/diff"), ("GIT_DIR", "${dir}/up/.git"), ("GIT_PAGER", "${dir}/pager"),
             ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.fsmonitor"), ("GIT_CONFIG_VALUE_0", "${dir}/fsmonitor"),
@@ -114,13 +114,65 @@ test "nothing that a repository names runs while its changes are read" {
         provide { std.sys.Env.Fixed(move env) } { said = gdt_patch("${dir}/r", false, ["HEAD"], []) }
         for one in ["a/a b/a", "a/n b/n", "a/o b/o", "+more"] { assert "${one} in ${said}: ${said.contains(one)}" == "${one} in ${said}: true" }
         assert gdt_ran(dir) == ""
+        // A clone that lacks an object, which git would fetch.
+        assert gdt_run("${dir}/r", "sha=$$(git rev-parse HEAD:lost); rm -f \".git/objects/$$(echo $$sha | cut -c1-2)/$$(echo $$sha | cut -c3-)\"; rm -f ../ran-*")
+        assert gdt_patch("${dir}/r", false, ["HEAD"], []).starts_with("git diff failed: ")
+        assert gdt_ran(dir) == ""
         // The same repository does run them when it is asked as it asks for.
-        let _ = gdt_run("${dir}/r", "for f in a o n mod; do git diff HEAD -- $$f > /dev/null 2>&1 || true; git -c diff.external= -c core.fsmonitor=false -c filter.evil.process= diff --no-ext-diff HEAD -- $$f > /dev/null 2>&1 || true; done")
-        let all: str = gdt_ran(dir)
-        for name in ["fsmonitor", "clean", "inner", "diff"] { assert "${name} in ${all}: ${all.contains(name)}" == "${name} in ${all}: true" }
+        assert gdt_run("${dir}/r", r#"sleep 1; touch p; for f in p mod; do git -c core.fsmonitor=false -c filter.evil.clean=cat -c filter.evil.process= -c filter.evil.required=false diff --name-status HEAD -- $f > /dev/null 2>&1 || true; done
+            for f in a o n; do git diff HEAD -- $f > /dev/null 2>&1 || true; git -c core.fsmonitor=false diff --no-ext-diff HEAD -- $f > /dev/null 2>&1 || true; done; git cat-file -p HEAD:lost > /dev/null 2>&1 || true
+            v=$(git --version | sed 's/[^0-9]*\([0-9]*\)\.\([0-9]*\).*/\1 \2/'); set -- $v; if [ "$1" -gt 2 ] || [ "$2" -ge 54 ]; then echo > ../knows; fi"#)
+        let all: str = " ${gdt_ran(dir)} "
+        for name in ["fsmonitor", "hook", "process", "textconv", "diff", "subclean", "inner", "nameless", "ssh"] { assert "${name} in ${all}: ${all.contains(" ran-${name} ")}" == "${name} in ${all}: true" }
+        // Git starts `clean` only of a filter without a process, as `inner` is, and knows such hooks as `named` from 2.54 on.
+        if in_exists("${dir}/knows") { assert all.contains(" ran-named ") }
         // One that cannot be named in an option leaves no diff.
         assert gdt_run("${dir}/r", r#"git config 'filter.a=b.clean' "$1/clean""#)
         assert gdt_patch("${dir}/r", false, [], []) == "git diff failed: a filter or hook in the git config cannot be switched off"
+    }
+}
+
+test "files with a filter are told of from everywhere in the repository, and only when they changed on the disk" {
+    provide { std.sys.Host } {
+        if !gd_has_git() { std.r#test.skip("there is no git") }
+        let dir: str = gdt_dir(r#"mkdir r; cd r; git init -q; git config filter.up.clean 'tr a-z A-Z'; echo '*.big filter=up' > .gitattributes; mkdir sub; echo x > top.big; echo y > sub/s; echo z > sub/s.big; sleep 1; git add .; git commit -qm one
+            echo more >> top.big; echo more >> sub/s"#)?
+        let .Some(off) = gd_filters("${dir}/r")? else { assert false; return }
+        for (from, paths, want) in [("r", "", true), ("r/sub", "", true), ("r/sub", "../top.big", true), ("r/sub", ".", false), ("r/sub", "s", false), ("r", "sub", false)] {
+            let named: Vec<str> = if paths.is_empty() { Vec.new<str>() } else { [paths.clone()] }
+            assert "${from} ${paths} ${gd_in_doubt("${dir}/${from}", off.view_of(), [], named)?}" == "${from} ${paths} ${want}"
+        }
+    }
+}
+
+test "an unmerged file cannot write rows of the patch with its name" {
+    provide { std.sys.Host } {
+        if !gd_has_git() { std.r#test.skip("there is no git") }
+        let dir: str = gdt_dir(r#"mkdir r; cd r; git init -q; echo z > z; git add z; git commit -qm one; echo y > z; sha=$(git rev-parse HEAD:z)
+            printf '100644 %s 1\tplain\0' $sha | git update-index -z --index-info"#)?
+        let said: str = gdt_patch("${dir}/r", false, [], [])
+        assert said.contains("* Unmerged path plain\n") && said.contains("diff --git a/z b/z\n")
+        assert gdt_run("${dir}/r", r#"printf '100644 %s 1\tm\ndiff --git a/q b/q\0' $(git rev-parse HEAD:z) | git update-index -z --index-info"#)
+        assert gdt_patch("${dir}/r", false, [], []) == "git diff failed: an unmerged file has a line break in its name"
+        // It is in no diff of two commits, nor in one of other paths.
+        assert gdt_patch("${dir}/r", false, ["HEAD", "HEAD"], []) == "" && gdt_patch("${dir}/r", false, ["HEAD..HEAD"], []) == ""
+        assert gdt_patch("${dir}/r", false, [], ["z"]).starts_with("diff --git a/z b/z\n")
+    }
+}
+
+test "the patch is gone when the app does not answer" {
+    provide { std.sys.Host } {
+        if !gd_has_git() { std.r#test.skip("there is no git") }
+        let at: str = t_dir()?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"), ("TMPDIR", at.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let .Some(l) = t_line(["review", "open", "--diff", "--title", "mine"]) else { assert false; return }
+            let got: Result<CtReply, CtFail> = try re_opened(l, CtWire { path: "${at}/none.sock", until_ns: 0u64 }, rq_build(l)?)
+            // What failed is the request, after the patch was written.
+            assert got is .Err(.Failed(why)) && !why.contains("diff")
+            assert std.sys.Fs.list(at)?.is_empty()
+            assert re_open(l, "diff", "/f", "git diff") == "{\"open\":{\"kind\":\"diff\",\"file\":\"/f\",\"path\":\"git diff\",\"title\":\"mine\"}}"
+        }
     }
 }
 
