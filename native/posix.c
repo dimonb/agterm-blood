@@ -209,6 +209,41 @@ uint64_t agb_args_in(const uint8_t *raw, size_t size, uint64_t *out, size_t n) {
     return out[1] ? first : (uint64_t)(p - from);
 }
 
+/// Copies from the environment behind those arguments the variables that `names` has, each name ended by a NUL, as
+/// `NAME=value` and a NUL. The environment ends at an empty text, as agterm has it: what follows is the system's own. `out` holds
+/// at least `size` bytes, which is always enough. Of two with one name the first counts, as for the program itself. Returns the
+/// length, 0 when nobody can tell where the environment starts.
+uint64_t agb_env_in(const uint8_t *raw, size_t size, const uint8_t *names, size_t named, uint8_t *out, size_t room) {
+    uint64_t at[2] = {0};
+    uint64_t length = agb_args_in(raw, size, at, 2);
+    if (!length || at[1] || room < size) return 0;
+    const char *p = (const char *)raw + at[0] + length, *end = (const char *)raw + size;
+    const char *want = (const char *)names, *last = want + named;
+    size_t used = 0;
+    // A program that wrote a shorter name over its arguments left empty ones.
+    while (p < end && !*p) p++;
+    while (p < end && *p) {
+        size_t n = strnlen(p, (size_t)(end - p));
+        // Cut off, so its value is not known.
+        if (n == (size_t)(end - p)) break;
+        const char *eq = memchr(p, '=', n);
+        size_t name = eq ? (size_t)(eq - p) + 1 : 0;
+        bool take = false;
+        for (const char *w = want; name > 1 && w < last && !take;) {
+            size_t len = strnlen(w, (size_t)(last - w));
+            take = len + 1 == name && !memcmp(w, p, len);
+            w += len + 1;
+        }
+        for (size_t k = 0; take && k < used; k += strlen((const char *)out + k) + 1) take = strncmp((const char *)out + k, p, name) != 0;
+        if (take) {
+            memcpy(out + used, p, n + 1);
+            used += n + 1;
+        }
+        p += n + 1;
+    }
+    return used;
+}
+
 static bool ends(const char *host, size_t len, const char *with) {
     size_t n = strlen(with);
     return len >= n && !memcmp(host + len - n, with, n);
