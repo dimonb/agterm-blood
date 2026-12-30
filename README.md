@@ -1057,7 +1057,9 @@ A page never leaves its folder: a symbolic link out of it stands in the tree and
 web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read. A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the
 window nor the quit; the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without
 any filter, git-lfs and others of your own config included: git starts a filter in the folder of the repository, whose settings and code it
-may load. So a file with a filter that was touched but not changed can show as `M`, and the page says so. The list ends after 20,000 entries,
+may load. A file of git-lfs is compared with its pointer in the commit by the app itself (`src/folder_lfs.blood`): by its size, and then by its
+SHA-256. It reads files for at most a second for one listing and goes on with the next. A file that it cannot tell of, such as one over 512 MB or
+one that alone takes longer, or one with another filter, can show as `M` when it was touched but not changed, and the page says so. The list ends after 20,000 entries,
 or 100,000 files in a git repository, and the page says so.
 
 ## Reviews
