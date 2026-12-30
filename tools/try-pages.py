@@ -1407,7 +1407,9 @@ def keys_go_under_the_first_row_of_a_table(open):
     same("the strip", (p.js("!R.problem.hidden"), p.js("V.head.getBoundingClientRect().top")), (True, 57))
     p.key("Escape")
     p.js("R.state({items: [], notes: 0, cards: 0, unanswered: 0, open: 0, ask: '', label: '', problem: 'No'})")
-    p.key("k", "k", "k", "k")
+    p.js("scrollTo(0, 1000)")
+    p.settle()
+    p.key("j", "k", "k", "k")
     same("a row under the strip and the header", (p.js("!R.problem.hidden"), p.js(CLEAR + CUR)), (True, True))
 
 
@@ -1446,6 +1448,24 @@ def a_record_over_several_lines_stays_as_written(open):
     same("the rows", p.text("pre.agv > i"), ["id  comment   more", '1,"Hello, Anna,', 'please pay 1,500 now, not later"', '2,"a', '""b"", x","c,', 'd",e', '3   "open      x', "44  Smith, J  y", '5   "q"z      w'])
     p.note(3, "why now?")
     same("a note on a line of it", p.js(UNDER), [[3, True]])
+
+
+@case
+def a_table_keeps_its_rows_with_any_line_ends(open):
+    p = open('id,name\r\n1,Anna\r\n2,"B, b"\r\n3,"a\r\nb, c"\r\n4,d\re\r\n5,Gleb\r\n', "try.csv", page=File)
+    same("the rows", [t.rstrip("\n") for t in p.js(ROWS + ".map(e => e.textContent)")], ["id  name", "1   Anna", "2   B, b", '3,"a', 'b, c"', "4   d\ne", "5   Gleb"])
+
+
+@case
+def cells_are_read_and_lined_up_as_in_agterm(open):
+    p = open("# what this is and where it comes from\n" + "n" * 90 + ',a\n1,"say ""hi""",x\n22,b,y\n', "/try.csv")
+    same("the rows", p.text("pre.agv > i"), ["# what this is and where it comes from", "n" * 90 + "  a", '1   say "hi"  x', "22  b         y"])
+
+
+@case
+def tabs_part_the_cells_of_a_tsv(open):
+    p = open('a\tb\n1,5\t"x\ty"\n', "/try.tsv")
+    same("the rows", p.js(ROWS + ".map(e => e.textContent)"), ["a    b", "1,5  x\ty"])
 
 
 @case
