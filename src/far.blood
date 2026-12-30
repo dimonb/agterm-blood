@@ -7,7 +7,6 @@
 /// `__follow` running and connects again when it drops, and `__feed` writes to it what the app here has to say.
 namespace bterm
 
-priv const FR_CONNECT_TIMEOUT: str = "10"
 priv const FR_POLL_MS: u64 = 1_000u64
 /// How often the host's state goes out unchanged, so a dead connection or a closed app shows.
 priv const FR_BEAT_NS: u64 = 10_000_000_000u64
@@ -22,6 +21,25 @@ priv fn fr_time_ns(bytes: u64) -> u64 { FR_LOGIN_NS + (bytes / BU_MEGABYTE) * 1_
 /// may have to stop its ssh first and to say so.
 priv const FR_FETCH_NS: u64 = FR_LOGIN_NS + 30_000_000_000u64
 priv const FR_SPARE_NS: u64 = 60_000_000_000u64
+
+/// Why nothing came of a helper, for all of them: `mk_unsent` tells by the first that the other Mac never got a request.
+priv const FR_NO_SSH: str = "cannot start ssh"
+priv const FR_LATE: str = "no answer"
+
+/// Why no helper can start for `host`, "" when one can.
+priv fn fr_why_not(agent: BtAgent, host: str) -> str {
+    if !fr_host_ok(host) { "invalid host: ${host}" } else if agent.jobs.exe.is_empty() { "remote sessions are not available" } else { "" }
+}
+
+/// Starts the helper `word` for `host`. It gets the socket of this app and `id`, by which it reports, and then `more`. Returns
+/// why it could not.
+priv fn fr_helper(agent: BtAgent, host: str, word: str, id: u64, more: [str]) -> str needs { std.sys.Env, std.sys.Process } {
+    let why: str = fr_why_not(agent, host)
+    if !why.is_empty() { return why }
+    let words: Vec<str> = [agent.jobs.exe.clone(), word.clone(), ct_socket_path(agent.state_dir), "${id}"]
+    for m in more { words.push(m.clone()) }
+    if kp_detach([], words.view_of(), "") { "" } else { FR_NO_SSH.clone() }
+}
 
 /// `s` as one word of a shell command.
 priv fn fr_quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
@@ -42,11 +60,16 @@ priv fn fr_ssh(host: str, terminal: bool, words: [str]) -> str needs { std.sys.E
     // The app was agterm-blood.app once, and a host may still have that one.
     let far: str = "PATH=\"$$HOME/.local/bin:$$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/AgtermBlood.app/Contents/MacOS:$$HOME/Applications/AgtermBlood.app/Contents/MacOS:/Applications/agterm-blood.app/Contents/MacOS:$$HOME/Applications/agterm-blood.app/Contents/MacOS\" exec agterm-blood"
     for w in words { far.push(" ${fr_quote(w)}") }
-    let ssh: str = std.sys.Env.var_non_empty("AGTERM_BLOOD_SSH") ?? "ssh"
     // This goes to the user's own shell, which may be fish, so nothing is left for it to fill in.
     let asks: str = fr_quote("SSH_ASKPASS=${std.sys.Env.var_non_empty("SSH_ASKPASS") ?? "false"}")
     let (env, how): (str, str) = if terminal { ("env ${asks} SSH_ASKPASS_REQUIRE=force ", "-t") } else { ("", "-T") }
-    "exec ${env}${fr_quote(ssh)} ${how} -o BatchMode=yes -o ConnectTimeout=${FR_CONNECT_TIMEOUT} -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -- ${fr_quote(host)} ${fr_quote(far)}"
+    "exec ${env}${fr_ssh_words(how, "-o ConnectTimeout=10", host)} ${fr_quote(far)}"
+}
+
+/// The start of every ssh command here, up to its host. `more` is what this one needs besides.
+priv fn fr_ssh_words(how: str, more: str, host: str) -> str needs { std.sys.Env } {
+    let ssh: str = std.sys.Env.var_non_empty("AGTERM_BLOOD_SSH") ?? "ssh"
+    "${fr_quote(ssh)} ${how} -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 ${more} -- ${fr_quote(host)}"
 }
 
 priv fn fr_state_dir() -> str needs { std.sys.Env } { ct_state_dir(std.sys.Env.var("HOME") ?? "") }
@@ -187,7 +210,7 @@ priv fn fr_follow_main() -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys
         fr_said(mut rx, mut at, mut says)
         if rx.len() > FR_MAX_SAYS { open = false }
     }
-    let _ = fr_ask(path, "{\"cmd\":\"zmx.tree\",\"args\":{\"viewer\":\"${viewer}\",\"gone\":true}}")
+    let _ = fr_ask(path, ca_object(|mut w| { w.field_str("cmd", "zmx.tree"); w.key("args"); w.begin_object(); w.field_str("viewer", viewer); w.field_bool("gone", true); w.end_object() }))
     0u8
 }
 
@@ -520,31 +543,47 @@ priv fn fr_report(socket: str, cmd: str, id: str, says: FrSays, text: str) -> bo
     fr_tell(socket, cmd, id, says, text) == .Wanted
 }
 
-/// What an ssh writes until it closes its output, for `most_ns` and `most` bytes at most. Whether it got to the end.
-priv fn fr_read_all(mut child: std.sys.IoChild, mut got: std.bytes.Bytes, most_ns: u64, most: u64) -> bool needs { std.sys.Clock } {
-    let until: u64 = std.sys.Clock.now() + most_ns
-    while got.len() <= most {
-        let now: u64 = std.sys.Clock.now()
-        if now >= until { return false }
-        let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut got, until - now)
-        match n { .Ok(count) => { if count == 0u64 { return true } }, .Err(_) => return false }
-    }
-    false
+/// What a wait for the output of an ssh came to.
+@derive(Copy, Eq, Show)
+priv enum FrRead {
+    More,
+    /// It closed its output.
+    End,
+    Late,
+}
+
+/// Puts what an ssh writes next at the end of `room`, and waits for that until `until`.
+priv fn fr_read(mut child: std.sys.IoChild, mut room: std.bytes.Bytes, until: u64) -> FrRead needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= until { return .Late }
+    let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut room, until - now)
+    match n { .Ok(count) => if count == 0u64 { .End } else { .More }, .Err(_) => .Late }
+}
+
+/// Runs an ssh command whose answer is one line of JSON. `.Err` says why there is none: also after `most_ns`, or when it writes
+/// more than `most` bytes.
+priv fn fr_answer(command: str, most_ns: u64, most: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    try {
+        let child: std.sys.IoChild = fr_shell(command)?
+        let (room, until): (std.bytes.Bytes, u64) = (std.bytes.Bytes.new(), std.sys.Clock.now() + most_ns)
+        let last: FrRead = .More
+        while last == .More && room.len() <= most { last = fr_read(mut child, mut room, until) }
+        if last != .End { child.abort(); return .Err(FR_LATE.clone()) }
+        let line: str = std.text.from_utf8_lossy(room.view_of()).trim().clone()
+        let stderr: str = bu_stderr(move child)
+        if line.starts_with("{") { .Ok(line) } else { .Err(fr_reason(stderr)) }
+    } catch { std.sys.IoError { .. } => .Err(FR_NO_SSH.clone()) }
+}
+
+/// Hands the app what became of a request. Whether it still waited for that.
+priv fn fr_done(socket: str, id: str, said: Result<str, str>) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    match said { .Ok(line) => fr_report(socket, "remote.done", id, .Ok, line), .Err(why) => fr_report(socket, "remote.done", id, .Failed, why) }
 }
 
 /// `__fetch SOCKET ID COMMAND`: runs the ssh command and reports what it printed, or after `FR_FETCH_NS` that nothing came.
 priv fn fr_fetch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     if words.len() < 3u64 { return 2u8 }
-    let (ok, text) = try {
-        let child: std.sys.IoChild = fr_shell(words[2u64])?
-        let got: std.bytes.Bytes = std.bytes.Bytes.new()
-        if fr_read_all(mut child, mut got, FR_FETCH_NS, std.u64.MAX) {
-            let line: str = std.text.from_utf8_lossy(got.view_of()).trim().clone()
-            let stderr: str = bu_stderr(move child)
-            if line.starts_with("{") { (true, line) } else { (false, fr_reason(stderr)) }
-        } else { child.abort(); (false, "no answer") }
-    } catch { _ => (false, "cannot start ssh") }
-    if fr_report(words[0u64], "remote.done", words[1u64], if ok { .Ok } else { .Failed }, text) { 0u8 } else { 1u8 }
+    if fr_done(words[0u64], words[1u64], fr_answer(words[2u64], FR_FETCH_NS, std.u64.MAX)) { 0u8 } else { 1u8 }
 }
 
 /// agterm's schedule: how long to wait after so many failures in a row. The limit is 30 seconds, and five minutes after
@@ -573,7 +612,7 @@ priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix,
 priv fn fr_watch(socket: str, id: str, command: str) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     let failures: u64 = 0u64
     loop {
-        let why: str = "cannot start ssh"
+        let why: str = FR_NO_SSH.clone()
         let wanted: bool = true
         let refused: bool = false
         try {
@@ -586,11 +625,10 @@ priv fn fr_watch(socket: str, id: str, command: str) -> u8 needs { std.sys.Proce
             // What is no report does not count as one: a watcher that the app has given up would never hear of it.
             let until: u64 = std.sys.Clock.now() + fr_patience(said)
             while open && wanted {
-                let now: u64 = std.sys.Clock.now()
-                let n: Option<u64> = if now >= until { .None } else { match try child.read_stdout_within(mut got, until - now) { .Ok(count) => .Some(count), .Err(_) => .None } }
-                match n {
-                    .Some(count) => { if count == 0u64 { open = false } }
-                    .None => {
+                match fr_read(mut child, mut got, until) {
+                    .More => {}
+                    .End => { open = false }
+                    .Late => {
                         open = false
                         silent = fr_patience(said)
                     }

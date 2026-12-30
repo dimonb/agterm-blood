@@ -1899,7 +1899,7 @@ uint64_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most, uint
     }
 }
 
-/// A picture inside `folder` as a `data:` address. Whoever wrote the page chose `path`, so it is looked up as a clicked
+/// A picture inside `folder` and which of `VW_KINDS` it is. Whoever wrote the page chose `path`, so it is looked up as a clicked
 /// one is. `clicked`: a program in a terminal chose the folder too.
 uint64_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *path, size_t path_len, uint64_t clicked, uint64_t most) {
     agb_answer(nil);
@@ -1916,13 +1916,12 @@ uint64_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *pa
         mounts_free(&m);
         if (!inside || ![@[ @"png", @"jpg", @"jpeg", @"gif", @"webp" ] containsObject:file.pathExtension.lowercaseString]) return 0;
         int why = kNothing;
-        int fd = open_own(file, most > 64 ? (most - 64) / 4 * 3 : 0, trusted, &st, &why, NULL);
+        int fd = open_own(file, most, trusted, &st, &why, NULL);
         if (fd < 0) return 0;
         NSData *d = read_from(fd, 0, (size_t)st.st_size);
         close(fd);
-        NSString *kind = picture_kind(d);
-        if (!kind) return 0;
-        return agb_answer([[NSString stringWithFormat:@"data:image/%@;base64,%@", kind, [d base64EncodedStringWithOptions:0]] dataUsingEncoding:NSUTF8StringEncoding]);
+        NSUInteger kind = [@[ @"png", @"jpeg", @"gif", @"webp" ] indexOfObject:picture_kind(d) ?: @""];
+        return kind == NSNotFound ? 0 : agb_answer(d) << 8 | (uint64_t)(kind + 1);
     }
 }
 
