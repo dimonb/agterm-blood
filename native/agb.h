@@ -151,3 +151,64 @@ enum : uint64_t {
 };
 
 uint64_t agb_host_kind(const uint8_t *host, size_t len);
+
+// The rest is for `native/*.m` alone: what more than one of them needs. All of these names begin with `agb_`, as those that Blood
+// calls, since the libraries of the app are in one program with them.
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+
+@class NSColor, NSPasteboard, NSView, NSWindow, WKWebView;
+
+/// Puts an event in the queue of the window library. `kind` 7 is a key: `mods` are what is held with it, `a` what it types and
+/// `b` its code.
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+
+/// A text of Blood's; an empty one when it is not UTF-8.
+static inline NSString *str(const uint8_t *p, size_t n) {
+    if (!p || n == 0) return @"";
+    return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+// events.m
+uint64_t agb_answer(NSData *data);
+NSData *agb_take_answer(void);
+NSData *agb_left_answer(void);
+void agb_post(uint64_t host, uint64_t wake, NSDictionary *event);
+void agb_end_wait(void);
+/// Lets the run loop go on until `done`, at most for `seconds`. Returns `done`.
+BOOL agb_spin(BOOL *done, NSTimeInterval seconds);
+/// Whether this is a test run without a visible window, which has to leave alone what is the user's.
+BOOL agb_hidden(void);
+
+// files.m
+NSString *agb_picture_kind(NSData *d);
+BOOL agb_is_pdf(NSData *d);
+
+// proc.m
+NSArray<NSString *> *agb_dirs_of(uint64_t shell);
+
+// pictures.m
+/// The color of `#rrggbb`, `fallback` for any other text.
+NSColor *agb_color(NSString *hex, NSColor *fallback);
+
+// windows.m
+/// The window that the app knows as `win`, or nil.
+NSWindow *agb_window(uint64_t win);
+BOOL agb_is_window(NSWindow *w);
+NSView *agb_shell_view(NSWindow *w);
+
+// drops.m
+BOOL agb_has_promises(NSPasteboard *board);
+BOOL agb_has_files(NSPasteboard *board);
+NSArray<NSURL *> *agb_files_on(NSPasteboard *board);
+NSArray<NSString *> *agb_dragged_types(void);
+NSData *agb_dragged_picture(NSPasteboard *board, BOOL *large);
+/// Keeps a picture for `agb_drop_picture`.
+void agb_keep_picture(NSData *picture);
+/// The window of the library's that the events of a view are for, 0 for a view that draws no terminals.
+uint64_t agb_drops_host(NSView *view);
+
+// pages.m
+WKWebView *agb_page_web(uint64_t ident);
+WKWebView *agb_page_over(NSWindow *w, NSPoint at);
+#endif

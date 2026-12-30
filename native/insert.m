@@ -1,12 +1,8 @@
 // `insert`: types into the focused field of a page the way the keyboard does, after the page has said that the
 // field takes the text whole, and asks it afterwards whether the field holds it.
+#import "agb.h"
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
-
-WKWebView *agb_page_web(uint64_t ident);
-NSWindow *agb_window(uint64_t win);
-BOOL agb_spin(BOOL *done, NSTimeInterval seconds);
-uint64_t agb_answer(NSData *data);
 
 static WKContentWorld *insert_world(void) { return [WKContentWorld worldWithName:@"agterm-insert"]; }
 

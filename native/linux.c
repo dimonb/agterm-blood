@@ -67,7 +67,7 @@ static int real_path(const void *path, size_t len, char *out) {
     return realpath(text, out) != NULL;
 }
 
-/// As in native.m: another Mac can show the pages of a server.
+/// As in pages.m: another Mac can show the pages of a server.
 uint64_t agb_file_check(const void *file, size_t file_len, const void *dir, size_t dir_len) {
     char f[PATH_MAX], d[PATH_MAX], home[PATH_MAX];
     struct stat st;

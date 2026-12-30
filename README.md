@@ -872,7 +872,7 @@ so only the window here gets it.
 
 ## Pages
 
-A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
+A page is a `WKWebView` over the session (`native/pages.m`). Its JavaScript is off without `--js`. An HTML file
 reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
 a web address gets no such bridge. A page may not send what is for the user's own hand, for another page, for the app's
 helpers or for another Mac: its row in `src/commands.blood` says so. Links leaving the page open in the browser after a question, which only a press

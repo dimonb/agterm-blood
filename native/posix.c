@@ -1,5 +1,5 @@
 // What the program needs from any Unix: signals, the wait of a windowless run, the terminal of `__attach`. And the part of
-// proc.m and native.m that needs no Mac, so that it is tested everywhere.
+// the files for macOS that needs no Mac, so that it is tested everywhere.
 
 #include "agb.h"
 #include <arpa/inet.h>
