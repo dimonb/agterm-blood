@@ -23,7 +23,7 @@ is set. For an older CPU the compiler itself has to be built from source that wa
 
 CI (`.github/workflows/ci.yml`) runs `make check`, `make test`, `make linux` and what `make test-deep` consists of
 (guard, more seeds, asan, ubsan) with it on Linux for every pull request, and tries the built app as a server: `python3 tools/try-serve.py build/agterm-blood`, which works on
-macOS too. The macOS parts, `native/*.m` and `make app`, are not built there.
+macOS too. A job of its own runs `make test-pages`: the pages of reviews and files in a headless WebKit. The macOS parts, `native/*.m` and `make app`, are not built there.
 
 `make app` also needs Xcode 26 for the icon.
 
