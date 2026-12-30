@@ -295,12 +295,21 @@ def try_review(app):
     page = next(i for i, p in app.pages().items() if p.get("review") == review)
     app.until("the reviewed page", lambda: app.pages()[page]["state"] == "loaded")
     time.sleep(2)
-    with socket.socket(socket.AF_UNIX) as wire:
-        wire.connect(app.home + "/state/agterm.sock")
-        wire.sendall(json.dumps({"cmd": "window.screenshot", "args": {"path": app.home + "/review.png", "page": page}}).encode() + b"\n")
-        assert json.loads(wire.makefile().readline())["ok"], "no picture"
-    drawn = green(app.home + "/review.png")
-    assert drawn > 50, f"the page is not drawn: {drawn} % of it"
+
+    def look(when):
+        with socket.socket(socket.AF_UNIX) as wire:
+            wire.connect(app.home + "/state/agterm.sock")
+            wire.sendall(json.dumps({"cmd": "window.screenshot", "args": {"path": app.home + "/review.png", "page": page}}).encode() + b"\n")
+            assert json.loads(wire.makefile().readline())["ok"], "no picture"
+        drawn = green(app.home + "/review.png")
+        assert drawn > 50, f"the page is not drawn {when}: {drawn} % of it"
+
+    look("at first")
+    # The frame loads once for each load of the page around it.
+    app.ask("session", "overlay", "reload", "--target", app.session(page), "--json")
+    time.sleep(2)
+    app.until("the page again", lambda: app.pages()[page]["state"] == "loaded")
+    look("after a reload")
     same("what the reviewed page asked for", calls["review"], [])
     app.ask("review", "cancel", review, "--json")
     # The same page without a review, so that the silence says something.

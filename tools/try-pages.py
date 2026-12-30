@@ -753,7 +753,16 @@ def a_page_takes_notes_on_its_elements(open):
     p.key("Meta+Enter")
     same("the app's notes", [(n["anchor"]["lines"], n["text"]) for n in p.ask("review.show")["review"]["draft"]["notes"]],
          [({"first": 4, "last": 4}, "bold"), ({"first": 5, "last": 6}, "why?"), ({"first": 6, "last": 7}, "b")])
-    same("the notes say their lines", sorted(p.text(".agv-where")), ["line 4", "lines 5-6", "lines 6-7"])
+    same("the notes say their lines", p.text(".agv-where"), ["line 4", "lines 5-6", "lines 6-7"])
+    # The last one was written first: the keys and the list go by the page.
+    p.key("Home", "n")
+    seen = [p.text(".agv-item.agv-cur .agv-mine")[0]]
+    for k in "nnp":
+        p.key(k)
+        seen.append(p.text(".agv-item.agv-cur .agv-mine")[0])
+    p.key("m")
+    same("the way through the notes", (seen, [r.split("\n")[1] for r in p.text(".agv-row")]), (["bold", "why?", "b", "why?"], ["bold", "why?", "b"]))
+    p.key("Escape")
     # Each stands under its element, and has a mark at the edge.
     tops = p.js("[...document.querySelectorAll('.agv-box')].map(s => Math.round(s.getBoundingClientRect().top - H.rect(s.of).bottom))")
     assert len(tops) == 3 and all(t >= 0 for t in tops), tops
@@ -764,6 +773,64 @@ def a_page_takes_notes_on_its_elements(open):
     p.key("Escape")
     p.key("s")
     same("hidden notes", (p.js("[...document.querySelectorAll('.agv-box')].filter(s => s.offsetHeight).length"), inside(p, "f.querySelectorAll('[data-agterm-hidden]').length")), (0, 3))
+
+
+@case
+def the_mouse_between_blocks_leaves_the_keys(open):
+    p = drawn(open, "<main id=main>\n" + "".join(f"<p id=p{n}>text {n}</p>\n" for n in range(1, 9)) + "</main>")
+    gap = lambda: (p.tab.mouse.move(400, 595), p.tab.mouse.move(*over(p, "#p3", -6)), p.settle())
+    p.key("j", "j")
+    same("where the keys are", inside(p, NOW), ["p2"])
+    gap()
+    same("under the mouse", inside(p, NOW), ["main"])
+    p.key("j")
+    same("down", inside(p, NOW), ["p3"])
+    gap()
+    p.key("k")
+    same("up", inside(p, NOW), ["p2"])
+    gap()
+    p.key("a")
+    p.type("all")
+    p.key("Meta+Enter")
+    same("the note", list(p.notes()), [11])
+    p.key("p", "Home", "j")
+    gap()
+    p.tab.mouse.move(*over(p, "#p1"))
+    p.settle()
+    p.key("a")
+    p.type("one")
+    p.key("Meta+Enter")
+    same("back on the block", p.notes(), {11: "all", 3: "one"})
+    # A script's note further up leaves the open one alone.
+    press(p, "#p4")
+    p.type("abc")
+    p.key("ArrowLeft")
+    p.ask("review.note", anchor={"lines": {"first": 4, "last": 4}}, text="from a script")
+    same("the open note", (p.editor(), p.js("document.activeElement.selectionStart")), (["abc", True], 2))
+    p.key("Escape")
+
+
+@case
+def cards_of_a_page_stand_where_they_can(open):
+    text = "<header id=bar style='position:fixed;top:0;left:0;right:0;height:60px;background:#eee'><ul><li id=menu>menu</li></ul></header>\n<div style='margin-top:80px'>\n<p id=one>one</p>\n</div>\n<section id=wide>\ntext\n<p id=two>two</p>\n</section>\n<p id=no style='display:none'>\nno</p>\n<h2 id=far style='margin-top:900px'>far</h2>" + "<p>more</p>" * 80
+    p = drawn(open, text, cards=[{"kind": "question", "text": "Late?", "lines": "12"}, {"kind": "question", "text": "Early?", "lines": "4"}, {"kind": "remark", "text": "first\n\nsecond", "lines": "7"}, {"kind": "remark", "text": "hidden", "lines": "10-11"}, {"kind": "remark", "text": "all", "lines": None}])
+    at = lambda key: p.js(f"(s => [s.of?.id ?? '', Math.round(s.getBoundingClientRect().top)])(document.querySelector('[data-key={key}]').closest('.agv-box'))")
+    same("the innermost element around the line", at("A3")[0], "wide")
+    same("without an element that shows, one under the other", (at("A5"), at("A4")), (["", 38], ["", 77]))
+    same("the order", p.js("[...document.querySelectorAll('.agv-card')].map(e => e.dataset.key)"), ["A5", "A2", "A3", "A4", "A1"])
+    p.key("u")
+    same("the first question", p.js(CARD), "A2")
+    p.key("Escape")
+    # The menu that stays on screen is not where one reads.
+    p.key("Home", " ")
+    now = inside(p, NOW)
+    assert now != ["menu"], now
+    p.key("Home")
+    p.click(card("A3"))
+    same("the first click opens what is cut short", (p.editor(), p.js(CARD)), (None, "A3"))
+    p.click(card("A3"))
+    same("the second one replies", p.editor(), ["", True])
+    p.key("Escape")
 
 
 @case
@@ -802,10 +869,10 @@ BREAKS = """<a id=top href=http://out.test/top target=_top>top</a> <a id=blank h
 <script>top.broke = 'script'; parent.webkit.messageHandlers.agterm.postMessage({review: {do: 'submit', asks: false}}); fetch('http://out.test/fetch')</script>
 <img id=pic src=x onerror="top.broke='onerror'"><img src=http://out.test/pic><svg onload="top.broke='svg'"><image href=http://out.test/svg /></svg>
 <p id=styled style="background:url(http://out.test/css)">text</p><style>@import url(http://out.test/import);@font-face{font-family:x;src:url(http://out.test/font)}#styled{font-family:x}</style>
-<link rel=stylesheet href=http://out.test/sheet><link rel=preload as=image href=http://out.test/preload><svg><p><![CDATA[><link rel=preconnect href=http://127.0.0.1:%d>]]></svg>
+<link rel=stylesheet href=http://out.test/sheet><link rel=preload as=image href=http://out.test/preload><svg><p><![CDATA[><link rel=preconnect href=http://127.0.0.1:%d><link/&#32;preconnect href=http://127.0.0.1:%d>]]></svg>
 <iframe src=http://out.test/frame></iframe><iframe id=inner srcdoc="<script>top.broke='srcdoc'</script>"></iframe><object data=http://out.test/object></object><embed src=http://out.test/embed>
 <iframe src="javascript:top.broke='js'"></iframe><video autoplay src=http://out.test/video></video><audio src=http://out.test/audio autoplay></audio>
-<p id=forged data-agterm-anchor=0>forged</p><img name=querySelectorAll><img name=body><form name=documentElement></form>
+<p id=forged data-agterm-anchor=0>forged</p><svg><template></svg><p id=hidden data-agterm-anchor=0>no mark</p></template><img name=querySelectorAll><img name=body><form name=documentElement></form>
 <div class="agv agv-item" data-key=A1>not a card</div><div class=agv-stage data-a=1,1,1,1>x</div>"""
 
 
@@ -824,9 +891,12 @@ def a_page_cannot_break_out(open):
                     n += 1
             return n
 
-        text, head = BREAKS % near.getsockname()[1], "<meta http-equiv=refresh content='0;url=http://out.test/refresh'><base href=http://out.test/ target=_top>"
+        text, head = BREAKS % (near.getsockname()[1:] * 2), "<meta http-equiv=refresh content='0;url=http://out.test/refresh'><base href=http://out.test/ target=_top>"
         p, opened = drawn(open, text, head=head), []
         p.tab.on("dialog", lambda d: opened.append(d.message))
+        same("the frame", p.js("(f => [f.getAttribute('sandbox'), f.tabIndex])(document.querySelector('iframe'))"), ["allow-same-origin", -1])
+        same("the number it gave itself", p.js("H.has(document.querySelector('iframe').contentDocument.querySelector('#hidden'))"), False)
+        same("the forged one", p.js("H.range(document.querySelector('iframe').contentDocument.querySelector('#forged'))[0]"), 2 + text[: text.index("id=forged")].count("\n"))
         # A key can reach what no click does.
         p.key("Tab", "Enter", "Tab", "Enter", "Space")
         press(p, "#styled")
@@ -853,10 +923,13 @@ def a_page_cannot_break_out(open):
         tab.route("**/*", lambda route: route.abort())
         tab.route("http://page.test/", lambda route: route.fulfill(body=text, content_type="text/html"))
         tab.goto("http://page.test/", wait_until="commit")
-        tab.wait_for_timeout(1000)
-        loud = {u.rsplit("/", 1)[1] for u in asked if "out.test" in u}
-        assert tab.evaluate("window.broke && window.told") and loud >= {"fetch", "pic", "css", "import", "sheet", "frame", "object", "embed", "video"}, loud
-        assert calls(), "no connection ahead of a request"
+        want, loud, near_by = {"fetch", "pic", "css", "import", "sheet", "frame", "object", "embed", "video"}, set(), 0
+        for _ in range(100):
+            loud, near_by = {u.rsplit("/", 1)[1] for u in asked if "out.test" in u}, near_by + calls()
+            if loud >= want and near_by and tab.evaluate("window.broke && window.told"):
+                break
+            tab.wait_for_timeout(100)
+        assert loud >= want and near_by and tab.evaluate("window.broke && window.told"), (loud, near_by)
         tab.close()
 
 
