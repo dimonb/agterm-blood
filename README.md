@@ -157,7 +157,7 @@ which hands a page of the sidebar to the iPhone app.
 `session.overlay.open` and `.resize` take `width` and `height` in points beside `sizePercent`: each sets its axis of a
 floating overlay, up to 80% of the session, and counts what the program or page gets, without the page's strip. With a
 percent `.resize` starts over from that, alone the two change only their own axis. A picture opened without a size, by
-`--image` or a click, has its own: one pixel of it on one of the screen, times the zoom of the pages, at least 240 points
+`--image` or a click, has its own: one pixel of it on one of the screen, times `page_zoom`, at least 240 points
 wide and never more than 80% of the session.
 
 `quick` with `mode: show` holds the quick terminal: it stays when it loses the keyboard, also when it was on screen
@@ -887,7 +887,8 @@ address, Copy Link. Open in Browser and Copy Link take the file the page was ope
 
 ⌘+, ⌘− and ⌘0 zoom the page in focus, from 50% to 300%, and with it every page of its kind: text and markdown pages share
 one zoom, web pages, pictures and PDFs another. `viewer_zoom` and `page_zoom` in `config.toml` keep them, and `tree` has that
-of each page as `zoom`. `font inc`, `dec` and `reset` do the same when a page hides the terminal they name.
+of each page as `zoom`, but for one that another Mac shows, at a zoom of its own. `font inc`, `dec` and `reset` do the same
+when a page hides the terminal they name.
 
 Web views lie above all that the app draws, so a page gets holes where a HUD, a message, a floating overlay or a strip of
 another Mac is over it. A click on the HUD or a message goes to the page, and one with ⌘ on the HUD to the

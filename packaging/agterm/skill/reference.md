@@ -2510,7 +2510,8 @@ pane's font change is live-only, matching a GUI cmd +/- on those panes. Read the
 `tree` — `fontSize` (main), `splitFontSize`, `scratchFontSize`, each in points and omitted when that pane
 isn't realized. A pane under an HTML overlay (the session-wide one covers both split panes and a shown scratch) zooms the page
 instead of the terminal: text and markdown pages share one zoom, web pages, pictures and PDFs another. Both are kept
-across launches and read back as `htmlOverlays[].zoom` (1 = actual size).
+across launches and read back as `htmlOverlays[].zoom` (1 = actual size), which a page with `remote: true` does not
+have: the Mac that shows it has a zoom of its own.
 
 ## keymap
 
