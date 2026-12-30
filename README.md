@@ -1101,7 +1101,7 @@ a note on its own file.
 the mouse, `j` and `k` go through the elements, and the notes and cards lie over the page beside theirs. Notes and cards name lines
 of the source, from the start tag of the element to its end: `review note ID --lines 12 TEXT` is for the innermost element there.
 The page need not be trusted. It is shown in a frame without scripts, forms and frames of its own, nothing is loaded for it, and none of
-its links lead anywhere, so only styles in the file and pictures and fonts embedded as `data:` show. If the network cannot be
+its links lead anywhere, so only styles in the file and pictures, fonts and media embedded as `data:` show. If the network cannot be
 blocked, it is not shown at all, and the page says why. It has no Find.
 
 The review keeps a copy of the text and of its pictures, so a later change of the file moves no note. The file may have up

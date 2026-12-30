@@ -2279,7 +2279,7 @@ lies on the disk; the command says on stderr when that matters. A file in a merg
 
 `--render` shows an .html or .htm file as the page it makes; notes and cards still name lines of its source, each going to the
 innermost element there. No script of the page runs, nothing is loaded for it and no link works: only styles in the file and
-`data:` pictures and fonts show. Not with `--diff` or `--fit`. The `kind` of such a review is `html`.
+`data:` pictures, fonts and media show. Not with `--diff` or `--fit`. The `kind` of such a review is `html`.
 
 agterm-blood has no `--folder` yet, and no `review move` or `review later`.
 

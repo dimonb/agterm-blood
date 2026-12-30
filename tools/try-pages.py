@@ -768,6 +768,11 @@ def a_page_takes_notes_on_its_elements(open):
     p.key("m")
     same("the way through the notes", (seen, [r.split("\n")[1] for r in p.text(".agv-row")]), (["bold", "why?", "b", "why?"], ["bold", "why?", "b"]))
     p.key("Escape")
+    # The one for the element that the keys are on comes first.
+    p.key("Home", "j", "j", "j")
+    same("where the keys are", inside(p, NOW), ["b"])
+    p.key("n")
+    same("its own note", p.text(".agv-item.agv-cur .agv-mine"), ["b"])
     # Each stands under its element, and has a mark at the edge.
     tops = p.js("[...document.querySelectorAll('.agv-box')].map(s => Math.round(s.getBoundingClientRect().top - H.rect(s.of).bottom))")
     assert len(tops) == 3 and all(t >= 0 for t in tops), tops
@@ -782,7 +787,7 @@ def a_page_takes_notes_on_its_elements(open):
 
 @case
 def the_mouse_between_blocks_leaves_the_keys(open):
-    p = drawn(open, "<main id=main>\n" + "".join(f"<p id=p{n}>text {n}</p>\n" for n in range(1, 9)) + "</main>")
+    p = drawn(open, "<main id=main>\n" + "".join(f"<p id=p{n}>text {n}</p>\n" for n in range(1, 9)) + "</main>\n<p id=end style='margin-top:1500px'>end</p>")
     gap = lambda: (p.tab.mouse.move(400, 595), p.tab.mouse.move(*over(p, "#p3", -6)), p.settle())
     p.key("j", "j")
     same("where the keys are", inside(p, NOW), ["p2"])
@@ -800,17 +805,28 @@ def the_mouse_between_blocks_leaves_the_keys(open):
     same("the note", list(p.notes()), [11])
     p.key("p", "Home", "j")
     gap()
-    p.tab.mouse.move(*over(p, "#p1"))
+    p.tab.mouse.move(*over(p, "#p2"))
     p.settle()
     p.key("a")
-    p.type("one")
+    p.type("two")
     p.key("Meta+Enter")
-    same("back on the block", p.notes(), {11: "all", 3: "one"})
+    same("back on the block", p.notes(), {11: "all", 4: "two"})
+    p.key("Home")
+    gap()
+    p.tab.mouse.wheel(0, 700)
+    p.settle()
+    assert "main" not in inside(p, NOW), "what was scrolled away is still where a note goes"
+    p.key("Home")
+    # The note on a block comes before the one on what is around it.
+    p.key("Home", "j", "n")
+    same("from a block with a note", p.text(".agv-item.agv-cur .agv-mine"), ["two"])
+    p.key("n")
+    same("and then", p.text(".agv-item.agv-cur .agv-mine"), ["all"])
     # A script's note further up leaves the open one alone.
-    press(p, "#p4")
+    press(p, "#p7")
     p.type("abc")
     p.key("ArrowLeft")
-    p.ask("review.note", anchor={"lines": {"first": 4, "last": 4}}, text="from a script")
+    p.ask("review.note", anchor={"lines": {"first": 5, "last": 5}}, text="from a script")
     same("the open note", (p.editor(), p.js("document.activeElement.selectionStart")), (["abc", True], 2))
     p.key("Escape")
 
@@ -828,14 +844,47 @@ def cards_of_a_page_stand_where_they_can(open):
     p.key("Escape")
     # The menu that stays on screen is not where one reads.
     p.key("Home", " ")
-    now = inside(p, NOW)
-    assert now != ["menu"], now
+    now = inside(p, "(e => [e.id, e.getBoundingClientRect().top])(f.querySelector('[data-agterm-cur]'))")
+    assert now[0] != "menu" and now[1] >= 59, now
+    # And the part one is in is the one under it.
+    p.tab.mouse.move(400, 400)
+    p.tab.mouse.wheel(0, inside(p, "f.getElementById('far').getBoundingClientRect().top - 80"))
+    p.settle()
+    same("the heading under the menu", (inside(p, "Math.round(f.getElementById('far').getBoundingClientRect().top)"), p.text("button.agv-parts")[0].split("\n")[0]), (80, "far"))
+    # From the last block of an element its own card is the next.
     p.key("Home")
+    press(p, "#two")
+    p.key("Escape", "Tab")
+    same("the card of the element around it", p.js(CARD), "A3")
+    p.key("Escape", "Home", "j")
     p.click(card("A3"))
     same("the first click opens what is cut short", (p.editor(), p.js(CARD)), (None, "A3"))
     p.click(card("A3"))
     same("the second one replies", p.editor(), ["", True])
     p.key("Escape")
+
+
+def sections(open, before, after, steps):
+    """The heading in the bar after `]`, after so many steps down, after `]` again and at the end."""
+    text = "".join(f"<h2 id=h{n}>H{n}</h2>\n" + "<p>text</p>\n" * 12 for n in range(1, 5))
+    p = drawn(open, before + text + after, head="<style>body{margin:0}</style>")
+    seen = []
+    for keys in [["]"], ["j"] * steps, ["]"], ["End"]]:
+        p.key(*keys)
+        seen.append(p.text("button.agv-parts")[0].split("\n")[0])
+    return seen
+
+
+@case
+def headings_of_a_page_that_scrolls_in_a_box(open):
+    # By the steps down the page has left the first heading behind, and `]` goes on from there.
+    same("the headings", sections(open, "<main style='height:560px;overflow:auto'>", "</main>", 34), ["H1", "H2", "H3", "H3"])
+
+
+@case
+def headings_of_a_page_under_a_bar(open):
+    # The page has moved by a line or two, and the first heading is under the bar.
+    same("the headings", sections(open, "<header style='position:fixed;top:0;left:0;right:0;height:60px;background:#eee'>bar</header><div style='padding-top:70px'>", "</div>", 16), ["H1", "H1", "H2", "H3"])
 
 
 @case
@@ -871,13 +920,13 @@ def keys_go_through_a_page(open):
 
 BREAKS = """<a id=top href=http://out.test/top target=_top>top</a> <a id=blank href=http://out.test/blank target=_blank>blank</a> <a id=js href="javascript:top.broke='link'">js</a> <a id=ping href=#x ping=http://out.test/ping>ping</a>
 <form action=http://out.test/form target=_top><input id=field autofocus name=getBoundingClientRect><input name=closest><input name=dataset><button id=send>send</button></form>
-<script>top.broke = 'script'; parent.webkit.messageHandlers.agterm.postMessage({review: {do: 'submit', asks: false}}); fetch('http://out.test/fetch')</script>
+<script>top.broke = 'script'; parent.webkit.messageHandlers.agterm.postMessage({review: {do: 'submit', asks: false}}); window.agterm?.request('review.submit'); fetch('http://out.test/fetch')</script>
 <img id=pic src=x onerror="top.broke='onerror'"><img src=http://out.test/pic><svg onload="top.broke='svg'"><image href=http://out.test/svg /></svg>
 <p id=styled style="background:url(http://out.test/css)">text</p><style>@import url(http://out.test/import);@font-face{font-family:x;src:url(http://out.test/font)}#styled{font-family:x}</style>
 <link rel=stylesheet href=http://out.test/sheet><link rel=preload as=image href=http://out.test/preload><svg><p><![CDATA[><link rel=preconnect href=http://127.0.0.1:%d><link/&#32;preconnect href=http://127.0.0.1:%d>]]></svg>
-<iframe src=http://out.test/frame></iframe><iframe id=inner srcdoc="<script>top.broke='srcdoc'</script>"></iframe><object data=http://out.test/object></object><embed src=http://out.test/embed>
+<iframe src=http://out.test/frame></iframe><iframe id=inner srcdoc="<script>top.broke='srcdoc'</script>"></iframe><iframe srcdoc="&lt;link rel=preconnect href=http://127.0.0.1:%d&gt;"></iframe><object data=http://out.test/object></object><embed src=http://out.test/embed>
 <iframe src="javascript:top.broke='js'"></iframe><video autoplay src=http://out.test/video></video><audio src=http://out.test/audio autoplay></audio>
-<p id=forged data-agterm-anchor=0>forged</p><svg><template></svg><p id=hidden data-agterm-anchor=0>no mark</p></template><img name=querySelectorAll><img name=body><form name=documentElement></form>
+<p id=forged data-agterm-anchor=0>forged</p><img name=querySelectorAll><img name=body><form name=documentElement></form>
 <div class="agv agv-item" data-key=A1>not a card</div><div class=agv-stage data-a=1,1,1,1>x</div>"""
 
 
@@ -896,11 +945,14 @@ def a_page_cannot_break_out(open):
                     n += 1
             return n
 
-        text, head = BREAKS % (near.getsockname()[1:] * 2), "<meta http-equiv=refresh content='0;url=http://out.test/refresh'><base href=http://out.test/ target=_top>"
+        # What a browser takes out of the `svg` has no mark of ours, and claims the numbers of all that follows.
+        claims = "".join(f"<p class=claims data-agterm-anchor={n}>" for n in range(99))
+        text = f"<svg width=0 height=0><template></svg><div style='height:0;overflow:hidden'>{claims}</div></template></svg>" + BREAKS % (near.getsockname()[1:] * 3)
+        head = "<meta http-equiv=refresh content='0;url=http://out.test/refresh'><base href=http://out.test/ target=_top>"
         p, opened = drawn(open, text, head=head), []
         p.tab.on("dialog", lambda d: opened.append(d.message))
         same("the frame", p.js("(f => [f.getAttribute('sandbox'), f.tabIndex])(document.querySelector('iframe'))"), ["allow-same-origin", -1])
-        same("the number it gave itself", p.js("H.has(document.querySelector('iframe').contentDocument.querySelector('#hidden'))"), False)
+        same("the number it gave itself", inside(p, "(all => [all.length, all.filter(e => H.has(e)).length])([...f.getElementsByClassName('claims')])"), [99, 0])
         same("the forged one", p.js("H.range(document.querySelector('iframe').contentDocument.querySelector('#forged'))[0]"), 2 + text[: text.index("id=forged")].count("\n"))
         # A key can reach what no click does.
         p.key("Tab", "Enter", "Tab", "Enter", "Space")
