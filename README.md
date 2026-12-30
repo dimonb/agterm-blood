@@ -496,7 +496,8 @@ blocked, else the last report, and goes back to a pane still at work when anothe
 the focus into the pane that waits.
 
 Typing in a pane ends its `blocked` or `completed`; Esc and Ctrl+C also end its `active`. `session status idle` without
-`--pane` clears the whole session. A status set again with nothing new sends no event.
+`--pane` clears the whole session. A status set again with nothing new sends no event. A session with an open
+[review](#reviews) is `blocked` until that ends, whatever its panes report.
 
 Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 
@@ -546,7 +547,8 @@ when the app quits, crashes or is replaced, and the next start finds it again wi
 `scrollback_lines` says, however wide the window is, up to 1 GiB for a terminal. A holder packs old history a few seconds after it was written.
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
-A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
+A `completed` status comes back too, if the shell it was reported from still runs; `active` and
+`blocked` do not, but for the block of an open [review](#reviews).
 Closing a session ends its shell. A scratch terminal outlives the app too: after a start it is hidden, and shown again it
 has its history. Overlays and the quick terminal end with the app. `AGTERM_BLOOD_HOLD=0` turns this off, for scratch
 terminals as well: then a start brings none back.
@@ -1007,10 +1009,10 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 |---|---|
 | `j`, `k`, arrows | next and previous line, or the one under the mouse; Space and the page keys go by a screen |
 | Return, a click | write a note on the line, or change the note |
-| `a` | write a note on the line under the mouse, else on the current one |
+| `a` | write a note on the marked line: the one under the mouse, else the current one, or that of the current note |
 | `A` | write a note on the whole file |
 | `n`, `p` | next and previous note |
-| `m`, `s` | the list of the notes; hide or show them |
+| `m`, `s` | the list of the notes, where a pick saves and closes the open note first; hide or show them |
 | ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
 | Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
 
@@ -1024,6 +1026,12 @@ read. A review waits while its page is hidden, its window closed or the app not 
 place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
 pane, with its window when that is deleted, and by `session overlay close`. When the disk refuses the last change, the page
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
+
+An open review keeps its session `blocked`, also while its page is hidden: in the sidebar, in the attention list, for
+auto-follow, for a [snoozed](#snoozed-sessions) session and on another Mac that shows it. Typing, Clear Status and
+`session status` change nothing of that until the last review ends. Then the session has the status that it would have
+without the review, which `tree` gives meanwhile as `reportedStatus` and `reportedStatusPane`. After a restart it is
+blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
 note that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
