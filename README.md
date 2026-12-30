@@ -1024,6 +1024,11 @@ and, less exactly, Go, Java, C#, PHP, Ruby, R and GraphQL. These stay plain, sin
 LESS, HTML, XML and property lists, Lua, Perl, Visual Basic, WebAssembly text, Dockerfiles and makefiles. So does a text over
 256 KB, one with a great many colored pieces, and one with colors of its own from a program.
 
+A character that changes the direction of the text around it, all that Unicode calls `Bidi_Control`, has a red mark with its number,
+`\u{202e}`, in the lines of text, diff, markdown and review pages (a reviewed HTML page looks as in a browser), and turns nothing around: the line reads in the order of the file. Copying and
+Find have the text of the file, without the mark. After 20,000 of them in a page a `\u{fffd}` sign stands for each. agterm shows
+them without a mark, and leaves most of them out of the columns of csv and tsv files.
+
 Markdown shows png, jpg, gif and webp pictures from the file's own folder, and looks for up to 256 of them; any other picture
 is its description. Its `<details>` sections fold (`src/folds.blood`); other raw HTML shows as text, and a comment that stands by
 itself not at all. With over 128 KB of raw HTML in a file all of it shows as text. Find, the list and
@@ -1088,6 +1093,10 @@ nothing. The repository need not be trusted: none of its hooks, filters, text co
 variables of the shell do not count. So a file with a filter, as git-lfs has it, is compared as it lies on the disk, and may
 show changes that are none; the command says so then. What changed only inside a submodule is left out. A patch may have 32 MB with its whole files. A page takes 4 MB of
 it: above that it has only the changes, with three lines around each, and when these are more, the command asks for paths.
+
+In a narrow page the buttons at the right of the strip lose their words first, then those at the left, then the place
+among the changes goes, before the name of the open file is cut. Its folder has the room that is left. The tooltips have the whole path
+and the place.
 
 In a diff `J` and `K` go to the next and previous file, `]` and `[` through the changes of all of them, and Tab, `t` and `f` open
 the list of the files with their state (A, D, M or R) and the number of notes. `v` leaves out what did not change, but for three
