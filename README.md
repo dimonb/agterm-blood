@@ -123,12 +123,13 @@ What has a name can be asked for by it:
 `act --list` has every action name that `keymap.conf` takes, and those of the actions that only the palette has, such as
 `closeSplit`. The answer says that the action is accepted, and it is done right after that, on what is selected then. So an action
 that asks something holds nobody up. It is refused when the menu bar shows its row dimmed, when a dialog of the app or of macOS or a
-context menu is open, and while an edge or a row of the sidebar is dragged. While a menu of the menu bar is open the app answers no
-command at all, and this one is done after it closes. On a host with `--serve` there is no `act`.
+context menu is open, and while an edge or a row of the sidebar is dragged. An open list of the app, such as the palette, dims most
+rows too, but an action that opens a list still does so, and closes its own, as its key does. While a menu of the menu bar is open the
+app answers no command at all, and this one is done after it closes. On a host with `--serve` there is no `act`.
 
 `call` sends the command as it is, prints the JSON answer, a refusal too, and exits 1 for that one; `call --list` has the names. It
-refuses an argument that no command reads, a value of another type, and, for the twelve commands that close, delete, restart, paste or
-submit something, each argument that the command would pass over. Neither `act` nor its `action.run` can be asked for by a page.
+refuses an argument that it does not know, a value of another type, and, for the twelve commands that close, delete, restart, reload,
+paste or submit something, each argument that the command would pass over. Neither `act` nor its `action.run` can be asked for by a page.
 
 | Area | Commands |
 |---|---|
