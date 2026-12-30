@@ -317,6 +317,11 @@ void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_
     }];
 }
 
+uint64_t agb_sheet(uint64_t win) {
+    AGB_POOL;
+    return agb_window(win).attachedSheet != nil;
+}
+
 /// A dialog whose text can be selected, and scrolls when it is long: AppKit's own one grows past the screen.
 static NSAlert *alert_with(BOOL warning, NSString *title, NSString *text, NSArray<NSString *> *more) {
     static const CGFloat kWidth = 460, kMaxHeight = 340;
