@@ -1,0 +1,318 @@
+/// Tests of a review over its session: the commands, what the user does in its page, and each way in which it ends.
+namespace bterm
+
+priv const RWT_S: u64 = 1_000_000_000u64
+
+/// An app of the sessions `a`, which has two panes, and `b`, with a store on the disk and `/plan.md` and `/log.txt`.
+priv fn rwt_app() -> Option<BtApp> needs { ui.WindowHost, std.sys.Random, std.sys.Fs, std.Log } {
+    if (try { std.sys.Fs.make_dir_all("/state")?; std.sys.write_text("/plan.md", "# Plan\n\nfirst\n\nsecond\n")?; std.sys.write_text("/log.txt", "1\n2\n3\n")? }) is .Err(_) { return .None }
+    let .Some(app) = ts_app(["a", "b"]) else { return .None }
+    let _ = ts_split(mut app, "a")
+    // A demo app whose window is taken for a real one opens its pages, and what it sends them goes nowhere.
+    app.wins[0u64].claimed = true
+    app.agent.state_dir = "/state"
+    app.agent.reviews = rv_load("/state")
+    .Some(move app)
+}
+
+priv fn rwt_ask(mut app: BtApp, cmd: str, id: str, more: str, mux: view BtMux, now_ns: u64 = 0u64) -> str needs { BtHost } {
+    ca_line(ca_run(mut app, "{\"cmd\":\"${cmd}\",\"args\":{\"review\":{\"id\":\"${id}\"${more}}}}", mux, now_ns))
+}
+
+/// Opens a review and returns its id. `args` stand beside `review`, and begin with a comma.
+priv fn rwt_open(mut app: BtApp, file: str, target: str, args: str, mux: view BtMux) -> str needs { BtHost } {
+    let line: str = ca_line(ca_run(mut app, "{\"cmd\":\"review.open\",\"target\":\"${target}\",\"args\":{\"review\":{\"open\":{\"file\":\"${file}\"}}${args}}}", mux, 0u64))
+    if !line.contains("\"ok\":true") { return line }
+    let id: str = agt_field(line, "id")
+    rwt_loaded(mut app, id, mux)
+    id
+}
+
+priv fn rwt_event(mut app: BtApp, kind: str, line: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let doc: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(e) = move doc else { return }
+    pg_event(mut app, kind, e.root(), mux, now_ns)
+}
+
+/// What the end of a turn does for the reviews.
+priv fn rwt_turn(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    bt_sync_tree(mut app, mux, now_ns)
+    rw_settle(mut app, mux, now_ns)
+}
+
+/// Its page has loaded.
+priv fn rwt_loaded(mut app: BtApp, id: str, mux: view BtMux) needs { BtHost } {
+    if rw_shown(app, id) is .Some(at) && pg_get(app, at) is .Some(p) { rwt_event(mut app, "loaded", "{\"kind\":\"loaded\",\"page\":${p.view},\"load\":${p.load}}", mux, 0u64) }
+    rwt_turn(mut app, mux, 0u64)
+}
+
+/// The user does something in the page of the review.
+priv fn rwt_does(mut app: BtApp, id: str, what: str, more: str, mux: view BtMux, now_ns: u64 = 0u64) needs { BtHost } {
+    let .Some(at) = rw_shown(app, id) else { return }
+    let .Some(p) = pg_get(app, at) else { return }
+    rwt_event(mut app, "view", "{\"page\":${p.view},\"review\":{\"do\":\"${what}\"${more}}}", mux, now_ns)
+}
+
+/// How it stands: `open`, `hidden` or `waiting`, or how it ended and by whom. Nobody asks for it here, so nothing is settled.
+priv fn rwt_state(app: BtApp, id: str) -> str {
+    if rv_answer(app.agent.reviews, id) is .Some(n) { return "${app.agent.reviews.answers[n].outcome} by ${app.agent.reviews.answers[n].by}" }
+    if rv_find(app.agent.reviews, id) is .None { return "gone" }
+    match rw_shown(app, id) { .Some(.Cover { wi, i, k }) => if app.wins[wi].model.tree.sessions[i].covers[k].hidden { "hidden" } else { "open" }, .Some(_) => "panel", .None => "waiting" }
+}
+
+/// The events of reviews, each as its kind and payload.
+priv fn rwt_told(app: BtApp) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for e in app.agent.events { if e.kind.starts_with("review.") { out.push("${e.kind} ${e.payload}") } }
+    out
+}
+
+test "a review is opened, written on by the user and by a command, and submitted" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        let id: str = rwt_open(mut app, "/plan.md", "a", "", mux)
+        assert rwt_state(app, id) == "open" && rwt_ask(mut app, "review.result", id, "", mux).contains("\"state\":\"open\"")
+        assert rwt_ask(mut app, "review.show", id[0u64..8u64], ",\"content\":true", mux).contains("\"content\":\"# Plan\\n\\nfirst\\n\\nsecond\\n\",\"pictures\":false")
+        // It shows the file as it was.
+        std.sys.write_text("/plan.md", "other\n")?
+        rwt_does(mut app, id, "write", ",\"first\":3,\"last\":3", mux)
+        let .Some(editor) = app.agent.reviews.open[0u64].desk.editor.clone() else { assert false; return }
+        rwt_does(mut app, id, "typed", ",\"id\":${editor.id},\"text\":\"why\"", mux)
+        assert app.agent.reviews.open[0u64].draft.notes.is_empty() && rw_due_ms(app, 0u64) == .Some(500u64)
+        rwt_turn(mut app, mux, RD_SAVE_NS)
+        assert app.agent.reviews.open[0u64].draft.notes.len() == 1u64
+        // Text of a note that is no longer open is not taken for this one.
+        rwt_does(mut app, id, "save", ",\"id\":${editor.id + 7u64},\"text\":\"no\"", mux)
+        rwt_does(mut app, id, "save", ",\"id\":${editor.id},\"text\":\"why?\"", mux)
+        for (anchor, text, why) in [
+            ("{\"lines\":{\"first\":5,\"last\":5}}", "ok", ""), ("{}", "all", ""), ("{\"lines\":{\"first\":4,\"last\":4}}", "x", "lines 4 are blank"), ("{\"lines\":{\"first\":9,\"last\":9}}", "x", "lines 9 are outside 1-5"),
+            ("{\"lines\":{\"first\":0,\"last\":0}}", "x", "outside"), ("{\"path\":\"a\",\"side\":\"new\"}", "x", "path and side are for a diff"), ("{\"lines\":{\"first\":1}}", "x", "requires a place"),
+        ] {
+            let said: str = rwt_ask(mut app, "review.note", id, ",\"anchor\":${anchor},\"text\":\"${text}\"", mux)
+            assert if why.is_empty() { said.contains("\"ok\":true") } else { said.contains(why) && said.contains("\"ok\":false") }
+        }
+        let tree: str = agt_run(mut app, "{\"cmd\":\"tree\"}", mux)
+        assert tree.contains("\"reviews\":[{\"id\":\"${id}\",\"title\":\"plan.md\",\"kind\":\"document\",\"open\":0,\"notes\":3}]") && tree.contains("\"review\":\"${id}\"")
+        rwt_does(mut app, id, "submit", ",\"asks\":true", mux)
+        assert rwt_state(app, id) == "open"
+        rwt_does(mut app, id, "submit", ",\"asks\":true", mux, 2u64 * RWT_S)
+        assert rwt_state(app, id) == "submitted by user"
+        assert app.wins[0u64].model.tree.sessions[ts_session(app, "a")].covers.is_empty()
+        assert rwt_ask(mut app, "review.result", id, "", mux).contains("\"answer\":{\"by\":\"user\",\"id\":\"${id}\",\"notes\":[{\"lines\":null,\"text\":\"all\"},{\"lines\":\"3\",\"text\":\"why?\"},{\"lines\":\"5\",\"text\":\"ok\"}],\"outcome\":\"submitted\",\"path\":\"/plan.md\",\"replies\":[]}")
+        for (cmd, more) in [("review.note", ",\"anchor\":{},\"text\":\"x\""), ("review.submit", ""), ("review.cancel", "")] { assert rwt_ask(mut app, cmd, id, more, mux).contains("the review was already submitted") }
+        let told: Vec<str> = rwt_told(app)
+        assert told[0u64].starts_with("review.opened {\"review\":\"${id}\",\"title\":\"plan.md\",\"revision\":0,") && told[told.len() - 2u64].starts_with("review.changed ")
+        assert told[told.len() - 1u64].starts_with("review.ended ") && told[told.len() - 1u64].ends_with("\"outcome\":\"submitted\",\"by\":\"user\"}")
+    }
+}
+
+test "a review that cannot open leaves nothing behind" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        std.sys.Fs.write("/raw", [104u8, 255u8])?
+        std.sys.Fs.write("/nul", [104u8, 0u8])?
+        std.sys.Fs.write("/large", Vec.filled<u8>(RV_TEXT + 1u64, 65u8))?
+        std.sys.Fs.write("/most", Vec.filled<u8>(RV_TEXT, 65u8))?
+        for (file, args, why) in [
+            ("/none", "", "cannot read /none"), ("/state", "", "cannot read /state"), ("/raw", "", "/raw is not a UTF-8 text file"), ("/nul", "", "/nul is not a UTF-8 text file"), ("/large", "", "/large is over 4 MB"),
+            ("plan.md", "", "plan.md must be named by an absolute path"), ("/plan.md", ",\"sizePercent\":0", "--size-percent must be 1...100"), ("/plan.md", ",\"pane\":\"left\",\"sizePercent\":50", "--pane is mutually exclusive"),
+        ] { assert rwt_open(mut app, file, "a", args, mux).contains(why) }
+        for (open, why) in [("{}", "requires a file"), ("{\"file\":\"/plan.md\",\"kind\":\"diff\"}", "no diff"), ("{\"file\":\"/plan.md\",\"cards\":\"/c.json\"}", "cards are not supported")] {
+            assert agt_run(mut app, "{\"cmd\":\"review.open\",\"target\":\"a\",\"args\":{\"review\":{\"open\":${open}}}}", mux).contains(why)
+        }
+        assert rwt_open(mut app, "/plan.md", "b", ",\"pane\":\"right\"", mux).contains("\"ok\":false") && rwt_open(mut app, "/plan.md", "zz", "", mux).contains("\"ok\":false")
+        assert app.agent.reviews.open.is_empty() && !std.sys.Fs.exists("/state/reviews")?
+        // One at a place.
+        let id: str = rwt_open(mut app, "/most", "a", "", mux)
+        assert rwt_open(mut app, "/plan.md", "a", "", mux).contains("overlay already open") && app.agent.reviews.open.len() == 1u64
+        assert rwt_state(app, id) == "open" && rwt_ask(mut app, "review.show", "nobody", "", mux).contains("no such review: nobody") && rwt_ask(mut app, "review.show", "", "", mux).contains(RV_NONE)
+        // Over a session of another Mac it says why.
+        ts_attach(mut app, .Connected)
+        assert rwt_open(mut app, "/plan.md", "a", "", mux).contains("a session of another host cannot show a review kept here")
+    }
+}
+
+test "a review goes with its session once that cannot be reopened, and comes back with it until then" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        app.cfg.confirm_close = false
+        for undone in [true, false] {
+            let id: str = rwt_open(mut app, "/log.txt", "b", "", mux)
+            assert rwt_ask(mut app, "review.note", id, ",\"anchor\":{},\"text\":\"x\"", mux).contains("\"ok\":true")
+            assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":true}}", mux).contains("\"ok\":true")
+            assert rwt_ask(mut app, "review.result", id, "", mux).contains("\"state\":\"open\"") && rwt_state(app, id) == "waiting"
+            if undone {
+                assert agt_run(mut app, "{\"cmd\":\"session.undo\",\"target\":\"b\"}", mux).contains("\"ok\":true")
+                rwt_turn(mut app, mux, 0u64)
+                assert rwt_state(app, id) == "open" && app.agent.reviews.open[0u64].draft.notes.len() == 1u64
+                assert rwt_ask(mut app, "review.submit", id, "", mux).contains("\"by\":\"control\"")
+            } else {
+                rwt_turn(mut app, mux, 3600u64 * RWT_S)
+                assert rwt_state(app, id) == "cancelled by control" && app.agent.reviews.answers[1u64].revision == 1u64
+            }
+        }
+    }
+}
+
+test "a session closed for good ends its review before the next command is answered" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        app.cfg.confirm_close = false
+        app.cfg.close_undo = false
+        let id: str = rwt_open(mut app, "/log.txt", "b", "", mux)
+        assert agt_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\"}", mux).contains("\"ok\":true")
+        assert rwt_ask(mut app, "review.result", id, "", mux).contains("\"outcome\":\"cancelled\"") && rwt_state(app, id) == "cancelled by control"
+    }
+}
+
+test "a review of a pane goes with that pane, and one of the whole session stays" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        app.cfg.confirm_close = false
+        let (left, right): (str, str) = (rwt_open(mut app, "/log.txt", "a", ",\"pane\":\"left\"", mux), rwt_open(mut app, "/plan.md", "a", ",\"pane\":\"right\"", mux))
+        assert rwt_state(app, left) == "open" && rwt_state(app, right) == "open"
+        assert agt_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"kind\":\"document\",\"pane\":\"right\"")
+        assert agt_run(mut app, "{\"cmd\":\"session.split.close\",\"target\":\"a\"}", mux).contains("\"ok\":true")
+        rwt_turn(mut app, mux, 0u64)
+        assert rwt_state(app, right) == "cancelled by control" && rwt_state(app, left) == "open"
+        let whole: str = rwt_open(mut app, "/plan.md", "a", "", mux)
+        rwt_turn(mut app, mux, 0u64)
+        assert rwt_state(app, whole) == "open" && rwt_state(app, left) == "open"
+    }
+}
+
+test "a review waits while its window is closed, comes back with it, and goes when the window is deleted" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        // A demo app opens a window of its own terminals again, which the check of `ts_end` does not know.
+        defer bt_consume_app(move app)
+        app.cfg.confirm_close = false
+        let _ = ts_window(mut app, "far", ["c"])
+        app.wins[1u64].claimed = true
+        let id: str = rwt_open(mut app, "/log.txt", "c", ",\"window\":\"far\",\"sizePercent\":60", mux)
+        assert agt_run(mut app, "{\"cmd\":\"session.overlay.hide\",\"target\":\"c\",\"args\":{\"window\":\"far\"}}", mux).contains("\"ok\":true")
+        assert agt_run(mut app, "{\"cmd\":\"window.close\",\"target\":\"far\"}", mux).contains("\"ok\":true")
+        rwt_turn(mut app, mux, 9000u64 * RWT_S)
+        assert rwt_state(app, id) == "waiting"
+        // No other session takes it over, and it is written on meanwhile.
+        assert rwt_ask(mut app, "review.note", id, ",\"anchor\":{},\"text\":\"x\"", mux).contains("\"notes\":[{\"anchor\":{},\"text\":\"x\"}]")
+        assert agt_run(mut app, "{\"cmd\":\"window.select\",\"target\":\"far\"}", mux).contains("\"ok\":true")
+        for w in 0..app.wins.len() { app.wins[w].claimed = true }
+        rwt_turn(mut app, mux, 9000u64 * RWT_S)
+        assert rwt_state(app, id) == "hidden" && app.agent.reviews.open[0u64].place.size_percent == 60u64
+        assert agt_run(mut app, "{\"cmd\":\"window.delete\",\"target\":\"far\"}", mux).contains("\"ok\":true")
+        assert rwt_ask(mut app, "review.result", id, "", mux).contains("\"outcome\":\"cancelled\"")
+    }
+}
+
+test "a script closes a review with its overlay, and no page can end one" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        let id: str = rwt_open(mut app, "/log.txt", "a", "", mux)
+        // A page with commands in the other session.
+        assert agt_run(mut app, "{\"cmd\":\"session.select\",\"target\":\"b\"}", mux).contains("\"ok\":true")
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[ts_session(app, "b")].panes[0u64].pane
+        pr_put(mut app.wins[0u64].model.tree, ts_session(app, "b"), pane, "p", vwt_page(.Html, "/a.html", ""))
+        let at: PgAt = .Cover { wi: 0u64, i: ts_session(app, "b"), k: 0u64 }
+        for cmd in ["session.overlay.close", "session.overlay.submit"] {
+            assert ca_line(ca_answer(try pg_request(mut app, at, "{\"cmd\":\"${cmd}\",\"target\":\"a\",\"args\":{\"value\":\"x\"}}", mux, 0u64))).contains("${cmd}: a page cannot end a review")
+        }
+        assert ca_line(ca_answer(try pg_request(mut app, at, "{\"cmd\":\"review.cancel\",\"args\":{\"review\":{\"id\":\"${id}\"}}}", mux, 0u64))).contains("review.cancel is not available to a page")
+        assert agt_run(mut app, "{\"cmd\":\"session.overlay.submit\",\"target\":\"a\",\"args\":{\"value\":\"x\"}}", mux).contains("\"ok\":false") && rwt_state(app, id) == "open"
+        app.wins[0u64].model.tree.sessions[ts_session(app, "b")].covers.clear()
+        assert agt_run(mut app, "{\"cmd\":\"session.overlay.close\",\"target\":\"a\"}", mux).contains("\"ok\":true") && rwt_state(app, id) == "cancelled by control"
+    }
+}
+
+test "the user cancels with a second press only when there is something to lose" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        for (note, presses) in [(false, 1u64), (true, 2u64)] {
+            let id: str = rwt_open(mut app, "/log.txt", "a", "", mux)
+            if note { assert rwt_ask(mut app, "review.note", id, ",\"anchor\":{},\"text\":\"x\"", mux).contains("\"ok\":true") }
+            for n in 0u64..presses {
+                assert rwt_state(app, id) == "open"
+                // Command-W is Cancel as well.
+                if n == 0u64 { rwt_does(mut app, id, "cancel", "", mux) } else { cl_close(mut app, 1u64, mux, RWT_S) }
+            }
+            assert rwt_state(app, id) == "cancelled by user"
+        }
+    }
+}
+
+test "a restart brings the reviews back, and cancels one whose session is not there any more" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let (kept, lost): (str, str) = ("", "")
+        {
+            let .Some(app) = rwt_app() else { assert false; return }
+            defer ts_end(move app)
+            kept = rwt_open(mut app, "/log.txt", "b", ",\"sizePercent\":40", mux)
+            lost = rwt_open(mut app, "/plan.md", "a", ",\"pane\":\"left\"", mux)
+            rwt_does(mut app, kept, "write", ",\"first\":2,\"last\":2", mux)
+            let .Some(editor) = app.agent.reviews.open[0u64].desk.editor.clone() else { assert false; return }
+            rwt_does(mut app, kept, "typed", ",\"id\":${editor.id},\"text\":\"not yet saved\"", mux)
+            assert rw_unsaved(mut app, "", 0u64) == ""
+        }
+        for (unread, state) in [(true, "waiting"), (false, "cancelled by control")] {
+            let .Some(app) = ts_app(["b"]) else { assert false; return }
+            defer ts_end(move app)
+            app.wins[0u64].claimed = true
+            app.agent.reviews = rv_load("/state")
+            // Nothing is known about the sessions when their file could not be read.
+            app.agent.unread = unread
+            rwt_turn(mut app, mux, 0u64)
+            assert rwt_state(app, kept) == "open" && rwt_state(app, lost) == state
+            let .Some(n) = rv_find(app.agent.reviews, kept) else { assert false; return }
+            assert app.agent.reviews.open[n].draft.notes.len() == 1u64 && app.agent.reviews.open[n].draft.notes[0u64].text == "not yet saved" && app.agent.reviews.open[n].desk.editor is .None
+            let .Some(.Cover { k, .. }) = rw_shown(app, kept) else { assert false; return }
+            assert app.wins[0u64].model.tree.sessions[0u64].covers[k].percent == 40u64
+        }
+    }
+}
+
+test "a window with a review that the disk refuses asks before it closes, and a command does not close it" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        let id: str = rwt_open(mut app, "/log.txt", "a", "", mux)
+        provide { SstStuckFs } {
+            assert rwt_ask(mut app, "review.note", id, ",\"anchor\":{},\"text\":\"x\"", mux).contains("\"unsaved\":true")
+            for cmd in ["window.close", "window.delete"] { assert agt_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"win\"}", mux).contains("\"ok\":false") && app.wins.len() == 1u64 }
+            rw_close_window(mut app, 1u64, .CloseWindow, mux, 0u64)
+            assert app.wins[0u64].model.overlay is .Confirm { kind: .LoseReview(.CloseWindow), .. }
+            app.wins[0u64].model.overlay = .None
+            rw_quit(mut app, mux, 0u64)
+            assert !app.quitting && (app.wins[0u64].model.overlay is .Confirm { kind: .LoseReview(.QuitApp), .. })
+            app.wins[0u64].model.overlay = .None
+        }
+        rw_quit(mut app, mux, 0u64)
+        assert app.quitting && app.agent.reviews.open[0u64].unsaved.is_empty()
+    }
+}

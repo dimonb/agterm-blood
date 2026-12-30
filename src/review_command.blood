@@ -1,0 +1,201 @@
+/// The `review.*` commands, and the reviews in the tree. As agterm has them in `ControlDispatcher+Review` and `ControlReview`.
+namespace bterm
+
+/// The text of the file at `path`, which a script asks to review, as `named` in what is said of it.
+priv fn ro_read(path: str, named: str) -> str needs { std.sys.Fs } fails { CaNo } {
+    if !path.starts_with("/") { fail .Why("review.open: ${named} must be named by an absolute path") }
+    let read: Result<std.bytes.Bytes, str> = try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        let data: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !(st.kind is .File) { .Err("cannot read ${named}") } else {
+            // One byte more than may be, for a file that grew since.
+            while data.len() <= RV_TEXT {
+                let at: u64 = data.len()
+                if std.sys.Fs.read_at(fd, at, RV_TEXT + 1u64 - at, mut data)? == 0u64 { break }
+            }
+            if data.len() > RV_TEXT { .Err("${named} is over ${RV_TEXT >> 20u64} MB") } else { .Ok(move data) }
+        }
+    } catch { std.sys.IoError { .. } => .Err("cannot read ${named}") }
+    match move read {
+        .Err(why) => fail .Why("review.open: ${why}"),
+        .Ok(data) => match try std.text.from_utf8_slice(data.view_of()) {
+            .Ok(text) if !text.contains("\u{0}") => text.clone(),
+            _ => fail .Why("review.open: ${named} is not a UTF-8 text file"),
+        },
+    }
+}
+
+/// `review.open`: keeps a copy of the text and shows it over a session or one of its panes.
+priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } fails { CaNo } {
+    let cmd: str = "review.open"
+    let given: Option<std.json.DocNode> = match args.get("review") { .Some(r) => r.get("open"), .None => .None }
+    let .Some(open) = given else { fail .Why("${cmd} requires a file") }
+    let file: str = ca_str(open, "file") ?? ""
+    if file.is_empty() { fail .Why("${cmd} requires a file") }
+    let over_pane: bool = ca_str(args, "pane") is .Some(_)
+    let (sized, fit): (bool, bool) = (rf_has(args, "sizePercent"), ca_bool(open, "fit"))
+    let percent: u64 = ca_u64(args, "sizePercent") ?? 0u64
+    if sized && (percent < 1u64 || percent > 100u64) { fail .Why("${cmd}: --size-percent must be 1...100") }
+    if over_pane && (sized || fit) { fail .Why("${cmd}: --pane is mutually exclusive with --size-percent") }
+    if sized && fit { fail .Why("${cmd}: --fit and --size-percent exclude each other") }
+    // Rather than a review without what was asked for.
+    if ca_str(open, "kind") is .Some(kind) && kind != "document" { fail .Why("${cmd}: only a text or markdown file can be reviewed, no ${kind}") }
+    if rf_has(open, "cards") { fail .Why("${cmd}: cards are not supported") }
+    let at: CaAt = ca_resolve(app, false, to, ca_str(args, "window"))?
+    let slot: TrSlot = ca_slot(app.wins[at.wi].model, at.i, args)?
+    let s: view TrSession = app.wins[at.wi].model.tree.sessions[at.i]
+    if !bt_is_local(app.wins[at.wi].model) || (s.far is .Some(_)) { fail .Why("${cmd}: a session of another host cannot show a review kept here") }
+    let session: str = s.id.clone()
+    let pane: str = match slot { .Pane(p) => tr_pane_id(app.wins[at.wi].model.tree, p), .Nowhere => fail .Why("${cmd}: pane not visible"), .Session => "" }
+    if over_pane && pane.is_empty() { fail .Why("${cmd}: pane not visible") }
+    let named: str = ca_str(open, "path") ?? file
+    let text: str = ro_read(file, named)?
+    let title: str = rn_clean(ca_str(open, "title") ?? "")
+    if title.is_empty() { title = rn_clean(pg_file_name(named)) }
+    let r: RvReview = RvReview { id: bt_fresh_id(), title, path: named, tag: ca_str(open, "tag") ?? "" }
+    let id: str = r.id.clone()
+    let pictures: Map<str, str> = if rv_markdown(r) { vw_gather(rs_page(rv_text(text, Map.new<str, str>())), file, false, r.path) } else { Map.new<str, str>() }
+    let place: RvPlace = RvPlace { session, pane, window: app.wins[at.wi].model.uuid.clone(), size_percent: percent, fit }
+    let made: Result<(), RvNo> = try rv_create(mut app.agent.reviews, RvEntry { review: r.clone(), place: place.clone(), draft: RvDraft {}, opened_ms: bt_wall_ms(), text: .Some(rv_text(text, move pictures)) })
+    if made is .Err(no) { fail .Why("${cmd}: ${rv_why(no)}") }
+    let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Why("${cmd}: ${RV_NONE}") }
+    let why: str = rw_place(mut app, n, mux, now_ns)
+    if !why.is_empty() {
+        rv_discard(mut app.agent.reviews, id)
+        fail .Why("${cmd}: ${why}")
+    }
+    rw_tell(mut app, "review.opened", r, place, 0u64, [])
+    .Result(ro_node(app, id, false))
+}
+
+/// The commands about a review that is there: `args.review.id` names it.
+priv fn ro_command(mut app: BtApp, cmd: str, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } fails { CaNo } {
+    let named: str = match args.get("review") { .Some(r) => ca_str(r, "id") ?? "", .None => "" }
+    let .Some(id) = rv_resolve(app.agent.reviews, named) else { fail .Why("${cmd}: ${RV_NONE}: ${named}") }
+    let .Some(said) = args.get("review") else { fail .Why("${cmd}: ${RV_NONE}: ") }
+    match cmd {
+        "review.show" if ca_bool(said, "content") => {
+            let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Why("${cmd}: an ended review keeps no text") }
+            if !rv_has_text(mut app.agent.reviews, n) { fail .Why("${cmd}: ${RV_LOST}") }
+            return .Result(ro_node(app, id, true))
+        }
+        "review.note" => {
+            let .Some(a) = ro_anchor(said)? else { fail .Why("review.note requires a place and a text") }
+            let .Some(text) = ca_str(said, "text") else { fail .Why("review.note requires a place and a text") }
+            let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Why(rv_missing(app.agent.reviews, id)) }
+            let done: Result<bool, RvNo> = try rv_note(mut app.agent.reviews, n, a, text)
+            if done is .Err(no) { fail .Why(rv_why(no)) }
+        }
+        "review.submit" | "review.cancel" => {
+            let submits: bool = cmd == "review.submit"
+            // What the user typed up to now goes with it.
+            if submits {
+                rw_hear(mut app, id, now_ns)
+                if rv_find(app.agent.reviews, id) is .Some(n) && !rd_store(mut app.agent.reviews, n) { fail .Why("${cmd}: ${app.agent.reviews.open[n].desk.refusal}") }
+            }
+            let ended: Result<(), RvNo> = try rw_end(mut app, id, submits, "control", mux, now_ns)
+            if ended is .Err(no) { fail .Why("${cmd}: ${rv_why(no)}") }
+        }
+        _ => {}
+    }
+    .Result(ro_node(app, id, false))
+}
+
+/// The place `args.review.anchor` names, `.None` without one. One in a file of a diff or a folder is for a later kind of review.
+priv fn ro_anchor(said: std.json.DocNode) -> Option<RvAnchor> fails { CaNo } {
+    let .Some(a) = said.get("anchor") else { return .None }
+    if rf_any(a, ["path", "side"]) { fail .Why("path and side are for a diff") }
+    let .Some(lines) = a.get("lines") else { return .Some(RvAnchor {}) }
+    if lines.is_null() { return .Some(RvAnchor {}) }
+    let (.Some(first), .Some(last)) = (ca_u64(lines, "first"), ca_u64(lines, "last")) else { return .None }
+    // 0 is no line; as both ends it would be the whole file.
+    if first == 0u64 { fail .Why("lines ${first}-${last} are outside the file") }
+    .Some(RvAnchor { first, last })
+}
+
+/// The review `id` as the commands answer with it: its draft while it is open, its answer after that.
+priv fn ro_node(app: BtApp, id: str, content: bool) -> str {
+    ca_object(|mut w| {
+        w.field_str("id", id)
+        w.key("review")
+        w.begin_object()
+        if rv_find(app.agent.reviews, id) is .Some(n) {
+            let e: view RvEntry = app.agent.reviews.open[n]
+            ro_head(mut w, "open", e.review, e.draft.revision)
+            w.field_str("kind", e.review.kind)
+            w.key("cards")
+            w.begin_array()
+            w.end_array()
+            w.key("draft")
+            w.begin_object()
+            w.field_u64("revision", e.draft.revision)
+            w.key("notes")
+            w.begin_array()
+            for x in e.draft.notes {
+                w.begin_object()
+                w.key("anchor")
+                w.begin_object()
+                if x.anchor.first > 0u64 {
+                    w.key("lines")
+                    w.begin_object()
+                    w.field_u64("first", x.anchor.first)
+                    w.field_u64("last", x.anchor.last)
+                    w.end_object()
+                }
+                w.end_object()
+                w.field_str("text", x.text)
+                w.end_object()
+            }
+            w.end_array()
+            w.key("replies")
+            w.begin_object()
+            w.end_object()
+            w.end_object()
+            if !e.unsaved.is_empty() { w.field_bool("unsaved", true) }
+            if content && e.text is .Some(t) {
+                w.field_str("content", t.text)
+                w.field_bool("pictures", !t.pictures.is_empty())
+            }
+        } else if rv_answer(app.agent.reviews, id) is .Some(n) {
+            let a: view RvAnswer = app.agent.reviews.answers[n]
+            ro_head(mut w, a.outcome, a.review, a.revision)
+            w.key("answer")
+            ca_raw(mut w, rv_json(a))
+        }
+        w.end_object()
+    })
+}
+
+priv fn ro_head(mut w: std.json.Writer, state: str, r: RvReview, revision: u64) {
+    w.field_str("state", state)
+    w.field_str("id", r.id)
+    w.field_str("title", r.title)
+    w.field_str("path", r.path)
+    w.field_u64("revision", revision)
+    if !r.tag.is_empty() { w.field_str("tag", r.tag) }
+}
+
+/// The open reviews by the id of their session, each as its node in the tree has them, the oldest first.
+priv fn ro_nodes(app: BtApp) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    for e in app.agent.reviews.open {
+        let pane: str = match wk_session(app, e.place.session) { .Some((wi, si)) => rw_side(app.wins[wi].model.tree.sessions[si], e.place.pane), .None => "" }
+        let waiting: bool = rw_shown(app, e.review.id) is .None
+        let node: str = ca_object(|mut w| {
+            w.field_str("id", e.review.id)
+            w.field_str("title", e.review.title)
+            w.field_str("kind", e.review.kind)
+            if !pane.is_empty() { w.field_str("pane", pane) }
+            // The questions without an answer.
+            w.field_u64("open", 0u64)
+            w.field_u64("notes", e.draft.notes.len())
+            if e.place.hidden { w.field_bool("hidden", true) }
+            if waiting { w.field_bool("waiting", true) }
+            if !e.review.tag.is_empty() { w.field_str("tag", e.review.tag) }
+        })
+        out.insert(e.place.session.clone(), match out.get_cloned(e.place.session) { .Some(had) => "${had},${node}", .None => node })
+    }
+    out
+}

@@ -103,6 +103,7 @@ priv fn rw_place(mut app: BtApp, n: u64, mux: view BtMux, now_ns: u64) -> str ne
     let laid: Result<str, str> = pg_lay(mut app, CaAt { wi, i: si }, slot, rw_page(r), percent, TrPoints { wide: place.wide, tall: place.tall }, false, bt_fresh_id(), mux, now_ns, 0u64)
     let why: str = match laid { .Ok(_) => "", .Err(e) => e.clone() }
     if !why.is_empty() {
+        if rv_find(app.agent.reviews, r.id) is .Some(still) { app.agent.reviews.open[still].desk.retry_ns = now_ns + RW_RETRY_NS }
         if aside is .Some(_) && wk_session(app, place.session) is .Some((w, i)) { app.wins[w].model.tree.sessions[i].hud = aside.clone() }
         return why
     }
@@ -165,7 +166,7 @@ priv fn rw_settle(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost }
             if at is .Cover { wi, i, k } { rw_note(mut app, n, wi, i, k) }
             rw_draw(mut app, at, n)
         } else if wk_session(app, place.session) is .Some(_) && now_ns >= app.agent.reviews.open[n].desk.retry_ns {
-            app.agent.reviews.open[n].desk.retry_ns = if rw_place(mut app, n, mux, now_ns).is_empty() { 0u64 } else { now_ns + RW_RETRY_NS }
+            let _ = rw_place(mut app, n, mux, now_ns)
         }
         if rv_find(app.agent.reviews, id) is .Some(now) { rw_changed(mut app, now) }
     }
@@ -251,10 +252,12 @@ priv fn rw_hear(mut app: BtApp, id: str, now_ns: u64) needs { NvSys } {
 priv fn rw_end(mut app: BtApp, id: str, submitted: bool, by: str, mux: view BtMux, now_ns: u64) needs { BtHost } fails { RvNo } {
     let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Refused(rv_missing(app.agent.reviews, id)) }
     let (r, place): (RvReview, RvPlace) = { let e: view RvEntry = app.agent.reviews.open[n]; (e.review.clone(), e.place.clone()) }
+    // A reader of the events hears of the last note before the end.
+    rw_changed(mut app, n)
     rv_end(mut app.agent.reviews, n, submitted, by, bt_wall_ms())?
     let revision: u64 = match rv_answer(app.agent.reviews, id) { .Some(a) => app.agent.reviews.answers[a].revision, .None => 0u64 }
     rw_tell(mut app, "review.ended", r, place, revision, [("outcome", if submitted { "submitted" } else { "cancelled" }), ("by", by.clone())])
-    if rw_shown(app, id) is .Some(at) { pg_close(mut app, at, mux, now_ns) }
+    if rw_shown(app, id) is .Some(at) { pg_close(mut app, at, mux, now_ns); bt_sync_tree(mut app, mux, now_ns) }
 }
 
 /// Esc, Command-W and Cancel in the page of the review `id`: the user cancels it, with a second press when there is something
@@ -283,6 +286,7 @@ priv fn rw_unsaved(mut app: BtApp, uuid: str, now_ns: u64) -> str needs { NvSys,
     for id in ids {
         rw_hear(mut app, id, now_ns)
         let .Some(n) = rv_find(app.agent.reviews, id) else { continue }
+        if rw_shown(app, id) is .Some(.Cover { wi, i, k }) { rw_note(mut app, n, wi, i, k) }
         let stored: bool = rd_store(mut app.agent.reviews, n)
         if stored && !app.agent.reviews.open[n].unsaved.is_empty() { let _ = try rv_save(mut app.agent.reviews, n) }
         rw_changed(mut app, n)
@@ -291,4 +295,38 @@ priv fn rw_unsaved(mut app: BtApp, uuid: str, now_ns: u64) -> str needs { NvSys,
         if !problem.is_empty() { out.push("The last change of the review “${ch_quotable(e.review.title)}” is not saved: ${problem}.") }
     }
     std.text.join(out, "\n")
+}
+
+/// Closes or deletes the window for the user, who is asked once more when a review in it could not be saved.
+priv fn rw_close_window(mut app: BtApp, win_id: u64, how: BtLoses, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let uuid: str = app.wins[wi].model.uuid.clone()
+    let problem: str = if how == .DeleteWindow && lb_windows(app).len() < 2u64 { "" } else { rw_unsaved(mut app, uuid, now_ns) }
+    if !problem.is_empty() { bt_confirm(mut app, wi, .LoseReview(how), 0u64, problem); return }
+    if how == .DeleteWindow { bt_delete_window(mut app, win_id, mux, now_ns) } else { lb_close(mut app, win_id, mux, now_ns) }
+}
+
+/// Quits, unless a review could not be saved: then the user is asked first.
+priv fn rw_quit(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtPaneHost, std.sys.Fs } {
+    let problem: str = rw_unsaved(mut app, "", now_ns)
+    if !problem.is_empty() && bt_pick_quit_owner_idx(app.wins.view_of(), app.focused_win_id) is .Some(wi) {
+        bt_ask_quit(mut app, wi, .LoseReview(.QuitApp), 0u64, problem, mux, now_ns)
+        return
+    }
+    app.quitting = true
+}
+
+/// The user goes on without the change that could not be saved.
+priv fn rw_go_on(mut app: BtApp, win_id: u64, how: BtLoses, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    match how {
+        .QuitApp => app.quitting = true,
+        .CloseWindow => lb_close(mut app, win_id, mux, now_ns),
+        .DeleteWindow => {
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+            let uuid: str = app.wins[wi].model.uuid.clone()
+            if lb_windows(app).len() < 2u64 { bt_set_toast(mut app, win_id, LB_LAST, now_ns); return }
+            lb_close(mut app, win_id, mux, now_ns)
+            lb_forget(mut app, uuid, now_ns)
+        }
+    }
 }
