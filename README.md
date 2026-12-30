@@ -979,10 +979,10 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 |---|---|
 | `j`, `k`, arrows | next and previous line, or the one under the mouse; Space and the page keys go by a screen |
 | Return, a click | write a note on the line, or change the note |
-| `a` | write a note on the line under the mouse, else on the current one |
+| `a` | write a note on the marked line: the one under the mouse, else the current one, or that of the current note |
 | `A` | write a note on the whole file |
 | `n`, `p` | next and previous note |
-| `m`, `s` | the list of the notes; hide or show them |
+| `m`, `s` | the list of the notes, where a pick saves and closes the open note first; hide or show them |
 | ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
 | Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
 
