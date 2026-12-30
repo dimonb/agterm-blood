@@ -600,6 +600,8 @@ static const size_t kHole = 6;
 @property BOOL own;
 /// Whether the last load has come to its end. What the page itself loads later is no part of that.
 @property BOOL ended;
+/// Whether it ended because the page went where it may not. The page can still go somewhere else then.
+@property BOOL refused;
 /// The request that the next files answer, and which one it is. While `saving`, the app saves a picture for it.
 @property(copy) void (^files)(id, NSString *);
 @property uint64_t turn;
@@ -649,7 +651,7 @@ static const NSUInteger kMostAsked = 65536;
 @implementation AgbPage
 /// Tells the app how the load `number` ended: with `why` it failed.
 - (void)end:(NSNumber *)number why:(NSString *)why {
-    if (number.unsignedLongLongValue == self.load) self.ended = YES;
+    if (number.unsignedLongLongValue == self.load) { self.ended = YES; self.refused = NO; }
     if (why) emit(self, @"failed", @{ @"load" : number, @"error" : why });
     else emit(self, @"loaded", @{ @"load" : number });
 }
@@ -796,10 +798,13 @@ static const NSUInteger kMostAsked = 65536;
     BOOL asked = !ok && [self offer:a astray:astray];
     if (astray && a.targetFrame && !frame && !asked) [self end:@(self.load) why:@"a page of another Mac cannot open this Mac's loopback"];
     if (exposed && !frame && !asked) [self end:@(self.load) why:[NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host]];
-    // Sent elsewhere before it showed anything, as by a redirect to another site: there is nothing to stay at.
+    // Sent elsewhere by a redirect or a script while it loads: that load fails, also when an earlier document is still on show.
+    // One whose document goes on loading ends once more, as loaded.
     // Only the site is named: the rest can hold a login, and the reason goes to the Mac that the page is from.
-    if (!ok && !exposed && !astray && !asked && a.targetFrame && !frame && !self.own && !self.ended)
+    if (!ok && !exposed && !astray && !asked && a.targetFrame && !frame && !self.ended && a.navigationType != WKNavigationTypeLinkActivated) {
         [self end:@(self.load) why:[NSString stringWithFormat:@"the page may not go to %@", a.request.URL.host ?: a.request.URL.scheme]];
+        self.refused = YES;
+    }
     done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r
@@ -807,10 +812,14 @@ static const NSUInteger kMostAsked = 65536;
     done(r.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 /// One that the page itself starts belongs to the load it starts under.
-- (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n { number_load(n, load_of(self, n).unsignedLongLongValue); }
+- (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n {
+    number_load(n, load_of(self, n).unsignedLongLongValue);
+    if (self.refused) self.refused = self.ended = NO;
+}
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self end:load_of(self, n) why:nil]; [self report]; }
 /// WebKit broke the load off when the page stopped it, when another one took its place, or when the answer is nothing it can
-/// show, as a file to download (102). The page that is on show then stays, and one that has shown nothing yet failed.
+/// show, as a file to download (102). The page that is on show then stays, also when this was to load it again, and one
+/// that has shown nothing yet failed.
 - (void)failed:(NSError *)e in:(WKNavigation *)n {
     NSNumber *number = load_of(self, n);
     BOOL off = ([e.domain isEqual:NSURLErrorDomain] && e.code == NSURLErrorCancelled) || ([e.domain isEqual:@"WebKitErrorDomain"] && e.code == 102);
