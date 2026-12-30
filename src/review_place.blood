@@ -1,0 +1,371 @@
+/// Over which session or pane a review shows, how it stays there or comes back, and how it ends. As agterm has it in
+/// `ReviewPlaces`, `AppStore+Review` and `ReviewClosing`.
+///
+/// A review waits for its answer over a hidden page, a closed window and a restart. It ends with its session, once that cannot
+/// be reopened with its programs any more, and with its pane. Nobody has to tell it: `rw_settle` goes over the open reviews
+/// at the end of every turn, and before a command that asks for them.
+namespace bterm
+
+/// How long a review that could not be placed waits before the next try.
+priv const RW_RETRY_NS: u64 = 5_000_000_000u64
+/// The least height of a panel that follows its text: a line with its open editor.
+priv const RW_LEAST_PT: f32 = 230.0
+
+/// The page of a review.
+priv fn rw_page(r: RvReview) -> PgPage {
+    let markdown: bool = rv_markdown(r)
+    PgPage {
+        kind: if markdown { .Markdown } else { .Text }, source: r.path.clone(), flags: NV_VIEWER | NV_REVIEW, title: r.title.clone(), review: r.id.clone(),
+        look: VwState { wrap: !markdown },
+    }
+}
+
+/// The review that a page shows, while it is open.
+priv fn rw_of(app: BtApp, at: PgAt) -> Option<u64> {
+    match pg_get(app, at) { .Some(p) if !p.review.is_empty() => rv_find(app.agent.reviews, p.review), _ => .None }
+}
+
+priv fn rw_shown(app: BtApp, id: str) -> Option<PgAt> { pg_where(app, |p| p.review == id) }
+
+/// Whether the overlay of session `i` in this place is a review.
+priv fn rw_holds(s: TrSession, slot: TrSlot) -> bool { tr_cover_in(s, slot) is .Some(k) && s.covers[k].page is .Some(p) && !p.review.is_empty() }
+
+/// Why a page cannot run `cmd`: a review ends by the user or by a script, never by a page. "" when it can.
+priv fn rw_barred(app: BtApp, cmd: str, target: str, args: std.json.DocNode) -> str {
+    if cmd != "session.overlay.close" && cmd != "session.overlay.submit" { return "" }
+    let .Ok(at) = (try ca_resolve(app, false, if target.is_empty() { "active" } else { target.clone() }, ca_str(args, "window"))) else { return "" }
+    let .Ok(slot) = (try ca_slot(app.wins[at.wi].model, at.i, args)) else { return "" }
+    if rw_holds(app.wins[at.wi].model.tree.sessions[at.i], slot) { "${cmd}: a page cannot end a review" } else { "" }
+}
+
+/// Loads the reviewed text into the page `p`, as it was opened. Returns why it could not.
+priv fn rw_load(mut app: BtApp, p: PgPage) -> str needs { NvSys, std.sys.Fs } {
+    let .Some(n) = rv_find(app.agent.reviews, p.review) else { return "the review has ended" }
+    if !rv_has_text(mut app.agent.reviews, n) { return RV_LOST.clone() }
+    let .Some(t) = app.agent.reviews.open[n].text else { return RV_LOST.clone() }
+    let style: str = std.text.concat(std.text.concat(if p.kind == .Markdown { PG_MD_STYLE } else { PG_TEXT_STYLE }, VW_STYLE), std.text.concat(CO_STYLE, RG_STYLE))
+    let body: str = if p.kind == .Markdown { vw_with_pictures(rs_page(t), p.source, t.pictures) } else { vw_lines(t.text, 0u64, 0u64, .Plain, p.source) }
+    // Nothing that a program wrote reaches a server from here.
+    let _ = NvSys.page_load(p.view, p.load, NV_LOAD_SEALED, nv(li_sealed(std.text.concat(style, body))).view_of(), [])
+    ""
+}
+
+// ---- Events
+
+/// Tells of a review, with `more` texts beside what every such event has.
+priv fn rw_tell(mut app: BtApp, kind: str, r: RvReview, place: RvPlace, revision: u64, more: [(str, str)]) needs { std.sys.Clock } {
+    let at: Option<(u64, u64)> = wk_session(app, place.session)
+    let (name, pane): (str, str) = match at {
+        .Some((wi, si)) => (sb_session_label(app.wins[wi].model, app.wins[wi].model.tree.sessions[si]), rw_side(app.wins[wi].model.tree.sessions[si], place.pane)),
+        .None => ("", ""),
+    }
+    let payload: str = ca_object(|mut w| {
+        w.field_str("review", r.id)
+        w.field_str("title", r.title)
+        w.field_u64("revision", revision)
+        if !name.is_empty() { w.field_str("name", name) }
+        if !pane.is_empty() { w.field_str("pane", pane) }
+        for (key, value) in more { w.field_str(key, value) }
+    })
+    match at { .Some((wi, si)) => bt_emit_of(mut app, wi, si, kind, payload), .None => bt_emit(mut app, kind, place.window, "", place.session, payload) }
+}
+
+/// The side of the pane with this id, "" for the whole session.
+priv fn rw_side(s: TrSession, pane: str) -> str {
+    if pane.is_empty() { return "" }
+    match s.panes.find_index(|p| p.id == pane) { .Some(k) => tr_side_name(k), .None => "" }
+}
+
+/// Tells of a draft that is another one than the last event had.
+priv fn rw_changed(mut app: BtApp, n: u64) needs { std.sys.Clock } {
+    let (r, place, revision): (RvReview, RvPlace, u64) = { let e: view RvEntry = app.agent.reviews.open[n]; (e.review.clone(), e.place.clone(), e.draft.revision) }
+    if revision == app.agent.reviews.open[n].desk.heard { return }
+    app.agent.reviews.open[n].desk.heard = revision
+    rw_tell(mut app, "review.changed", r, place, revision, [])
+}
+
+// ---- Its place
+
+/// Shows the open review `n` where it belongs. Returns why it could not.
+priv fn rw_place(mut app: BtApp, n: u64, mux: view BtMux, now_ns: u64) -> str needs { BtHost } {
+    let (r, place): (RvReview, RvPlace) = { let e: view RvEntry = app.agent.reviews.open[n]; (e.review.clone(), e.place.clone()) }
+    let .Some((wi, si)) = wk_session(app, place.session) else { return "no such session" }
+    let slot: TrSlot = if place.pane.is_empty() { .Session } else { match wk_pane(app.wins[wi].model.tree.sessions[si], place.pane) { .Some(p) => .Pane(p), .None => .Nowhere } }
+    let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+    let room: bool = match slot { .Session => true, .Pane(p) => !tr_put_away(s, p), .Nowhere => false }
+    if !room { return "pane not visible" }
+    if tr_cover_in(s, slot) is .Some(k) { return if s.covers[k].hidden { "overlay hidden" } else if place.pane.is_empty() { "overlay already open" } else { "pane overlay already open" } }
+    if aw_at(app.agent, place.session, place.pane) is .Some(_) { return "another Mac shows an overlay there" }
+    let aside: Option<TrHud> = if place.pane.is_empty() { ec_yield(mut app.wins[wi].model.tree.sessions[si]) } else { .None }
+    let percent: u64 = if place.fit { OV_PICTURE_PERCENT } else { place.size_percent }
+    let win_id: u64 = app.wins[wi].model.win_id
+    // With an id of its own it stays also when its text cannot be read: it says so, and the user can cancel it.
+    let laid: Result<str, str> = pg_lay(mut app, CaAt { wi, i: si }, slot, rw_page(r), percent, TrPoints { wide: place.wide, tall: place.tall }, false, bt_fresh_id(), mux, now_ns, 0u64)
+    let why: str = match laid { .Ok(_) => "", .Err(e) => e.clone() }
+    if !why.is_empty() {
+        if rv_find(app.agent.reviews, r.id) is .Some(still) { app.agent.reviews.open[still].desk.retry_ns = now_ns + RW_RETRY_NS }
+        if aside is .Some(_) && wk_session(app, place.session) is .Some((w, i)) { app.wins[w].model.tree.sessions[i].hud = aside.clone() }
+        return why
+    }
+    if place.hidden && rw_shown(app, r.id) is .Some(.Cover { wi: w, i, k }) { bt_hide_cover(mut app.wins[w].model, i, k, true) }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(w) { app.wins[w].model.dirty = true }
+    ""
+}
+
+/// Keeps for its return how the review `n` shows now, in the cover `k`.
+priv fn rw_note(mut app: BtApp, n: u64, wi: u64, si: u64, k: u64) needs { std.sys.Fs } {
+    let was: RvPlace = app.agent.reviews.open[n].place.clone()
+    let c: view TrCover = app.wins[wi].model.tree.sessions[si].covers[k]
+    let sized: bool = c.percent != (if was.fit { OV_PICTURE_PERCENT } else { was.size_percent }) || c.points != TrPoints { wide: was.wide, tall: was.tall }
+    let now: RvPlace = RvPlace { window: app.wins[wi].model.uuid.clone(), hidden: c.hidden, ..was.clone() }
+    // A size that the user or a script gave it counts from then on.
+    if sized { now = RvPlace { size_percent: c.percent, wide: c.points.wide, tall: c.points.tall, fit: false, ..now } }
+    if now == was { return }
+    app.agent.reviews.open[n].place = now
+    rv_save(mut app.agent.reviews, n)
+}
+
+/// Gives the panel of the review at `at` the size of its text, `wide` by `tall` as the page has it.
+priv fn rw_fit(mut app: BtApp, at: PgAt, n: u64, wide: f64, tall: f64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Cover { wi, i, k } = at else { return }
+    let place: RvPlace = app.agent.reviews.open[n].place.clone()
+    if !place.fit || !(wide > 0.0f64 && wide < 10_000.0f64 && tall > 0.0f64) || app.wins[wi].model.tree.sessions[i].covers[k].percent == 0u64 { return }
+    let zoom: f32 = pg_zoom_of(app.cfg, if rv_markdown(app.agent.reviews.open[n].review) { .Markdown } else { .Text })
+    let points: TrPoints = TrPoints { wide: ov_whole(wide.to_f32() * zoom), tall: ov_whole(std.f32.max(std.f32.min(tall.to_f32(), 100_000.0), RW_LEAST_PT) * zoom) }
+    app.agent.reviews.open[n].place = RvPlace { wide: points.wide, tall: points.tall, ..place }
+    app.wins[wi].model.tree.sessions[i].covers[k].points = points
+    let win_id: u64 = app.wins[wi].model.win_id
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+/// Whether the session of a review is in no open window and may still come back to one with what ran in it.
+priv fn rw_waits(app: BtApp, session: str, now_ns: u64) -> bool {
+    if app.agent.unread { return true }
+    for w in app.agent.closed { if w.sessions.any(|s| s.id == session) { return true } }
+    for w in app.agent.restore { if w.sessions.any(|s| s.id == session) { return true } }
+    app.agent.recent.any(|r| rc_live(r, now_ns) && r.saved.sessions.any(|s| s.id == session))
+}
+
+/// Brings the open reviews in step with the sessions: ends those whose place is gone, shows those whose place is free again,
+/// and does what comes with time.
+priv fn rw_settle(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if app.agent.reviews.open.is_empty() || app.quitting { return }
+    let ids: Vec<str> = Vec.new<str>()
+    for e in app.agent.reviews.open { ids.push(e.review.id.clone()) }
+    for id in ids {
+        let .Some(n) = rv_find(app.agent.reviews, id) else { continue }
+        let place: RvPlace = app.agent.reviews.open[n].place.clone()
+        rd_tick(mut app.agent.reviews, n, now_ns)
+        let gone: bool = match wk_session(app, place.session) {
+            .Some((wi, si)) => !place.pane.is_empty() && (wk_pane(app.wins[wi].model.tree.sessions[si], place.pane) is .None),
+            .None => !rw_waits(app, place.session, now_ns),
+        }
+        if gone { rw_drop(mut app, id, "control", mux, now_ns); continue }
+        if rw_shown(app, id) is .Some(at) {
+            if at is .Cover { wi, i, k } { rw_note(mut app, n, wi, i, k) }
+            rw_draw(mut app, at, n)
+            rw_look(mut app, at, n, now_ns)
+        } else if wk_session(app, place.session) is .Some(_) && now_ns >= app.agent.reviews.open[n].desk.retry_ns {
+            let _ = rw_place(mut app, n, mux, now_ns)
+        }
+        if rv_find(app.agent.reviews, id) is .Some(now) { rw_changed(mut app, now) }
+    }
+}
+
+/// When the next of that is, for the wait of the main loop.
+priv fn rw_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for e in app.agent.reviews.open {
+        if rd_due_ns(e) is .Some(at) { out = .Some(std.num.min(out ?? std.u64.MAX, (at.saturating_sub(now_ns) + 999_999u64) / 1_000_000u64)) }
+    }
+    out
+}
+
+// ---- Its page
+
+/// Tells the page of the review `n` what to draw, when that is another thing than it was told last.
+priv fn rw_draw(mut app: BtApp, at: PgAt, n: u64) needs { NvSys } {
+    let .Some(p) = pg_get(app, at) else { return }
+    if p.view == 0u64 || p.note || p.begun != p.load { return }
+    let (state, fresh, fit): (str, bool, bool) = {
+        let e: view RvEntry = app.agent.reviews.open[n]
+        (rd_state(e), e.desk.told_view != p.view || e.desk.told_load != p.load, e.place.fit)
+    }
+    if !fresh && app.agent.reviews.open[n].desk.told == state { return }
+    app.agent.reviews.open[n].desk.told = state.clone()
+    app.agent.reviews.open[n].desk.told_view = p.view
+    app.agent.reviews.open[n].desk.told_load = p.load
+    if fresh { vw_send(mut app, at, "R.start({fit:${fit}})") }
+    vw_send(mut app, at, "R.state(${state})")
+}
+
+/// Takes in what the user did in the page of a review.
+priv fn rw_event(mut app: BtApp, at: PgAt, e: std.json.DocNode, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(n) = rw_of(app, at) else { return }
+    let id: str = app.agent.reviews.open[n].review.id.clone()
+    let editor: u64 = ca_u64(e, "id") ?? 0u64
+    let mine: bool = app.agent.reviews.open[n].desk.editor is .Some(ed) && ed.id == editor
+    if ca_str(e, "text") is .Some(text) { rd_typed(mut app.agent.reviews.open[n], editor, text, now_ns) }
+    let what: str = ca_str(e, "do") ?? ""
+    // `asks` is of a key.
+    if (what == "cancel" || what == "submit") && rw_early(mut app, at, n, !ca_bool(e, "asks"), now_ns) { return }
+    match what {
+        "write" => {
+            let a: RvAnchor = RvAnchor { first: ca_u64(e, "first") ?? 0u64, last: ca_u64(e, "last") ?? 0u64 }
+            let _ = rd_open(mut app.agent.reviews, n, a)
+        }
+        "save" if mine => { let _ = rd_save(mut app.agent.reviews, n) }
+        "undo" if mine => rd_undo(mut app.agent.reviews, n),
+        "delete" if mine => rd_delete(mut app.agent.reviews, n),
+        "key" => app.agent.reviews.open[n].desk.ask = .None,
+        "again" => { rv_save(mut app.agent.reviews, n) }
+        "fit" => rw_fit(mut app, at, n, ca_f64(e, "wide") ?? 0.0f64, ca_f64(e, "tall") ?? 0.0f64, mux, now_ns),
+        "cancel" => rw_cancel(mut app, id, mux, now_ns),
+        "submit" => if rd_submit(mut app.agent.reviews, n, ca_bool(e, "asks"), now_ns) == .Go {
+            let ended: Result<(), RvNo> = try rw_end(mut app, id, true, "user", mux, now_ns)
+            if ended is .Err(no) && rv_find(app.agent.reviews, id) is .Some(still) { app.agent.reviews.open[still].desk.refusal = rv_why(no) }
+        },
+        _ => {},
+    }
+    app.news = true
+}
+
+/// Notes since when the page of the review `n` is in sight, and since when it has the keys. It goes by where the page belongs, as
+/// its view is put there only later. With its text it comes up anew.
+priv fn rw_look(mut app: BtApp, at: PgAt, n: u64, now_ns: u64) {
+    let .Some(p) = pg_get(app, at) else { return }
+    // Text from a script has no time.
+    if now_ns == 0u64 { return }
+    let look: PgLook = pg_look(app, at, p)
+    let desk: view RvDesk = app.agent.reviews.open[n].desk
+    let drawn: bool = !desk.told.is_empty() && desk.told_view == p.view && desk.told_load == p.load
+    let seen: RdSeen = if !look.shown { .No } else if drawn { .Drawn } else { .Bare }
+    let keyed: bool = look.shown && app.wins[pg_win(at)].model.is_focused && (look.keys || p.keys)
+    let (other, turned): (bool, bool) = (seen != desk.seen, keyed != desk.keyed)
+    if other { app.agent.reviews.open[n].desk.seen = seen; app.agent.reviews.open[n].desk.seen_ns = now_ns }
+    if turned { app.agent.reviews.open[n].desk.keyed = keyed; app.agent.reviews.open[n].desk.keyed_ns = now_ns }
+}
+
+/// The user clicked into the page at `at`: who does that has seen it, and the keys after that are for it.
+priv fn rw_clicked(mut app: BtApp, at: PgAt, now_ns: u64) {
+    let .Some(n) = rw_of(app, at) else { return }
+    rw_look(mut app, at, n, now_ns)
+    app.agent.reviews.open[n].desk.keyed_ns = app.agent.reviews.open[n].desk.seen_ns
+}
+
+/// Whether it is too early for a click, or for a key, to be the user's answer: a review comes up without the user, and what was
+/// meant for the terminal under it must not end it. The rule is that of `fr_early`.
+priv fn rw_early(mut app: BtApp, at: PgAt, n: u64, clicked: bool, now_ns: u64) -> bool {
+    rw_look(mut app, at, n, now_ns)
+    let desk: view RvDesk = app.agent.reviews.open[n].desk
+    let unseen: bool = desk.seen != RdSeen.No && desk.seen_ns > 0u64 && dm_elapsed_ns(desk.seen_ns, now_ns) < FR_SETTLE_NS
+    unseen || (!clicked && desk.keyed && desk.keyed_ns > 0u64 && dm_elapsed_ns(desk.keyed_ns, now_ns) < FR_SETTLE_NS)
+}
+
+/// Takes in what is in the open note of the review `id`, which its page may not have told to the end. Returns why it could not.
+priv fn rw_hear(mut app: BtApp, id: str, now_ns: u64) -> str needs { NvSys } {
+    let .Some(n) = rv_find(app.agent.reviews, id) else { return "" }
+    if app.agent.bare_pages || app.agent.reviews.open[n].desk.editor is .None { return "" }
+    let .Some(at) = rw_shown(app, id) else { return "" }
+    // The page of a web process that ended has nothing more to say.
+    if pg_get(app, at) is .Some(p) && p.state is .Failed(_) { return "" }
+    if app.agent.reviews.open[n].desk.told.is_empty() || !(pg_get(app, at) is .Some(p) && p.view == app.agent.reviews.open[n].desk.told_view && p.load == app.agent.reviews.open[n].desk.told_load) { return "" }
+    let said: str = match try vw_run(mut app, at, "R.last()") { .Ok(text) => text.clone(), .Err(.Why(why)) | .Err(.With(why, _)) => return "the text being typed is not saved: ${why}" }
+    // With no note open in the page any more there is nothing to hear.
+    if said.is_empty() { return "" }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(said)
+    let .Ok(doc) = move parsed else { return "the text being typed is not saved: the page could not be read" }
+    if ca_str(doc.root(), "text") is .Some(text) { rd_typed(mut app.agent.reviews.open[n], ca_u64(doc.root(), "id") ?? 0u64, text, now_ns) }
+    ""
+}
+
+// ---- Its end
+
+/// Ends the open review `id` and closes its page. A submit that the disk refuses leaves both as they are.
+priv fn rw_end(mut app: BtApp, id: str, submitted: bool, by: str, mux: view BtMux, now_ns: u64) needs { BtHost } fails { RvNo } {
+    let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Refused(rv_missing(app.agent.reviews, id)) }
+    let (r, place): (RvReview, RvPlace) = { let e: view RvEntry = app.agent.reviews.open[n]; (e.review.clone(), e.place.clone()) }
+    // A reader of the events hears of the last note before the end.
+    rw_changed(mut app, n)
+    rv_end(mut app.agent.reviews, n, submitted, by, bt_wall_ms())?
+    let revision: u64 = match rv_answer(app.agent.reviews, id) { .Some(a) => app.agent.reviews.answers[a].revision, .None => 0u64 }
+    rw_tell(mut app, "review.ended", r, place, revision, [("outcome", if submitted { "submitted" } else { "cancelled" }), ("by", by.clone())])
+    if rw_shown(app, id) is .Some(at) { pg_close(mut app, at, mux, now_ns); bt_sync_tree(mut app, mux, now_ns) }
+}
+
+/// Cancels the review `id`, which nothing refuses. One that has ended by now stays as it is.
+priv fn rw_drop(mut app: BtApp, id: str, by: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if (try rw_end(mut app, id, false, by, mux, now_ns)) is .Err(_) { std.Log.log(.Warn, "agterm", "a review to cancel was gone", [.Str("review", id)]) }
+}
+
+/// Esc, Command-W and Cancel in the page of the review `id`: the user cancels it, with a second press when there is something
+/// to lose.
+priv fn rw_cancel(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(n) = rv_find(app.agent.reviews, id) else { return }
+    app.news = true
+    if rd_cancel(mut app.agent.reviews.open[n], now_ns) == .Go { rw_drop(mut app, id, "user", mux, now_ns); return }
+    // Without its text the page has no button that could ask.
+    if rw_shown(app, id) is .Some(at) && pg_get(app, at) is .Some(p) && p.note && app.agent.reviews.open[n].desk.ask is .Some(a) { pg_toast(mut app, at, a.label, now_ns) }
+}
+
+/// The page at `at` goes by the user's hand. Whether a review took that, which then asks or ends by itself.
+priv fn rw_leaves(mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64) -> bool needs { BtHost } {
+    let .Some(n) = rw_of(app, at) else { return false }
+    let id: str = app.agent.reviews.open[n].review.id.clone()
+    if !rw_early(mut app, at, n, false, now_ns) { rw_cancel(mut app, id, mux, now_ns) }
+    true
+}
+
+/// Saves what is still typed in the reviews of the window `uuid`, or in all of them for "", before it closes or the app quits.
+/// Returns what could not be saved, a line for each.
+priv fn rw_unsaved(mut app: BtApp, uuid: str, now_ns: u64) -> str needs { NvSys, std.sys.Fs, std.sys.Clock } {
+    let (ids, out): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
+    for e in app.agent.reviews.open { if uuid.is_empty() || e.place.window == uuid { ids.push(e.review.id.clone()) } }
+    for id in ids {
+        let unheard: str = rw_hear(mut app, id, now_ns)
+        let .Some(n) = rv_find(app.agent.reviews, id) else { continue }
+        if rw_shown(app, id) is .Some(.Cover { wi, i, k }) { rw_note(mut app, n, wi, i, k) }
+        let stored: bool = rd_store(mut app.agent.reviews, n)
+        if stored && !app.agent.reviews.open[n].unsaved.is_empty() { rv_save(mut app.agent.reviews, n) }
+        rw_changed(mut app, n)
+        let e: view RvEntry = app.agent.reviews.open[n]
+        let problem: str = if !unheard.is_empty() { unheard } else if stored { e.unsaved.clone() } else { e.desk.refusal.clone() }
+        if !problem.is_empty() { out.push("The last change of the review “${ch_quotable(e.review.title)}” is not saved: ${problem}.") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Closes or deletes the window for the user, who is asked once more when a review in it could not be saved.
+priv fn rw_close_window(mut app: BtApp, win_id: u64, how: BtLoses, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let uuid: str = app.wins[wi].model.uuid.clone()
+    let problem: str = if how == .DeleteWindow && lb_windows(app).len() < 2u64 { "" } else { rw_unsaved(mut app, uuid, now_ns) }
+    if !problem.is_empty() { bt_confirm(mut app, wi, .LoseReview(how), 0u64, problem); return }
+    if how == .DeleteWindow { bt_delete_window(mut app, win_id, mux, now_ns) } else { lb_close(mut app, win_id, mux, now_ns) }
+}
+
+/// Quits, unless a review could not be saved: then the user is asked first.
+priv fn rw_quit(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtPaneHost, std.sys.Fs } {
+    let problem: str = rw_unsaved(mut app, "", now_ns)
+    if !problem.is_empty() && bt_pick_quit_owner_idx(app.wins.view_of(), app.focused_win_id) is .Some(wi) {
+        bt_ask_quit(mut app, wi, .LoseReview(.QuitApp), 0u64, problem, mux, now_ns)
+        return
+    }
+    app.quitting = true
+}
+
+/// The user goes on without the change that could not be saved.
+priv fn rw_go_on(mut app: BtApp, win_id: u64, how: BtLoses, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    match how {
+        .QuitApp => app.quitting = true,
+        .CloseWindow => lb_close(mut app, win_id, mux, now_ns),
+        .DeleteWindow => {
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+            let uuid: str = app.wins[wi].model.uuid.clone()
+            if lb_windows(app).len() < 2u64 { bt_set_toast(mut app, win_id, LB_LAST, now_ns); return }
+            lb_close(mut app, win_id, mux, now_ns)
+            lb_forget(mut app, uuid, now_ns)
+        }
+    }
+}
