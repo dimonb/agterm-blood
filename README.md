@@ -194,7 +194,8 @@ the Dock's menu, gives the app folders and an appearance, answers its folder dia
 `compose` and `commit`, and reads the dialog of an install or of the first launch
 (`picked` answers that one: 1 for the skill, 2 for the hooks, 3 for both, 0 for Later) or what went to the browser or Finder,
 which such an instance leaves out.
-Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own.
+Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own. It ends when its state
+directory is deleted, and a click in the Dock that macOS gives to it starts the app itself.
 
 Refused with the reason: `update.check`, since a build from source has no update feed, and the steps of the original's
 own link between Macs, which this app replaces: `zmx.present` `catalog.subscribe`

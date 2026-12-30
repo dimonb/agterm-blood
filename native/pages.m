@@ -771,6 +771,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
 /// The page's strip: its title, where it comes from, dimmed, and that in full for the tooltip.
 void agb_page_label(uint64_t ident, const uint8_t *title, size_t title_len, const uint8_t *source, size_t source_len,
                     const uint8_t *tip, size_t tip_len) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     p.label.stringValue = str(title, title_len);
     // Alone it can be a site, whose end says whose it is.
@@ -782,6 +783,7 @@ void agb_page_label(uint64_t ident, const uint8_t *title, size_t title_len, cons
 
 /// Whether Back and Forward of the strip have somewhere to go. AppKit dims a button that is not enabled.
 void agb_page_steps(uint64_t ident, uint64_t back, uint64_t forward) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     p.back.enabled = back != 0;
     p.forward.enabled = forward != 0;
@@ -789,6 +791,7 @@ void agb_page_steps(uint64_t ident, uint64_t back, uint64_t forward) {
 }
 
 void agb_page_zoom(uint64_t ident, float zoom) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     p.web.pageZoom = zoom;
 }
@@ -860,6 +863,7 @@ static void load_fenced(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
 
 /// `kind` is one of `NV_LOAD_*`. `number` comes back with `loaded` and `failed`.
 uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *grant, size_t grant_len) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     p.load = number;
@@ -909,6 +913,7 @@ static void leave_pointer(AgbPage *p) {
 
 /// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one.
 void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, float strip, uint64_t shown, uint64_t focus) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     NSView *root = p.box.superview;
     if (!root) return;
@@ -929,6 +934,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
 /// After `agb_page_place`: `under` 1 when the page lies behind a floating overlay, which dims it by `dim`; `holes` as in
 /// `AgbBox`, from the top left of the page.
 void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *holes, size_t count) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     if (!p) return;
     p.box.holes = [NSData dataWithBytes:holes length:count * sizeof(float)];
@@ -958,6 +964,7 @@ void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *hole
 
 /// Loads what the page shows now once more, as the load `number`. 0 when there is none, until a first load has got through.
 uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     if (!p.web.backForwardList.currentItem) return 0;
     p.load = number;
@@ -968,6 +975,7 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
 
 /// `op` is one of `NV_DO_*`.
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     switch (op) {
@@ -992,6 +1000,7 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
 }
 
 void agb_page_close(uint64_t ident) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     if (!p) return;
     leave_pointer(p);
@@ -1013,6 +1022,7 @@ void agb_page_close(uint64_t ident) {
 /// Gives a page the picture that was dropped or pasted there, saved at `path`; none when that failed. `turn` is the request it
 /// was for: the page may have gone on meanwhile.
 void agb_page_files(uint64_t ident, uint64_t turn, uint64_t drop, float x, float y, const uint8_t *path, size_t path_len) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     if (!p || p.turn != turn || !p.saving) return;
     p.saving = NO;
@@ -1020,6 +1030,7 @@ void agb_page_files(uint64_t ident, uint64_t turn, uint64_t drop, float x, float
 }
 
 void agb_reply(uint64_t rid, const uint8_t *line, size_t line_len) {
+    AGB_POOL;
     void (^reply)(id, NSString *) = g_replies[@(rid)];
     if (!reply) return;
     [g_replies removeObjectForKey:@(rid)];
@@ -1035,6 +1046,7 @@ static uint64_t g_clear = NV_CLEAR_IDLE;
 /// Starts removing the saved store, which can take WebKit seconds. Returns how many pages keep the store in
 /// use; it starts only at 0.
 uint64_t agb_browser_clear(void) {
+    AGB_POOL;
     uint64_t open = 0;
     for (AgbPage *p in g_pages.objectEnumerator) open += (p.flags & NV_PERSISTENT) != 0;
     if (open) return open;
@@ -1084,18 +1096,24 @@ static uint64_t run_script(AgbPage *p, NSString *js) {
 }
 
 uint64_t agb_page_read(uint64_t ident, uint64_t visible) {
+    AGB_POOL;
     return run_script(g_pages[@(ident)], [NSString stringWithFormat:@"return {page:location.href,title:document.title,%@}",
         visible ? @"text:document.body?document.body.innerText:''" : @"html:document.documentElement.outerHTML"]);
 }
 
-uint64_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return run_script(g_pages[@(ident)], str(js, js_len)); }
+uint64_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) {
+    AGB_POOL;
+    return run_script(g_pages[@(ident)], str(js, js_len));
+}
 
 void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     [p.web callAsyncJavaScript:str(js, js_len) arguments:@{} inFrame:nil inContentWorld:own_world() completionHandler:nil];
 }
 
 uint64_t agb_page_snapshot(uint64_t ident, const uint8_t *path, size_t path_len) {
+    AGB_POOL;
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     __block BOOL done = NO, ok = NO;
@@ -1124,6 +1142,7 @@ uint64_t agb_page_snapshot(uint64_t ident, const uint8_t *path, size_t path_len)
 
 /// Whether the user typed or clicked in a page of the window since the last call.
 uint64_t agb_page_used(uint64_t win) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w || g_used != w) return 0;
     g_used = nil;
