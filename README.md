@@ -47,8 +47,8 @@ State and the socket live in `~/Library/Application Support/agterm-blood`; setti
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
 another file. A second instance on the same directory refuses to start.
 
-`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf` and `restore-denylist.conf` are read from the directory of
-`config.toml` named above, whatever `--config` says. When `XDG_CONFIG_HOME` is set and its directory has none of them, but `~/.config/agterm-blood` has,
+`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf`, `restore-denylist.conf` and `restore-envlist.conf` are read from
+the directory of `config.toml` named above, whatever `--config` says. When `XDG_CONFIG_HOME` is set and its directory has none of them, but `~/.config/agterm-blood` has,
 they are read there. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
 another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
 it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
@@ -593,8 +593,16 @@ ones no pane belongs to. There is no server to restart, so `zmx.reset` is refuse
 After a reboot the shells are gone. A pane shown again then gets a new shell, which runs the line pinned with
 `session.restore`, else the program that was in front when the app last looked: every five minutes and at quit.
 Programs named in `restore-denylist.conf`, one a line, never run again by themselves; without the file these are
-`tmux`, `screen` and `zellij`. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no
-shells and starts the programs again, `none` does neither.
+`tmux`, `screen` and `zellij`. A program gets back the variables named in `restore-envlist.conf`, one a line, with the
+values it was started with; without the file these are `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, so that Claude Code and Codex
+come back with the account they had, also when `session.restart` or the copy of a companion runs them again. The new shell has the
+values in its environment, and its line has only the names: `/bin/sh -c 'export CODEX_HOME="${AGTERM_KEPT_CODEX_HOME?}"; exec "$0" "$@"' codex`. Taken from
+the history into another shell, that stops with an error. The values are not in `tree`, in replies or in errors, but in the state file as plain text, which only you can read, so name no
+variable that has a token. A program is not started again, rather than with another account, when its variables are over 4096
+bytes together or no UTF-8. macOS does not tell the variables of its
+own programs, such as `/usr/bin/vim` and the shell that runs a script, so these come back without them. Names that a shell
+or the loader uses itself, such as `UID`, `PATH` or those with `DYLD_` in front, are left out. Both files are read when the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
+again, `none` does neither.
 
 ## Sessions on other Macs
 

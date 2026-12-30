@@ -63,3 +63,260 @@ test "a restore mode and a pinned command that cannot be saved are not in force 
         }
     }
 }
+
+test "a program runs again with the variables that are kept for it, and its line has none of their values" {
+    let f: RpFront = rpt_front(["claude", "-r"])
+    let line: str = "/bin/sh -c 'export CLAUDE_CONFIG_DIR=\"$${AGTERM_KEPT_CLAUDE_CONFIG_DIR?}\" CODEX_HOME=\"$${AGTERM_KEPT_CODEX_HOME?}\"; exec \"$$0\" \"$$@\"' claude -r"
+    for value in ["", "/Users/me/.claude work", "a'; rm -rf ~; $$(id) `id` \\ \"b", "a\nb\r\u{1b}[0m"] {
+        f.env = ["CLAUDE_CONFIG_DIR=${value}", "CODEX_HOME=/a=b"]
+        assert rp_replayable(f, []) == .Ok(line.clone())
+    }
+    assert rp_replayable(f, ["claude"]) == .Err("claude is on the restore denylist")
+    // Another account than it had is worse than none, and nobody is told the value.
+    f.env = ["CODEX_HOME=/\u{FFFD}"]
+    assert rp_replayable(f, []) == .Err("the foreground program's environment cannot be replayed")
+    f.env = ["CODEX_HOME=${"x".repeat(RP_MAX_LINE)}"]
+    assert rp_replayable(f, []) == .Err("the foreground program's environment is too long to replay (max ${RP_MAX_LINE} bytes)")
+    f.env = Vec.new<str>()
+    assert rp_replayable(f, []) == .Ok("claude -r")
+    // The line itself is no program, also inside of the shell of a pane that was made with it.
+    for argv in [rp_given(["CODEX_HOME=/a"], ["claude"]), ["/opt/bin/fish", "-c", line.clone()]] {
+        f.argv = argv.clone()
+        assert rp_replayable(f, []) == .Err("the pane's own line is in front, not its program")
+    }
+}
+
+test "a new shell has the variables of the line it runs, and of no other" {
+    provide { TsMem } {
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        std.sys.Fs.make_dir_all("/work")?
+        app.agent.restore_launch = "rerun"
+        let pane: PaneId = app.wins[0u64].model.panes[0u64].id
+        let ran: TrAgain = TrAgain { ran: "r", ran_cwd: "/work", ran_env: ["A=1=\n2", "B="], made: "m", made_env: ["C=3"] }
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again = ran.clone()
+        assert rp_env(mut app, 0u64, pane, "") == [("AGTERM_KEPT_A", "1=\n2"), ("AGTERM_KEPT_B", "")]
+        assert rp_env(mut app, 0u64, pane, "m") == [("AGTERM_KEPT_C", "3")] && rp_env(mut app, 0u64, pane, "other").is_empty()
+        // A line that a command left has its own, once.
+        app.agent.run_next = "n"
+        assert rp_env(mut app, 0u64, pane, "").is_empty()
+        app.agent.run_env = ["D=4"]
+        assert rp_env(mut app, 0u64, pane, "") == [("AGTERM_KEPT_D", "4")] && rp_env(mut app, 0u64, pane, "").is_empty()
+        app.agent.run_next = ""
+        // With a pin, or without the directory, the program does not run again.
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again.pinned = true
+        assert rp_env(mut app, 0u64, pane, "").is_empty()
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again = TrAgain { ran_cwd: "/gone", ..ran.clone() }
+        assert rp_env(mut app, 0u64, pane, "").is_empty()
+        // What is forgotten goes with its variables.
+        let again: TrAgain = ran.clone()
+        rp_forget(mut again)
+        rp_unmake(mut again)
+        assert again == TrAgain {}
+    }
+}
+
+test "restore-envlist.conf names the variables, and stands beside the list of programs" {
+    provide { TsMem } {
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.agent.state_dir = "/s"
+        app.agent.config_dir = "/s/config"
+        std.sys.Fs.make_dir_all("/s/config")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env == ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] && app.agent.denied == ["tmux", "screen", "zellij"]
+        std.sys.write_text("/s/config/restore-envlist.conf", "# mine\n\n  KUBECONFIG \n")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env == ["KUBECONFIG"] && app.agent.denied == ["tmux", "screen", "zellij"]
+        // Only names that a shell line can set.
+        std.sys.write_text("/s/config/restore-envlist.conf", "A B\n-S\nTOKEN=x\n1A\n\u{fc}\nUID\nOPTIND\n_\nBASH_ARGV\nPATH\nDYLD_X\nLD_X\nBASH_FUNC_x\nA_1\nBASH_MAX_TIMEOUT_MS\n")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env == ["A_1", "BASH_MAX_TIMEOUT_MS"]
+        std.sys.write_text("/s/config/restore-envlist.conf", "# none\n")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env.is_empty()
+    }
+}
+
+priv fn rpt_run(program: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
+}
+
+/// A shell for the panes that first adds to the file `got` in `dir` the value it has for `AGB_TEST_HOME`. One that `stays`
+/// is in front of the program it runs, as fish and tcsh are.
+priv fn rpt_shell(mut app: BtApp, dir: str, stays: bool = false) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${dir}/sh", "#!/bin/sh\nprintf '<%s>' \"$${AGTERM_KEPT_AGB_TEST_HOME-none}\" >> '${dir}/got'\n${if stays { "" } else { "exec " }}/bin/sh \"$$@\"\nexit\n")?
+    rpt_run("/bin/chmod", ["700", "${dir}/sh"])?
+    app.cfg.term.command = "${dir}/sh"
+    app.cfg.shell_integration = false
+}
+
+test "the shell of a pane is given the values, its line reads them, and what is forgotten is saved no more" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.is_demo = false
+        app.home = dir.clone()
+        app.agent.state_dir = dir.clone()
+        app.agent.restore_launch = "rerun"
+        rpt_shell(mut app, dir)?
+        let value: str = "it's \"$$(id)\" `id` $$HOME\nline 2"
+        let env: Vec<str> = ["AGB_TEST_HOME=${value}"]
+        let pane: PaneId = app.wins[0u64].model.panes[0u64].id
+        let size: vt.GridSize = vt.GridSize { cols: 80u64, rows: 24u64 }
+
+        // The file of a version before had a mode for everybody.
+        let state: str = "${dir}/${AG_STATE_NAME}"
+        std.sys.write_text(state, "{}")?
+        rpt_run("/bin/chmod", ["644", state.clone()])?
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again = TrAgain { ran: "true", ran_cwd: dir.clone(), ran_env: env.clone() }
+        bt_save_state(mut app, 0u64, true)
+        assert std.sys.Fs.read_text(state)?.contains("AGB_TEST_HOME=it's") && std.sys.Fs.stat(state)?.mode & 0o777u16 == 0o600u16
+
+        // A start of the app: the shell is given it once, and the next one of the pane is not.
+        bt_drop_terminal(mut app, 0u64, 0u64, mux)
+        assert bt_spawn_pane(mut app, 1u64, pane, size, dir, "", true, mux, 0u64)
+        assert ts_until(5_000u64) { srt_read("${dir}/got") == "<${value}>" }
+        bt_drop_terminal(mut app, 0u64, 0u64, mux)
+        assert bt_spawn_pane(mut app, 1u64, pane, size, dir, "", true, mux, 0u64)
+        assert ts_until(5_000u64) { srt_read("${dir}/got") == "<${value}><none>" }
+
+        // The line of a pane made with one, as the copy of a companion has it.
+        let made: str = rp_line(rp_given(env.view_of(), ["/bin/sh", "-c", "printf %s \"$$AGB_TEST_HOME\" > ${dir}/out; mv ${dir}/out ${dir}/read"]).view_of())
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again = TrAgain { made: made.clone(), made_env: env.clone() }
+        bt_drop_terminal(mut app, 0u64, 0u64, mux)
+        assert bt_spawn_pane(mut app, 1u64, pane, size, dir, made, true, mux, 0u64)
+        assert ts_until(5_000u64) { srt_read("${dir}/read") == value }
+
+        // Typed, it passes by an alias and a function named like the program, and without the values the program does not run.
+        std.sys.write_text("${dir}/prog", "#!/bin/sh\nprintf '%s' \"$$AGB_TEST_HOME\" >> ${dir}/typed\n")?
+        rpt_run("/bin/chmod", ["700", "${dir}/prog"])?
+        let typed: str = rp_line(rp_given(env.view_of(), ["prog"]).view_of())
+        for (own, given, out) in [("alias prog='AGB_TEST_HOME=/no prog'", true, value.clone()), ("prog() { AGB_TEST_HOME=/no command prog; }", true, value.clone()), (":", false, "")] {
+            std.sys.write_text("${dir}/typed", "")?
+            std.sys.write_text("${dir}/keys", "${own}\n${typed}\n")?
+            let sh: std.sys.Command = std.sys.command("/bin/sh")
+            sh.args = ["${dir}/keys"]
+            let vars: Vec<str> = ["PATH=${dir}:/usr/bin:/bin"]
+            if given { vars.push("AGTERM_KEPT_AGB_TEST_HOME=${value}") }
+            sh.env = .Some(move vars)
+            assert (std.sys.Process.run_status(sh)?.status is .Code { code: 0 }) == given && srt_read("${dir}/typed") == out
+        }
+
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].again = TrAgain { ran: "true", ran_cwd: dir.clone(), ran_env: env.clone() }
+        assert ts_do(mut app, "restore.clear", "", "", mux).contains("\"ok\":true")
+        bt_save_state(mut app, 0u64, true)
+        assert !std.sys.Fs.read_text(state)?.contains("AGB_TEST_HOME")
+    }
+}
+
+/// A program of this Mac's that is none of the system's, whose variables macOS does not tell: a copy of `sleep`.
+priv fn rpt_program(dir: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let at: str = "${dir}/agb-sleep"
+    rpt_run("/bin/cp", ["/bin/sleep", at.clone()])?
+    rpt_run("/usr/bin/codesign", ["--force", "--sign", "-", at.clone()])?
+    at
+}
+
+/// A holder, its shell and `program` in front of that, on a terminal of their own.
+priv fn rpt_held(dir: str, program: str, home: str) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    let inner: str = "set -m; cd '${dir}'; AGB_TEST_HOME=\"${home}\" AGB_TEST_TOKEN=agb-token '${program}' 60; :"
+    pty.Pty.spawn("/bin/sh", ["-c", "/bin/sh -c \"$$0\"; :", inner], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+}
+
+test "a restart of the app, session.restart and the copy of a companion give each program its account back" {
+    if !(std.os.target() is .MacOs) { std.r#test.skip("only macOS tells the variables of a program") }
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let program: str = rpt_program(dir)?
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        let _ = ts_split(mut app, "a")
+        app.is_demo = false
+        app.home = dir.clone()
+        app.agent.state_dir = dir.clone()
+        app.agent.restore_mode = "rerun"
+        app.agent.restore_launch = "rerun"
+        app.agent.kept_env = ["AGB_TEST_HOME"]
+        rpt_shell(mut app, dir)?
+        let homes: [str; 2] = ["/x  it's", "/y"]
+        let left: pty.Pty = rpt_held(dir, program, homes[0u64])?
+        defer { let _ = pty.Pty.kill_and_close(move left) }
+        let right: pty.Pty = rpt_held(dir, program, homes[1u64])?
+        defer { let _ = pty.Pty.kill_and_close(move right) }
+        let holders: [u64; 2] = [pty.Pty.process_id(left).raw().to_u64(), pty.Pty.process_id(right).raw().to_u64()]
+        for k in 0..2u64 {
+            assert ts_until(5_000u64) { rp_front(NvSys.child(holders[k]), []) is .Some(f) && f.argv[0u64] == program }
+            let pi: u64 = ts_pane(app, "a", k)
+            app.wins[0u64].model.panes[pi].running = true
+            app.wins[0u64].model.panes[pi].mux_id = 77u64 + k
+            app.wins[0u64].model.panes[pi].shell = NvSys.child(holders[k])
+            app.wins[0u64].model.panes[pi].holder = holders[k]
+        }
+        let line: str = "/bin/sh -c 'export AGB_TEST_HOME=\"$${AGTERM_KEPT_AGB_TEST_HOME?}\"; exec \"$$0\" \"$$@\"' ${program} 60"
+
+        // What the app notes, saves for this user alone, and gives to the shell of the next run.
+        assert ts_do(mut app, "restore.capture", "", "", mux).contains("\"count\":2")
+        let saved: str = std.sys.Fs.read_text("${dir}/${AG_STATE_NAME}")?
+        assert !saved.contains("agb-token") && std.sys.Fs.stat("${dir}/${AG_STATE_NAME}")?.mode & 0o777u16 == 0o600u16
+        let file: SsFile = std.json.decode<SsFile>(saved)?
+        let kept: Vec<TrAgain> = file.windows[0u64].sessions[0u64].nodes.filter(|n| !n.pane.is_empty()).map(|n| n.again.clone())
+        assert kept.len() == 2u64
+        for k in 0..2u64 {
+            assert kept[k] == TrAgain { ran: line.clone(), ran_cwd: dir.clone(), ran_env: ["AGB_TEST_HOME=${homes[k]}"] }
+            let pane: PaneId = app.wins[0u64].model.panes[ts_pane(app, "a", k)].id
+            assert rp_env(mut app, 0u64, pane, "") == [("AGTERM_KEPT_AGB_TEST_HOME", homes[k].clone())]
+        }
+
+        // The copy runs them, each with its own.
+        let copied: str = ts_do(mut app, "session.companion.duplicate", "a", "", mux)
+        assert copied.contains("\"ok\":true") && !copied.contains("/x  it") && app.agent.run_env.is_empty()
+        for k in 0..2u64 {
+            let own: Vec<str> = ["AGB_TEST_HOME=${homes[k]}"]
+            let again: TrAgain = app.wins[0u64].model.tree.sessions[1u64].panes[k].again.clone()
+            assert again.made == line && again.made_env == own
+            let copy: u64 = app.wins[0u64].model.panes[ts_pane(app, app.wins[0u64].model.tree.sessions[1u64].id, k)].shell
+            assert ts_until(5_000u64) { rp_front(copy, ["AGB_TEST_HOME", "AGB_TEST_TOKEN"]) is .Some(f) && f.argv == [program.clone(), "60"] && f.env == own }
+        }
+
+        // Where the shell stays in front the programs cannot be seen, and both panes start again by what they were made with.
+        rpt_shell(mut app, dir, true)?
+        let first: str = app.wins[0u64].model.tree.sessions[1u64].id.clone()
+        assert ts_do(mut app, "session.companion.duplicate", "a", "", mux).contains("\"ok\":true")
+        let si: u64 = 0u64
+        for i in 0..app.wins[0u64].model.tree.sessions.len() { if app.wins[0u64].model.tree.sessions[i].id != "a" && app.wins[0u64].model.tree.sessions[i].id != first { si = i } }
+        let hidden: str = app.wins[0u64].model.tree.sessions[si].id.clone()
+        for k in 0..2u64 {
+            let shell: u64 = app.wins[0u64].model.panes[ts_pane(app, hidden, k)].shell
+            assert ts_until(5_000u64) { rp_front(shell, []) is .Some(f) && f.argv.contains(line) }
+        }
+        assert ts_do(mut app, "restore.capture", "", "", mux).contains("\"count\":4")
+        for k in 0..2u64 {
+            let pane: PaneId = app.wins[0u64].model.tree.sessions[si].panes[k].pane
+            assert app.wins[0u64].model.tree.sessions[si].panes[k].again.ran.is_empty() && rp_made(app, 0u64, pane) == line
+            assert rp_env(mut app, 0u64, pane, line) == [("AGTERM_KEPT_AGB_TEST_HOME", homes[k].clone())]
+        }
+        assert ts_do(mut app, "session.companion.duplicate", hidden, "", mux).contains("the pane's own line is in front, not its program; nothing was created")
+        // Until both have said what they were given.
+        assert ts_until(5_000u64) { srt_read("${dir}/got").len() == 2u64 * "<${homes[0u64]}><${homes[1u64]}>".len() }
+
+        let told: str = ts_do(mut app, "tree", "", "", mux)
+        assert told.contains("agb-sleep") && !told.contains("/x  it") && !told.contains("agb-token")
+        let was: str = srt_read("${dir}/got")
+        let seen: u64 = 0u64
+        let _ = ts_sent(mux, mut seen)
+        let restarted: str = ts_do(mut app, "session.restart", "a", "\"pane\":\"left\"", mux)
+        assert restarted.contains("; replay requested: ${program} 60\"") && restarted.contains("\"replayedArgv\":[\"${program}\",\"60\"]") && !restarted.contains("AGB_TEST_HOME")
+        assert ts_sent(mux, mut seen).ends_with(":${line}\r") && app.agent.run_env.is_empty()
+        assert ts_until(5_000u64) { srt_read("${dir}/got") == "${was}<${homes[0u64]}>" }
+    }
+}
