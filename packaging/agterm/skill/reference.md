@@ -654,7 +654,8 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   target copying its split axis and ratio, and start another copy of each pane's foreground program in that
   program's working directory; a pane where a shell holds the foreground gets a plain login shell in its
   directory. Each program becomes the pane's creation command, as `session new --command` sets one, so the pane
-  closes when it exits. Every pane is checked before anything is created; a refused pane is named
+  closes when it exits. Claude Code is copied as `claude --resume ID --fork-session`: a conversation of its own that starts as
+  the one that is open. Every pane is checked before anything is created; a refused pane is named
   (`left pane: vim is on the restore denylist; nothing was created`): a denylisted program, an unreadable
   foreground or working directory, unreplayable arguments or one containing a backslash, a program started by a
   name that its own PATH or directory no longer holds, a pane under a visible
@@ -917,6 +918,8 @@ error keeps those names for compatibility.
   the reply carries the requested argv as `restart.replayedArgv`. That is the program as it runs now, not the line that
   started it, so redirections and the rest of a pipeline are not reconstructed, and of its environment only the
   variables named in `restore-envlist.conf` (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file).
+  Claude Code goes on in the conversation it has now: `replayedArgv` is then `claude --resume ID` with its other options, without
+  a first message and without what chose the conversation. The same line is noted for the next launch in rerun mode.
   A replay is refused with nothing changed when a shell holds the pane (the pane's own shell running a
   builtin or a loop included), when the program cannot be read (`sudo`, `top`), when its directory is
   unavailable or when it is in `restore-denylist.conf`; pass `--command` then. In fish and tcsh it is refused too, as is

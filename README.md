@@ -604,6 +604,20 @@ own programs, such as `/usr/bin/vim` and the shell that runs a script, so these 
 or the loader uses itself, such as `UID`, `PATH` or those with `DYLD_` in front, are left out. Both files are read when the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
 again, `none` does neither.
 
+Claude Code comes back to the conversation it had, not to the command it was started with: `claude`, `claude -r` with a pick
+from the list and `claude --resume ID "text"` all run again as `claude --resume` with the id of the conversation that was
+open, also after `/clear` or `/resume`, in the folder of that conversation. Other options stay. What chose the conversation goes
+(`-r`, `-c`, `--session-id`, `--fork-session`, `--from-pr`, `--teleport`, `-w`), and so does a first message: nothing is sent.
+Claude Code goes back by itself to the worktree a conversation is in. `session.restart` does the same, and the copy of a
+companion gets a conversation of its own that starts as this one (`--fork-session`), since two programs in one conversation
+lose each other's messages.
+The app finds the conversation in `sessions/PID.json` in the folder of the account, as Claude Code 2.1.358 writes it. That file is no
+documented interface: when it is missing or looks different, the line runs again as it was started. So it does as long
+as nothing was said in the conversation, though a first message that was sent before a `/clear` is left out; with `claude -p`,
+`claude mcp` and other commands; with an option this app does not know and a word behind it, which may be its value or a message; and
+when `CLAUDE_CONFIG_DIR` is set but missing in your `restore-envlist.conf`. A line pinned with `session.restore` and
+`restore-denylist.conf` win.
+
 ## Sessions on other Macs
 
 A session of another Mac that runs agterm-blood opens here as a row with a cloud: the same shell, shown in both
