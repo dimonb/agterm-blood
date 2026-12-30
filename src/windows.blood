@@ -182,6 +182,9 @@ priv fn bt_overlay_is_confirm_kind(ov: BtOverlay, want: BtConfirmKind) -> bool {
     }
 }
 
+/// Whether the "Don't ask again" box of the question on screen is marked.
+priv fn bt_confirm_always(m: BtWinModel) -> bool { match m.overlay { .Confirm { always, .. } => always, _ => false } }
+
 priv fn bt_any_win_confirming_quit(wins: [BtWin]) -> bool {
     let i: u64 = 0u64
     while i < wins.len() {
@@ -219,28 +222,6 @@ priv fn bt_seen_panes(m: BtWinModel) -> Vec<u64> {
     let out: Vec<u64> = Vec.new<u64>()
     for i in 0..m.panes.len() { if ids.contains(m.panes[i].id) { out.push(i) } }
     move out
-}
-
-priv fn bt_find_pane_by_raw(panes: [BtPaneEntry], raw: u64) -> Option<PaneId> {
-    let i: u64 = 0u64
-    while i < panes.len() {
-        if ly_pane_raw(panes[i].id) == raw {
-            return .Some(panes[i].id)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn bt_find_tab_by_raw(tabs: [LyTab], raw: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < tabs.len() {
-        if ly_tab_raw(tabs[i].id) == raw {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
 }
 
 /// Where the pane is that the worker knows by this number: its window, and its place in `model.panes`. Both are good until
@@ -628,7 +609,7 @@ priv fn bt_pane_state(app: BtApp, wi: u64, pane: PaneId, size: vt.GridSize) -> u
 
 /// Makes `link` the program of a new pane, and returns its number with the worker.
 priv fn bt_add_kept(
-    mut app: BtApp, wi: u64, pane_id: PaneId, move state: ui.terminal.PaneState, move link: HdLink, cwd: str, mux: view BtMux,
+    mut app: BtApp, wi: u64, pane_id: PaneId, move state: ui.terminal.PaneState, move link: HdLink, have: MtHave, cwd: str, mux: view BtMux,
 ) -> u64 needs { BtPaneHost } {
     let name: str = tr_holder(app.wins[wi].model.tree, pane_id)
     let _ = app.agent.meet.dead.remove(name)
@@ -637,12 +618,55 @@ priv fn bt_add_kept(
     app.next_mux_id += 1u64
     let holder: u64 = NvSys.peer_pid(link.wire.raw)
     bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_link(move link) })
-    app.wins[wi].model.panes.push(bt_pane_entry(app.cfg, pane_id, mux_id, move state, cwd, true))
-    app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].holder = holder
-    app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].held = true
+    let entry: BtPaneEntry = bt_pane_entry(app.cfg, pane_id, mux_id, move state, cwd, true)
+    entry.holder = holder
+    entry.held = true
+    entry.have = have
+    app.wins[wi].model.panes.push(move entry)
     mux_id
 }
 
+/// Starts the terminal of `pane`, which the layout has already, at the size it has there. One that cannot start leaves the
+/// layout again. What was `made` for it a moment ago, a session, a pane of one or a cover, goes too, and nobody hears that
+/// it closed; without `made` the session stays in the tree until `bt_drop_closed` tells that it is gone.
+priv fn bt_start_pane(
+    mut app: BtApp, win_id: u64, pane: PaneId, cwd: str, cmd: str, allow_cwd_fallback: bool, mux: view BtMux, now_ns: u64, made: bool = true,
+) -> bool needs { BtHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let .Some(loc) = ly_find_pane(app.wins[wi].model.ws, pane) else { return false }
+    // Its font is known only when the tree has it.
+    bt_adopt_tabs(mut app.wins[wi].model, tr_place_default())
+    if bt_spawn_pane(mut app, win_id, pane, bt_pane_grid(app, wi, loc.tab_idx, pane), cwd, cmd, allow_cwd_fallback, mux, now_ns) { return true }
+    let _ = ly_close_pane(mut app.wins[wi].model.ws, pane)
+    if made { bt_unmake_pane(mut app.wins[wi].model, pane) }
+    false
+}
+
+/// Takes `pane`, which the layout has no more, out of the tree, with its session when that has no tab either. Nothing else
+/// goes: `tr_prune` would also take another session that closed in this turn and is still to be told of.
+priv fn bt_unmake_pane(mut m: BtWinModel, pane: PaneId) {
+    let .Some((si, part)) = tr_spot(m.tree, pane) else { return }
+    let gone: bool = tr_tab_index(m.ws, m.tree.sessions[si].tab) is .None
+    // The tree is the same to others with a cover and without it.
+    if !gone && part is .Cover(k) { let _ = m.tree.sessions[si].covers.try_remove(k); return }
+    if gone { let _ = m.tree.sessions.try_remove(si) } else if part is .Pane(k) { let _ = m.tree.sessions[si].panes.try_remove(k) }
+    tr_touch(mut m.tree)
+}
+
+/// Starts `run` in the first of the directories `starts` where it can, and says in which.
+priv fn bt_open_first(
+    is_demo: bool, run: str, size: vt.GridSize, starts: [str], enable_si: bool, login_shell: bool, env: [(str, str)],
+    mut state: ui.terminal.PaneState, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>,
+) -> Option<(DmTransport, u64)> needs { BtHost } {
+    for i in 0..starts.len() {
+        actions.clear()
+        let mode: DmMode = if is_demo { DmMode.Demo } else { DmMode.Local { command: run.clone() } }
+        if dm_open_transport_in(mode, size, starts[i], enable_si, login_shell, env, mut state, now_ns, mut actions) is .Some(tr) { return .Some((move tr, i)) }
+    }
+    .None
+}
+
+/// Gives `pane` a new terminal of `size`. `bt_start_pane` does it for one that had none.
 priv fn bt_spawn_pane(
     mut app: BtApp,
     win_id: u64,
@@ -655,7 +679,6 @@ priv fn bt_spawn_pane(
     now_ns: u64,
 ) -> bool needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
-    bt_adopt_tabs(mut app.wins[wi].model, tr_place_default())
     let agent_env: Vec<(str, str)> = bt_agent_env(app, wi, pane_id)
     let state: ui.terminal.PaneState = bt_pane_state(app, wi, pane_id, size)
     let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, pane_id)
@@ -675,11 +698,6 @@ priv fn bt_spawn_pane(
         rh_set_retry(mut app.wins[wi].model.tree, pane_id, RhRetry { claimed: retry.lead, ..retry })
     }
     let run: str = if far is .Some((host, name)) { fr_ssh(host, true, fr_attach_words(app.wins[wi].model.tree, pane_id, name)) } else { cmd.clone() }
-    let mode: DmMode = if app.is_demo {
-        DmMode.Demo
-    } else {
-        DmMode.Local { command: run.clone() }
-    }
     let login_shell: bool = !app.is_demo && std.os.target_os() == 1u8
     let enable_si: bool = app.cfg.shell_integration && !app.is_demo
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
@@ -696,53 +714,18 @@ priv fn bt_spawn_pane(
     }
     if move kept is .Some(link) {
         let fresh: bool = link.fresh
-        let mux_id: u64 = bt_add_kept(mut app, wi, pane_id, move state, move link, if fresh { start } else { cwd.clone() }, mux)
-        if !fresh { app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].have = .Coming }
+        let mux_id: u64 = bt_add_kept(mut app, wi, pane_id, move state, move link, if fresh { .All } else { .Coming }, if fresh { start } else { cwd.clone() }, mux)
         if fresh { rp_settle(mut app, wi, pane_id, start, gone); dn_new_shell(mut app, wi, pane_id); bh_say_gone(mut app, win_id, gone, now_ns) }
         rp_replay(mut app, wi, pane_id, mux_id, fresh && cmd.is_empty(), mux, if fresh { gone.clone() } else { "" })
         return true
     }
-    let open_tr: Option<DmTransport> = dm_open_transport_in(
-        mode,
-        size,
-        start,
-        enable_si,
-        login_shell,
-        agent_env.view_of(),
-        mut state,
-        now_ns,
-        mut actions,
-    )
-    let tr: DmTransport = match move open_tr {
-        .Some(t) => move t,
-        .None => {
-            if !allow_cwd_fallback || start.is_empty() || run.len() > 0u64 {
-                return false
-            }
-            if gone.is_empty() { gone = start.clone() }
-            start = if start == app.home { "" } else { app.home.clone() }
-            actions.clear()
-            let retry_mode: DmMode = if app.is_demo {
-                DmMode.Demo
-            } else {
-                DmMode.Local { command: run.clone() }
-            }
-            let retry_tr: Option<DmTransport> = dm_open_transport_in(
-                retry_mode,
-                size,
-                start,
-                enable_si,
-                login_shell,
-                agent_env.view_of(),
-                mut state,
-                now_ns,
-                mut actions,
-            )
-            let .Some(t2) = move retry_tr else {
-                return false
-            }
-            move t2
-        }
+    let starts: Vec<str> = [start.clone()]
+    // A shell that cannot start in its directory starts at home.
+    if allow_cwd_fallback && !start.is_empty() && run.is_empty() { starts.push(if start == app.home { "" } else { app.home.clone() }) }
+    let .Some((tr, at)) = bt_open_first(app.is_demo, run, size, starts.view_of(), enable_si, login_shell, agent_env.view_of(), mut state, now_ns, mut actions) else { return false }
+    if at > 0u64 {
+        if gone.is_empty() { gone = start.clone() }
+        start = starts[at].clone()
     }
     let mux_id: u64 = 0u64
     let is_running: bool = false
@@ -755,9 +738,10 @@ priv fn bt_spawn_pane(
         }
         .Static => {}
     }
-    app.wins[wi].model.panes.push(bt_pane_entry(app.cfg, pane_id, mux_id, move state, start, is_running))
+    let entry: BtPaneEntry = bt_pane_entry(app.cfg, pane_id, mux_id, move state, start, is_running)
+    if is_running { entry.shell = NvSys.child(0u64) }
+    app.wins[wi].model.panes.push(move entry)
     if is_running {
-        app.wins[wi].model.panes[app.wins[wi].model.panes.len() - 1u64].shell = NvSys.child(0u64)
         rp_settle(mut app, wi, pane_id, start, gone)
         rp_replay(mut app, wi, pane_id, mux_id, cmd.is_empty(), mux, gone)
         bh_say_gone(mut app, win_id, gone, now_ns)
@@ -768,25 +752,31 @@ priv fn bt_spawn_pane(
     true
 }
 
-/// Opens a window: the next one of the saved state if there is any, else a new one. With `top` the first session of a new
-/// one is in no workspace.
-priv fn bt_open_window(
-    mut app: BtApp,
-    mux: view BtMux,
-    is_quick: bool,
-    cols: u64,
-    rows: u64,
-    cwd: str,
-    cmd: str,
-    allow_cwd_fallback: bool,
-    now_ns: u64,
+/// The window that `bt_open_window` opens.
+priv struct BtOpen {
+    /// The quick terminal.
+    quick: bool = false,
+    /// Where its first terminal starts, and what runs there: a shell without `cmd`.
+    cwd: str = "",
+    cmd: str = "",
+    /// It opens only when that starts in `cwd`. Else a shell may start at home.
+    strict: bool = false,
+    /// The first session is in no workspace.
     top: bool = false,
-) -> Option<u64> needs { BtHost } {
+    /// A window that was open before comes back with what it had. Only one saved without a session gets a first terminal.
+    saved: Option<SsWindow> = .None,
+}
+
+priv const BT_QUICK_ROWS: u64 = 24u64
+
+/// Opens a window that is not shown yet, and returns its id.
+priv fn bt_open_window(mut app: BtApp, move how: BtOpen, mux: view BtMux, now_ns: u64) -> Option<u64> needs { BtHost } {
+    let BtOpen { quick: is_quick, cwd, cmd, strict, top, saved: snap } = move how
+    let (cols, rows): (u64, u64) = (app.default_cols, if is_quick { BT_QUICK_ROWS } else { app.default_rows })
     let (theme, _, is_dark) = th_now(app)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let init_bar_h: f32 = if !is_quick && top_inset > 0.0 { tb_height(app.cfg.toolbar) } else { 0.0 }
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
-    let snap: Option<SsWindow> = if is_quick { .None } else { bt_take_restore(mut app) }
     let tree: TrTree = bt_initial_tree(app, is_quick, snap, top)
     let side_w: f32 = if tree.sidebar_visible { tree.sidebar_w } else { 0.0 }
     let win_w: f32 = cols.to_f32() * defaults.cell_w + (defaults.pad_x + app.cfg.padding_x) * 2.0 + side_w
@@ -891,10 +881,8 @@ priv fn bt_open_window(
     win.model.reduced = app.reduced
     win.model.system_dark = app.system_dark
     bt_apply_glass(mut win, app.cfg, is_dark, theme)
-    let pane_h: f32 = std.f32.max(1.0, win.model.win_h - init_bar_h)
-    let initial_size: vt.GridSize = metrics.grid_for(std.f32.max(1.0, win.model.win_w - side_w), pane_h)
     app.wins.push(move win)
-    if !bt_restore_layout(mut app, win_id, snap) && !bt_spawn_pane(mut app, win_id, first_pane_id, initial_size, cwd, cmd, allow_cwd_fallback, mux, now_ns) {
+    if !bt_restore_layout(mut app, win_id, snap) && !bt_start_pane(mut app, win_id, first_pane_id, cwd, cmd, !strict, mux, now_ns) {
         let prev_sync: bool = app.hotkey_needs_sync
         bt_close_window_force(mut app, win_id, mux)
         app.hotkey_needs_sync = prev_sync
@@ -919,6 +907,13 @@ priv fn bt_open_window(
     .Some(win_id)
 }
 
+/// The same, and shows it in front.
+priv fn bt_open_shown(mut app: BtApp, move how: BtOpen, mux: view BtMux, now_ns: u64) -> Option<u64> needs { BtHost } {
+    let made: Option<u64> = bt_open_window(mut app, move how, mux, now_ns)
+    if made is .Some(id) && bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { bt_step_present_window(mut app.wins[wi], now_ns, false, true) }
+    made
+}
+
 /// Whether a new window starts outside any workspace: when the session in front does. As in agterm, one of another Mac
 /// does not count.
 priv fn bt_starts_top(app: BtApp) -> bool {
@@ -932,11 +927,7 @@ priv fn bt_starts_top(app: BtApp) -> bool {
 /// Opens a window from a menu or key pressed in `win_id`.
 priv fn bt_new_window(mut app: BtApp, win_id: u64, top: bool, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let cwd: str = bt_focused_cwd(app, win_id)
-    let .Some(new_id) = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, cwd, "", true, now_ns, top) else {
-        bt_set_toast(mut app, win_id, "Failed to open window", now_ns)
-        return
-    }
-    if bt_find_win_idx(app.wins.view_of(), new_id) is .Some(nwi) { bt_step_present_window(mut app.wins[nwi], now_ns, false, true) }
+    if bt_open_shown(mut app, BtOpen { cwd, top }, mux, now_ns) is .None { bt_set_toast(mut app, win_id, "Failed to open window", now_ns) }
 }
 
 /// Puts a window just opened in the Dock, and hands the front to `back`, where it was. The window is shown for it, as
@@ -956,6 +947,16 @@ priv fn bt_park_window(mut app: BtApp, win_id: u64, back: u64, mux: view BtMux, 
     bh_leave_front(mut app, win_id, back, mux, now_ns)
 }
 
+/// Takes the terminal `pi` out of window `wi` and frees what it had: its pictures and its program. A terminal leaves no other
+/// way while the app runs.
+priv fn bt_drop_terminal(mut app: BtApp, wi: u64, pi: u64, mux: view BtMux) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let .Some(entry) = app.wins[wi].model.panes.try_remove(pi) else { return }
+    let BtPaneEntry { state, mux_id, .. } = move entry
+    state.release_gpu_media(mut app.wins[wi].sh)
+    bt_remove_pty(mut app, mux_id, mux)
+}
+
+/// Closes the window with all in it. It tells nobody of its sessions: `lb_close` and `bt_after_gone` do.
 priv fn bt_close_window_force(
     mut app: BtApp,
     win_id: u64,
@@ -974,25 +975,11 @@ priv fn bt_close_window_force(
     pk_lose(mut app, wi)
     bt_ask_end_all(mut app, wi)
     wv_window_gone(mut app, wi)
-    let removed_mux: Vec<u64> = Vec.new<u64>()
-    match app.wins.try_remove(wi) {
-        .Some(win) => {
-            let BtWin { sh, scene, model, .. } = move win
-            let i: u64 = 0u64
-            while i < model.panes.len() {
-                if model.panes[i].mux_id != 0u64 {
-                    removed_mux.push(model.panes[i].mux_id)
-                }
-                model.panes[i].state.release_gpu_media(mut sh)
-                i += 1u64
-            }
-            scene.close()
-            sh.close()
-        }
-        .None => {}
-    }
-    for mid in removed_mux {
-        bt_remove_pty(mut app, mid, mux)
+    while !app.wins[wi].model.panes.is_empty() { bt_drop_terminal(mut app, wi, 0u64, mux) }
+    if app.wins.try_remove(wi) is .Some(win) {
+        let BtWin { sh, scene, .. } = move win
+        scene.close()
+        sh.close()
     }
     // The one of keymap.conf moves to another window, but does not keep the app running without one.
     let only_keymap: bool = app.cfg.quick_terminal_hotkey.trim().is_empty() && !app.keymap.hotkey.is_empty()
@@ -1033,67 +1020,48 @@ priv fn bt_close_pane_force(
     // A pane takes the overlay over it along.
     if ly_over(app.wins[wi].model.ws, pane_id) is .Some(front) { bt_close_pane_force(mut app, win_id, front, mux, now_ns) }
     bt_clear_win_pointer_state(mut app.wins[wi])
-    let removed: Option<BtPaneEntry> = if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
-        app.wins[wi].model.panes.try_remove(pi)
-    } else {
-        .None
-    }
-    let mux_id: u64 = 0u64
-    if move removed is .Some(entry) {
-        let BtPaneEntry { state, mux_id: mid, .. } = move entry
-        mux_id = mid
-        state.release_gpu_media(mut app.wins[wi].sh)
-    }
-    if mux_id != 0u64 {
-        bt_remove_pty(mut app, mux_id, mux)
-    }
+    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) { bt_drop_terminal(mut app, wi, pi, mux) }
     let on: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
     let own: Option<TabId> = match ly_find_pane(app.wins[wi].model.ws, pane_id) { .Some(loc) => .Some(app.wins[wi].model.ws.tabs[loc.tab_idx].id), .None => .None }
     let _ = ly_close_pane(mut app.wins[wi].model.ws, pane_id)
     bt_after_close(mut app.wins[wi].model, on)
     if own is .Some(tab) && tr_tab_index(app.wins[wi].model.ws, tab) is .None {
-        for t in bt_cover_tabs(app.wins[wi].model.tree, tab) {
-            let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-            if tr_tab_index(app.wins[at].model.ws, t) is .Some(ti) { bt_close_tab_only(mut app, win_id, ti, mux, now_ns) }
-        }
-        let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-        wi = at
+        let over: Vec<TabId> = bt_cover_tabs(app.wins[wi].model.tree, tab)
+        bt_close_tabs(mut app, win_id, over.view_of(), mux, now_ns)
     }
-    if ly_is_empty(app.wins[wi].model.ws) {
-        bt_close_window_force(mut app, win_id, mux)
-    } else {
-        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
-    }
+    bt_after_gone(mut app, win_id, mux, now_ns)
 }
 
+/// Something in the window has closed: lays out what is left, or closes the window that has nothing left. Its last sessions
+/// are told of first, as no turn finds them later.
+priv fn bt_after_gone(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !ly_is_empty(app.wins[wi].model.ws) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false); return }
+    bt_drop_closed(mut app, wi)
+    bt_emit(mut app, "tree.changed", app.wins[wi].model.uuid.clone(), "", "", "{}")
+    bt_close_window_force(mut app, win_id, mux)
+}
+
+/// Closes the tab as the user does: its session can come back, and takes its companions along.
 priv fn bt_close_tab_force(
     mut app: BtApp,
     win_id: u64,
-    tab_idx: u64,
+    tab: TabId,
     mux: view BtMux,
     now_ns: u64,
 ) needs { BtPaneHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if tr_tab_index(app.wins[wi].model.ws, tab) is .None { return }
     bt_clear_win_pointer_state(mut app.wins[wi])
-    // A closed session takes its companions along; one whose shell exits comes here for its tab only.
-    if tab_idx < app.wins[wi].model.ws.tabs.len() && tr_find_tab(app.wins[wi].model.tree, app.wins[wi].model.ws.tabs[tab_idx].id) is .Some(si) {
-        let own: TabId = app.wins[wi].model.ws.tabs[tab_idx].id
-        if app.wins[wi].model.tree.sessions[si].tab == own && app.wins[wi].model.tree.sessions[si].parent.is_empty() {
-            rc_capture(mut app, wi, si, now_ns)
-            let under: Vec<TabId> = Vec.new<TabId>()
-            for k in si + 1u64..tr_family_end(app.wins[wi].model.tree, si) { under.push(app.wins[wi].model.tree.sessions[k].tab) }
-            for tab in under {
-                let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-                if tr_tab_index(app.wins[at].model.ws, tab) is .Some(ti) { bt_close_tab_only(mut app, win_id, ti, mux, now_ns) }
-            }
-            let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-            let .Some(ti) = tr_tab_index(app.wins[at].model.ws, own) else { return }
-            bt_close_tab_only(mut app, win_id, ti, mux, now_ns)
-            return
+    let tabs: Vec<TabId> = Vec.new<TabId>()
+    if tr_find_tab(app.wins[wi].model.tree, tab) is .Some(si) && app.wins[wi].model.tree.sessions[si].tab == tab {
+        rc_capture(mut app, wi, si, now_ns)
+        if app.wins[wi].model.tree.sessions[si].parent.is_empty() {
+            for k in si + 1u64..tr_family_end(app.wins[wi].model.tree, si) { tabs.push(app.wins[wi].model.tree.sessions[k].tab) }
         }
-        if app.wins[wi].model.tree.sessions[si].tab == own { rc_capture(mut app, wi, si, now_ns) }
     }
-    bt_close_tab_only(mut app, win_id, tab_idx, mux, now_ns)
+    tabs.push(tab)
+    bt_close_tabs(mut app, win_id, tabs.view_of(), mux, now_ns)
 }
 
 /// The tabs of the scratch terminal and the overlay of the session whose own tab is `own`: they go with it.
@@ -1103,44 +1071,29 @@ priv fn bt_cover_tabs(t: TrTree, own: TabId) -> Vec<TabId> {
     out
 }
 
+/// Closes tabs of a window, each with what lies over it and nothing else.
+priv fn bt_close_tabs(mut app: BtApp, win_id: u64, tabs: [TabId], mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    for tab in tabs { bt_close_tab_only(mut app, win_id, tab, mux, now_ns) }
+}
+
+/// Closes one. A tab, or a window, that is gone already is no error.
 priv fn bt_close_tab_only(
     mut app: BtApp,
     win_id: u64,
-    tab_idx: u64,
+    tab: TabId,
     mux: view BtMux,
     now_ns: u64,
 ) needs { BtPaneHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(at) = tr_tab_index(app.wins[wi].model.ws, tab) else { return }
     let on: Option<u64> = tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws)
-    let over: Vec<TabId> = if tab_idx < app.wins[wi].model.ws.tabs.len() { bt_cover_tabs(app.wins[wi].model.tree, app.wins[wi].model.ws.tabs[tab_idx].id) } else { Vec.new<TabId>() }
-    let pane_ids: Vec<PaneId> = ly_close_tab(mut app.wins[wi].model.ws, tab_idx)
+    let panes: Vec<PaneId> = ly_close_tab(mut app.wins[wi].model.ws, at)
     bt_after_close(mut app.wins[wi].model, on)
-    for tab in over {
-        if tr_tab_index(app.wins[wi].model.ws, tab) is .Some(ti) { for p in ly_close_tab(mut app.wins[wi].model.ws, ti) { pane_ids.push(p) } }
+    for over in bt_cover_tabs(app.wins[wi].model.tree, tab) {
+        if tr_tab_index(app.wins[wi].model.ws, over) is .Some(ti) { for p in ly_close_tab(mut app.wins[wi].model.ws, ti) { panes.push(p) } }
     }
-    let mux_ids: Vec<u64> = Vec.new<u64>()
-    for pid in pane_ids {
-        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
-            match app.wins[wi].model.panes.try_remove(pi) {
-                .Some(entry) => {
-                    let BtPaneEntry { state, mux_id, .. } = move entry
-                    if mux_id != 0u64 {
-                        mux_ids.push(mux_id)
-                    }
-                    state.release_gpu_media(mut app.wins[wi].sh)
-                }
-                .None => {}
-            }
-        }
-    }
-    for mid in mux_ids {
-        bt_remove_pty(mut app, mid, mux)
-    }
-    if ly_is_empty(app.wins[wi].model.ws) {
-        bt_close_window_force(mut app, win_id, mux)
-    } else {
-        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
-    }
+    for p in panes { if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), p) is .Some(pi) { bt_drop_terminal(mut app, wi, pi, mux) } }
+    bt_after_gone(mut app, win_id, mux, now_ns)
 }
 
 priv fn bt_close_all(mut app: BtApp, mux: view BtMux) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
@@ -1158,11 +1111,9 @@ priv fn bt_close_all(mut app: BtApp, mux: view BtMux) needs { ui.WindowHost, pty
     }
 }
 
-priv fn bt_count_running_in_tab(m: BtWinModel, tab_idx: u64) -> u64 {
-    if tab_idx >= m.ws.tabs.len() {
-        return 0u64
-    }
-    let pids: Vec<PaneId> = ly_tab_terminals(m.ws.tabs[tab_idx])
+priv fn bt_count_running_in_tab(m: BtWinModel, tab: TabId) -> u64 {
+    let .Some(at) = tr_tab_index(m.ws, tab) else { return 0u64 }
+    let pids: Vec<PaneId> = ly_tab_terminals(m.ws.tabs[at])
     let count: u64 = 0u64
     for pid in pids {
         if bt_find_pane_idx(m.panes.view_of(), pid) is .Some(pi) {
@@ -1238,12 +1189,7 @@ priv fn bt_request_close_pane(
         }
     }
     if need_confirm {
-        bt_clear_win_pointer_state(mut app.wins[wi])
-        ov_open(mut app, wi, .Confirm {
-            kind: BtConfirmKind.ClosePane(ly_pane_raw(pane_id)),
-            running_count: 1u64,
-            title,
-        })
+        bt_confirm(mut app, wi, .ClosePane(pane_id), 1u64, title)
     } else {
         bt_close_pane_force(mut app, win_id, pane_id, mux, now_ns)
     }
@@ -1252,30 +1198,28 @@ priv fn bt_request_close_pane(
 priv fn bt_request_close_tab(
     mut app: BtApp,
     win_id: u64,
-    tab_idx: u64,
+    tab: TabId,
     mux: view BtMux,
     now_ns: u64,
 ) needs { BtPaneHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    if tab_idx >= app.wins[wi].model.ws.tabs.len() {
-        return
-    }
+    let .Some(at) = tr_tab_index(app.wins[wi].model.ws, tab) else { return }
     if mi_of(app, wi) is .Some(_) {
-        for s in app.wins[wi].model.tree.sessions { if s.tab == app.wins[wi].model.ws.tabs[tab_idx].id { mi_todo(mut app, wi, "session.detach", s.id, []); return } }
+        for s in app.wins[wi].model.tree.sessions { if s.tab == tab { mi_todo(mut app, wi, "session.detach", s.id, []); return } }
     }
-    let running: u64 = bt_count_running_in_tab(app.wins[wi].model, tab_idx)
+    let running: u64 = bt_count_running_in_tab(app.wins[wi].model, tab)
     if app.cfg.confirm_close && running > 0u64 {
-        let tab_raw: u64 = ly_tab_raw(app.wins[wi].model.ws.tabs[tab_idx].id)
-        let title: str = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab_idx], tab_idx)
-        bt_clear_win_pointer_state(mut app.wins[wi])
-        ov_open(mut app, wi, .Confirm {
-            kind: BtConfirmKind.CloseTab(tab_raw),
-            running_count: running,
-            title,
-        })
+        let title: str = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[at], at)
+        bt_confirm(mut app, wi, .CloseTab(tab), running, title)
     } else {
-        bt_close_tab_force(mut app, win_id, tab_idx, mux, now_ns)
+        bt_close_tab_force(mut app, win_id, tab, mux, now_ns)
     }
+}
+
+/// Puts a question on screen, in the place of what else lay over the window. What is held with the pointer is let go.
+priv fn bt_confirm(mut app: BtApp, wi: u64, move kind: BtConfirmKind, running_count: u64, title: str, shells_stay: bool = false) needs { ui.WindowHost } {
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    ov_open(mut app, wi, .Confirm { kind, running_count, title: title.clone(), shells_stay })
 }
 
 /// Asks before window `wi` goes, for as long as `confirm_close` is on and it holds sessions, running or not. Whether it
@@ -1286,9 +1230,7 @@ priv fn bt_ask_window_gone(mut app: BtApp, wi: u64, move kind: BtConfirmKind) ->
     let held: u64 = if own > 0u64 { own } else { bt_count_running_in_win(app.wins[wi].model) }
     if !app.cfg.confirm_close || held == 0u64 { return false }
     let title: str = dm_sanitize_title(tb_window_name(app.wins[wi].model))
-    bt_clear_win_pointer_state(mut app.wins[wi])
-    app.wins[wi].model.shells_stay = !app.agent.holder.is_empty()
-    ov_open(mut app, wi, .Confirm { kind, running_count: held, title })
+    bt_confirm(mut app, wi, move kind, held, title, !app.agent.holder.is_empty())
     true
 }
 
@@ -1364,13 +1306,7 @@ priv fn bt_request_quit(
     let owner_id: u64 = app.wins[wi].model.win_id
     let owner_is_quick: bool = app.wins[wi].model.is_quick
     let owner_visible: bool = app.wins[wi].visible
-    bt_clear_win_pointer_state(mut app.wins[wi])
-    app.wins[wi].model.confirm_always = false
-    ov_open(mut app, wi, .Confirm {
-        kind: BtConfirmKind.QuitApp,
-        running_count: running,
-        title: "",
-    })
+    bt_confirm(mut app, wi, .QuitApp, running, "")
     if !owner_visible && !app.is_headless {
         if owner_is_quick {
             bt_show_quick_terminal(mut app, owner_id, mux, now_ns)
@@ -1473,7 +1409,7 @@ priv fn bt_toggle_quick_terminal(
         return
     }
     if !qk_barred(app).is_empty() { return }
-    if bt_open_window(mut app, mux, true, app.default_cols, 24u64, qk_cwd(app), "", true, now_ns) is .Some(qid) {
+    if bt_open_window(mut app, BtOpen { quick: true, cwd: qk_cwd(app) }, mux, now_ns) is .Some(qid) {
         bt_show_quick_terminal(mut app, qid, mux, now_ns)
     }
 }
@@ -1555,7 +1491,7 @@ priv fn bt_sync_hotkey(
             return
         }
     } else {
-        target_id_opt = bt_open_window(mut app, mux, true, app.default_cols, 24u64, qk_cwd(app), "", true, now_ns)
+        target_id_opt = bt_open_window(mut app, BtOpen { quick: true, cwd: qk_cwd(app) }, mux, now_ns)
         app.hotkey_needs_sync = false
         created_quick = target_id_opt is .Some(_)
     }
@@ -1657,25 +1593,7 @@ priv fn bt_split_into(
         if app.wins[wi].model.tree.sessions[si].covers[k].base is .None { return }
     }
     let .Some(new_pane) = ly_split(mut app.wins[wi].model.ws, dir) else { return }
-    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-    let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
-    let rect: LyRect = bounds
-    let i: u64 = 0u64
-    while i < res.panes.len() {
-        if res.panes[i].pane == new_pane {
-            rect = res.panes[i].rect
-            break
-        }
-        i += 1u64
-    }
-    // It gets the size of the session's first pane, but is none of its panes yet.
-    let own: f32 = match bt_find_pane_session(app.wins[wi].model, new_pane) { .Some((si, _)) => fz_first(app.wins[wi].model.tree.sessions[si]), .None => 0.0 }
-    let metrics: ui.terminal.CellMetrics = bt_metrics_at(app.wins[wi].sh, app.cfg, if own > 0.0 { own } else { fz_base(app.cfg) }, app.wins[wi].reg_face, app.is_headless)
-    let size: vt.GridSize = metrics.grid_for(rect.w, rect.h)
-    if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, cmd, cmd.is_empty(), mux, now_ns) {
-        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
-            let _ = ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
-        }
+    if !bt_start_pane(mut app, win_id, new_pane, cwd, cmd, cmd.is_empty(), mux, now_ns) {
         bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
         return
     }
