@@ -542,7 +542,8 @@ goes on showing it and alerting there, and needs no connection for it.
 ## Shells outlive the app
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
-when the app quits, crashes or is replaced, and the next start finds it again with its history.
+when the app quits, crashes or is replaced, and the next start finds it again with its history: as many lines as
+`scrollback_lines` says, however wide the window is, up to 1 GiB for a terminal. A holder packs old history a few seconds after it was written.
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
 A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
