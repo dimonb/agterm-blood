@@ -216,11 +216,11 @@ def same(what, got, want):
 class File(Page):
     """A page of a file. The app looks at the disk whether it is one, and reads it from its files in memory."""
 
-    def __init__(self, app, browser, text, name, **more):
+    def __init__(self, app, browser, text, name, follow=False, **more):
         name = os.path.join(app.home, name)
         with open(name, "w") as f:
             f.write(text)
-        super().__init__(app, browser, name, text, "session.overlay.open", {"textFile": name}, **more)
+        super().__init__(app, browser, name, text, "session.overlay.open", {"textFile": name, **({"followFile": True} if follow else {})}, **more)
 
     def close(self):
         self.app.ask(cmd=json.dumps({"cmd": "session.overlay.close", "target": SESSION, "args": {}}))
@@ -1367,6 +1367,154 @@ def lines_that_do_not_wrap_stay_while_the_edge_of_the_tree_is_dragged(open):
     same("where it was", (p.js("scrollY"), p.js(CHANGE)), (before, ["a.c 150 old", "a.c 150 new"]))
     p.key("[")
     same("the keys go on", p.js(CHANGE), ["a.c 90 old", "a.c 90 new"])
+
+
+WORDS = "word " * 60
+# The first block in view under the bar, and the letter at the top of the view.
+UPPER = """(() => {
+  const e = [...document.querySelectorAll('pre.agv > i,h2,p,li')].find(e => e.getBoundingClientRect().bottom > 32)
+  return [e.textContent.slice(0, 10), document.caretRangeFromPoint(200, 34)?.startOffset] })()"""
+
+
+def scrolled(p, y):
+    """As by the user: what the page did itself is over by then."""
+    p.tab.wait_for_timeout(250)
+    p.js(f"scrollTo(0, {y})")
+    p.settle()
+
+
+def widths(p, *all, height=600):
+    """The web view at each of these widths, as while an edge is dragged, and then as at first."""
+    for width in (*all, 824):
+        p.tab.set_viewport_size({"width": width, "height": height})
+        p.settle()
+        yield width
+
+
+def stays(p, what, at, *all):
+    """Something is still in view at each width, and where it was at the end."""
+    top = f"document.querySelector({json.dumps(at)}).getBoundingClientRect().top"
+    before = p.js(top)
+    for width in widths(p, *all):
+        same(f"{what} in view at {width}", p.js(f"{top} >= 30 && document.querySelector({json.dumps(at)}).getBoundingClientRect().bottom <= innerHeight"), True)
+    assert abs(p.js(top) - before) <= 1, f"{what} went from {before} to {p.js(top)}"
+
+
+@case
+def wrapped_lines_keep_their_place_at_another_width(open):
+    p = open("".join(f"{n:04} {WORDS}\n" for n in range(1, 301)), "try.txt", page=File)
+    p.key("w")
+    scrolled(p, 9020)
+    line, letter = p.js(UPPER)
+    assert letter > 60, "the view starts inside a line"
+    for width in widths(p, 700, 520, 400, 1100):
+        now = p.js(UPPER)
+        # The letter is in the first row, which starts at most a row's length before it.
+        assert now[0] == line and letter - 160 < now[1] <= letter, (width, now)
+    same("back where it was", p.js("scrollY"), 9020)
+    scrolled(p, 0)
+    same("the top stays the top", [p.js("scrollY") for _ in widths(p, 520, 1100)], [0, 0, 0])
+    scrolled(p, "1e6")
+    end = p.js("scrollY")
+    list(widths(p, 1100, 520))
+    same("from the end, though a wide page ends sooner", p.js("scrollY"), end)
+
+
+@case
+def a_markdown_page_keeps_its_place_at_another_width(open):
+    p = open("".join(f"## Part {n}\n\n{n}: {WORDS}\n\n- {WORDS}\n- two\n\n> {WORDS}\n\n" for n in range(100, 160)), "/try.md")
+    for at, into in (("h2", 5), ("p", 25), ("li", 25), ("blockquote p", 25)):
+        scrolled(p, f"scrollY + Math.round([...document.querySelectorAll('{at}')].findLast(e => e.textContent.trim() && !e.closest('div.agv') && e.compareDocumentPosition(document.querySelectorAll('h2')[30]) & 4).getBoundingClientRect().top) - 30 + {into}")
+        (line, _), y = p.js(UPPER), p.js("scrollY")
+        assert y > 2000, (at, y)
+        same(f"the block that starts with {at}", [p.js(UPPER)[0] for _ in widths(p, 600, 420)], [line] * 3)
+        same("back where it was", p.js("scrollY"), y)
+    same("a heading", p.js("V.go('Part 140')").get("error"), None)
+    p.settle()
+    p.js("V.pin.id = 'pin'")
+    stays(p, "the heading", "#pin", 600, 420)
+
+
+@case
+def what_was_asked_for_stays_in_view_at_another_width(open):
+    p = open("".join(f"{n:04} {WORDS}\n" for n in range(1, 301)))
+    p.key("/")
+    p.type("0150")
+    p.tab.wait_for_timeout(200)
+    p.key("Enter")
+    seen = "(() => { const b = V.hit(0).getBoundingClientRect(); return b.top >= 30 && b.bottom <= innerHeight })()"
+    same("the match", [p.js(seen) for _ in widths(p, 600, 420, 360)], [True] * 4)
+    # Once the user scrolls, it is what they read that stays.
+    scrolled(p, p.js("scrollY") + 260)
+    line = p.js(UPPER)[0]
+    same("the first line", [p.js(UPPER)[0] for _ in widths(p, 600, 420)], [line] * 3)
+    p.key("Escape")
+    p.note(200, "why?")
+    p.click("button[title^='Your notes']")
+    p.click(".agv-row")
+    stays(p, "the note", ".agv-item", 600, 420)
+
+
+@case
+def a_low_view_shows_what_was_asked_for(open):
+    p = open("".join(f"{n:04} {WORDS}\n" for n in range(1, 301)))
+    p.note(200, "why?")
+    p.click("button[title^='Your notes']")
+    p.click(".agv-row")
+    for width in widths(p, 600, 420, height=240):
+        p.spot(".agv-item")
+
+
+def changed(p):
+    """Goes to a change on a page of wrapped lines, then away from it."""
+    p.key("]")
+    p.js("document.querySelectorAll('i[data-on]')[0].id = 'here'")
+    stays(p, "the change", "#here", 600, 420)
+    scrolled(p, p.js("scrollY") + 333)
+    number = "[...document.querySelectorAll('section:not([hidden]) i:not(.agv-cut)')].find(e => e.getBoundingClientRect().bottom > 32).dataset.l"
+    line = p.js(number)
+    same("the first line", [p.js(number) for _ in widths(p, 600, 420)], [line] * 3)
+
+
+@case
+def a_reviewed_diff_keeps_its_place_at_another_width(open):
+    changed(diff(open, ("a.c " + WORDS, 90, [20, 40, 60])))
+
+
+@case
+def the_changes_of_a_file_keep_their_place_at_another_width(open):
+    p = changes(open, "a.c " + WORDS, 90, [20, 40, 60])
+    p.key("w")
+    changed(p)
+
+
+@case
+def a_page_as_it_looks_keeps_its_place_at_another_width(open):
+    p = drawn(open, "".join(f"<p id=p{n}>{n} {WORDS}</p>\n" for n in range(100, 200)))
+    p.tab.mouse.move(400, 300)
+    p.tab.mouse.wheel(0, 3010)
+    p.settle()
+    first = "[...f.querySelectorAll('p')].find(e => e.getBoundingClientRect().bottom > 2).id"
+    line, y = inside(p, first), p.js("V.y()")
+    assert y > 2000, y
+    same("the first block", [inside(p, first) for _ in widths(p, 600, 420)], [line] * 3)
+    same("back where it was", p.js("V.y()"), y)
+    p.js("V.to(0)")
+    p.settle()
+    same("the top stays the top", [p.js("V.y()") for _ in widths(p, 600, 420)], [0, 0, 0])
+
+
+@case
+def a_followed_log_stays_at_its_end_at_another_width(open):
+    p = open("".join(f"{n:04} {WORDS}\n" for n in range(1, 301)), "try.log", page=File, follow=True)
+    p.key("w")
+    left = "document.documentElement.scrollHeight - innerHeight - scrollY"
+    for width in widths(p, 600, 420, 1100):
+        assert p.js(left) <= 1 and p.js("V.follow"), (width, p.js(left), p.js("V.follow"))
+    scrolled(p, 9020)
+    same("it pauses", p.js("V.follow"), False)
+    line = p.js(UPPER)[0]
+    same("the first line", [(p.js(UPPER)[0], p.js("V.follow")) for _ in widths(p, 600, 420)], [(line, False)] * 3)
 
 
 @case
