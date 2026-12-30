@@ -1,0 +1,372 @@
+/// Tests of saving a file of another Mac: what is taken, where it may go, and that each failure is told where the user sees it.
+namespace bterm
+
+priv const SVT_BAD: str = "studio did not send the file"
+
+/// An app of one session on `studio`, whose copies are in `dir`.
+priv fn svt_app(dir: str) -> Option<BtApp> needs { ui.WindowHost, std.sys.Random } {
+    let .Some(app) = ctt_app(["a"]) else { return .None }
+    app.agent.state_dir = dir.clone()
+    app.agent.hidden = true
+    app.wins[0u64].visible = true
+    app.wins[0u64].model.tree.sessions[0u64].far = .Some(TrFar { host: "studio", session: "S" })
+    app.wins[0u64].model.tree.sessions[0u64].panes[0u64].far = "p"
+    app.wins[0u64].model.panes[0u64].running = true
+    .Some(move app)
+}
+
+priv fn svt_click(app: BtApp, text: str) -> LiClick { LiClick { win: app.wins[0u64].model.win_id, pane: app.wins[0u64].model.panes[0u64].id, text: text.clone(), line: 0u64, cwd: "", how: .Reveal } }
+
+/// The copy `id` of what was clicked as `text` is on its way to `folder`.
+priv fn svt_job(mut app: BtApp, id: u64, c: LiClick, folder: str) {
+    app.agent.fetches.push(FfClick { job: id, click: c.clone(), host: "studio", daemon: "p" })
+    app.agent.copies.push((id, folder.clone()))
+    app.agent.remote.jobs.push(RmJob { win_id: c.win, session: "p", ..ts_job(id, .Click { folder: folder.clone() }) })
+}
+
+/// The answer that the file at `path` is here as `file`.
+priv fn svt_sent(path: str, file: str) -> str { ca_line(.Result(ca_texts([("path", path.clone()), ("line", "0"), ("cut", ""), ("file", file.clone())]))) }
+
+/// Saves `from` as `to`, both in the folder `at`.
+priv fn svt_save(at: str, from: str, to: str, replaces: u64) -> u64 needs { NvSys } { NvSys.file_save(nv("${at}/${from}").view_of(), nv("${at}/${to}").view_of(), replaces) }
+
+/// Whether macOS has the file marked as downloaded.
+priv fn svt_marked(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/xattr")
+    cmd.args = [path.clone()]
+    std.sys.Process.run(cmd)?.stdout.contains("com.apple.quarantine")
+}
+
+test "a click to save goes out whatever lies over the session, and says why when it cannot" {
+    provide { TsApp } {
+        let .Some(app) = svt_app("/s") else { assert false; return }
+        defer ts_end(move app)
+        for (text, hud, want) in [
+            ("a.zip", false, "Not saved: a.zip on studio: remote sessions are not available"), ("a.zip", true, "Not saved: a.zip on studio: remote sessions are not available"),
+            ("a\u{202e}.zip", false, "the path is too long or has characters that do not show"), ("a\u{1b}.zip", false, "the path is too long or has characters that do not show"),
+        ] {
+            app.wins[0u64].model.toast = ""
+            ff_click(mut app, 0u64, LiClick { hud, ..svt_click(app, text) }, "studio", "p", 0u64)
+            assert app.wins[0u64].model.toast.contains(want) && app.agent.fetches.is_empty() && app.wins[0u64].model.tree.sessions[0u64].hud is .None
+        }
+        ff_click(mut app, 0u64, svt_click(app, "x".repeat(LI_MAX_LINK + 1u64)), "studio", "p", 0u64)
+        assert app.wins[0u64].model.toast.contains("the path is too long")
+        app.wins[0u64].model.panes[0u64].running = false
+        ff_click(mut app, 0u64, svt_click(app, "a.zip"), "studio", "p", 0u64)
+        assert app.wins[0u64].model.toast == "Not saved: a.zip on studio: this pane is not attached to studio"
+        // The same click does not go out twice, and one that opens the file is another.
+        let c: LiClick = svt_click(app, "a.zip")
+        svt_job(mut app, 5u64, c, "/s/far-pages/x")
+        assert ff_waits(app, c, 1u64) && !ff_waits(app, LiClick { how: .Plain, ..c.clone() }, 1u64) && !ff_waits(app, c, FF_GONE_NS)
+        app.agent.fetches.clear()
+        app.agent.remote.jobs.clear()
+        app.agent.copies.clear()
+        assert ff_words("p", 3u64, FF_SAVED, "a b") == ["__file", "p", "3", "2", "a b"]
+    }
+}
+
+test "a click to save asks the other Mac for any kind of file, and says that it is on its way" {
+    if std.os.target() is .Windows { std.r#test.skip("no shell script can stand in for the helper") }
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        // In place of the helper: it only writes down what it was asked.
+        std.sys.write_text("${dir}/helper", "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${dir}/words.new'\nmv '${dir}/words.new' '${dir}/words'\n")?
+        let cmd: std.sys.Command = std.sys.command("/bin/chmod")
+        cmd.args = ["700", "${dir}/helper"]
+        assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
+        let .Some(app) = svt_app(dir) else { assert false; return }
+        defer ts_end(move app)
+        app.agent.jobs.exe = "${dir}/helper"
+        ff_click(mut app, 0u64, svt_click(app, "x/a.zip"), "studio", "p", 0u64)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .Some(h) && h.message == "copying a.zip from studio" && app.wins[0u64].model.toast == "" && app.agent.fetches.len() == 1u64
+        ff_click(mut app, 0u64, svt_click(app, "x/a.zip"), "studio", "p", 1u64)
+        assert app.agent.fetches.len() == 1u64
+        assert ts_until(10_000u64, || (std.sys.Fs.exists("${dir}/words") ?? false))
+        assert std.sys.Fs.read_text("${dir}/words")?.contains(fr_ssh("studio", false, ff_words("p", 0u64, FF_SAVED, "x/a.zip").view_of()))
+        // The panel has room for one.
+        ff_click(mut app, 0u64, svt_click(app, "b.zip"), "studio", "p", 1u64)
+        assert app.agent.fetches.len() == 2u64 && app.wins[0u64].model.toast == "copying b.zip from studio"
+    }
+}
+
+test "the panel names the file while it comes, and goes with the copy" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = svt_app("/s") else { assert false; return }
+        defer ts_end(move app)
+        for (text, want) in [("x/a.zip", "copying a.zip from studio"), ("a.md:12", "copying a.md from studio"), ("/etc/sysconfig/network", "copying network from studio"), ("file:///x/a%20b.pdf", "copying a b.pdf from studio"), (".bashrc", "copying .bashrc from studio")] { assert sv_copying(svt_click(app, text), "studio") == want }
+        let long: str = sv_source("/${"x".repeat(2_000u64)}/end.zip", "studio", SV_SHOWN)
+        assert long.len() < 320u64 && long.starts_with("/xxx") && long.ends_with("x/end.zip on studio")
+        let text: str = "copying a.zip from studio"
+        let c: LiClick = svt_click(app, "a.zip")
+        assert hu_busy(mut app.wins[0u64].model, 0u64, text) && !hu_busy(mut app.wins[0u64].model, 0u64, "other")
+        // Two clicks on the same file have one panel, which stays for the second.
+        for id in [6u64, 7u64] { svt_job(mut app, id, c, "/s/far-pages/x") }
+        let _ = rht_answer(mut app, 6u64, "ok", "{\"ok\":false,\"error\":\"notFound\"}", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .Some(_) && app.wins[0u64].model.toast == "Not saved: a.zip on studio: no such file on studio"
+        let _ = rht_answer(mut app, 7u64, "failed", "no route", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .None && app.wins[0u64].model.toast == "Not saved: a.zip on studio: no route"
+        // The same file for another session keeps only the panel there. The panes of two windows can have the same id.
+        assert hu_busy(mut app.wins[0u64].model, 0u64, text)
+        svt_job(mut app, 9u64, LiClick { win: c.win + 1u64, ..c.clone() }, "/s/far-pages/x")
+        svt_job(mut app, 10u64, c, "/s/far-pages/x")
+        let _ = rht_answer(mut app, 10u64, "failed", "no route", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .None
+        let _ = rht_answer(mut app, 9u64, "failed", "no route", mux)
+        // One that a script put up meanwhile stays.
+        assert hu_busy(mut app.wins[0u64].model, 0u64, "mine")
+        svt_job(mut app, 8u64, c, "/s/far-pages/x")
+        let _ = rht_answer(mut app, 8u64, "ok", "{\"ok\":false,\"error\":\"tooLarge\"}", mux)
+        assert app.wins[0u64].model.tree.sessions[0u64].hud is .Some(h) && h.message == "mine" && app.wins[0u64].model.toast.ends_with("the file on studio is over the 64 MB limit")
+    }
+}
+
+test "only the file that was clicked is taken, and only a regular one with the mark of a download" {
+    provide { TsReal } {
+        let dir: str = ts_dir()?
+        defer { let _ = ts_gone(dir) }
+        provide { TsApp } { provide { std.sys.SystemProcess, std.sys.SystemFs } {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = svt_app(dir) else { assert false; return }
+            defer ts_end(move app)
+            std.sys.write_text("${dir}/secret", "mine")?
+            let long: str = "${"x".repeat(300u64)}.zip"
+            let n: u64 = 20u64
+            for (text, sent, want) in [
+                ("a.zip", svt_sent("/r/b.zip", "b.zip"), SVT_BAD), ("a.zip", svt_sent("/r/a.zip", "../a.zip"), SVT_BAD), ("a.zip", svt_sent("/r/a.zip", "/etc/hosts"), SVT_BAD), ("a.zip", svt_sent("a.zip", "a.zip"), SVT_BAD),
+                ("a.zip", svt_sent("/r/../a.zip", "a.zip"), SVT_BAD), ("a.zip", svt_sent("/r/a\n.zip", "a\n.zip"), SVT_BAD), ("a.zip", svt_sent("/r/.a.zip", ".a.zip"), SVT_BAD), ("a.zip", svt_sent("/r/..", ".."), SVT_BAD), ("a.zip", svt_sent("", ""), SVT_BAD), ("a.zip", "{\"ok\":true}", SVT_BAD),
+                // The helper could not have made such a file.
+                (long, svt_sent("/r/${long}", long), "the file from studio could not be copied here"),
+                ("link.zip", svt_sent("/r/link.zip", "link.zip"), "the file from studio could not be copied here"), ("dir.zip", svt_sent("/r/dir.zip", "dir.zip"), "the file from studio could not be copied here"),
+                ("large.zip", svt_sent("/r/large.zip", "large.zip"), "the file from studio could not be copied here"), ("none.zip", svt_sent("/r/none.zip", "none.zip"), "the file from studio could not be copied here"),
+                ("a.zip", "{\"ok\":false,\"error\":\"Call 555 now\"}", SVT_BAD), ("a.zip", "{\"ok\":false,\"error\":\"notAPage\"}", "studio cannot read this as a file"), ("a.zip", ct_error_line(BU_FULL), "the disk may be full"),
+            ] {
+                n += 1u64
+                let folder: str = "${dir}/far-pages/${n}"
+                std.sys.Fs.make_dir_all("${folder}/dir.zip")?
+                std.sys.write_text("${folder}/a.zip", "x")?
+                std.sys.Fs.symlink("${dir}/secret", "${folder}/link.zip")?
+                assert fft_large("${folder}/large.zip", LI_MAX_MEDIA + 1u64)?
+                svt_job(mut app, n, svt_click(app, text), folder)
+                app.wins[0u64].model.toast = ""
+                let _ = rht_answer(mut app, n, "ok", sent, mux)
+                assert app.wins[0u64].model.toast.starts_with("Not saved: ") && app.wins[0u64].model.toast.ends_with(want) && app.agent.saves.is_empty()
+                fp_tick(mut app, 0u64)
+                assert !std.sys.Fs.exists(folder)?
+            }
+            assert std.sys.Fs.read_text("${dir}/secret")? == "mine"
+        } }
+    }
+}
+
+test "a copy that cannot be marked as downloaded is not saved, nor run" {
+    if !(std.os.target() is .MacOs) { std.r#test.skip("only macOS has the mark") }
+    provide { TsReal } {
+        let dir: str = ts_dir()?
+        defer { let _ = ts_gone(dir) }
+        provide { TsApp } { provide { std.sys.SystemProcess, std.sys.SystemFs } {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = svt_app(dir) else { assert false; return }
+            defer ts_end(move app)
+            NvSys.unmarked_test(1u64)
+            defer NvSys.unmarked_test(0u64)
+            std.sys.Fs.make_dir_all("${dir}/far-pages/m")?
+            std.sys.write_text("${dir}/far-pages/m/a.zip", "x")?
+            svt_job(mut app, 60u64, svt_click(app, "a.zip"), "${dir}/far-pages/m")
+            let _ = rht_answer(mut app, 60u64, "ok", svt_sent("/r/a.zip", "a.zip"), mux)
+            assert app.wins[0u64].model.toast == "Not saved: a.zip on studio: the file from studio could not be copied here" && app.agent.saves.is_empty()
+            app.agent.jobs.exe = "/nowhere"
+            app.keymap = cft_map("open *.zip view\n")
+            app.agent.fetches.push(FfClick { job: 61u64, click: LiClick { how: .Plain, read: true, ..svt_click(app, "a.zip") }, host: "studio", daemon: "p", ruled: true })
+            app.agent.remote.jobs.push(RmJob { win_id: app.wins[0u64].model.win_id, session: "p", ..ts_job(61u64, .Click { folder: "${dir}/far-pages/m" }) })
+            let _ = rht_answer(mut app, 61u64, "ok", svt_sent("/r/a.zip", "a.zip"), mux)
+            assert app.wins[0u64].model.toast == "The file from studio could not be copied here" && app.agent.jobs.commands.is_empty() && !std.sys.Fs.exists("${dir}/far-open")?
+        } }
+    }
+}
+
+test "the user is asked about one copy after the other, and Cancel leaves none" {
+    provide { TsReal } {
+        let dir: str = ts_dir()?
+        defer { let _ = ts_gone(dir) }
+        provide { TsApp } { provide { std.sys.SystemProcess, std.sys.SystemFs } {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = svt_app(dir) else { assert false; return }
+            defer ts_end(move app)
+            assert ts_run(mut app, "{\"cmd\":\"window.input\",\"args\":{\"kind\":\"save\"}}", mux).contains("no save dialog is open")
+            for (id, name) in [(1u64, ".rc"), (2u64, "network"), (3u64, "c.command")] {
+                std.sys.Fs.make_dir_all("${dir}/far-pages/${id}")?
+                std.sys.write_text("${dir}/far-pages/${id}/${name}", "new")?
+                svt_job(mut app, id, svt_click(app, "x/${name}"), "${dir}/far-pages/${id}")
+                let _ = rht_answer(mut app, id, "ok", svt_sent("/r/x/${name}", name), mux)
+                // Also of a kind that a page shows.
+                if std.os.target() is .MacOs { assert svt_marked("${dir}/far-pages/${id}/${name}")? }
+            }
+            assert app.agent.saves.len() == 3u64 && app.agent.saves[0u64].step == .Asked && app.agent.saves[1u64].step == .Waits && app.wins[0u64].model.toast == ""
+            let said: str = ts_run(mut app, "{\"cmd\":\"window.input\",\"args\":{\"kind\":\"save\"}}", mux)
+            assert ts_field(said, "name") == ".rc" && ts_field(said, "message") == "x/.rc on studio" && ax_busy(app) == "modal dialog is open"
+            // What waits is not taken for an old copy.
+            fp_tick(mut app, 0u64)
+            assert std.sys.Fs.exists("${dir}/far-pages/1")? && std.sys.Fs.exists("${dir}/far-pages/3")?
+            // An answer for one that is not asked about does nothing.
+            sv_chosen(mut app, 2u64, "${dir}/no", false)
+            sv_saved(mut app, 1u64, NV_SAVE_DONE, 0u64)
+            assert app.agent.saves.len() == 3u64
+            assert ts_run(mut app, "{\"cmd\":\"window.input\",\"args\":{\"kind\":\"save\",\"path\":\"\"}}", mux).starts_with("{\"ok\":true")
+            assert app.agent.saves.len() == 2u64 && !std.sys.Fs.exists("${dir}/far-pages/1")? && app.wins[0u64].model.toast == ""
+            // The app's own turn asks about the next.
+            rm_tick(mut app, mux, 0u64)
+            assert app.agent.saves[0u64].step == .Asked && app.agent.saves[0u64].file == "network" && app.agent.saves[1u64].step == .Waits
+            // What came of a file that was written, in words of here.
+            for (code, want) in [(NV_SAVE_FULL, "there is no room on the disk of /d/b.md"), (NV_SAVE_TAKEN, "another file has come to /d/b.md meanwhile"), (NV_SAVE_UNMARKED, "it cannot be marked as downloaded at /d/b.md"), (NV_SAVE_UNWRITTEN, "cannot write /d/b.md"), (99u64, "cannot write /d/b.md"), (NV_SAVE_DONE, "")] {
+                std.sys.Fs.make_dir_all("${dir}/far-pages/w")?
+                app.agent.saves.insert(0u64, SvCopy { job: 9u64, win: app.wins[0u64].model.win_id, host: "studio", text: "x/b.md", folder: "${dir}/far-pages/w", file: "b.md", to: "/d/b.md", step: .Written })?
+                app.wins[0u64].model.toast = ""
+                sv_saved(mut app, 9u64, code, 0u64)
+                assert app.wins[0u64].model.toast == (if want.is_empty() { "" } else { "Not saved: x/b.md on studio: ${want}" }) && !std.sys.Fs.exists("${dir}/far-pages/w")?
+            }
+            // A dialog goes with its window. One that is on none stays.
+            app.agent.saves[0u64].win = 77u64
+            app.agent.saves[1u64].win = 78u64
+            app.agent.saves[1u64].loose = true
+            sv_tick(mut app, 0u64)
+            assert app.agent.saves.len() == 1u64 && app.agent.saves[0u64].step == .Asked && !std.sys.Fs.exists("${dir}/far-pages/2")?
+            sv_tick(mut app, 0u64)
+            assert app.agent.saves.len() == 1u64
+            // Another copy for a window that is gone waits until that one is answered.
+            app.agent.saves.push(SvCopy { job: 4u64, win: 79u64, host: "studio", text: "d", folder: "${dir}/far-pages/4", file: "d" })
+            sv_tick(mut app, 0u64)
+            assert app.agent.saves[1u64].step == .Waits
+            sv_chosen(mut app, 3u64, "", false)
+            sv_chosen(mut app, 4u64, "", false)
+            assert app.agent.saves.len() == 1u64 && app.agent.saves.try_remove(0u64) is .Some(_)
+            // What the user agreed to replace gives way, and nothing that came after the answer.
+            for (id, at, replaces, want) in [(11u64, "${dir}/there", true, "new"), (12u64, "${dir}/there2", false, "mine")] {
+                std.sys.write_text(at, "mine")?
+                std.sys.Fs.make_dir_all("${dir}/far-pages/${id}")?
+                std.sys.write_text("${dir}/far-pages/${id}/a", "new")?
+                app.agent.saves.push(SvCopy { job: id, win: app.wins[0u64].model.win_id, host: "studio", text: "a", folder: "${dir}/far-pages/${id}", file: "a", step: .Asked })
+                if replaces { assert ts_run(mut app, "{\"cmd\":\"window.input\",\"args\":{\"kind\":\"save\",\"path\":\"${at}\"}}", mux).starts_with("{\"ok\":true") } else { sv_chosen(mut app, id, at, false) }
+                assert app.agent.saves[0u64].step == .Written && app.agent.saves[0u64].to == at
+                if std.os.target() is .MacOs {
+                    provide { std.sys.Clock.Live } { let _ = ts_until(if replaces { 20_000u64 } else { 300u64 }, || (std.sys.Fs.read_text("${dir}/there") ?? "") == "new" && replaces) }
+                    assert std.sys.Fs.read_text(at)? == want
+                }
+                sv_saved(mut app, id, NV_SAVE_DONE, 0u64)
+                assert app.agent.saves.is_empty()
+            }
+        } }
+    }
+}
+
+test "a failure is told where the user sees it" {
+    provide { TsApp } {
+        let .Some(app) = svt_app("/s") else { assert false; return }
+        defer ts_end(move app)
+        let win: u64 = app.wins[0u64].model.win_id
+        sv_failed(mut app, win, "studio", "a.zip", "no route", 0u64)
+        assert app.wins[0u64].model.toast == "Not saved: a.zip on studio: no route" && app.agent.installs.said.title == "" && ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
+        // Under a question, a picker or Settings the message would lie below.
+        app.wins[0u64].model.toast = ""
+        app.wins[0u64].model.overlay = .Settings { tab: .Interface }
+        sv_failed(mut app, win, "studio", "a.zip", "no route", 0u64)
+        assert app.wins[0u64].model.toast == "" && app.agent.installs.said.title == "The file was not saved" && app.agent.installs.said.text == "a.zip on studio: no route" && app.agent.installs.said.warning && !app.agent.installs.said.which
+        app.wins[0u64].model.overlay = .None
+        // Not on screen, and gone.
+        app.wins[0u64].visible = false
+        for (k, on) in [(0u64, win), (1u64, 99u64)] {
+            sv_failed(mut app, on, "studio", "a.zip", "no route", 0u64)
+            let posted = ui.desktop.MemoryDesktopCtrl.notifications()
+            assert posted.len() == k + 1u64 && posted[k].title == "The file was not saved" && posted[k].body == "a.zip on studio: no route" && app.wins[0u64].model.toast == ""
+        }
+        // Such as one in the Dock, which macOS says: this one was never opened.
+        app.wins[0u64].visible = true
+        app.agent.hidden = false
+        app.is_headless = false
+        sv_failed(mut app, win, "studio", "a.zip", "no route", 0u64)
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 3u64 && app.wins[0u64].model.toast == ""
+        app.agent.hidden = true
+        assert sv_noted(true, 0u64) && !sv_noted(true, NV_NOTES_REFUSED) && !sv_noted(false, 0u64)
+        // Without banners a window that is on screen tells it, the one that is seen best, as a dialog when something lies over it.
+        app.cfg.notification_banners = false
+        let _ = ts_window(mut app, "2f0e0000-0000-4000-8000-000000000002", ["b"])
+        let _ = ts_window(mut app, "2f0e0000-0000-4000-8000-000000000003", ["c"])
+        for w in mut app.wins { w.visible = true }
+        for (first, second, want) in [(false, false, 0u64), (true, false, 1u64), (false, true, 0u64), (true, true, 9u64)] {
+            for (wi, under) in [(0u64, first), (1u64, second), (2u64, true)] { app.wins[wi].model.toast = ""; app.wins[wi].model.overlay = if under { .Settings { tab: .Interface } } else { .None } }
+            app.agent.installs.said = IsDialog {}
+            sv_failed(mut app, 99u64, "studio", "a.zip", "no route", 0u64)
+            for wi in 0u64..3u64 { assert app.wins[wi].model.toast == (if wi == want { "Not saved: a.zip on studio: no route" } else { "" }) }
+            assert (app.agent.installs.said.title == "The file was not saved") == (want == 9u64)
+        }
+        for w in mut app.wins { w.model.overlay = .None }
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 3u64
+    }
+}
+
+test "a session that is closed while its file comes saves nothing and says so" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = svt_app("/s") else { assert false; return }
+        defer ts_end(move app)
+        svt_job(mut app, 5u64, svt_click(app, "a.zip"), "/s/far-pages/x")
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].far = ""
+        let _ = rht_answer(mut app, 5u64, "ok", svt_sent("/r/a.zip", "a.zip"), mux)
+        assert app.agent.saves.is_empty() && app.wins[0u64].model.toast == "Not saved: a.zip on studio: the session was closed here before the file came"
+    }
+}
+
+test "any regular file goes out to be saved, whole and up to 64 MB" {
+    provide { TsReal } {
+        let at: str = ts_dir()?
+        defer { let _ = ts_gone(at) }
+        std.sys.Fs.write("${at}/a.zip", [0u8, 1u8, 255u8])?
+        std.sys.write_text("${at}/a.md", "a\0b")?
+        std.sys.write_text("${at}/.rc", "")?
+        std.sys.Fs.make_dir_all("${at}/d")?
+        std.sys.Fs.symlink("${at}/a.zip", "${at}/link")?
+        assert fft_large("${at}/most.log", LI_MAX_MEDIA)? && fft_large("${at}/large.log", LI_MAX_MEDIA + 1u64)?
+        for (name, want) in [("a.zip", Result<Vec<u8>, str>.Ok([0u8, 1u8, 255u8])), ("a.md", .Ok([97u8, 0u8, 98u8])), (".rc", .Ok([])), ("link", .Ok([0u8, 1u8, 255u8])), ("d", .Err("notAPage")), ("none", .Err("notFound")), ("large.log", .Err("tooLarge"))] {
+            assert sv_read("${at}/${name}") == want && sv_read_open("${at}/${name}", LI_MAX_MEDIA) == want
+        }
+        assert sv_read("${at}/most.log") is .Ok(all) && all.len() == LI_MAX_MEDIA
+    }
+}
+
+test "a file is saved whole and marked, or what is at the place stays as it is" {
+    if !(std.os.target() is .MacOs) { std.r#test.skip("only macOS has the dialog and the mark") }
+    provide { TsReal } {
+        let at: str = ts_dir()?
+        defer { let _ = ts_gone(at) }
+        std.sys.Fs.write("${at}/from", [0u8, 1u8, 255u8])?
+        std.sys.write_text("${at}/other", "mine")?
+        std.sys.Fs.make_dir_all("${at}/dir")?
+        std.sys.Fs.symlink("${at}/other", "${at}/link")?
+        std.sys.Fs.symlink("${at}/from", "${at}/from-link")?
+        assert svt_save(at, "from", ".new file.zip", 0u64) == NV_SAVE_DONE && std.sys.Fs.read("${at}/.new file.zip")? == [0u8, 1u8, 255u8] && svt_marked("${at}/.new file.zip")?
+        // Nobody may run it.
+        assert (std.sys.Fs.lstat("${at}/.new file.zip")?.mode & 0o111u16) == 0u16
+        // What came there after the user chose the place stays.
+        assert svt_save(at, "from", "other", 0u64) == NV_SAVE_TAKEN && svt_save(at, "from", "link", 0u64) == NV_SAVE_TAKEN && std.sys.Fs.read_text("${at}/other")? == "mine"
+        NvSys.unmarked_test(1u64)
+        let unmarked: u64 = svt_save(at, "from", "other", 1u64)
+        NvSys.unmarked_test(0u64)
+        assert unmarked == NV_SAVE_UNMARKED && std.sys.Fs.read_text("${at}/other")? == "mine"
+        assert svt_save(at, "none", "other", 1u64) == NV_SAVE_UNWRITTEN && svt_save(at, "from-link", "other", 1u64) == NV_SAVE_UNWRITTEN && svt_save(at, "dir", "other", 1u64) == NV_SAVE_UNWRITTEN && std.sys.Fs.read_text("${at}/other")? == "mine"
+        assert svt_save(at, "from", "dir", 1u64) == NV_SAVE_UNWRITTEN && svt_save(at, "from", "none/x", 0u64) == NV_SAVE_UNWRITTEN && std.sys.Fs.lstat("${at}/dir")?.kind is .Dir
+        // A link that the user chose to replace gives way itself, not the file behind it.
+        assert svt_save(at, "from", "link", 1u64) == NV_SAVE_DONE && std.sys.Fs.lstat("${at}/link")?.kind is .File && std.sys.Fs.read_text("${at}/other")? == "mine"
+        assert svt_save(at, "from", "other", 1u64) == NV_SAVE_DONE && std.sys.Fs.read("${at}/other")? == [0u8, 1u8, 255u8] && svt_marked("${at}/other")?
+        // Nothing else was left there.
+        assert std.sys.Fs.list(at)?.len() == 6u64
+        // The app's way, on a thread of its own.
+        NvSys.save_start(1u64, nv("${at}/from").view_of(), nv("${at}/later").view_of(), 0u64)
+        assert ts_until(20_000u64, || (std.sys.Fs.exists("${at}/later") ?? false))
+    }
+}

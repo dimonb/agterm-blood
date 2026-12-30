@@ -4,9 +4,11 @@
 #import "agb.h"
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
+#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -458,12 +460,73 @@ uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
     return mark_of(&st);
 }
 
+/// `agb_unmarked_test`. Tests run on several threads.
+static _Thread_local BOOL t_unmarked;
+
+/// Has this thread fail to mark any file. Tests only: no file was found that refuses the mark.
+void agb_unmarked_test(uint64_t on) { t_unmarked = on != 0; }
+
 /// Marks a copy from another Mac as a browser marks what it downloads.
+static BOOL mark_download(NSURL *file) {
+    NSDictionary *from = @{ (id)kLSQuarantineAgentNameKey : @"AgtermBlood", (id)kLSQuarantineTypeKey : (id)kLSQuarantineTypeOtherDownload };
+    return !t_unmarked && [file setResourceValue:from forKey:NSURLQuarantinePropertiesKey error:nil];
+}
+
 uint64_t agb_file_quarantine(const uint8_t *path, size_t path_len) {
-    @autoreleasepool {
-        NSDictionary *from = @{ (id)kLSQuarantineAgentNameKey : @"AgtermBlood", (id)kLSQuarantineTypeKey : (id)kLSQuarantineTypeOtherDownload };
-        return [[NSURL fileURLWithPath:str(path, path_len) isDirectory:NO] setResourceValue:from forKey:NSURLQuarantinePropertiesKey error:nil];
+    AGB_POOL;
+    return mark_download([NSURL fileURLWithPath:str(path, path_len) isDirectory:NO]);
+}
+
+static uint64_t save_failed(int why) { return why == ENOSPC || why == EDQUOT ? NV_SAVE_FULL : why == EEXIST ? NV_SAVE_TAKEN : NV_SAVE_UNWRITTEN; }
+
+/// The bytes of the regular file `from` in the new file `to`.
+static uint64_t save_bytes(const char *from, const char *to) {
+    struct stat st;
+    int in = open(from, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return NV_SAVE_UNWRITTEN;
+    int out = -1;
+    uint64_t said = NV_SAVE_UNWRITTEN;
+    if (fstat(in, &st) == 0 && S_ISREG(st.st_mode)) {
+        out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (out < 0) said = save_failed(errno);
     }
+    if (out >= 0) {
+        said = fcopyfile(in, out, NULL, COPYFILE_DATA) == 0 ? NV_SAVE_DONE : save_failed(errno);
+        // A disk of another machine may say only now that it has no room.
+        if (close(out) != 0 && said == NV_SAVE_DONE) said = save_failed(errno);
+    }
+    close(in);
+    return said;
+}
+
+/// Puts the finished file at its place. Without `replaces` nothing was there when the user chose that, so nothing gives way.
+static uint64_t save_place(const char *made, const char *to, BOOL replaces) {
+    if (!replaces) {
+        if (renamex_np(made, to, RENAME_EXCL) == 0) return NV_SAVE_DONE;
+        if (errno != ENOTSUP && errno != EINVAL) return save_failed(errno);
+        // A disk that cannot do both in one step.
+        struct stat st;
+        if (lstat(to, &st) == 0) return NV_SAVE_TAKEN;
+    }
+    return rename(made, to) == 0 ? NV_SAVE_DONE : save_failed(errno);
+}
+
+/// Copies the file at `from` to `to`, which the user chose, and marks it as downloaded. It is made whole in a folder that macOS
+/// keeps for that on the same disk, so a failure leaves what is at `to` as it is, and a link there is replaced and not
+/// followed. One of `NV_SAVE_*`. Runs on any thread.
+uint64_t agb_file_save(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t replaces) {
+    AGB_POOL;
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *place = [NSURL fileURLWithPath:str(to, to_len) isDirectory:NO];
+    NSError *no = nil;
+    NSURL *room = [files URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:place create:YES error:&no];
+    if (!room) return no.code == NSFileWriteOutOfSpaceError ? NV_SAVE_FULL : NV_SAVE_UNWRITTEN;
+    NSURL *made = [room URLByAppendingPathComponent:@"file" isDirectory:NO];
+    uint64_t said = save_bytes(str(from, from_len).fileSystemRepresentation, made.fileSystemRepresentation);
+    if (said == NV_SAVE_DONE && !mark_download(made)) said = NV_SAVE_UNMARKED;
+    if (said == NV_SAVE_DONE) said = save_place(made.fileSystemRepresentation, place.fileSystemRepresentation, replaces != 0);
+    [files removeItemAtURL:room error:nil];
+    return said;
 }
 
 /// The end of a log that a script named, of which the page shows `lines` lines. Answers as `agb_path_open` does.

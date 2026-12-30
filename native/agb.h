@@ -160,6 +160,16 @@ enum : uint64_t {
     NV_MOVE_NO_DISPLAY = 2,
 };
 
+/// What came of `agb_file_save`: there is no room, the file cannot be written there, another one has come there since the user
+/// chose the place, or it cannot be marked as downloaded.
+enum : uint64_t {
+    NV_SAVE_DONE = 0,
+    NV_SAVE_FULL = 1,
+    NV_SAVE_UNWRITTEN = 2,
+    NV_SAVE_TAKEN = 3,
+    NV_SAVE_UNMARKED = 4,
+};
+
 /// The most bytes that a page of another Mac may ask at once.
 enum : uint64_t {
     NV_MOST_ASKED = 65536,
@@ -176,6 +186,7 @@ enum : uint64_t {
 };
 
 uint64_t agb_host_kind(const uint8_t *host, size_t len);
+uint64_t agb_file_save(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t replaces);
 
 /// Whether this is a test run without a visible window, which has to leave alone what is the user's. In posix.c.
 uint64_t agb_hidden(void);
