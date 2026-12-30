@@ -77,6 +77,8 @@ static NSString *const kFilesScript = @"(()=>{const h=webkit.messageHandlers.agt
 @property(nonatomic) BOOL submits;
 /// Tab leaves the page, and calls this.
 @property(nonatomic, copy) void (^onTab)(void);
+/// The key of the switch in the strip, in a document without the app's script: a picture or a PDF.
+@property(nonatomic, copy) void (^onSwitch)(void);
 @property(nonatomic) BOOL draggedIn;
 @property(nonatomic, strong) AgbMenuPaste *menuPaste;
 @property(nonatomic, weak) NSView *shell;
@@ -226,6 +228,13 @@ static __weak NSWindow *g_used;
         if (!event.isARepeat) self.onTab();
         return;
     }
+    if (self.onSwitch && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift))) {
+        NSString *typed = event.charactersIgnoringModifiers.lowercaseString;
+        // By the key where the layout has no Latin letters, as in the tree.
+        if (![typed isEqualToString:@"d"] && !(event.keyCode == kVK_ANSI_D && typed.length && [typed characterAtIndex:0] >= 0x370)) { [super keyDown:event]; return; }
+        if (!event.isARepeat) self.onSwitch();
+        return;
+    }
     [super keyDown:event];
 }
 - (void)keyUp:(NSEvent *)event {
@@ -355,6 +364,9 @@ static void set_arrow(NSView *shell) {
 @property(strong) NSView *strip;
 @property(strong) NSTextField *label, *source;
 @property(strong) NSButton *back, *forward;
+/// Of a Files page: between a file and its changes, and what they are compared with.
+@property(strong) NSButton *changes;
+@property(strong) NSTextField *compared;
 @property(strong) AgbWebView *web;
 // `file` is the one the page was opened with, none for a web address.
 @property(strong) NSURL *home, *grant, *file;
@@ -645,6 +657,7 @@ static uint64_t host_kind(NSURL *url) {
 // The app keeps the history of a viewer's page itself.
 - (void)backTapped { if (self.flags & NV_VIEWER) emit(self, @"go", @{ @"to" : @"back" }); else [self.web goBack]; }
 - (void)forwardTapped { if (self.flags & NV_VIEWER) emit(self, @"go", @{ @"to" : @"forward" }); else [self.web goForward]; }
+- (void)changesTapped { emit(self, @"diff", nil); }
 - (void)reloadTapped { emit(self, @"reload", nil); }
 - (void)browserTapped { if (!agb_hidden()) agb_page_do(self.ident, NV_DO_BROWSER); }
 - (void)finderTapped { if (!agb_hidden()) agb_page_do(self.ident, NV_DO_FINDER); }
@@ -775,6 +788,16 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             }
             if (flags & (NV_NAVIGATION | NV_ROW)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             [views addObjectsFromArray:@[ p.label, p.source, rest ]];
+            if (flags & NV_FILES) {
+                p.compared = strip_label([ink colorWithAlphaComponent:0.55], NSLineBreakByTruncatingMiddle, 3);
+                p.changes = [AgbStripButton buttonWithTitle:@"Diff" target:p action:@selector(changesTapped)];
+                p.changes.bordered = NO;
+                p.changes.font = [NSFont systemFontOfSize:12];
+                p.changes.imagePosition = NSImageLeading;
+                p.changes.refusesFirstResponder = YES;
+                p.compared.hidden = p.changes.hidden = YES;
+                [views addObjectsFromArray:@[ p.compared, p.changes ]];
+            }
             // Only a file's or a site's own page can do without the app, not one made here of markdown.
             if ((flags & NV_NAVIGATION) && !(flags & (NV_VIEWER | NV_FAR))) {
                 [views addObject:strip_button(p, @"safari", @"Open in Browser", @selector(browserTapped))];
@@ -817,6 +840,22 @@ void agb_page_steps(uint64_t ident, uint64_t back, uint64_t forward) {
     p.back.enabled = back != 0;
     p.forward.enabled = forward != 0;
     for (NSView *b in p.strip.subviews) [p.box.window invalidateCursorRectsForView:b];
+}
+
+/// The switch between a file and its changes in the strip of a Files page, `state` one of `NV_SWITCH_*`, and the text beside it.
+void agb_page_switch(uint64_t ident, uint64_t state, const uint8_t *help, size_t help_len, const uint8_t *text, size_t text_len,
+                     const uint8_t *tip, size_t tip_len) {
+    AGB_POOL;
+    AgbPage *p = g_pages[@(ident)];
+    BOOL on = state == NV_SWITCH_ON;
+    p.changes.hidden = state == NV_SWITCH_NONE;
+    p.changes.image = [NSImage imageWithSystemSymbolName:on ? @"plusminus.circle.fill" : @"plusminus.circle" accessibilityDescription:nil];
+    p.changes.contentTintColor = on ? NSColor.controlAccentColor : nil;
+    p.changes.toolTip = str(help, help_len);
+    p.changes.accessibilityValue = on ? @"on" : @"off";
+    p.compared.stringValue = str(text, text_len);
+    p.compared.hidden = text_len == 0;
+    p.compared.toolTip = str(tip, tip_len);
 }
 
 void agb_page_zoom(uint64_t ident, float zoom) {
@@ -898,6 +937,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     p.load = number;
     p.ended = NO;
     __weak AgbPage *page = p;
+    p.web.onSwitch = (p.flags & NV_FILES) && kind == NV_LOAD_READ ? ^{ if (page) emit(page, @"diff", nil); } : nil;
     NSString *text = str(source, source_len);
     if (kind == NV_LOAD_TEXT) {
         load_fenced(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });

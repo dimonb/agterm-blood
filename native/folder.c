@@ -162,7 +162,7 @@ static uint64_t mark_of(const struct stat *st) {
     const struct timespec *t = &st->st_mtim;
 #endif
     uint64_t ns = (uint64_t)t->tv_sec * 1000000000ull + (uint64_t)t->tv_nsec;
-    return (((ns * 31 + (uint64_t)st->st_size) * 31 + (uint64_t)st->st_ino) * 31 + (uint64_t)st->st_dev) | 1;
+    return ((((ns * 31 + (uint64_t)st->st_size) * 31 + (uint64_t)st->st_ino) * 31 + (uint64_t)st->st_dev) * 31 + (uint64_t)st->st_mode) << 1 | 1;
 }
 
 /// Where a path really is, in `out`, and what: `NV_IN_FOLDER`, `NV_IN_UNREAD` for a folder that may not be read, `NV_IN_FILE`
@@ -197,6 +197,26 @@ uint64_t agb_in_look(const uint8_t *root, size_t root_len, const uint8_t *named,
     if (!S_ISREG(st.st_mode)) return NV_IN_OTHER;
     *mark = mark_of(&st);
     return NV_IN_FILE;
+}
+
+/// What the link at `rel` in the folder `root` says, in `out`, and nothing looks at where that leads. `NV_IN_LINK` when it was
+/// read; `size` is its length.
+uint64_t agb_in_link(const uint8_t *root, size_t root_len, const uint8_t *named, size_t named_len, const uint8_t *rel, size_t rel_len, uint8_t *out, size_t cap,
+                     uint64_t *size) {
+    char real[PATH_MAX], path[PATH_MAX], at[PATH_MAX];
+    *size = 0;
+    if (!real_root(root, root_len, real) || !text_of(rel, rel_len, path)) return NV_IN_NOTHING;
+    int why = lead(real, named, named_len, path, false, at);
+    if (why != NV_IN_FILE) return (uint64_t)why;
+    char *slash = strrchr(at, '/');
+    if (slash) *slash = 0;
+    int dir = open_in(real, slash ? at : "", PASS);
+    if (dir < 0) return NV_IN_NOTHING;
+    ssize_t got = readlinkat(dir, slash ? slash + 1 : at, (char *)out, cap);
+    close(dir);
+    if (got <= 0) return NV_IN_NOTHING;
+    *size = (uint64_t)got;
+    return NV_IN_LINK;
 }
 
 /// Reads the file at `rel` in the folder `root` into `out`: `NV_IN_FILE` when all of it is there. `size` is its length and
