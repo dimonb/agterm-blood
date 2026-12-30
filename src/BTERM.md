@@ -54,7 +54,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `theme_data.blood` | `TD_` | The collection's themes, written by `tools/themes.py` |
 | `theming.blood` | `th_` | Which theme is on screen: the config's, the system's appearance, the theme list's preview; the fonts to pick from |
 | `layout.blood` | `ly_` | Pure arena-backed split-tree and tab workspace state machine keyed by stable IDs |
-| `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, and renderer |
+| `config.blood` | `cfg_` / `cw_` | The one list of the settings (`cfg_walk`), which reads, writes, flips and steps them; pure TOML config parser, comment-preserving editor, and renderer |
 | `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and the import from Ghostty |
 | `redact.blood` | `dm_` | Stdio helpers and URL redaction for logs |
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
@@ -80,7 +80,7 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at
   `$XDG_CONFIG_HOME/bterm/config.toml` or `~/.config/bterm/config.toml` (`%APPDATA%\bterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via
-  comment-preserving atomic updates (`cio_save_field`), and external edits are polled every
+  comment-preserving atomic updates (`cio_save`), and external edits are polled every
   second or two, or three at rest. Headless `--demo --screenshot` runs without `--config` use `cfg_default()` for
   deterministic output.
 - **Shell integration:** enabled by default (`shell_integration = true`; disable in Settings or
