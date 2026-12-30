@@ -145,7 +145,7 @@ paste or submit something, each argument that the command would pass over. Neith
 | Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image` `--pdf` `--folder`, then `.open.file` and `.diff` on a folder, `.page` `.reload` `.navigate` `.submit` `.call` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
-| [Reviews](#reviews) | `review.open` `.show` `.note` `.answer` `.submit` `.cancel` `.result` |
+| [Reviews](#reviews) | `review.open` `.show` `.note` `.answer` `.submit` `.cancel` `.move` `.later` `.result` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
 | Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` `session.lead` `window.remote.open` `.reconnect` `.dismiss` `session.detach` `.reattach` `workspace.detach` `.reattach` |
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
@@ -1055,6 +1055,20 @@ folder where there is no git. When a program in the pane works in another worktr
 | `.` | show what git ignores, or hide it |
 | Esc | clear the filter, else close the page |
 
+The page comes back as you left it, also after a restart: the open folders, the selected row and whether ignored files show. That is
+kept in `files.json` beside the other state, for the last 100 repositories or folders, and one place serves all worktrees of a
+repository. Only what you do yourself is kept, not what a script opens. A selected file that is gone does no harm, nor does a
+damaged `files.json`: it counts as empty.
+
+A right click on a folder has **Show Only This Folder**: the tree and its filter then have what is in it alone. The line over the rows,
+or **Show the Whole Folder** in the same menu, leads back, and so does `h` on a top row. Drag the edge of the tree to make it wider or
+narrower, on every page at once: at least 140 points and at most half of the page. `file_list_width` in `config.toml` keeps that.
+Rest the pointer on a row to see its whole path.
+
+The strip of the page names the branch. Where the repository has other worktrees it is a menu of them: pick one, and the page shows that
+one, with the same folders open. A worktree that is gone is not in the menu, nor is a bare repository; one that is locked is marked so,
+and may be gone. The menu needs git 2.36 or newer. A page of a folder inside a checkout has no menu. A page less than 500 points wide leaves the name out.
+
 In a git repository a changed file has a mark: `M` modified, `A` added, `U` untracked, `R` renamed, `D` deleted, `!` in conflict;
 a folder with one in it has a dot. They compare with the point where the branch left the main one (`refs/remotes/origin/HEAD`),
 else with the last commit. **Diff** in the strip of the page, `d` or `session overlay diff on|off|toggle` shows what changed in
@@ -1065,7 +1079,8 @@ from`, a binary one, or `too large to compare` above 4 MB. The file comes back w
 [review](#reviews) of it. Without git only the folders you opened are read, so the filter knows only those and says so.
 
 A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page
-of a web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read.
+of a web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read,
+unless you went there in the menu of worktrees and the link leads to a worktree of the same repository.
 Nor is git asked about a file whose path, or whose old path, goes through a link by now: **Diff** says `git could not compare it`.
 A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the window nor the quit;
 the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without any
@@ -1084,8 +1099,8 @@ endings (`core.autocrlf`), rights (`core.fileMode`) and a driver that calls a fi
 `agbloodctl review open FILE` shows the user a text or markdown file to write notes on, over a session or with `--pane` over
 one pane, and prints the id of the review. With `--wait` it waits for the answer and prints it, a record for each note:
 `## /x/plan.md:3-5 ( )` and the text under it, or `(file-level)` for a note on the whole file. It exits 0 when the user
-submitted, 2 when cancelled, 1 on an error. `review show`, `note`, `answer`, `submit`, `cancel` and `result` take the id or its
-start.
+submitted, 2 when cancelled, 1 on an error. `review show`, `note`, `answer`, `submit`, `cancel`, `move`, `later` and `result` take the
+id or its start.
 
 `review open --diff [--staged] [REV [REV]] [-- PATH...]` reviews what `git diff` says in the current directory, one file at a
 time, with old and new line numbers and the changed words marked. `agbloodctl` runs git and hands the patch over; the app runs
@@ -1129,6 +1144,7 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 | Return, a click on a card | reply in words |
 | `u`, `i` | the next question without an answer; the list of questions and remarks, the open ones first, where a pick opens the reply |
 | ⌘Return, `q` | submit; in the note or reply being written ⌘Return saves it |
+| `L` | over another session: answer later, back in the review's own one |
 | Esc, `Q`, ⌘W | cancel the review; in the note or reply being written Esc takes back what was typed since it opened, and on a card it goes back to its line first |
 
 Esc, `Q` and ⌘W, also as Close Session in the menu, ask for a second press within 3 seconds in every review. In agterm one press is enough while there is no note,
@@ -1166,8 +1182,21 @@ they stay open. The answer is then one JSON object, in which `replies` names eac
 What the user types is saved half a second later, in `reviews` in the state directory, in folders that only this user can
 read. A review waits while its page is hidden, its window closed or the app not running, and comes back with its notes, its
 answers, its place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
-pane, with its window when that is deleted, and by `session overlay close`. When the disk refuses the last change, the page
+pane, with its window when that is deleted, and by `session overlay close` over its own session. When the disk refuses the last change, the page
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
+
+`review move ID --target SESSION` shows an open review over another session of its window, so that several can be answered in one
+place, and with its own session as the target it goes back. All that is written goes with it, an open note too. It is still the
+review of its own session: that one stays `blocked`, lists it and has its events. Over the other session it leaves a margin,
+unless it has a size of its own. That session needs a free overlay, and it can be neither a page nor a session of another Mac.
+
+There the bar also has **Later**, or `L`: the review goes home, stays open and is marked as put aside. `review later ID` does the
+same, and marks a review that is at home. A review goes home by itself, not marked, when `session overlay close` closes it there,
+when that session closes, and with a restart. Submit and Cancel, Esc and ⌘W too, end it wherever it shows. `review move`,
+`review later` and `session overlay close` are refused when the disk or the review does not take what was typed there. A session
+that closes waits for nothing: the text stays with the review, whose next page says so when the last of it may be missing. If no
+page has said that yet, `review submit` is refused once. `tree` and `review show` have the other session as `shownOver`, and the
+time it was put aside as `later`, in seconds since 1970, until it is moved over a session again.
 
 An open review keeps its session `blocked`, also while its page is hidden: in the sidebar, in the attention list, for
 auto-follow, for a [snoozed](#snoozed-sessions) session and on another Mac that shows it. Typing, Clear Status and
@@ -1177,7 +1206,7 @@ blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
 note or reply that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
-`reviews`; the events are `review.opened`, `review.changed` and `review.ended`.
+`reviews`; the events are `review.opened`, `review.changed`, `review.later` and `review.ended`.
 
 ## Dashboard
 
@@ -1355,14 +1384,12 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: a folder to review, moving a review over
-  another session, putting one aside for later, and a review over a session of another Mac.
+- In a review: a folder to review, and a review over a session of another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
   other files do nothing.
 - On a Files page: places to choose from, notes on the files, and a folder of a session of another Mac.
-  The tree has a fixed width.
 - Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
