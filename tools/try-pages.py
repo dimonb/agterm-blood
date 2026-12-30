@@ -735,9 +735,15 @@ def the_strip_keeps_the_name_of_the_file(open):
         assert seen[width]["whole"] and seen[width]["out"], (width, seen[width])
     same("the words when there is room", (seen[1400]["words"], seen[1400]["left"]), (True, True))
     same("and not when there is none", (seen[560]["words"], seen[560]["left"]), (False, False))
-    p.tab.set_viewport_size({"width": 560, "height": 600})
-    p.settle()
-    same("the place among the changes stays", p.js("getComputedStyle(V.count, '::after').content"), '"1/5"')
+    # What shows from width to width: all words, none at the right, none at the left with a short place among the changes, and no place.
+    steps = []
+    for width in range(900, 540, -10):
+        p.tab.set_viewport_size({"width": width, "height": 600})
+        p.settle()
+        got, count = p.js(STRIP), p.js("V.count.offsetWidth && getComputedStyle(V.count, '::after').content")
+        assert got["whole"] and got["out"], (width, got)
+        steps.append([(True, True, "none"), (False, True, "none"), (False, False, '"1/5"'), (False, False, 0)].index((got["words"], got["left"], count)))
+    assert steps == sorted(steps) and {0, 1, 2} <= set(steps), steps
     p.tab.set_viewport_size({"width": 820, "height": 600})
     p.settle()
     same("the tooltip of a file without a folder", p.js("V.bParts.title"), "README.md\nFiles (f)")
