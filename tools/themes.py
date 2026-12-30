@@ -104,8 +104,12 @@ def main():
     raw = open(archive, "rb").read()
     if hashlib.sha256(raw).hexdigest() != SHA256:
         sys.exit("%s is not the release this was written for" % archive)
-    own = re.search(r"BT_THEME_NAMES: \[str; \d+\] = \[(.*?)\n\]", open(ours, encoding="utf-8").read(), re.S)
-    taken = {n.lower() for n in re.findall(r'"([^"]+)"', own.group(1))}
+    text = open(ours, encoding="utf-8").read()
+    first = re.search(r"TH_FIRST: \[str; (\d+)\] = \[(.*?)\]", text)
+    own = re.search(r"TH_OWN: \[\(str, str\); (\d+)\] = \[\n(.*?)\n\]", text, re.S)
+    taken = {n.lower() for n in re.findall(r'"([^"]+)"', first.group(2)) + re.findall(r'\("([^"]+)", "', own.group(2))}
+    if len(taken) != int(first.group(1)) + int(own.group(1)):
+        sys.exit("the names in %s cannot be read" % ours)
     themes = {"agterm": AGTERM}
     with tarfile.open(archive) as tar:
         for m in tar:
