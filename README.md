@@ -544,7 +544,8 @@ Every session's shell runs under a small process of this same program (`agterm-b
 when the app quits, crashes or is replaced, and the next start finds it again with its history.
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
-A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
+A `completed` status comes back too, if the shell it was reported from still runs; `active` and
+`blocked` do not, but for the block of an open [review](#reviews).
 Closing a session ends its shell. A scratch terminal outlives the app too: after a start it is hidden, and shown again it
 has its history. Overlays and the quick terminal end with the app. `AGTERM_BLOOD_HOLD=0` turns this off, for scratch
 terminals as well: then a start brings none back.

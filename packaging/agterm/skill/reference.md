@@ -981,12 +981,14 @@ error keeps those names for compatibility.
   Every APPLIED write stamps the session node's
   `statusChangedAt`, including idle and one that re-pushes the same status, so a poller can read the last
   set time without keeping state of its own; a call another pane's status keeps off the row
-  leaves the stamp alone. `--blink` requests an attention pulse; macOS Reduce Motion
+  leaves the stamp alone. While a review is open the session reads `blocked` whatever is written, and its stamps are those
+  of the block; what was written counts, by the usual pane rules, once it ends. `--blink` requests an attention pulse; macOS Reduce Motion
   suppresses the repeating sidebar and dashboard animation while keeping the status visible, and the
   pulse resumes when Reduce Motion is disabled. `--auto-reset` clears it back to idle once the session
   is visited (use for a one-shot completion flash). `--if-idle` applies the status only while the
   session is idle; on any other status it changes nothing, stamp and sound included, and still answers
-  ok, so a background worker's `active` cannot overwrite the main agent's status. `--sound` plays a
+  ok, so a background worker's `active` cannot overwrite the main agent's status. Under an open review it goes by
+  `reportedStatus`. `--sound` plays a
   one-shot sound when the status is set: `default` (the system alert sound) or a system sound name
   (`Basso`, `Blow`, `Bottle`, `Frog`, `Funk`, `Glass`, `Hero`, `Morse`, `Ping`, `Pop`, `Purr`,
   `Sosumi`, `Submarine`, `Tink`; also any custom sound in `~/Library/Sounds`) — an unknown name errors.
