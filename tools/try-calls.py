@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 PAGE = """<!doctype html><title>Loading</title><script type="module">
 const said = [], note = (name, work) => work().then(() => said.push(name + ': taken'), e => said.push(name + ': ' + String(e.message ?? e)))
@@ -254,11 +255,12 @@ def main():
     app = App(exe, ctl, home)
     try:
         try_all(app)
-        print("ok: calls of pages")
+        code = 0
+        print("ok: calls of pages", flush=True)
     except BaseException:
+        code = 1
         app.log.flush()
-        print(open(app.log.name).read()[-4000:], file=sys.stderr)
-        raise
+        print(open(app.log.name).read()[-4000:], traceback.format_exc(), file=sys.stderr, flush=True)
     finally:
         app.process.terminate()  # calls that wait then end
         try:
@@ -267,6 +269,7 @@ def main():
             app.process.kill()
             app.process.wait()
         shutil.rmtree(home, ignore_errors=True)
+    os._exit(code)  # callers may still wait in their threads, and the end of Python trips over them
 
 
 if __name__ == "__main__":
