@@ -1,0 +1,177 @@
+/// Tests of the panes of another Mac: how one ended, the panel over it, and what runs in it.
+namespace bterm
+
+test "how ssh ended decides what stays of a pane" {
+    provide { TsApp } {
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer ts_end(move app)
+        rht_attach(mut app, .Connected)
+        let t: view TrTree = app.wins[0u64].model.tree
+        let pane: PaneId = t.sessions[0u64].panes[0u64].pane
+        assert rm_exit(t, pane, .Exited(0u32)) == .Some(.Gone) && rm_exit(t, pane, .Exited(RM_EXIT_GONE)) == .Some(.Gone)
+        assert rm_exit(t, pane, .Exited(255u32)) == .Some(.Lost) && rm_exit(t, pane, .Exited(RM_EXIT_LET_GO)) == .Some(.Lost) && rm_exit(t, pane, .Exited(127u32)) == .Some(.Missing)
+        assert rm_exit(t, pane, .Signaled(15u32)) == .Some(.Ended)
+        // The other pane runs a shell of this Mac.
+        assert rm_exit(t, t.sessions[0u64].panes[1u64].pane, .Exited(255u32)) is .None
+    }
+}
+
+test "a key or a click on the panel tries a lost link again, and types nothing" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer ts_end(move app)
+        rht_attach(mut app, .Paused)
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        assert ly_focus_pane(mut app.wins[0u64].model.ws, pane)
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        app.wins[0u64].model.panes[pi].running = false
+        app.wins[0u64].model.panes[pi].exited_banner = true
+        app.wins[0u64].model.panes[pi].far_end = .Some(.Lost)
+        assert ts_run(mut app, "{\"cmd\":\"session.type\",\"args\":{\"text\":\"x\"}}", mux).contains("waiting for its host to answer")
+
+        // A shortcut of the app is no key for the pane, and a held key tries once.
+        let key_a: i32 = 'a'
+        assert bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_KEY, KMT_MOD_PRIMARY, key_a, 0i32), "", mux, 0u64)
+        for kind in [ui.engine.EV_KEY, ui.engine.EV_TEXT, ui.engine.EV_COMMIT] {
+            assert bt_handle_host_event(mut app, 1u64, ts_ev(kind, ui.engine.MOD_REPEAT, key_a, 0i32), "", mux, 0u64)
+        }
+        assert rh_link(app.agent, "studio") == .Some(.Paused)
+        // A letter comes as text, or as a commit whose flag for a composed one is the bit of ⌘; Return comes as a key.
+        for (kind, mods, a, typed) in [
+            (ui.engine.EV_TEXT, 0u32, key_a, ""), (ui.engine.EV_COMMIT, 0u32, 1i32, "a"),
+            (ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, 2i32, "é"), (ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, ""),
+        ] {
+            assert bt_handle_host_event(mut app, 1u64, ts_ev(kind, mods, a, 0i32), typed, mux, 0u64)
+            // Forgotten here, so the next tick starts a new watcher; the old one is refused when it reports.
+            assert rh_link(app.agent, "studio") is .None
+            assert rht_lost(mut app, "failed", "late", mux).contains("not watched")
+            app.agent.remote.hosts.push(RmHost { host: "studio", watch: 8u64, conn: TrConn { link: .Paused } })
+        }
+        app.agent.remote.hosts[0u64].conn.link = .Connecting
+        assert bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_TEXT, 0u32, key_a, 0i32), "", mux, 0u64)
+        assert rh_link(app.agent, "studio") == .Some(.Connecting)
+
+        // A pane whose own login was refused comes back too: at once while its host answers, else with it.
+        app.wins[0u64].model.panes[pi].far_refused = true
+        assert bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_TEXT, 0u32, key_a, 0i32), "", mux, 0u64)
+        assert !app.wins[0u64].model.panes[pi].far_refused
+        app.wins[0u64].model.panes[pi].far_refused = true
+        app.agent.remote.hosts[0u64].conn.link = .Connected
+        app.agent.remote.hosts[0u64].conn.quiet = true
+        assert bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_TEXT, 0u32, key_a, 0i32), "", mux, 0u64)
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        assert app.wins[0u64].model.panes[pi].far_end is .None && !rh_quiet(app, "studio")
+        app.wins[0u64].model.panes[pi].running = false
+        app.wins[0u64].model.panes[pi].exited_banner = true
+        app.wins[0u64].model.panes[pi].far_end = .Some(.Lost)
+
+        // Only the panel takes a click.
+        app.agent.remote.hosts[0u64].conn.link = .Failed
+        let at: LyPaneRect = LyPaneRect { pane, rect: LyRect { x: 0.0, y: 0.0, w: 700.0, h: 500.0 } }
+        assert rh_panel_hit(app.wins[0u64].model, at, 350.0, 450.0) && !rh_panel_hit(app.wins[0u64].model, at, 350.0, 100.0)
+        app.wins[0u64].model.panes[pi].far_end = .Some(.Ended)
+        assert !rh_panel_hit(app.wins[0u64].model, at, 350.0, 450.0)
+        // A commit of 13 bytes is not Return: text closes no pane whose program just ended.
+        app.wins[0u64].model.panes[pi].far_end = .None
+        assert bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_COMMIT, 0u32, 13i32, 0i32), "thirteen byte", mux, 0u64)
+        assert bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) is .Some(_)
+        app.wins[0u64].model.panes[pi].far_end = .Some(.Ended)
+        assert ts_run(mut app, "{\"cmd\":\"session.type\",\"args\":{\"text\":\"x\"}}", mux).contains("stopped on its host")
+        // There a letter closes the pane.
+        assert bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_TEXT, 0u32, key_a, 0i32), "", mux, 0u64)
+        assert bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) is .None
+    }
+}
+
+/// What a command run in `pane` is told as `name`.
+priv fn rht_var(app: BtApp, pane: PaneId, name: str) -> str {
+    for v in jb_env(jb_about(app, 0u64, pane)) { if v.0 == name { return v.1.clone() } }
+    "?"
+}
+
+test "a command run in a session of another Mac is told the host and the directory there" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer ts_end(move app)
+        rht_attach(mut app, .Connected)
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        assert rht_var(app, pane, "AGT_SESSION_HOST") == "studio" && rht_var(app, pane, "AGT_SESSION_PWD").is_empty()
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        app.wins[0u64].model.panes[pi].cwd = "/here"
+        // The shell there reports its directory.
+        cpt_ask(mut app, pane, "\u{1b}]7;file://studio.local/srv/app\u{7}", mux)
+        assert app.wins[0u64].model.panes[pi].cwd == "/here"
+        // It is not here, so the command starts at home.
+        assert rht_var(app, pane, "AGT_SESSION_PWD") == "/srv/app" && jb_place("studio", "/srv/app", app.home) == app.home
+        // A shell of this Mac in the same row, and an ordinary session, have no host.
+        app.wins[0u64].model.tree.sessions[0u64].panes[0u64].far = ""
+        assert rht_var(app, pane, "AGT_SESSION_HOST").is_empty() && rht_var(app, pane, "AGT_SESSION_PWD") == "/here"
+    }
+    assert bt_decode_osc7_cwd("file://studio.local/srv/my%20app", false, "here") is .None
+    assert bt_decode_osc7_cwd("file://studio.local/srv/my%20app", false, "here", true) == .Some("/srv/my app")
+    assert bt_decode_osc7_cwd("file://studio.local/srv/a%0Ab", false, "here", true) is .None
+}
+
+test "a pane that loses its link soon after it came back waits longer each time" {
+    let s: u64 = 1_000_000_000u64
+    // The first loss waits only for a report from after it.
+    let r: RhRetry = rh_lost_again(RhRetry {}, 5u64 * s)
+    assert r == RhRetry { due_ns: 6u64 * s }
+    r = rh_lost_again(RhRetry { up_ns: 10u64 * s }, 11u64 * s)
+    assert r.tries == 1u64 && r.due_ns == 12u64 * s
+    r = rh_lost_again(RhRetry { tries: r.tries, up_ns: 12u64 * s }, 13u64 * s)
+    assert r.tries == 2u64 && r.due_ns == 15u64 * s
+    // A login that sshd ended after two minutes without an answer never was a link, and one that held starts over.
+    assert rh_lost_again(RhRetry { tries: 2u64, up_ns: 20u64 * s }, 141u64 * s).tries == 3u64
+    assert rh_lost_again(RhRetry { tries: 5u64, up_ns: 20u64 * s }, 200u64 * s) == RhRetry { due_ns: 201u64 * s }
+}
+
+test "a pane that lost its link keeps its screen until a later report of the host" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer ts_end(move app)
+        ect_attach(mut app)
+        let both: str = ect_pane(ECT_A)
+        ect_say(mut app, 1u64, "", both, "", mux)
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].pane
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        app.wins[0u64].model.panes[pi].running = false
+        app.wins[0u64].model.panes[pi].exited_banner = true
+        app.wins[0u64].model.panes[pi].far_end = .Some(.Lost)
+        rh_set_retry(mut app.wins[0u64].model.tree, pane, RhRetry { tries: 3u64, due_ns: 1u64 })
+        // The host still counts as connected, and its watcher has not noticed.
+        app.agent.jobs.exe = "/nowhere"
+        bt_sync_tree(mut app, mux, 5u64)
+        app.agent.jobs.exe = ""
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        assert app.wins[0u64].model.panes[pi].exited_banner
+        // Too soon after the loss.
+        ect_say(mut app, 1u64, "", both, "", mux)
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        assert app.wins[0u64].model.panes[pi].exited_banner
+        rh_set_retry(mut app.wins[0u64].model.tree, pane, RhRetry { tries: 3u64 })
+        ect_say_at(mut app, 5u64, "", "", mux)
+        let .Some(pi) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { assert false; return }
+        assert !app.wins[0u64].model.panes[pi].exited_banner && rh_retry_of(app.wins[0u64].model.tree, pane).tries == 3u64
+        // It only asks for the lead it had. The holder there knows whether this pane had it last, by its name.
+        let words: str = "__attach n back ${kp_name(tr_pane_id(app.wins[0u64].model.tree, pane))}"
+        for status in [RM_EXIT_LET_GO, RM_EXIT_LOST] {
+            rh_pane_ended(mut app, 0u64, pi, .Exited(status), 6u64)
+            // Also when the user or a new network has all panes of the host tried at once.
+            rh_due_now(mut app, "studio")
+            assert std.text.join(fr_attach_words(app.wins[0u64].model.tree, pane, "n"), " ") == words
+        }
+        // A new link starts the schedule over. Between two tries the row says what it said.
+        let _ = rht_lost(mut app, "failed", "no route", mux)
+        assert rht_lost(mut app, "waiting", "", mux).contains("\"ok\":true")
+        assert rh_link(app.agent, "studio") == .Some(.Failed) && rh_notice(app.wins[0u64].model.tree.sessions[0u64]).contains("no route")
+        ect_say(mut app, 1u64, "", both, "", mux)
+        assert rh_retry_of(app.wins[0u64].model.tree, pane) == RhRetry {}
+    }
+}

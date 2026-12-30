@@ -35,6 +35,14 @@ priv fn ts_app(ids: [str]) -> Option<BtApp> needs { ui.WindowHost, std.sys.Rando
     .Some(move app)
 }
 
+/// The same with one session, `a`, of two panes side by side, and with a state that is saved.
+priv fn ts_pair() -> Option<BtApp> needs { ui.WindowHost, std.sys.Random } {
+    let .Some(app) = ts_app(["a"]) else { return .None }
+    let _ = ts_split(mut app, "a")
+    app.is_demo = false
+    .Some(move app)
+}
+
 /// Another window behind the first, filled in the same way, and its index.
 priv fn ts_window(mut app: BtApp, uuid: str, ids: [str]) -> u64 needs { ui.WindowHost, std.sys.Random } {
     let .Some(win) = dmtm_bt_multi_win() else { assert false; return 0u64 }
@@ -93,6 +101,7 @@ priv fn ts_pane(app: BtApp, id: str, k: u64) -> u64 {
 priv fn ts_model() -> BtWinModel { cht_model() }
 
 /// The end of a test's app: all of it still fits together. For `defer`; an assertion that fails before it does not come here.
+/// A test that builds by hand what cannot be, such as a session without its terminal, ends with `bt_consume_app`.
 priv fn ts_end(move app: BtApp) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.r#test.Asserts } {
     let why: str = ctt_broken(app)
     bt_consume_app(move app)
@@ -109,6 +118,103 @@ priv fn ts_until(most_ms: u64, so: () -> bool) -> bool needs { std.sys.Clock } {
         if so() { return true }
         if dm_elapsed_ns(since, std.sys.Clock.now()) >= most_ms * 1_000_000u64 { return false }
         dm_sleep_backoff_ms(1u64)
+    }
+}
+
+// ---- What a user and a script do. Without a time of their own they do it at one second.
+
+/// The answer to a line of the control socket.
+priv fn ts_run(mut app: BtApp, line: str, mux: view BtMux) -> str needs { BtHost } { ca_line(ca_run(mut app, line, mux, 0u64)) }
+
+/// The same with the command, its target and what is inside the braces of `args`.
+priv fn ts_do(mut app: BtApp, cmd: str, target: str, args: str, mux: view BtMux) -> str needs { BtHost } {
+    ts_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"${target}\",\"args\":{${args}}}", mux)
+}
+
+/// An event of the system: `a` and `b` are the key and its code, or a place in 16ths of a point.
+priv fn ts_ev(kind: u32, mods: u32, a: i32, b: i32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 1u64 } }
+
+/// A mouse event at a point, and in the middle of `at`.
+priv fn ts_point(kind: u32, mods: u32, x: f32, y: f32) -> ui.engine.HostEvent { ts_ev(kind, mods, (x * 16.0).to_i32(), (y * 16.0).to_i32()) }
+priv fn ts_mid(kind: u32, mods: u32, at: ui.Rect) -> ui.engine.HostEvent { ts_point(kind, mods, at.x + at.w * 0.5, at.y + at.h * 0.5) }
+
+/// Presses a key that types nothing.
+priv fn ts_key(mut app: BtApp, mux: view BtMux, key: i32, mods: u32) needs { BtHost } { let _ = bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_KEY, mods, key, 0i32), "", mux, FWT_S) }
+
+/// Types `text` key by key, and hands it over whole as an input method does.
+priv fn ts_type(mut app: BtApp, mux: view BtMux, text: str) needs { BtHost } { for c in text.chars() { let _ = bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_TEXT, 0u32, 0i32, c.to_i32()), "", mux, FWT_S) } }
+priv fn ts_commit(mut app: BtApp, mux: view BtMux, text: str) needs { BtHost } { let _ = bt_handle_host_event(mut app, 1u64, ts_ev(ui.engine.EV_COMMIT, 0u32, 0i32, 0i32), text, mux, FWT_S) }
+
+/// Draws the first window, as often as it takes to know where everything is.
+priv fn ts_draw(mut app: BtApp) needs { ui.WindowHost, NvSys } { for _ in 0u64..2u64 { let _ = bt_win_step_host(mut app.wins[0u64]) } }
+
+/// Moves to the middle of `at` in the first window and clicks there.
+priv fn ts_click(mut app: BtApp, mux: view BtMux, at: ui.Rect, mods: u32 = 0u32, now_ns: u64 = FWT_S) needs { BtHost } {
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let _ = bt_handle_host_event(mut app, 1u64, ts_mid(kind, mods, at), "", mux, now_ns)
+        bt_drain_win_msgs(mut app, 1u64, mux, now_ns)
+    }
+}
+
+/// Draws the first window and clicks on what it shows as `on`, which must be there.
+priv fn ts_click_on(mut app: BtApp, mux: view BtMux, on: ui.Id, mods: u32 = 0u32, now_ns: u64 = FWT_S) needs { BtHost } {
+    ts_draw(mut app)
+    let .Some(at) = app.wins[0u64].scene.rect_of(on) else { assert false; return }
+    ts_click(mut app, mux, at, mods, now_ns)
+}
+
+/// A mux that only keeps what it is told to send, for `ts_sent`.
+priv fn ts_mux() -> Option<BtMux> needs { std.sys.Poll } {
+    let setup: Option<(std.sys.Poller, std.sys.Waker)> = try {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: 1u64 })?
+        .Some((move poller, move waker))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some((poller, waker)) = move setup else { return .None }
+    .Some(BtMux.Active { shared: bt_hub_new(bt_wait_new(move poller)), waker: move waker })
+}
+
+/// What the panes were sent after the first `seen` commands, each as `<pane's number>:<bytes>`.
+priv fn ts_sent(mux: view BtMux, mut seen: u64) -> str {
+    let .Active { shared, .. } = mux else { assert false; return "" }
+    let (text, all): (str, u64) = bt_hub_with(shared) { mut st =>
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in seen..st.cmds.len() {
+            if st.cmds[i] is .Send { mux_id, bytes } {
+                let to: str = "${mux_id}:"
+                out.push_bytes(std.bytes.of_str(to))
+                out.push_bytes(bytes.view_of())
+            }
+        }
+        (out.into_str_lossy(), st.cmds.len())
+    }
+    seen = all
+    text
+}
+
+// ---- Folders of this machine
+
+/// A new folder for the test alone, by its real path. `defer { let _ = ts_gone(dir) }` takes it away.
+priv fn ts_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { ts_dir_in(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")? }
+
+/// The same with a path short enough for a socket in it.
+priv fn ts_short_dir() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { ts_dir_in("/tmp")? }
+
+priv fn ts_dir_in(base: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir: str = "${std.sys.Fs.resolve(base)?}/agb-${bt_fresh_id()[0u64..8u64]}"
+    std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+    dir
+}
+
+/// Whether the folder could be removed with all in it.
+priv fn ts_gone(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -184,15 +290,58 @@ priv fn ts_lost(mut app: BtApp, state: str, why: str, mux: view BtMux) needs { B
 }
 
 priv fn ts_news(mut app: BtApp, state: str, text: str, mux: view BtMux) needs { BtHost } {
-    let said: str = agt_run(mut app, mn_request("remote.state", "", [("id", "${TS_WATCH}"), ("state", state.clone()), ("text", text.clone())]), mux)
+    let said: str = ts_run(mut app, mn_request("remote.state", "", [("id", "${TS_WATCH}"), ("state", state.clone()), ("text", text.clone())]), mux)
     assert said.starts_with("{\"ok\":true")
 }
 
 /// The helper of the request `id`, which must be on its way, brings the host's answer, or with `failed` why there is none.
 priv fn ts_answer(mut app: BtApp, id: u64, state: str, text: str, mux: view BtMux) needs { BtHost } {
     assert app.agent.remote.jobs.any(|j| j.id == id)
-    let said: str = agt_run(mut app, mn_request("remote.done", "", [("id", "${id}"), ("state", state.clone()), ("text", text.clone())]), mux)
+    let said: str = ts_run(mut app, mn_request("remote.done", "", [("id", "${id}"), ("state", state.clone()), ("text", text.clone())]), mux)
     assert said.starts_with("{\"ok\":true")
+}
+
+// ---- The holder of a shell.
+
+/// Listens in `dir` as the holder of the pane "0123456789abcdef-…" would.
+priv fn ts_holder(dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(kp_dir(dir))?
+    let listener: std.os.Fd = std.sys.Unix.listen_with_mode(kp_socket(dir, "0123456789abcdef"), 8i32, 0o600u32)?
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    move listener
+}
+
+/// The window that connected.
+priv fn ts_caller(h: std.os.Fd) -> Option<HdWire> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(h)
+    match move got {
+        .Ok(fd) => {
+            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            .Some(hd_wire(move fd))
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Ends the holder's end of a connection.
+priv fn ts_drop(move w: HdWire) needs { std.os.Libc } {
+    let HdWire { fd, .. } = move w
+    std.os.close_quiet(move fd)
+}
+
+/// The word that goes along when the next caller at a holder tells it to end: 1 when another holder takes its place. Waits
+/// `ms` for a caller, and `.None` when none came or it said something else.
+priv fn ts_ended(old: std.os.Fd, ms: u64) -> Option<u8> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let since: u64 = std.sys.Clock.now()
+    let w: HdWire = loop {
+        if ts_caller(old) is .Some(w) { break move w }
+        if dm_elapsed_ns(since, std.sys.Clock.now()) >= ms * 1_000_000u64 { return .None }
+        dm_sleep_backoff_ms(1u64)
+    }
+    let _ = ts_until(2_000u64) { let _ = hd_recv(mut w); w.gone }
+    let told: Option<u8> = if hd_frame(w.rx.view_of(), 0u64) is .Some(f) && f.kind == HD_KILL && f.end > f.start { .Some(w.rx.view_of()[f.start]) } else { .None }
+    ts_drop(move w)
+    told
 }
 
 // ---- The kit itself
@@ -251,7 +400,7 @@ test "what one Mac lists another one shows: names, folder, status and both panes
             host.agent.kept.push(kp_name(id))
         }
         assert host.agent.kept == [TS_DAEMON_A.clone(), TS_DAEMON_B.clone()]
-        assert ts_field(agt_run(mut host, "{\"cmd\":\"session.status\",\"target\":\"${TS_FAR}\",\"args\":{\"status\":\"blocked\"}}", mux), "id") == TS_FAR
+        assert ts_field(ts_run(mut host, "{\"cmd\":\"session.status\",\"target\":\"${TS_FAR}\",\"args\":{\"status\":\"blocked\"}}", mux), "id") == TS_FAR
 
         let .Some(here) = ts_app(["row", "own"]) else { assert false; return }
         defer ts_end(move here)
@@ -268,7 +417,7 @@ test "what one Mac lists another one shows: names, folder, status and both panes
         assert here.wins[0u64].model.tree.sessions[ts_session(here, "own")].mark.status is .Idle
 
         // The status ends there, and the link with it.
-        assert agt_run(mut host, "{\"cmd\":\"session.status\",\"target\":\"${TS_FAR}\",\"args\":{\"status\":\"idle\"}}", mux).contains("\"ok\":true")
+        assert ts_run(mut host, "{\"cmd\":\"session.status\",\"target\":\"${TS_FAR}\",\"args\":{\"status\":\"idle\"}}", mux).contains("\"ok\":true")
         ts_report(mut here, ts_answered(rm_own_tree(mut host, "zsh")), mux)
         assert here.wins[0u64].model.tree.sessions[0u64].mark.status is .Idle
         ts_lost(mut here, "failed", "no route", mux)
@@ -283,7 +432,7 @@ test "a listing written by hand and a request of the kit do what those of a real
         let .Some(app) = ts_app(["row"]) else { assert false; return }
         defer ts_end(move app)
         ts_attach(mut app, .Connected)
-        ts_report(mut app, ts_listing([ts_entry(TS_FAR, [TS_DAEMON_A], ",\"context\":\"review\",\"status\":\"active\"")], ""), mux)
+        ts_report(mut app, ts_listing([ts_entry(TS_FAR, [TS_DAEMON_A], ",\"context\":\"review\",\"status\":\"active\",\"statusSince\":5.5")], ""), mux)
         assert app.wins[0u64].model.tree.sessions[0u64].mark.status is .Active
         app.agent.remote.jobs.push(RmJob { conn: 5u64, ..ts_job(90u64, .List) })
         ts_answer(mut app, 90u64, "failed", "no route", mux)
@@ -305,6 +454,21 @@ test "what does not fit together about another Mac is named" {
         app.agent.remote.hosts[0u64].host = "mini"
         assert ctt_broken(app) == "row is connected to studio, which nobody watches"
         app.agent.remote.hosts[0u64].host = TS_HOST.clone()
+        app.agent.remote.hosts.push(RmHost { host: TS_HOST.clone(), watch: 8u64 })
+        assert ctt_broken(app) == "studio is watched twice"
+        app.agent.remote.hosts.truncate(1u64)
+        for _ in 0u64..2u64 { app.agent.remote.jobs.push(ts_job(4u64, .List)) }
+        assert ctt_broken(app) == "two requests are number 4"
+        app.agent.remote.jobs.clear()
+        app.wins[0u64].model.tree.sessions[1u64].panes[0u64].far = TS_DAEMON_B.clone()
+        assert ctt_broken(app) == "a pane of own is another Mac's and the session is not"
+        app.wins[0u64].model.tree.sessions[1u64].panes[0u64].far = ""
+        let twice: TrPane = app.wins[0u64].model.tree.sessions[0u64].panes[0u64].clone()
+        app.wins[0u64].model.tree.sessions[0u64].panes.push(move twice)
+        assert ctt_broken(app) == "two panes of row are one of ${TS_DAEMON_A}"
+        app.wins[0u64].model.tree.sessions[0u64].panes.truncate(1u64)
+        ts_mirrored(mut app.wins[0u64].model.tree, ts_mirror(), .Failed)
+        assert ctt_broken(app) == "row and its window do not agree about studio"
         ts_mirrored(mut app.wins[0u64].model.tree, ts_mirror(), .Connected)
         assert ctt_broken(app) == "own is no row of studio, whose window this is"
         app.wins[0u64].model.tree.mirror = .None

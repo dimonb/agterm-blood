@@ -1,0 +1,458 @@
+/// Rows attached from another Mac: how one comes, follows the listing of its host, gets companions made there, and goes.
+namespace bterm
+
+/// The rows attached from `host`, or only those of one session there, as window and place. "" stands for any host. An id can
+/// come from the host and be empty: that is no session, not all of them.
+priv fn rm_rows(app: BtApp, host: str, session: Option<str>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            if app.wins[wi].model.tree.sessions[si].far is .Some(f) && (host.is_empty() || f.host == host) && (session is .None || session == .Some(f.session.clone())) { out.push((wi, si)) }
+        }
+    }
+    out
+}
+
+/// Changes what a row knows of its host. A row of this Mac knows of none.
+priv fn rm_know(mut s: TrSession, edit: (mut TrFar) -> ()) {
+    let .Some(far) = std.mem.replace(mut s.far, .None) else { return }
+    edit(mut far)
+    s.far = .Some(move far)
+}
+
+/// The same for all rows that `rm_rows` finds.
+priv fn rm_edit(mut app: BtApp, host: str, session: Option<str>, edit: (mut TrFar) -> ()) {
+    for at in rm_rows(app, host, session) { rm_know(mut app.wins[at.0].model.tree.sessions[at.1], edit) }
+}
+
+priv fn rm_attach(
+    mut app: BtApp, job: RmJob, list: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } fails { CaNo } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { fail .Why("no such window") }
+    let .Some(entry) = rm_entry(list, job.session) else {
+        fail .Why(if job.cmd.is_empty() { "${job.host} has no session ${job.session} to attach" } else { og_unshown(job, job.session, "the host does not list it") })
+    }
+    if job.group && ca_str(entry, "parent") is .Some(_) { fail .Why("${job.session} is a companion") }
+    let up: str = ""
+    if ca_str(entry, "parent") is .Some(p) {
+        let hits: u64 = 0u64
+        for at in rm_rows(app, job.host, .Some(p.clone())) {
+            // One moved under another session here takes no companions.
+            if at.0 == wi && app.wins[wi].model.tree.sessions[at.1].parent.is_empty() {
+                up = app.wins[wi].model.tree.sessions[at.1].id.clone()
+                hits += 1u64
+            }
+        }
+        if hits != 1u64 {
+            up = ""
+            if job.cmd.is_empty() && ca_str(entry, "content") is .Some(_) {
+                fail .Why(if hits == 0u64 { "attach the page's parent session from ${job.host} first" } else { "more than one row here shows the page's parent" })
+            }
+        }
+    }
+    if !job.cmd.is_empty() { up = match try og_parent(app.wins[wi].model.tree, job) { .Ok(p) => p.clone(), .Err(no) => fail .Why(og_unshown(job, job.session, ca_why(no))) } }
+    let id: str = match rm_open(mut app, wi, job.host, entry, bt_fresh_id(), up, job.workspace) { .Ok(id) => id, .Err(e) => fail .Why(if job.cmd.is_empty() { e.clone() } else { og_unshown(job, job.session, e) }) }
+    if !job.cmd.is_empty() { og_settle(mut app.wins[wi].model.tree, job, id) }
+    le_want_row(mut app, wi, id, mux, now_ns)
+    // The companions there, and each one's row here, or why it has none.
+    let members: Vec<(str, Result<str, str>)> = Vec.new<(str, Result<str, str>)>()
+    let missing: Vec<str> = Vec.new<str>()
+    let count: u64 = 0u64
+    if job.group && entry.get("companions") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(c) = all.at(i) else { continue }
+            let origin: str = ca_str(c, "id") ?? ""
+            count += 1u64
+            let made: Result<str, str> = match rm_entry(list, origin) {
+                .Some(e) => rm_open(mut app, wi, job.host, e, bt_fresh_id(), id, job.workspace),
+                .None => .Err("not attachable"),
+            }
+            match made { .Ok(row) => le_want_row(mut app, wi, row, mux, now_ns), .Err(why) => missing.push("${rm_line(c, "name")} (${why})") }
+            members.push((origin, move made))
+        }
+    }
+    if job.select && tr_find_session(app.wins[wi].model.tree, id) is .Some(si) { rm_show(mut app, job, si, mux, now_ns) }
+    if !job.cmd.is_empty() { return og_made(app.wins[wi].model.tree, job, id) }
+    if !job.group { return .Id(id) }
+    let group: str = ca_object(|mut w| {
+        w.field_str("id", id)
+        w.key("remoteGroup")
+        w.begin_object()
+        w.field_bool("membershipKnown", true)
+        w.key("companions")
+        w.begin_array()
+        for m in members {
+            w.begin_object()
+            w.field_str("origin", m.0)
+            match m.1 { .Ok(row) => w.field_str("id", row), .Err(why) => w.field_str("error", why) }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    })
+    if missing.is_empty() { return .Result(group) }
+    // What came stays.
+    fail .With("kept ${rm_line(entry, "name")} (${id}) and ${count - missing.len()} companion(s); not attached: ${std.text.join(missing, ", ")}", group)
+}
+
+/// Goes to the row that a request brought, unless the user went on in a page since they asked for it.
+priv fn rm_show(mut app: BtApp, job: RmJob, si: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if !wv_takes(mut app, job.win_id, job.paged_ns, now_ns) { return }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return }
+    bt_visit(mut app, wi, si, mux, now_ns)
+    bt_realize_active(mut app, job.win_id, mux, now_ns)
+}
+
+/// Closes the tabs of rows, each named with its window, and drops the rows with them. Nothing ends on a host. Returns those
+/// that were still there.
+priv fn rm_close_tabs(mut app: BtApp, tabs: [(u64, TabId)], mux: view BtMux, now_ns: u64) -> Vec<(u64, TabId)> needs { BtPaneHost, NvSys, std.sys.Clock } {
+    let out: Vec<(u64, TabId)> = Vec.new<(u64, TabId)>()
+    for t in tabs {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), t.0) else { continue }
+        if tr_tab_index(app.wins[wi].model.ws, t.1) is .None { continue }
+        bt_close_tab_only(mut app, t.0, t.1, mux, now_ns)
+        // `bt_after_gone` has told of the last rows of a window that went.
+        if bt_find_win_idx(app.wins.view_of(), t.0) is .Some(left) { bt_drop_closed(mut app, left) }
+        out.push(t)
+    }
+    out
+}
+
+/// Adds a row for a listed session. Its panes connect when it is first shown.
+priv fn rm_open(mut app: BtApp, wi: u64, host: str, entry: std.json.DocNode, id: str, parent: str, workspace: str) -> Result<str, str> needs { std.sys.Random } {
+    if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { return .Err("too many sessions") }
+    let row: SsSession = match rm_row(host, entry, id, parent, workspace) { .Ok(r) => r.clone(), .Err(e) => return .Err(e.clone()) }
+    let _ = ss_put_back(row, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
+    // The listing it is made from is its first report, and a wait that is there already makes no sound.
+    if ca_str(entry, "status") != .Some("blocked") && (tr_find_session(app.wins[wi].model.tree, id) is .Some(si)) { rm_know(mut app.wins[wi].model.tree.sessions[si], |mut far| { far.heard = true }) }
+    if ca_str(entry, "parent") is .Some(up) { ec_handled(mut app, host, up, ca_str(entry, "id") ?? "") }
+    rm_begin(mut app.wins[wi].model.tree, id, entry)
+    tr_touch(mut app.wins[wi].model.tree)
+    .Ok(id.clone())
+}
+
+priv fn rm_row(host: str, entry: std.json.DocNode, id: str, parent: str, workspace: str) -> Result<SsSession, str> needs { std.sys.Random } {
+    let nodes: Vec<SsNode> = Vec.new<SsNode>()
+    if entry.get("panes") is .Some(panes) {
+        for i in 0..panes.len() {
+            if panes.at(i) is .Some(p) && nodes.len() < 2u64 && !rm_daemon(p, "daemon").is_empty() {
+                nodes.push(SsNode { pane: bt_fresh_id(), cwd: "", vertical: false, ratio: 0.5f64, first: 0u64, second: 0u64, far: rm_daemon(p, "daemon") })
+            }
+        }
+    }
+    let page: Option<SsPage> = fp_of(entry)
+    if page is .Some(_) {
+        nodes.clear()
+        nodes.push(SsNode { pane: bt_fresh_id(), cwd: "", vertical: false, ratio: 0.5f64, first: 0u64, second: 0u64 })
+    }
+    if nodes.is_empty() { return .Err(if ca_str(entry, "content") == .Some("page") { "the session shows a page that cannot be shown here" } else { "the session has no terminal to attach" }) }
+    let focused: str = nodes[0u64].pane.clone()
+    let root: u64 = 0u64
+    if nodes.len() == 2u64 {
+        nodes.push(SsNode { pane: "", cwd: "", vertical: ca_str(entry, "splitAxis") == .Some("horizontal"), ratio: 0.5f64, first: 0u64, second: 1u64 })
+        root = 2u64
+    }
+    let name: str = rm_name(entry, "name")
+    .Ok(SsSession {
+        id: id.clone(), workspace: workspace.clone(), parent: parent.clone(), name: name.clone(), context: rm_context(entry),
+        flagged: false, collapsed: false, focused, root, nodes: move nodes, host: host.clone(), far: ca_str(entry, "id") ?? "", far_name: name, far_cwd: rm_cwd(ca_str(entry, "cwd") ?? ""),
+        split_hidden: ca_bool(entry, "splitHidden"), followed: ec_companions(entry), page,
+    })
+}
+
+/// The most names of a host session's panes to remember before those no longer in use go.
+priv const RM_KNOWN_CAP: u64 = 256u64
+
+/// Whether the user hears of a status the host reports: a wait that began while the row had its reports, not one that
+/// was there before. `now` is what the row showed; `anew` when the status ended and came back unseen.
+priv fn rm_rings(far: TrFar, status: TrStatus, now: TrStatus, anew: bool) -> bool {
+    far.heard && far.conn.link == .Connected && status is .Blocked && (anew || (!(far.said is .Blocked) && !(now is .Blocked)))
+}
+
+/// Takes the listing a row was made from as the first report about it, as far as notifications go: later ones count.
+priv fn rm_begin(mut t: TrTree, id: str, e: std.json.DocNode) {
+    let .Some(si) = tr_find_session(t, id) else { return }
+    rm_know(mut t.sessions[si], |mut far| {
+        let _ = ta_report(mut far, e, [])
+        far.unseen = ca_u64(e, "unseen") ?? 0u64
+    })
+}
+
+/// Copies what `host` says about its sessions onto the rows attached from it. When it can't be reached,
+/// its status goes away, since nobody can vouch for it. The host's and those set here share the row as panes do.
+priv fn rm_mirror(
+    mut app: BtApp, host: str, root: std.json.DocNode, up: bool, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    // What was typed in a page before this report comes before it.
+    fw_pages(mut app, now_ns)
+    wv_note(mut app, now_ns)
+    let result: Option<std.json.DocNode> = root.get("result")
+    let remote: Option<std.json.DocNode> = if result is .Some(r) { r.get("remote") } else { .None }
+    let list: Option<std.json.DocNode> = if remote is .Some(r) && up { r.get("sessions") } else { .None }
+    let held: Vec<str> = if remote is .Some(r) && up { ca_strings(r, "held") } else { Vec.new<str>() }
+    let mirrors: Vec<u64> = Vec.new<u64>()
+    for w in app.wins { if w.model.tree.mirror is .Some(m) && m.host == host { mirrors.push(w.model.win_id) } }
+    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, mux, now_ns) } }
+    if list is .Some(l) {
+        ec_follow(mut app, host, l)
+        ec_close_gone(mut app, host, l, mux, now_ns)
+        ec_close_ended(mut app, host, l, held.view_of(), mux, now_ns)
+    }
+    let clock: u64 = ca_u64(root, "now") ?? 0u64
+    for wi in 0..app.wins.len() {
+        let grew: bool = false
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
+            if far.host != host { continue }
+            // A row made just now is told of before its status.
+            bt_announce(mut app, wi, si)
+            let entry: Option<std.json.DocNode> = if list is .Some(l) { rm_entry(l, far.session) } else { .None }
+            if entry is .Some(_) || list is .None || held.contains(far.session) { far.gone_ns = .None } else if far.gone_ns is .None { far.gone_ns = .Some(now_ns) }
+            let look: TrMark = if entry is .Some(e) { ec_mark(e) } else { TrMark {} }
+            let status: TrStatus = look.status
+            let context: str = if entry is .Some(e) { rm_context(e) } else { "" }
+            let owner: str = if entry is .Some(e) { rm_daemon(e, "statusDaemon") } else { "" }
+            let shown: bool = rh_shown(app.wins[wi].model.tree.sessions[si])
+            let idle: bool = status is .Idle
+            // A status can end and come back between two reports. Idle has no time.
+            let since: f64 = if entry is .Some(e) { ca_f64(e, "statusSince") ?? 0.0f64 } else { 0.0f64 }
+            let anew: bool = status == far.said && since != far.said_since && since > 0.0f64 && far.said_since > 0.0f64
+            let news: bool = anew || status != far.said || look != far.look || owner != far.said_pane
+            // A status the host still has comes back to a row that shows nothing, and its question to any other.
+            let now: TrStatus = app.wins[wi].model.tree.sessions[si].mark.status
+            let bare: bool = !idle && !far.hushed && ((now is .Idle) || (status == .Blocked && now != .Blocked))
+            let had: bool = shown
+            let followed: bool = app.wins[wi].model.tree.sessions[si].followed
+            if idle || !up {
+                // A wait goes on while nobody can say anything about it.
+                let waits: bool = app.wins[wi].model.tree.sessions[si].snooze_waits
+                if !up { app.wins[wi].model.tree.sessions[si].snooze_waits = false }
+                if tr_rest(mut app.wins[wi].model.tree.sessions[si], .None) { had = true }
+                if shown { bt_set_mark(mut app, wi, si, tr_remaining(app.wins[wi].model.tree.sessions[si])) }
+                if up { sn_note(mut app.wins[wi].model.tree, si) } else { app.wins[wi].model.tree.sessions[si].snooze_waits = waits }
+            } else if news || bare {
+                // The host counts as one more pane of the row.
+                let mark: TrMark = tr_report(mut app.wins[wi].model.tree.sessions[si], look)
+                // Another wait than the one known, which ended unseen or while the link was down.
+                if status is .Blocked && (anew || (!far.heard && far.said_since > 0.0f64 && since != far.said_since)) {
+                    app.wins[wi].model.tree.sessions[si].snooze_waits = false
+                }
+                bt_set_mark(mut app, wi, si, mark)
+                if anew && status is .Blocked {
+                    app.wins[wi].model.tree.sessions[si].followed = tr_snoozed(app.wins[wi].model.tree, si)
+                } else if !news && followed {
+                    // Auto-follow has been to the one that only shows again.
+                    app.wins[wi].model.tree.sessions[si].followed = true
+                }
+                if news && rm_rings(far, status, now, anew) && !wo_silent(app, far) && !app.agent.hidden && !app.cfg.blocked_sound.is_empty() && !tr_snoozed(app.wins[wi].model.tree, si) {
+                    let _ = NvSys.sound(nv(app.cfg.blocked_sound).view_of(), 1u64)
+                }
+            }
+            if up {
+                far.said = status
+                far.look = look
+                far.said_pane = owner
+                far.said_since = since
+                far.heard = entry is .Some(_)
+            } else {
+                far.heard = false
+                far.seen_told = 0u64
+                far.begun = false
+                // What was taken off here is news when the link is back.
+                if had { far.said = .Idle }
+            }
+            if news || !up { far.hushed = false }
+            // The host may keep a status whatever is typed, and every word to it is a login.
+            if news || !up || far.tell_again {
+                far.typed_told = false
+                far.submit_told = false
+                far.tell_again = false
+            }
+            far.cut_told = false
+            if app.wins[wi].model.tree.sessions[si].context != context {
+                app.wins[wi].model.tree.sessions[si].context = context
+                app.wins[wi].model.dirty = true
+            }
+            let .Some(e) = entry else {
+                if !up { for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() {
+                    let pane: PaneId = app.wins[wi].model.tree.sessions[si].panes[k].pane
+                    if app.wins[wi].model.tree.sessions[si].panes[k].bar is .Some(_) { wt_end(mut app, wi, pane, "link-lost") }
+                } }
+                ec_withdraw(mut app.wins[wi].model, si, mut far)
+                app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+                continue
+            }
+            far.cwd = rm_cwd(ca_str(e, "cwd") ?? "")
+            if ec_info(mut far, e) { tr_touch(mut app.wins[wi].model.tree) }
+            let name: str = rm_name(e, "name")
+            let unseen: u64 = ca_u64(e, "unseen") ?? 0u64
+            if name != far.name {
+                // A name given here stays.
+                if app.wins[wi].model.tree.sessions[si].name == far.name { app.wins[wi].model.tree.sessions[si].name = name.clone() }
+                far.name = name
+                tr_touch(mut app.wins[wi].model.tree)
+            }
+            let more: u64 = ta_report(mut far, e, ta_live(app.wins[wi].model, si).view_of())
+            if more > 0u64 {
+                app.wins[wi].model.tree.sessions[si].unseen = app.wins[wi].model.tree.sessions[si].unseen.saturating_add(more)
+                app.wins[wi].model.dirty = true
+            }
+            far.unseen = unseen
+            far.seen_told = std.num.min(far.seen_told, unseen)
+            if far.known.len() > RM_KNOWN_CAP {
+                // Those neither shown here nor on the host any more can go.
+                let used: Vec<str> = Vec.new<str>()
+                for p in app.wins[wi].model.tree.sessions[si].panes { if !p.far.is_empty() { used.push(p.far.clone()) } }
+                for name in ec_listed(e) { if far.known.contains(name) && !used.contains(name) { used.push(name.clone()) } }
+                far.known = move used
+            }
+            // What the user did to the split is on its way there, and this report is from before.
+            if !ec_split_told(app.agent, far) {
+                let (listed, stacked, hidden): (Vec<str>, bool, bool) = (ec_listed(e), ca_str(e, "splitAxis") == .Some("horizontal"), ca_bool(e, "splitHidden"))
+                let added: bool = false
+                let focus: bool = far.asked && (wv_waits(app.wins[wi].model, si, .None, .Some(far.split_ns), now_ns) is .None)
+                for daemon in listed {
+                    if far.known.contains(daemon) || !rm_grow(mut app.wins[wi].model, si, daemon, stacked, far.asked, focus) { continue }
+                    far.known.push(daemon.clone())
+                    far.asked = false
+                    added = true
+                }
+                // Once for each change there, so what is done to it here stays until the next one.
+                let layout: str = "${std.text.join(listed, " ")} ${stacked} ${hidden}"
+                if wv_waits(app.wins[wi].model, si, .None, .None, now_ns) is .Some(_) {
+                    // A later report does it, also when it says what the last one did.
+                    if added {
+                        grew = true
+                        far.layout = ""
+                    }
+                } else if added || layout != far.layout {
+                    far.layout = layout
+                    if ec_arrange(mut app.wins[wi].model, si, listed.view_of(), stacked, hidden) || added { grew = true }
+                }
+            }
+            // Its pane is looked for among those that stand here now.
+            if ec_hud(mut app.wins[wi].model, si, mut far, e, clock, now_ns) { app.wins[wi].model.dirty = true }
+            if e.get("panes") is .Some(panes) {
+                ec_bars(mut app.wins[wi].model, si, panes)
+                ec_mail(mut app.wins[wi].model.tree.sessions[si], panes)
+            }
+            let scratch: str = og_scratch_said(e)
+            let turned: bool = og_scratch_turns(app.wins[wi].model, si, far, scratch, now_ns)
+            if turned { far.scratch = scratch.clone() }
+            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
+            if turned { og_scratch_apply(mut app, wi, si, scratch, mux, now_ns) }
+        }
+        if grew {
+            let win_id: u64 = app.wins[wi].model.win_id
+            bt_realize_active(mut app, win_id, mux, now_ns)
+            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        }
+    }
+}
+
+/// How long the host has to be without a session before a row that never connected goes: longer than a close there can
+/// be undone.
+priv const EC_GONE_NS: u64 = RC_GRACE_NS + 5_000_000_000u64
+
+/// Closes the rows of `host` whose session has ended there and that never connected here. The end of its ssh closes any
+/// other. Those `held` are in a window that is closed there, or are pages whose parent cannot be attached now, and run on.
+/// One the host names as a companion lives on, though it may have no terminal to attach. A remote window follows the host's
+/// listing by itself.
+priv fn ec_close_ended(
+    mut app: BtApp, host: str, list: std.json.DocNode, held: [str], mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let ended: Vec<(u64, TabId)> = Vec.new<(u64, TabId)>()
+    for at in rm_rows(app, host, .None) {
+        let w: view BtWin = app.wins[at.0]
+        let s: view TrSession = w.model.tree.sessions[at.1]
+        if w.model.tree.mirror is .Some(_) { continue }
+        let .Some(f) = s.far else { continue }
+        let .Some(since) = f.gone_ns else { continue }
+        if now_ns.saturating_sub(since) < EC_GONE_NS || rm_entry(list, f.session) is .Some(_) || bk_known(held, f.session) { continue }
+        // What the user opened over it here goes first.
+        let page: bool = pr_is_page(s)
+        let lives: bool = s.covers.any(|c| c.far.is_empty() && c.kind != .Page)
+        for p in s.panes { if !page && bt_find_pane_idx(w.model.panes.view_of(), p.pane) is .Some(_) { lives = true } }
+        for i in 0..list.len() { if list.at(i) is .Some(e) && ec_companions(e) is .Some(ids) && ids.contains(f.session) { lives = true } }
+        if !lives { ended.push((w.model.win_id, s.tab)) }
+    }
+    let _ = rm_close_tabs(mut app, ended.view_of(), mux, now_ns)
+}
+
+/// The most companions of a session to follow, and the longest id of one.
+priv const EC_COMPANIONS_MAX: u64 = 64u64
+
+priv const EC_ID_MAX: u64 = 64u64
+
+/// The ids of an entry's companions, `.None` for a companion's own entry.
+priv fn ec_companions(e: std.json.DocNode) -> Option<Vec<str>> {
+    let .Some(all) = e.get("companions") else { return .None }
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..std.num.min(all.len(), EC_COMPANIONS_MAX) { if all.at(i) is .Some(c) && ca_str(c, "id") is .Some(id) && !id.is_empty() && id.len() <= EC_ID_MAX { out.push(id) } }
+    .Some(move out)
+}
+
+/// Notes that this Mac showed the companion `id` of `parent`, at every row of that session.
+priv fn ec_handled(mut app: BtApp, host: str, parent: str, id: str) {
+    for at in rm_rows(app, host, .Some(parent.clone())) {
+        let .Some(far) = app.wins[at.0].model.tree.sessions[at.1].far else { continue }
+        let .Some(seen) = far.followed.clone() else { continue }
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        rm_know(mut app.wins[at.0].model.tree.sessions[at.1], |mut f| { f.followed = .Some(seen.clone()) })
+        tr_touch(mut app.wins[at.0].model.tree)
+    }
+    for w in 0..app.agent.closed.len() {
+        for s in 0..app.agent.closed[w].sessions.len() {
+            let row: view SsSession = app.agent.closed[w].sessions[s]
+            if row.host != host || row.far != parent { continue }
+            let .Some(seen) = row.followed.clone() else { continue }
+            if seen.contains(id) { continue }
+            seen.push(id.clone())
+            app.agent.closed[w].sessions[s].followed = .Some(move seen)
+        }
+    }
+}
+
+priv fn ec_shows(app: BtApp, host: str, session: str) -> bool { !rm_rows(app, host, .Some(session.clone())).is_empty() }
+
+/// Adds the companions the host has made since under the rows attached from their parents. The selection stays. One this
+/// Mac shows already is left where it is, and one closed here does not come back. A remote window has all by itself.
+priv fn ec_follow(mut app: BtApp, host: str, list: std.json.DocNode) needs { std.sys.Random } {
+    // An attach on its way may be of the very one, as may a session being made there for a row here.
+    for j in app.agent.remote.jobs { if (j.kind is .Attach || j.kind is .New) && j.host == host { return } }
+    for wi in 0..app.wins.len() {
+        if app.wins[wi].model.tree.mirror is .Some(_) { continue }
+        let rows: Vec<(str, str)> = Vec.new<(str, str)>()
+        for s in app.wins[wi].model.tree.sessions { if s.parent.is_empty() && s.far is .Some(f) && f.host == host { rows.push((s.id.clone(), f.session.clone())) } }
+        for r in rows {
+            let .Some(e) = rm_entry(list, r.1) else { continue }
+            let .Some(ids) = ec_companions(e) else { continue }
+            let .Some(si) = tr_find_session(app.wins[wi].model.tree, r.0) else { continue }
+            let .Some(far) = app.wins[wi].model.tree.sessions[si].far else { continue }
+            let .Some(seen) = far.followed.clone() else {
+                // A row saved before rows followed anything: what is there now was left out.
+                rm_know(mut app.wins[wi].model.tree.sessions[si], |mut f| { f.followed = .Some(ids.clone()) })
+                tr_touch(mut app.wins[wi].model.tree)
+                continue
+            }
+            if seen.len() > RM_KNOWN_CAP {
+                // Those that ended there can go.
+                let used: Vec<str> = Vec.new<str>()
+                for id in seen { if ids.contains(id) { used.push(id.clone()) } }
+                seen = move used
+                rm_know(mut app.wins[wi].model.tree.sessions[si], |mut f| { f.followed = .Some(seen.clone()) })
+            }
+            let place: str = app.wins[wi].model.tree.sessions[si].workspace.clone()
+            for id in ids {
+                if seen.contains(id) { continue }
+                if !ec_shows(app, host, id) {
+                    // One that has no shell to attach yet waits for a later report.
+                    let .Some(c) = rm_entry(list, id) else { continue }
+                    if ca_str(c, "id") != .Some(id.clone()) || rm_open(mut app, wi, host, c, bt_fresh_id(), r.0, place) is .Err(_) { continue }
+                }
+                ec_handled(mut app, host, r.1, id)
+            }
+        }
+    }
+}
