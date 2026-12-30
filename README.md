@@ -690,6 +690,9 @@ palette, or use the CLI:
   ssh ends, with its session or pane, or when the app on the session's own Mac ends. Then `overlay result` says `overlay
   ended: canceled`; `launch-failed` means that it did not start, and `unknown` that nobody can say. It goes on while
   only the link between the two apps is made again.
+- The answer to `session.overlay.open` with a program names this opening in `overlayID`, and `overlay result --overlay ID` gives its exit
+  status, whatever became of its place: `--block` waits by it. The app knows the last 256 that ended. By session and pane, `overlay result`
+  tells of the last program there.
 - An overlay from another Mac opens over terminals of that same Mac only, when you have not typed for a second and a
   half, and not while Find is open there. While the session has a page open that is not hidden, over another overlay, or beside a split of this Mac, it
   waits. One that is open already and would get the keyboard as a page loses it goes out of sight until no page is open
@@ -870,7 +873,8 @@ so only the window here gets it.
 
 A page is a `WKWebView` over the session (`native/native.m`). Its JavaScript is off without `--js`. An HTML file
 reads other files only inside `--cwd`, and drives the terminal through `data-agterm` tags or `agterm.request`;
-a web address gets no such bridge. Links leaving the page open in the browser after a question, which only a press
+a web address gets no such bridge. A page may not send what is for the user's own hand, for another page, for the app's
+helpers or for another Mac: its row in `src/commands.blood` says so. Links leaving the page open in the browser after a question, which only a press
 of the user brings up, not a script. A page gets the keyboard from a click or from the app, never by asking for it.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`

@@ -618,7 +618,7 @@ omitted when expanded; a workspace opened to reveal a session still reports its 
   `session overlay hide|show|toggle [--pane left|right]` ·
   `session overlay reload [--current] [--pane left|right]` ·
   `session overlay navigate back|forward|browser|finder [--pane left|right]` ·
-  `session overlay result [--pane left|right] | --page ID` ·
+  `session overlay result [--pane left|right] | --page ID | --overlay ID` ·
   `session overlay submit --value TEXT [--pane left|right]` ·
   `session overlay copy [--pane left|right]` ·
   `session overlay text [--all] [--lines N] [--pane left|right]` ·
