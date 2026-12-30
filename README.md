@@ -778,6 +778,21 @@ palette, or use the CLI:
   are where it shows. Of a web address, which may load with the logins of the Mac that shows it, that Mac tells no title,
   address or reason of an error, except while it is at the address that came through the forwarded port. The entry comes
   with `remote` on its own and `replica` on the other, and `remoteOverlays` has its `pageID`.
+- A [review](#reviews) over such a session shows on the same Mac and goes with the lead as a page does. The session's own Mac
+  keeps it: the text, the notes and what the buttons do are there, and the other Mac draws the page and sends what you do in it.
+  What you type is there within half a second on a quick connection. When the lead moves, the page there says `Moving to another
+  screen`, takes no more, and gives its last text away before the next Mac shows the review with the open note as it was. When
+  the connection is lost, the page there takes nothing until it is back; after 30 seconds the review goes on on its own Mac, and
+  says `The last text you typed may be missing` when a note was open. If nobody has seen that yet, `review submit` is refused once.
+- `review submit`, `move` and `later`, and closing or quitting a window on either Mac, wait up to 3 seconds for the last text.
+  After that the command is refused, and you are asked whether to close all the same. A submit from the other Mac is refused when
+  a command changed the review after what its page showed. Closing the row there, or losing that Mac, leaves the review open;
+  `waiting` in `tree` says that no screen has it now.
+- On the Mac that shows it `review show`, `note`, `answer`, `submit`, `cancel`, `later` and `result` go to the review's own Mac
+  and answer as there, also after the end, for as long as the app runs. `review move` is refused there. `session overlay close`
+  takes the review home from another session, or cancels it. A text or patch that is over 32 MB with its pictures leaves those
+  out that do not fit. The other Mac checks all that comes before it makes the page, and a reviewed HTML file has no more rights
+  there than on its own Mac.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
@@ -1378,7 +1393,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: a folder to review, and a review over a session of another Mac.
+- In a review: a folder to review, and opening a review from here over a session of another Mac: open it there.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to

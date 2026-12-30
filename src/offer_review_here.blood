@@ -1,0 +1,488 @@
+/// The other side of `offer_review.blood`: reviews of another Mac's sessions that this one shows. The host is trusted with no more
+/// than for any page of its files: the text, the cards and the pictures are checked as they come, the page is made here and loaded
+/// without a way to any server, and what it is told to draw is only data to its script. What the user does goes to the host as the
+/// requests of the page, and nothing here changes by it.
+namespace bterm
+
+/// How long typed text waits, so that not every letter is a message. It is there within half a second.
+priv const AL_TYPED_NS: u64 = 250_000_000u64
+/// How long a page that closes is still heard, for its last text.
+priv const AL_PART_NS: u64 = 3_000_000_000u64
+/// The most requests that wait behind the open ones, and the most reviews of other Macs that are known by their id.
+priv const AL_QUEUE: u64 = 64u64
+priv const AL_KNOWN: u64 = 256u64
+
+/// Of a review of another Mac, for as long as it shows here.
+priv struct AlView {
+    /// The parts of a message that came so far, and the last whole one: what to draw, the draft it is of, and what was done by then.
+    priv got: str = "",
+    priv state: str = "",
+    priv revision: u64 = 0u64,
+    /// The revision of the draft that the page shows.
+    priv seen: u64 = 0u64,
+    priv heard: u64 = 0u64,
+    /// What the page has still to hear: `R.left` and `R.missing`.
+    priv calls: Vec<str> = Vec.new<str>(),
+    /// Why nothing can be typed: the host's word, and this app's, "" for none.
+    priv paused: str = "",
+    priv holds: str = "",
+    /// The number of the host's question for the last text, 0 without one.
+    priv asked: u64 = 0u64,
+    /// The open field and the text in it, whether that is still to go, and when the last one went.
+    priv editor: u64 = 0u64,
+    priv typed: str = "",
+    priv waits: bool = false,
+    priv sent_ns: u64 = 0u64,
+    /// What has no room among the open requests yet, each a line.
+    priv queue: Vec<str> = Vec.new<str>(),
+    /// The number of the request that closes the field, which takes no more letters until that is done. 0 for none.
+    priv ends: u64 = 0u64,
+    /// What the page was told last, and in which view and load.
+    priv told: str = "",
+    priv told_view: u64 = 0u64,
+    priv told_load: u64 = 0u64,
+    priv told_why: str = "",
+    /// Whether whole files are on the page of a diff.
+    priv whole: bool = false,
+    /// The size of a panel that follows its text.
+    priv points: TrPoints = TrPoints {},
+    priv sight: RdSight = RdSight {},
+    /// The request that closes the review for a command, and the connection that waits for what comes of it.
+    priv closer: u64 = 0u64,
+    priv closer_conn: u64 = 0u64,
+    /// The page is gone, and until when what is left of it can go out.
+    priv parted: bool = false,
+    priv until_ns: u64 = 0u64,
+}
+
+/// Whether the page is of a review of another Mac.
+priv fn al_is(p: PgPage) -> bool { !p.review.is_empty() && p.far is .Some(_) }
+
+/// The view that shows a review of another Mac in the page at `at`.
+priv fn al_at(app: BtApp, at: PgAt) -> Option<u64> { if pg_get(app, at) is .Some(p) && al_is(p) { ay_at(app, at) } else { .None } }
+
+/// The page of a review in a host's listing, `e` the overlay and `p` its page.
+priv fn al_view(e: std.json.DocNode, p: std.json.DocNode, host: str) -> Option<AyView> {
+    let (id, path): (str, str) = (ca_str(p, "review") ?? "", ca_str(p, "source") ?? "")
+    if !ms_is_uuid(id) || path.is_empty() || path.len() > AY_MAX_PATH || dr_controls(path) { return .None }
+    let kind: str = ca_str(p, "form") ?? ""
+    if kind != "document" && kind != "diff" && kind != "html" { return .None }
+    let page: PgPage = PgPage { far: .Some(PgFar { host: host.clone() }), ..rw_page(RvReview { id, title: ay_plain(ca_str(p, "title") ?? "", 500u64), path, kind }) }
+    .Some(AyView { page: .Some(page), hidden: ca_bool(e, "hidden"), heard: ay_last(e), ordered: ay_last(e), fit: ca_bool(e, "fit") })
+}
+
+/// Remembers which host keeps a review, for commands about it, also after its end. One kept here is this Mac's, whatever a host says.
+priv fn al_learn(mut app: BtApp, host: str, v: AyView) {
+    let .Some(p) = v.page else { return }
+    let id: str = std.text.ascii_lower_str(p.review)
+    if id.is_empty() || app.agent.remote.reviews.any(|r| r.0 == id) { return }
+    if app.agent.remote.reviews.len() >= AL_KNOWN { let _ = app.agent.remote.reviews.try_remove(0u64) }
+    app.agent.remote.reviews.push((id, host.clone()))
+}
+
+/// The review of another Mac that `name` means, by its id or the beginning of one that no other review has.
+priv fn al_known(app: BtApp, name: str) -> Option<(str, str)> {
+    let want: str = std.text.ascii_lower_str(name)
+    if want.is_empty() { return .None }
+    let own: Vec<str> = rv_ids(app.agent.reviews).map(|i| std.text.ascii_lower_str(i))
+    let found: Vec<(str, str)> = Vec.new<(str, str)>()
+    for r in app.agent.remote.reviews {
+        if own.any(|i| i == r.0) { continue }
+        if r.0 == want { return .Some(r.clone()) }
+        if r.0.starts_with(want) { found.push(r.clone()) }
+    }
+    if found.len() == 1u64 && !own.any(|i| i.starts_with(want)) { .Some(found[0u64].clone()) } else { .None }
+}
+
+/// Whether `name` is the beginning of a review of this Mac and of one of another.
+priv fn al_unclear(app: BtApp, id: str, name: str) -> bool {
+    let want: str = std.text.ascii_lower_str(name)
+    want != std.text.ascii_lower_str(id) && app.agent.remote.reviews.any(|r| r.0.starts_with(want) && r.0 != std.text.ascii_lower_str(id))
+}
+
+/// Sends the command `cmd` about the review `id` to the Mac that keeps it. Its answer is the caller's.
+priv fn al_forward(mut app: BtApp, host: str, cmd: str, id: str, said: std.json.DocNode) -> CaRes needs { std.sys.Env, std.sys.Process } fails { CaNo } {
+    let job: RmJob = rm_job(mut app.agent, .Review, 0u64, host, "")
+    job.cmd = cmd.clone()
+    let line: str = ca_object(|mut w| {
+        w.field_str("cmd", cmd)
+        w.key("args")
+        w.begin_object()
+        w.key("review")
+        w.begin_object()
+        w.field_str("id", id)
+        let it: std.json.DocFields = said.fields()
+        while it.next(said) is .Some(f) { if f.key_str() != "id" { w.key(f.key_str()); ca_raw(mut w, f.value.encode()) } }
+        w.end_object()
+        w.end_object()
+    })
+    rm_send(mut app.agent, move job, line)?
+}
+
+/// `session.overlay.close` of the review of another Mac in the page at `at`: closed only here, it would come up there. Its own Mac
+/// takes it home from another session, or ends it. `.None` when there is no such review.
+priv fn al_close(mut app: BtApp, at: PgAt, cmd: str, now_ns: u64) -> Option<CaRes> needs { NvSys } fails { CaNo } {
+    let .Some(k) = al_at(app, at) else { return .None }
+    let host: str = app.agent.remote.views[k].host.clone()
+    if !al_linked(app, host) { fail .Why("${cmd}: ${host} did not answer") }
+    if app.agent.remote.views[k].web.link.state.is_empty() { fail .Why("the review is still loading") }
+    if app.agent.remote.views[k].web.link.queue.len() >= AL_QUEUE { fail .Why("too many open requests") }
+    al_last(mut app, k, false, now_ns)
+    let n: u64 = al_push(mut app, k, ca_texts([("do", "close")]))
+    al_send(mut app, k, now_ns)
+    let conn: u64 = app.agent.asking
+    if conn == 0u64 { return .Some(.Done) }
+    app.agent.remote.views[k].web.link.closer = n
+    app.agent.remote.views[k].web.link.closer_conn = conn
+    .Some(.Later)
+}
+
+/// Tells the command that closes the review in `v` why it stays, when the host's entry `e` has that.
+priv fn al_answered(mut agent: BtAgent, mut v: AhView, e: std.json.DocNode) {
+    let n: u64 = v.web.link.closer
+    let .Some(list) = e.get("answers") else { return }
+    if n == 0u64 { return }
+    for i in 0..std.num.min(list.len(), AY_MAX_OPEN) {
+        let .Some(a) = list.at(i) else { continue }
+        if ca_u64(a, "n") != .Some(n) { continue }
+        let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(ca_str(a, "line") ?? "")
+        let why: str = match move parsed { .Ok(d) => if ca_bool(d.root(), "ok") { "" } else { ay_plain(ca_str(d.root(), "error") ?? "the host refused", 500u64) }, .Err(_) => "the host refused" }
+        al_closed(mut agent, mut v, why)
+        return
+    }
+}
+
+/// Tells the command that closes the review in `v` what came of it, `why` it stays or "".
+priv fn al_closed(mut agent: BtAgent, mut v: AhView, why: str) {
+    let conn: u64 = v.web.link.closer_conn
+    if conn == 0u64 { return }
+    v.web.link.closer = 0u64
+    v.web.link.closer_conn = 0u64
+    agent.remote.replies.push((conn, ca_line(if why.is_empty() { .Id(v.row.clone()) } else { .Fail(why.clone()) })))
+}
+
+// ---- Its text
+
+/// Loads the review of another Mac from its copy into the page `p`. Returns why it could not.
+priv fn al_load(mut app: BtApp, p: PgPage) -> str needs { NvSys, std.sys.Fs } {
+    let .Some(f) = p.far else { return RV_LOST.clone() }
+    let (e, whole): (RvEntry, bool) = match al_read(p, f.folder) { .Ok(got) => got.clone(), .Err(why) => return why.clone() }
+    let .Some(t) = e.text else { return RV_LOST.clone() }
+    if pg_find(app, p.view) is .Some(at) && al_at(app, at) is .Some(k) { app.agent.remote.views[k].web.link.whole = whole }
+    let _ = NvSys.page_load(p.view, p.load, NV_LOAD_SEALED, nv(rw_html(p, t, e)).view_of(), [])
+    ""
+}
+
+/// The review in `folder` as far as its page needs it, and whether a diff shows whole files. Everything in it is checked: its Mac
+/// did so before, but nobody here knows that.
+priv fn al_read(p: PgPage, folder: str) -> Result<(RvEntry, bool), str> needs { std.sys.Fs } {
+    let bad: str = "what came of the review cannot be shown"
+    let .Some(said) = rv_read("${folder}/review.json") else { return .Err(RV_LOST.clone()) }
+    let .Ok(given) = (try std.json.decode<AeGiven>(said)) else { return .Err(bad) }
+    let .Some(text) = rv_read("${folder}/source") else { return .Err(RV_LOST.clone()) }
+    let r: RvReview = RvReview { title: p.title.clone(), path: p.source.clone(), ..given.review.clone() }
+    if r.id != p.review || rv_diff(r) != p.patch || rv_html(r) != p.drawn || rv_markdown(r) != (p.kind == .Markdown) { return .Err(bad) }
+    if text.len() > (if rv_diff(r) { DG_PATCH } else { 2u64 * RV_TEXT }) || rk_size(r.cards.view_of()) > RK_FILE { return .Err(bad) }
+    // Their ids go into the page as they are.
+    for i in 0..r.cards.len() { if r.cards[i].id != "A${i + 1u64}" || !["question", "remark", "change"].any(|k| k == r.cards[i].kind) { return .Err(bad) } }
+    let t: RvText = if rv_diff(r) { rv_patch(text) } else { rv_text(text, al_pictures("${folder}/pictures.json")) }
+    t.card_pictures = al_pictures("${folder}/card-pictures.json")
+    if !rk_misplaced(r.cards.view_of(), t, rv_blocks(r)).is_empty() { return .Err(bad) }
+    let notes: Vec<RvNote> = Vec.new<RvNote>()
+    for a in given.places { if rv_misplaced(t, rv_blocks(r), a).is_empty() { notes.push(RvNote { anchor: a.clone(), text: "" }) } }
+    let whole: bool = rw_whole(t, r.cards.view_of())
+    let e: RvEntry = RvEntry { review: r, place: RvPlace { session: "", window: "" }, draft: RvDraft { notes: move notes }, opened_ms: 0u64 }
+    if !whole && t.patch is .Some(patch) && dg_short(text, patch, rv_places(e).view_of()).len() > 2u64 * DG_SHOWN { return .Err("the diff is too large to show") }
+    e.text = .Some(move t)
+    .Ok((move e, whole))
+}
+
+/// The pictures that came with it: only what is one, written as `rk_gather` and `vw_gather` write it.
+priv fn al_pictures(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let (out, left): (Map<str, str>, u64) = (Map.new<str, str>(), VW_PICTURE_BYTES)
+    let all: Map<str, str> = rv_pictures(path)
+    for (name, data) in all.entries() {
+        if data.len() > left || !["png", "jpeg", "gif", "webp"].any(|k| data.starts_with("data:image/${k};base64,")) { continue }
+        let plain: bool = true
+        for b in std.bytes.of_str(data[(data.find(",") ?? 0u64) + 1u64..]) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '=') { plain = false; break } }
+        if !plain { continue }
+        left -= data.len()
+        out.insert(name.clone(), data.clone())
+    }
+    out
+}
+
+// ---- What the host says
+
+/// Takes a part of a message, `line`: an order of the host for the view `k`.
+priv fn al_obey(mut app: BtApp, k: u64, line: str) -> CaRes {
+    let said: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(order) = move said else { return .Fail("invalid message") }
+    let args: std.json.DocNode = order.root()
+    let link: AlView = app.agent.remote.views[k].web.link.clone()
+    let got: str = std.text.concat(link.got, ca_str(args, "part") ?? "")
+    if got.len() > AE_STATE + AE_PART { app.agent.remote.views[k].web.link.got = ""; return .Fail("the message is too large") }
+    if !ca_bool(args, "end") { app.agent.remote.views[k].web.link.got = got; return .Done }
+    link.got = ""
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(got)
+    let .Ok(doc) = move parsed else { app.agent.remote.views[k].web.link = link; return .Fail("invalid message") }
+    let m: std.json.DocNode = doc.root()
+    if m.get("state") is .Some(state) { link.state = state.encode(); link.revision = ca_u64(m, "revision") ?? 0u64 }
+    link.heard = ca_u64(m, "heard") ?? 0u64
+    if ca_str(m, "left") is .Some(left) { link.calls.push("R.left(${left == "yes"})") }
+    if ca_str(m, "missing") is .Some(_) { link.calls.push("R.missing()") }
+    if link.calls.len() > AY_MAX_OPEN { let _ = link.calls.try_remove(0u64) }
+    if ca_str(m, "last") is .Some(why) { link.paused = ay_plain(why, 200u64); link.asked = try { std.num.parse_u64(ca_str(m, "number") ?? "")? } catch { _ => 0u64 } }
+    if ca_str(m, "resume") is .Some(_) { link.paused = ""; link.asked = 0u64 }
+    app.agent.remote.views[k].web.link = link
+    .Done
+}
+
+// ---- What the user does
+
+priv fn al_linked(app: BtApp, host: str) -> bool { rh_link(app.agent, host) == .Some(.Connected) }
+
+/// Queues a request of the page of view `k`. Returns its number.
+priv fn al_push(mut app: BtApp, k: u64, line: str) -> u64 {
+    app.agent.remote.views[k].web.link.queue.push(line.clone())
+    app.agent.remote.views[k].web.asked + app.agent.remote.views[k].web.link.queue.len()
+}
+
+/// Has the typed text go out, in pieces when it is long. One that is over the limit goes only so far that the host sees it.
+priv fn al_type(mut app: BtApp, k: u64, now_ns: u64) {
+    let link: AlView = app.agent.remote.views[k].web.link.clone()
+    if !link.waits { return }
+    let (id, text): (u64, str) = (link.editor, link.typed)
+    let (at, all): (u64, u64) = (0u64, if text.len() > RV_NOTE { text.floor_char_boundary(RV_NOTE + 8u64) } else { text.len() })
+    loop {
+        let to: u64 = if all - at <= AE_PIECE { all } else { text.floor_char_boundary(at + AE_PIECE) }
+        let _ = al_push(mut app, k, ca_object(|mut w| {
+            w.field_str("do", "typed")
+            w.field_u64("id", id)
+            w.field_str("text", text[at..to])
+            if to < all { w.field_bool("more", true) }
+        }))
+        at = to
+        if at == all { break }
+    }
+    app.agent.remote.views[k].web.link.waits = false
+    app.agent.remote.views[k].web.link.sent_ns = now_ns
+}
+
+/// The user typed `text` into the field `id`.
+priv fn al_typed(mut app: BtApp, k: u64, id: u64, text: str) {
+    if app.agent.remote.views[k].web.link.editor == id && app.agent.remote.views[k].web.link.typed == text { return }
+    app.agent.remote.views[k].web.link.editor = id
+    app.agent.remote.views[k].web.link.typed = text.clone()
+    app.agent.remote.views[k].web.link.waits = true
+}
+
+/// Moves requests to the open ones, as many as there may be.
+priv fn al_send(mut app: BtApp, k: u64, now_ns: u64) {
+    while !app.agent.remote.views[k].web.link.queue.is_empty() && app.agent.remote.views[k].web.asks.len() < AY_MAX_OPEN {
+        let .Some(line) = app.agent.remote.views[k].web.link.queue.try_remove(0u64) else { return }
+        app.agent.remote.views[k].web.asked += 1u64
+        app.agent.remote.views[k].web.asks.push(AyAsk { n: app.agent.remote.views[k].web.asked, line, reply: 0u64, since_ns: now_ns })
+    }
+}
+
+/// Takes what the user did in the page of view `k`, as `rw_event` does for a review of this Mac.
+priv fn al_event(mut app: BtApp, at: PgAt, k: u64, e: std.json.DocNode, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let what: str = ca_str(e, "do") ?? ""
+    match what {
+        "widen" => { fp_want(mut app, at); return }
+        "fit" => { al_fit(mut app, at, k, ca_f64(e, "wide") ?? 0.0f64, ca_f64(e, "tall") ?? 0.0f64, mux, now_ns); return }
+        _ => {}
+    }
+    let link: AlView = app.agent.remote.views[k].web.link.clone()
+    // Once the host has asked for the last text, this one is from before that.
+    if link.paused.is_empty() && ca_str(e, "text") is .Some(text) { al_typed(mut app, k, ca_u64(e, "id") ?? 0u64, text) }
+    app.news = true
+    if what == "typed" || what == "last" || what == "close" || !ae_may(what) { return }
+    let host: str = app.agent.remote.views[k].host.clone()
+    let ends: bool = what == "cancel" || what == "submit" || what == "pick" || what == "later"
+    if !al_linked(app, host) || !link.paused.is_empty() || !link.holds.is_empty() || link.queue.len() >= AL_QUEUE || (ends && al_early(mut app, at, k, !ca_bool(e, "asks"), now_ns)) { vw_send(mut app, at, "R.free()"); return }
+    for key in ["path", "side", "card"] { if (ca_str(e, key) ?? "").len() > AY_MAX_PATH { vw_send(mut app, at, "R.free()"); return } }
+    al_type(mut app, k, now_ns)
+    let n: u64 = al_push(mut app, k, ca_object(|mut w| {
+        w.field_str("do", what)
+        for key in ["path", "side", "card"] { if ca_str(e, key) is .Some(value) { w.field_str(key, value) } }
+        for key in ["first", "last", "choice", "id"] { if ca_u64(e, key) is .Some(value) { w.field_u64(key, value) } }
+        if ca_bool(e, "asks") { w.field_bool("asks", true) }
+        w.field_u64("seen", link.seen)
+    }))
+    if what != "write" && what != "key" && what != "again" && what != "cancel" { app.agent.remote.views[k].web.link.ends = n }
+    al_send(mut app, k, now_ns)
+}
+
+/// The user wants the page at `at` gone, `keyed` with a key: the host asks or ends the review.
+priv fn al_leaves(mut app: BtApp, at: PgAt, k: u64, keyed: bool, now_ns: u64) needs { NvSys, ui.WindowHost } {
+    let host: str = app.agent.remote.views[k].host.clone()
+    if !al_linked(app, host) { pg_toast(mut app, at, al_away(host), now_ns); return }
+    if al_early(mut app, at, k, false, now_ns) || app.agent.remote.views[k].web.link.queue.len() >= AL_QUEUE { return }
+    let _ = al_push(mut app, k, ca_object(|mut w| { w.field_str("do", "cancel"); if keyed { w.field_bool("asks", true) } }))
+    al_send(mut app, k, now_ns)
+}
+
+priv fn al_away(host: str) -> str { "No connection to ${ch_truncate_utf8(host, 120u64)}" }
+
+priv fn al_look(mut app: BtApp, at: PgAt, k: u64, now_ns: u64) {
+    let link: AlView = app.agent.remote.views[k].web.link.clone()
+    app.agent.remote.views[k].web.link.sight = rw_sight(app, at, if link.told.is_empty() { (0u64, 0u64) } else { (link.told_view, link.told_load) }, link.sight, now_ns)
+}
+
+priv fn al_early(mut app: BtApp, at: PgAt, k: u64, clicked: bool, now_ns: u64) -> bool {
+    al_look(mut app, at, k, now_ns)
+    rw_soon(app.agent.remote.views[k].web.link.sight, clicked, now_ns)
+}
+
+/// As `rw_clicked`.
+priv fn al_clicked(mut app: BtApp, at: PgAt, k: u64, now_ns: u64) {
+    al_look(mut app, at, k, now_ns)
+    app.agent.remote.views[k].web.link.sight.keyed_ns = app.agent.remote.views[k].web.link.sight.seen_ns
+}
+
+/// As `rw_fit`: the size of a text is another one on another screen, so nobody else hears of it.
+priv fn al_fit(mut app: BtApp, at: PgAt, k: u64, wide: f64, tall: f64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let .Some(p) = pg_get(app, at) else { return }
+    let .Some(points) = rw_measured(app, p.kind == .Markdown, wide, tall) else { return }
+    app.agent.remote.views[k].web.link.points = points
+    let v: AhView = app.agent.remote.views[k].clone()
+    if v.web.fit { ah_resize(mut app, v.host, v, mux, now_ns) }
+}
+
+// ---- Its page
+
+/// Does what is due for the review in view `k`, whose page is at `at`.
+priv fn al_tick(mut app: BtApp, k: u64, at: PgAt, now_ns: u64) needs { NvSys, ui.WindowHost } {
+    let .Some(p) = pg_get(app, at) else { return }
+    let host: str = app.agent.remote.views[k].host.clone()
+    // Only its view was another one.
+    app.agent.remote.views[k].web.link.parted = false
+    app.agent.remote.views[k].web.link.until_ns = 0u64
+    if app.agent.remote.views[k].web.link.asked != 0u64 {
+        al_draw(mut app, k, at, p, host, now_ns)
+        al_last(mut app, k, true, now_ns)
+        app.agent.remote.views[k].web.link.asked = 0u64
+    }
+    al_draw(mut app, k, at, p, host, now_ns)
+    al_look(mut app, at, k, now_ns)
+    al_out(mut app, k, now_ns)
+}
+
+/// Sends typed text that has waited long enough, once all before it is there.
+priv fn al_out(mut app: BtApp, k: u64, now_ns: u64) {
+    let v: view AyView = app.agent.remote.views[k].web
+    if v.link.waits && v.link.queue.is_empty() && v.asks.is_empty() && (v.link.sent_ns == 0u64 || dm_elapsed_ns(v.link.sent_ns, now_ns) >= AL_TYPED_NS) { al_type(mut app, k, now_ns) }
+    al_send(mut app, k, now_ns)
+}
+
+/// Tells the page what to draw, when that is another thing than it was told last.
+priv fn al_draw(mut app: BtApp, k: u64, at: PgAt, p: PgPage, host: str, now_ns: u64) needs { NvSys } {
+    let link: AlView = app.agent.remote.views[k].web.link.clone()
+    if link.state.is_empty() { return }
+    if !rw_draws(p) {
+        // Such a page has no button that could ask.
+        if link.told != link.state && p.note { match try std.json.Doc.parse(link.state) { .Ok(doc) => if !(ca_str(doc.root(), "ask") ?? "").is_empty() { pg_toast(mut app, at, ay_plain(ca_str(doc.root(), "label") ?? "", 200u64), now_ns) }, .Err(_) => {} } }
+        app.agent.remote.views[k].web.link.told = link.state
+        app.agent.remote.views[k].web.link.told_view = 0u64
+        return
+    }
+    let fresh: bool = link.told_view != p.view || link.told_load != p.load
+    let done: bool = link.ends > 0u64 && link.heard >= link.ends
+    let why: str = if !al_linked(app, host) { al_away(host) } else if link.holds.is_empty() { link.paused.clone() } else { link.holds.clone() }
+    if fresh { vw_send(mut app, at, "R.start({fit:${app.agent.remote.views[k].web.fit},whole:${link.whole},path:${vw_quote(p.look.path)},y:${p.look.y},far:true,waits:${link.ends > 0u64 && !done},typed:{id:${link.editor},text:${vw_quote(link.typed)}}})") }
+    // An object of the host is only read as one here, never run.
+    if fresh || link.told != link.state { vw_send(mut app, at, "R.state(JSON.parse(${vw_quote(link.state)}))") }
+    if done { vw_send(mut app, at, "R.free()") }
+    for call in link.calls { vw_send(mut app, at, call) }
+    if fresh || why != link.told_why { vw_send(mut app, at, "R.pause(${vw_quote(why)})") }
+    app.agent.remote.views[k].web.link = AlView { told: link.state.clone(), seen: link.revision, told_view: p.view, told_load: p.load, told_why: why, ends: if done { 0u64 } else { link.ends }, calls: Vec.new<str>(), ..link }
+}
+
+/// Takes the last text out of the page of view `k`. With `tells` the host hears that nothing comes after it.
+priv fn al_last(mut app: BtApp, k: u64, tells: bool, now_ns: u64) needs { NvSys } {
+    let (view, load): (u64, u64) = (app.agent.remote.views[k].web.link.told_view, app.agent.remote.views[k].web.link.told_load)
+    let live: bool = view != 0u64 && app.agent.page_live.any(|l| l.0 == view)
+    if live && pg_find(app, view) is .Some(at) && pg_get(app, at) is .Some(p) && (p.load != load || (p.state is .Failed(_))) { live = false }
+    let lost: bool = false
+    if live {
+        let said: str = if app.agent.bare_pages { app.agent.page_said.clone() } else { match try vw_ask(view, "R.last()") { .Ok(text) => text.clone(), .Err(_) => { lost = true; "" } } }
+        if !said.is_empty() { match try std.json.Doc.parse(said) { .Ok(doc) => if ca_str(doc.root(), "text") is .Some(text) { al_typed(mut app, k, ca_u64(doc.root(), "id") ?? 0u64, text) }, .Err(_) => { lost = true } } }
+    }
+    al_type(mut app, k, now_ns)
+    let number: u64 = app.agent.remote.views[k].web.link.asked
+    if tells { let _ = al_push(mut app, k, ca_object(|mut w| { w.field_str("do", "last"); if number != 0u64 { w.field_u64("number", number) }; if lost { w.field_bool("lost", true) } })) }
+    al_send(mut app, k, now_ns)
+}
+
+/// The page of view `k` is gone, or goes now, and its last text is still to be heard. Whether to wait for that.
+priv fn al_parts(mut app: BtApp, k: u64, now_ns: u64) -> bool needs { NvSys } {
+    if !(app.agent.remote.views[k].web.page is .Some(p) && al_is(p)) { return false }
+    if !app.agent.remote.views[k].web.link.parted {
+        app.agent.remote.views[k].web.link.parted = true
+        al_last(mut app, k, true, now_ns)
+    }
+    if app.agent.remote.views[k].web.link.until_ns == 0u64 && now_ns > 0u64 { app.agent.remote.views[k].web.link.until_ns = now_ns + AL_PART_NS }
+    al_send(mut app, k, now_ns)
+    al_linked(app, app.agent.remote.views[k].host.clone()) && al_unsent(app.agent.remote.views[k]) && (now_ns == 0u64 || now_ns < app.agent.remote.views[k].web.link.until_ns)
+}
+
+/// The web view `view` closes, as in `rw_last`.
+priv fn al_closes(mut app: BtApp, view: u64) needs { NvSys } {
+    if view != 0u64 && app.agent.remote.views.find_index(|v| v.web.link.told_view == view && v.state is .Shown) is .Some(k) { let _ = al_parts(mut app, k, 0u64) }
+}
+
+/// Whether something that the user did there is not at the host yet.
+priv fn al_unsent(v: AhView) -> bool { v.web.link.waits || !v.web.link.queue.is_empty() || !v.web.asks.is_empty() }
+
+/// Whether a page that closed keeps the connection to `host` for a moment.
+priv fn al_keeps(app: BtApp, host: str) -> bool { app.agent.remote.views.any(|v| v.host == host && v.web.link.parted && v.state is .Shown) }
+
+/// When the next of that is.
+priv fn al_due_ns(v: AhView) -> Option<u64> {
+    let link: view AlView = v.web.link
+    if link.parted { return .Some(link.until_ns) }
+    if link.waits && link.queue.is_empty() && v.web.asks.is_empty() { .Some(link.sent_ns + AL_TYPED_NS) } else { .None }
+}
+
+// ---- A window that closes, and the quit
+
+priv fn al_find(app: BtApp, v: (str, str, u64)) -> Option<u64> { app.agent.remote.views.find_index(|x| x.host == v.0 && x.id == v.1 && x.offer == v.2 && x.state is .Shown) }
+
+/// The reviews of other Macs in the window `uuid`, or in all of them for "".
+priv fn al_in(app: BtApp, uuid: str) -> Vec<(str, str, u64)> {
+    let out: Vec<(str, str, u64)> = Vec.new<(str, str, u64)>()
+    for v in app.agent.remote.views {
+        if !(v.web.page is .Some(p) && al_is(p)) || !(v.state is .Shown) { continue }
+        if ah_find(app, v.host, v.id, v.offer) is .Some((wi, _, _)) && (uuid.is_empty() || app.wins[wi].model.uuid == uuid) { out.push((v.host.clone(), v.id.clone(), v.offer)) }
+    }
+    out
+}
+
+/// Takes the last text of `v` for the host. Whether there is something to wait for. One that waited before does not again.
+priv fn al_ask(mut app: BtApp, v: (str, str, u64), why: str) -> bool needs { NvSys } {
+    let .Some(k) = al_find(app, v) else { return false }
+    // Another window or quit waits for it, or one did and its time is up.
+    if !app.agent.remote.views[k].web.link.holds.is_empty() { return al_waits(app, v) && app.agent.remote.holds.any(|h| h.views.any(|x| x == v)) }
+    al_last(mut app, k, false, 0u64)
+    if !al_linked(app, v.0) || !al_unsent(app.agent.remote.views[k]) { return false }
+    app.agent.remote.views[k].web.link.holds = why.clone()
+    true
+}
+
+priv fn al_waits(app: BtApp, v: (str, str, u64)) -> bool { al_find(app, v) is .Some(k) && al_linked(app, v.0) && al_unsent(app.agent.remote.views[k]) }
+
+priv fn al_resume(mut app: BtApp, v: (str, str, u64)) { if al_find(app, v) is .Some(k) { app.agent.remote.views[k].web.link.holds = "" } }
+
+/// What of the reviews of other Macs in that window is not at their hosts, a line for each.
+priv fn al_unsaved(app: BtApp, uuid: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for v in al_in(app, uuid) {
+        let .Some(k) = al_find(app, v) else { continue }
+        if !al_unsent(app.agent.remote.views[k]) { continue }
+        let title: str = match app.agent.remote.views[k].web.page { .Some(p) => p.title.clone(), .None => "" }
+        out.push("The last change of the review “${ch_quotable(title)}” is not saved: ${if al_linked(app, v.0) { "${ch_truncate_utf8(v.0, 120u64)} did not answer in time" } else { "there is no connection to ${ch_truncate_utf8(v.0, 120u64)}" }}.")
+    }
+    out
+}
