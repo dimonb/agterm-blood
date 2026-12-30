@@ -1,0 +1,208 @@
+/// What the user has under their hands in the page of a review: the open note, and the buttons that want a second press. As
+/// agterm has it in `ReviewModel`. The page shows this and says what the user does; it decides nothing.
+namespace bterm
+
+/// How long typed text waits before it is saved, and how long a button waits for its second press.
+priv const RD_SAVE_NS: u64 = 500_000_000u64
+priv const RD_ASK_NS: u64 = 3_000_000_000u64
+
+/// The open note.
+priv struct RdEditor {
+    /// Tells it from those before, whose text can come late.
+    priv id: u64,
+    priv anchor: RvAnchor,
+    /// What the note was when it opened, or what a command made of it since.
+    priv original: str,
+    /// What the editor saved over it last.
+    priv written: Option<str> = .None,
+    priv text: str,
+    /// `text` when it was saved last.
+    priv stored: str,
+}
+
+/// A button that asks to be pressed again.
+priv struct RdAsk { priv submit: bool, priv label: str, priv until_ns: u64 }
+
+/// What of a page is in sight: nothing, the page before it has its text, or all of it.
+@derive(std.Eq)
+priv enum RdSeen { No, Bare, Drawn }
+
+priv struct RvDesk {
+    priv editor: Option<RdEditor> = .None,
+    /// How many there were.
+    priv editors: u64 = 0u64,
+    priv ask: Option<RdAsk> = .None,
+    /// Why the last change was refused, until the next one.
+    priv refusal: str = "",
+    /// It was the text of the open note.
+    priv refused: bool = false,
+    /// When typed text is saved, 0 with none to save.
+    priv save_ns: u64 = 0u64,
+    /// What its page was told last, and in which view and load.
+    priv told: str = "",
+    priv told_view: u64 = 0u64,
+    priv told_load: u64 = 0u64,
+    /// The revision of the last event.
+    priv heard: u64 = 0u64,
+    /// What of its page is in sight and whether that has the keys, and since when.
+    priv seen: RdSeen = .No,
+    priv seen_ns: u64 = 0u64,
+    priv keyed: bool = false,
+    priv keyed_ns: u64 = 0u64,
+    /// When to try again to place it.
+    priv retry_ns: u64 = 0u64,
+}
+
+/// What a press of Submit or Cancel led to.
+@derive(Copy, Eq, Show)
+priv enum RdPress { Asked, Go, Held }
+
+/// Writes the note for the page. False when the draft refuses it; one that only the disk refuses is in the draft.
+priv fn rd_put(mut s: RvStore, at: u64, a: RvAnchor, text: str) -> bool needs { std.sys.Fs } {
+    let why: str = match try rv_note(mut s, at, a, text) { .Ok(_) | .Err(.NotSaved(_)) => "", .Err(.Refused(why)) => why.clone() }
+    s.open[at].desk.refusal = why.clone()
+    why.is_empty()
+}
+
+/// Opens the note at `a`. Not while one is open: as in agterm a note waits for that.
+priv fn rd_open(mut s: RvStore, at: u64, a: RvAnchor) -> bool needs { std.sys.Fs } {
+    if s.open[at].desk.editor is .Some(_) || !rv_has_text(mut s, at) { return false }
+    let place: bool = match s.open[at].text { .Some(t) => rv_misplaced(t, rv_markdown(s.open[at].review), a).is_empty(), .None => false }
+    if !place { return false }
+    let held: str = rv_note_at(s.open[at].draft, a)
+    s.open[at].desk.ask = .None
+    s.open[at].desk.editors += 1u64
+    s.open[at].desk.editor = .Some(RdEditor { id: s.open[at].desk.editors, anchor: a, original: held.clone(), text: held.clone(), stored: held })
+    true
+}
+
+/// Takes the text of the open note `id`, which is saved in a moment.
+priv fn rd_typed(mut e: RvEntry, id: u64, text: str, now_ns: u64) {
+    let .Some(was) = e.desk.editor.clone() else { return }
+    if was.id != id || was.text == text { return }
+    e.desk.editor = .Some(RdEditor { text: text.clone(), ..was })
+    e.desk.ask = .None
+    if e.desk.save_ns == 0u64 { e.desk.save_ns = now_ns + RD_SAVE_NS }
+}
+
+/// Saves what was typed since the last time; the note stays open. Text that did not change since goes over what a command wrote
+/// only with `over`, for the user's own Save. False when the draft refuses it.
+priv fn rd_store(mut s: RvStore, at: u64, over: bool = false) -> bool needs { std.sys.Fs } {
+    s.open[at].desk.save_ns = 0u64
+    let .Some(ed) = s.open[at].desk.editor.clone() else { return true }
+    if !over && ed.text == ed.stored { return true }
+    let held: str = rv_note_at(s.open[at].draft, ed.anchor)
+    let (original, written): (str, Option<str>) = (ed.original.clone(), ed.written.clone())
+    if ed.text != held {
+        if !rd_put(mut s, at, ed.anchor, ed.text) { s.open[at].desk.refused = true; return false }
+        // Leaving the note without Save brings back what the last command wrote.
+        if held != (written ?? original) { original = held }
+        written = .Some(rv_note_at(s.open[at].draft, ed.anchor))
+    }
+    s.open[at].desk.editor = .Some(RdEditor { original, written, stored: ed.text.clone(), ..ed })
+    true
+}
+
+priv fn rd_shut(mut e: RvEntry) {
+    e.desk.save_ns = 0u64
+    e.desk.editor = .None
+    if std.mem.replace(mut e.desk.refused, false) { e.desk.refusal = "" }
+}
+
+/// The user's own Save closes the note. Refused text stays in it.
+priv fn rd_save(mut s: RvStore, at: u64) -> bool needs { std.sys.Fs } {
+    if !rd_store(mut s, at, true) { return false }
+    rd_shut(mut s.open[at])
+    true
+}
+
+/// Brings back what the note was, unless a command changed it after the editor saved.
+priv fn rd_undo(mut s: RvStore, at: u64) needs { std.sys.Fs } {
+    let .Some(ed) = s.open[at].desk.editor.clone() else { return }
+    if ed.written is .Some(w) && rv_note_at(s.open[at].draft, ed.anchor) == w { let _ = rd_put(mut s, at, ed.anchor, ed.original) }
+    rd_shut(mut s.open[at])
+}
+
+priv fn rd_delete(mut s: RvStore, at: u64) needs { std.sys.Fs } {
+    let .Some(ed) = s.open[at].desk.editor.clone() else { return }
+    let _ = rd_put(mut s, at, ed.anchor, "")
+    rd_shut(mut s.open[at])
+}
+
+/// Whether the button was pressed a moment ago; else it asks with `label`.
+priv fn rd_pressed(mut e: RvEntry, submit: bool, label: str, now_ns: u64) -> RdPress {
+    if e.desk.ask is .Some(a) && a.submit == submit && now_ns < a.until_ns { e.desk.ask = .None; return .Go }
+    e.desk.ask = .Some(RdAsk { submit, label: label.clone(), until_ns: now_ns + RD_ASK_NS })
+    .Asked
+}
+
+/// Submit. With `asks`, for a key, a second press is wanted once there is something to send.
+priv fn rd_submit(mut s: RvStore, at: u64, asks: bool, now_ns: u64) -> RdPress needs { std.sys.Fs } {
+    if !rd_save(mut s, at) { return .Held }
+    if asks && !s.open[at].draft.notes.is_empty() { return rd_pressed(mut s.open[at], true, "Press ⌘↵ again", now_ns) }
+    .Go
+}
+
+/// Cancel by the user, which asks once there is something to lose.
+priv fn rd_cancel(mut e: RvEntry, now_ns: u64) -> RdPress {
+    let n: u64 = e.draft.notes.len()
+    if e.desk.editor is .Some(ed) && !ed.text.trim().is_empty() && rv_note_at(e.draft, ed.anchor).is_empty() { n += 1u64 }
+    if n == 0u64 { .Go } else { rd_pressed(mut e, false, "Discard ${n} note${if n == 1u64 { "" } else { "s" }}?", now_ns) }
+}
+
+/// What comes with time.
+priv fn rd_tick(mut s: RvStore, at: u64, now_ns: u64) needs { std.sys.Fs } {
+    if s.open[at].desk.ask is .Some(a) && now_ns >= a.until_ns { s.open[at].desk.ask = .None }
+    let due: u64 = s.open[at].desk.save_ns
+    if due > 0u64 && now_ns >= due { let _ = rd_store(mut s, at) }
+}
+
+/// When the next of that is, if ever.
+priv fn rd_due_ns(e: RvEntry) -> Option<u64> {
+    let ask: Option<u64> = match e.desk.ask { .Some(a) => .Some(a.until_ns), .None => .None }
+    if e.desk.save_ns == 0u64 { ask } else { .Some(std.num.min(e.desk.save_ns, ask ?? std.u64.MAX)) }
+}
+
+/// `line 3` or `lines 3-5`, "" for the whole file.
+priv fn rd_place(a: RvAnchor) -> str { if a.first == 0u64 { "" } else { "${if a.first == a.last { "line" } else { "lines" }} ${rv_lines(a)}" } }
+
+/// The review as its page draws it: every note, the open one among them, and the buttons.
+priv fn rd_state(e: RvEntry) -> str {
+    let all: Vec<RvNote> = e.draft.notes.clone()
+    if e.desk.editor is .Some(ed) && !all.any(|n| n.anchor == ed.anchor) { rv_put_in(mut all, RvNote { anchor: ed.anchor, text: "" }) }
+    let markdown: bool = rv_markdown(e.review)
+    ca_object(|mut w| {
+        w.key("items")
+        w.begin_array()
+        for n in all {
+            let (a, place): (RvAnchor, str) = (n.anchor, rd_place(n.anchor))
+            w.begin_object()
+            w.field_str("key", if a.first == 0u64 { "file" } else { rv_lines(a) })
+            w.field_str("place", place)
+            if a.first > 0u64 {
+                w.field_u64("first", a.first)
+                w.field_u64("last", a.last)
+                let (from, to): (u64, u64) = match e.text { .Some(t) if markdown => rv_around(t, a), _ => (a.first, a.last) }
+                w.field_u64("from", from)
+                w.field_u64("to", to)
+            }
+            w.field_str("text", n.text)
+            w.field_str("hint", "note for ${if a.first == 0u64 { "the whole file" } else if a.first == a.last { "this line" } else { place }}")
+            if e.desk.editor is .Some(ed) && ed.anchor == a {
+                w.key("editing")
+                w.begin_object()
+                w.field_u64("id", ed.id)
+                w.field_str("text", ed.text)
+                w.field_bool("fresh", ed.original.is_empty())
+                w.end_object()
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.field_u64("notes", e.draft.notes.len())
+        w.field_str("ask", match e.desk.ask { .Some(a) => if a.submit { "submit" } else { "cancel" }, .None => "" })
+        w.field_str("label", match e.desk.ask { .Some(a) => a.label.clone(), .None => "" })
+        w.field_bool("unsaved", !e.unsaved.is_empty())
+        w.field_str("problem", if e.desk.refusal.is_empty() { e.unsaved } else { e.desk.refusal })
+    })
+}

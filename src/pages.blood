@@ -112,7 +112,7 @@ priv fn pg_show(mut app: BtApp, at: PgAt) -> str needs { NvSys, std.sys.Fs } {
     if p.log && p.state == .Loaded && read.refused.is_empty() && !vw_good(read.look) { vw_keep(mut app, at, p, read.look); return "" }
     p.look = read.look.clone()
     p.load += 1u64
-    let bad: str = if read.refused.is_empty() { pg_load(p, read.text) } else { read.refused.clone() }
+    let bad: str = if !p.review.is_empty() { rw_load(mut app, p) } else if read.refused.is_empty() { pg_load(p, read.text) } else { read.refused.clone() }
     if !bad.is_empty() { pg_instead(mut app, at, p, .Failed(bad.clone())); return bad }
     pg_set(mut app, at, PgPage { state: .Loading(""), note: false, ..p })
     pg_relabel(app, at)
@@ -360,7 +360,7 @@ priv fn pg_shut(mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64) needs { 
         app.agent.todo.push((app.wins[wi].model.win_id, mn_close_request("session.close", [id], app.wins[wi].model.uuid)))
         return
     }
-    pg_close(mut app, at, mux, now_ns)
+    if !rw_leaves(mut app, at, mux, now_ns) { pg_close(mut app, at, mux, now_ns) }
 }
 
 /// The page's own script closed it. In a page of another Mac that is as good as that Mac doing it.
@@ -401,9 +401,9 @@ priv fn pg_attach(mut app: BtApp, at: PgAt) -> str needs { NvSys, ui.WindowHost,
     let css: str = pg_css(theme, bg)
     let own: u64 = if at is .Cover { i, k, .. } { pg_place_flags(p, app.wins[wi].model.tree.sessions[i].covers[k].kind) } else { 0u64 }
     let host: u64 = app.wins[wi].sh.host_handle()
-    let made: bool = app.wins[wi].claimed && NvSys.page_open(
+    let made: bool = app.wins[wi].claimed && (app.agent.bare_pages || NvSys.page_open(
         app.wins[wi].model.win_id, host, dm_EV_PTY_WAKE.to_u64(), number, p.flags | own, nv(css).view_of(), nv(bg).view_of(), nv(pg_hex(theme.fg)).view_of(),
-        nv(if p.kind == .Url || p.far is .Some(_) { "" } else { p.source.clone() }).view_of(), nv(if p.flags & NV_VIEWER != 0u64 { VW_SCRIPT } else { "" }).view_of()) == 1u64
+        nv(if p.kind == .Url || p.far is .Some(_) { "" } else { p.source.clone() }).view_of(), nv(if p.flags & NV_REVIEW != 0u64 { std.text.concat(VW_SCRIPT, RG_SCRIPT) } else if p.flags & NV_VIEWER != 0u64 { VW_SCRIPT } else { "" }).view_of()) == 1u64)
     if !made {
         pg_set(mut app, at, PgPage { state: .Failed("the window cannot show pages"), ..p })
         return "the window cannot show pages"
@@ -500,10 +500,15 @@ priv fn pg_cover(s: TrSession, slot: TrSlot) -> Option<u64> {
     if slot is .Session && tr_cover_of(s, .Page) is .Some(k) { .Some(k) } else { tr_cover_in(s, slot) }
 }
 
-/// Closes a page and what holds its place: the session, for a page that is one.
+/// Closes a page and what holds its place: the session, for a page that is one. A review that is still open ends with it.
 priv fn pg_close(
     mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
+    if rw_of(app, at) is .Some(n) {
+        let id: str = app.agent.reviews.open[n].review.id.clone()
+        rw_drop(mut app, id, "control", mux, now_ns)
+        return
+    }
     match at {
         .Panel(wi) => {
             pn_set(mut app.wins[wi].model, move .None)
@@ -546,6 +551,7 @@ priv fn pg_command(
     match cmd {
         "session.overlay.submit" => {
             if page.far is .Some(_) { fail .Why("submit on the Mac that opened the page") }
+            if !page.review.is_empty() { fail .Why("the overlay is a review: use review submit") }
             if page.kind != .Html { fail .Why("${cmd} answers only an --html page") }
             pg_finish(mut app, id, ca_str(args, "value"))
             pg_close(mut app, here, mux, now_ns)
@@ -605,6 +611,7 @@ priv fn pg_node(mut w: std.json.Writer, p: PgPage, id: str, pane: str, hidden: b
         vw_parts_node(mut w, p.look)
         w.end_object()
     }
+    if !p.review.is_empty() { w.field_str("review", p.review) }
     if !p.grant.is_empty() { w.field_str("cwd", p.grant) }
     pg_state_node(mut w, p.state)
     if p.trail is .Some(_) { w.field_str("page", tl_path(p)) } else if !p.url.is_empty() && p.url != "about:blank" { w.field_str("page", p.url) }
@@ -787,7 +794,12 @@ priv fn pg_request(
     ca_none(cm_page_refusal(cmd, args))?
     if !pg_own(cmd, ca_str(root, "target"), root.get("args")) {
         let session: str = match at { .Cover { wi, i, .. } => app.wins[wi].model.tree.sessions[i].id.clone(), .Panel(_) => "" }
-        return ca_do(mut app, pg_line(root, session, app.wins[pg_win(at)].model.uuid), mux, now_ns)?
+        let whole: str = pg_line(root, session, app.wins[pg_win(at)].model.uuid)
+        // Looked at as it will be run: what the page left out may lead to another window.
+        let read: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(whole)
+        let .Ok(full) = move read else { fail .Why("invalid request") }
+        ca_none(rw_barred(app, cmd, ca_str(full.root(), "target") ?? "", full.root().get("args") ?? full.root()))?
+        return ca_do(mut app, whole, mux, now_ns)?
     }
     match at {
         .Panel(_) => match cmd {
@@ -850,6 +862,7 @@ priv fn pg_event(
         "view" => {
             vw_note(mut app, at, e)
             if ca_str(e, "link") is .Some(link) { tl_follow(mut app, at, link) }
+            if e.get("review") is .Some(did) { rw_event(mut app, at, did, mux, now_ns) }
         },
         "go" => { let _ = tl_step(mut app, at, ca_str(e, "to") == .Some("back")) }
         "files" => dr_page(mut app, at, e, now_ns),
@@ -857,7 +870,7 @@ priv fn pg_event(
         "loaded" | "failed" => pg_ended(mut app, at, e, now_ns),
         "state" => {
             pg_set(mut app, at, PgPage {
-                title: ca_str(e, "title") ?? "", url: fl_there(p, ca_str(e, "url") ?? ""), back: ca_bool(e, "back"), forward: ca_bool(e, "forward"), ..p,
+                title: if p.review.is_empty() { ca_str(e, "title") ?? "" } else { p.title.clone() }, url: fl_there(p, ca_str(e, "url") ?? ""), back: ca_bool(e, "back"), forward: ca_bool(e, "forward"), ..p,
             })
             pg_relabel(app, at)
         }
@@ -881,7 +894,7 @@ priv fn pg_cancel(mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64) needs 
     let .Some(p) = pg_get(app, at) else { return }
     if !pg_shown(p) { return }
     match pg_on_esc(p, app.wins[wi].model.tree.sessions[i].covers[k].kind) {
-        "close" => { pg_close(mut app, at, mux, now_ns); bt_sync_tree(mut app, mux, now_ns) }
+        "close" => { if !rw_leaves(mut app, at, mux, now_ns) { pg_close(mut app, at, mux, now_ns) }; bt_sync_tree(mut app, mux, now_ns) }
         "hide" => pg_hide(mut app.wins[wi].model, i, k),
         _ => {},
     }
@@ -899,6 +912,7 @@ priv fn pg_focused(mut app: BtApp, at: PgAt, mux: view BtMux, now_ns: u64) needs
         app.wins[wi].model.follow.page = .Some(pane)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
     }
+    rw_clicked(mut app, at, now_ns)
 }
 
 /// A press on the app's own view took the keyboard from a page, and the web view does not tell. The next `pg_place` gives it

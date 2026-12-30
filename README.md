@@ -143,6 +143,7 @@ paste or submit something, each argument that the command would pass over. Neith
 | Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
+| [Reviews](#reviews) | `review.open` `.show` `.note` `.submit` `.cancel` `.result` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
 | Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` `session.lead` `window.remote.open` `.reconnect` `.dismiss` `session.detach` `.reattach` `workspace.detach` `.reattach` |
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
@@ -969,6 +970,42 @@ A link in a markdown page opened with `--navigation`, or by a click in a termina
 Forward are in the strip, and in `session overlay navigate`. `session overlay reload` goes back to the first file;
 `--current` reads the one on screen again. From a file right in `/` or the home folder no link opens another.
 
+## Reviews
+
+`agbloodctl review open FILE` shows the user a text or markdown file to write notes on, over a session or with `--pane` over
+one pane, and prints the id of the review. With `--wait` it waits for the answer and prints it, a record for each note:
+`## /x/plan.md:3-5 ( )` and the text under it, or `(file-level)` for a note on the whole file. It exits 0 when the user
+submitted, 2 when cancelled, 1 on an error. `review show`, `note`, `submit`, `cancel` and `result` take the id or its start.
+
+The review keeps a copy of the text and of its pictures, so a later change of the file moves no note. The file may have up
+to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the start; `w` turns that off.
+
+| Key | Does |
+|---|---|
+| `j`, `k`, arrows | next and previous line, or the one under the mouse; Space and the page keys go by a screen |
+| Return, a click | write a note on the line, or change the note |
+| `a` | write a note on the line under the mouse, else on the current one |
+| `A` | write a note on the whole file |
+| `n`, `p` | next and previous note |
+| `m`, `s` | the list of the notes; hide or show them |
+| ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
+| Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
+
+Once a note is written, a key that ends the review asks for a second press within 3 seconds, and so does Cancel. In its
+first half second a review takes no answer: the key may have been meant for the terminal under it. While a note is open, the
+keys of a review only bring the keyboard back to it. The other keys are those of the [viewer](#pages), with `t` for the list
+of headings; records and tables are reviewed as the plain lines of their file, without `e`.
+
+What the user types is saved half a second later, in `reviews` in the state directory, in folders that only this user can
+read. A review waits while its page is hidden, its window closed or the app not running, and comes back with its notes, its
+place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
+pane, with its window when that is deleted, and by `session overlay close`. When the disk refuses the last change, the page
+says so, and the window and the app ask before they close. The newest 32 answers are kept.
+
+A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
+note that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
+`reviews`; the events are `review.opened`, `review.changed` and `review.ended`.
+
 ## Dashboard
 
 ⌘⇧G, or `agtermctl dashboard`, lays a grid of up to nine live terminals over the window. Arrows move the
@@ -1145,6 +1182,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
+- In a review: questions of an agent beside the lines, a diff, a folder or a rendered page to review, moving a review over
+  another session, putting one aside for later, and a review over a session of another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
