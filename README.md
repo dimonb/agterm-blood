@@ -209,8 +209,8 @@ Four commands are this app's own: `clipboard.set`, behind `clipboard set` of the
 around the socket; `window.screenshot` with an absolute `path`; `palette.open`, which opens the
 command palette on a `query`, or with `list` `themes` the theme list; and `window.input`, which feeds mouse and key events to a window started with
 `AGTERM_BLOOD_HIDDEN=1` (tests only), drops things on it or holds them over it, reads and chooses from the menu bar and
-the Dock's menu, gives the app folders and an appearance, answers its folder dialog, stands in for an input method with
-`compose` and `commit`, and reads the dialog of an install or of the first launch
+the Dock's menu, gives the app folders and an appearance, answers its folder dialog and the one for a file of another Mac,
+stands in for an input method with `compose` and `commit`, and reads the dialog of an install or of the first launch
 (`picked` answers that one: 1 for the skill, 2 for the hooks, 3 for both, 0 for Later) or what went to the browser or Finder,
 which such an instance leaves out.
 Such an instance keeps web logins apart from the normal ones, and has a clipboard of its own. It ends when its state
@@ -863,9 +863,18 @@ in Finder or go to the browser.
 In a session of another Mac a file is looked for there, as a click in that pane would there, and copied here for the page: a
 picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once
 more, in a folder that only you can read, and goes with its page. ⌘R fetches the file again; a log shows its end as it was
-then and does not follow, and links between markdown files do nothing. Any other file comes only for an `open` line, and none
-is selected in Finder. When there is no page, a message says why, in this Mac's words; when the connection fails, with the
-last line of what ssh wrote.
+then and does not follow, and links between markdown files do nothing. Any other file comes only for an `open` line or to be
+saved. When there is no page, a message says why, in this Mac's words; when the connection fails, with the last line of what
+ssh wrote.
+
+⌘⌥-click there saves the file on this Mac, from a path as from an OSC 8 link, whatever its kind and whatever lies over the
+session, up to 64 MB. A panel over the session names it while it is copied, or a short message in the corner when a HUD or an
+overlay is there. Then macOS asks where it goes, starting in Downloads, and shows the path you clicked and its Mac. Until you
+press Save it is only in a folder that you alone can read, and Cancel removes it. The saved file is marked as downloaded, so
+macOS may ask before it opens it; one that cannot be marked is not saved. A file that is there gives way only when the dialog
+asked about it, and only once the new one is whole. When it fails, a message says why: in the window, in a dialog when
+something lies over that or it is behind others, and as a notification when the window is minimized, hidden or closed. With
+notifications off, another window that is on screen tells it, if there is one.
 
 An address with `localhost`, a name under it, `127.0.0.1` or `[::1]` means that other Mac when it is clicked in one of its
 sessions: ssh forwards a free port of this Mac to it, and the address opens with that port. All rows from one Mac share a forward,

@@ -1,0 +1,195 @@
+/// ⌘⌥-click on a file of another Mac: it is copied here as `far_files.blood` copies one for an `open` line, whatever its kind,
+/// and then macOS asks where it goes. A panel over the session tells that it is on its way. The copy stays in its private folder
+/// until the answer, and goes with it. As in agterm.
+///
+/// The name and what is in the file are the other Mac's. So the name has to be one that was clicked, both the copy and the
+/// saved file are marked as downloaded, and nothing gives way at the place but what the user was asked about there.
+///
+/// Such a click shows no page, so it works whatever lies over the session, and it says of each failure why.
+namespace bterm
+
+/// How far a copy is that is here: it waits for another dialog of its window, the user is asked, or it is being written.
+@derive(Copy, Eq, Show)
+priv enum SvStep { Waits, Asked, Written }
+
+/// A copy that is here. `text` is what was clicked, `file` its name in `folder`, and `loose` says that its dialog is on no window.
+priv struct SvCopy { priv job: u64, priv win: u64, priv host: str, priv text: str, priv folder: str, priv file: str, priv to: str = "", priv step: SvStep = .Waits, priv loose: bool = false }
+
+/// How much of a clicked path a dialog shows, and a message in a corner of the window.
+priv const SV_SHOWN: u64 = 300u64
+priv const SV_SHORT: u64 = 80u64
+
+/// The file by its path and its Mac, as two paths can end in the same name.
+priv fn sv_source(text: str, host: str, most: u64) -> str { "${ch_sanitize_long_middle(text, most)} on ${host}" }
+
+/// The name of the file that is most likely meant, for the panel: which one it is only the other Mac knows.
+priv fn sv_copying(c: LiClick, host: str) -> str {
+    let all: Vec<LiPlace> = ff_places(c)
+    "copying ${ch_sanitize_long_middle(if all.is_empty() { "the file" } else { pg_file_name(all[all.len() - 1u64].path) }, SV_SHORT)} from ${host}"
+}
+
+/// Why there is no copy, in agterm's words. As in `ff_says`, the other Mac names the reason only.
+priv fn sv_says(why: str, host: str) -> str {
+    match why {
+        "notAttached" => "this pane is not attached to ${host}",
+        "windowClosed" => "the window of this session is closed on ${host}, and it has to be open there",
+        "notFound" => "no such file on ${host}",
+        "tooLarge" => "the file on ${host} is over the 64 MB limit",
+        // A folder, a device, or a file that may not be read.
+        "notAPage" => "${host} cannot read this as a file",
+        "notCopied" => "the file from ${host} could not be copied here",
+        w if w == BU_FULL => "the file from ${host} could not be copied here: the disk may be full",
+        w if w == BU_CUT => "the file from ${host} did not arrive whole",
+        _ => "${host} did not send the file",
+    }
+}
+
+/// Follows a ⌘⌥-click on a file in pane `daemon` of `host`.
+priv fn sv_click(mut app: BtApp, wi: u64, c: LiClick, host: str, daemon: str, now_ns: u64) needs { BtHost } {
+    let why: str = if li_masked(c.text) || c.text.len() > LI_MAX_LINK { "the path is too long or has characters that do not show" }
+        else if !ff_attached(app, wi, c.pane) { sv_says("notAttached", host) }
+        else if ff_waits(app, c, now_ns) { return }
+        else { ff_send(mut app, c, host, daemon, FF_SAVED, false, now_ns) }
+    if !why.is_empty() { sv_failed(mut app, c.win, host, c.text, why, now_ns); return }
+    let text: str = sv_copying(c, host)
+    if li_under_pane(app.wins[wi].model.tree, c.pane) is .Some(si) && hu_busy(mut app.wins[wi].model, si, text) { return }
+    bt_set_toast(mut app, c.win, text, now_ns)
+}
+
+/// The helper has the file in `folder`, or knows why not.
+priv fn sv_done(mut app: BtApp, f: FfClick, folder: str, root: std.json.DocNode, why: str, heard: bool, now_ns: u64) needs { BtHost } {
+    let text: str = sv_copying(f.click, f.host)
+    for wi in 0..app.wins.len() {
+        // Another copy of the same file, asked for in another pane of the session, still has the panel.
+        let kept: Vec<u64> = Vec.new<u64>()
+        for o in app.agent.fetches { if o.click.how == .Reveal && o.click.win == app.wins[wi].model.win_id && sv_copying(o.click, o.host) == text && li_under_pane(app.wins[wi].model.tree, o.click.pane) is .Some(si) { kept.push(si) } }
+        for si in 0..app.wins[wi].model.tree.sessions.len() { if !kept.contains(si) { hu_free(mut app.wins[wi].model, si, text) } }
+    }
+    let here: bool = match bt_find_win_idx(app.wins.view_of(), f.click.win) { .Some(wi) => rm_pane(app.wins[wi].model.tree, f.click.pane) == .Some((f.host.clone(), f.daemon.clone())), .None => false }
+    let said: str = if !here { "the session was closed here before the file came" } else if !why.is_empty() { if heard { sv_says(why, f.host) } else { why.clone() } } else { sv_take(mut app, f, folder, root) }
+    if said.is_empty() { sv_tick(mut app, now_ns) } else { sv_failed(mut app, f.click.win, f.host, f.click.text, said, now_ns) }
+}
+
+/// Takes the copy over when it is what was clicked. Without the mark of a download it is not saved. Returns why not.
+priv fn sv_take(mut app: BtApp, f: FfClick, folder: str, root: std.json.DocNode) -> str needs { BtHost } {
+    let .Some((_, file)) = ff_sent(root) else { return sv_says("", f.host) }
+    if !ff_places(f.click).any(|p| pg_file_name(p.path) == file) { return sv_says("", f.host) }
+    let whole: bool = try { let st: std.sys.Stat = std.sys.Fs.lstat("${folder}/${file}")?; (st.kind is .File) && st.len <= LI_MAX_MEDIA } catch { std.sys.IoError { .. } => false }
+    if !whole || !ff_quarantine("${folder}/${file}") { return sv_says("notCopied", f.host) }
+    app.agent.saves.push(SvCopy { job: f.job, win: f.click.win, host: f.host.clone(), text: f.click.text.clone(), folder: folder.clone(), file })
+    ""
+}
+
+/// Asks about the copies that are here, one after the other on a window.
+priv fn sv_tick(mut app: BtApp, now_ns: u64) needs { BtHost } {
+    let i: u64 = 0u64
+    while i < app.agent.saves.len() {
+        let s: SvCopy = app.agent.saves[i].clone()
+        let gone: bool = bt_find_win_idx(app.wins.view_of(), s.win) is .None
+        // Its dialog went with the window.
+        if s.step == .Asked && !s.loose && gone { sv_drop(mut app, i); sv_failed(mut app, s.win, s.host, s.text, "its window was closed", now_ns); continue }
+        i += 1u64
+        if s.step != .Waits || app.agent.saves.any(|o| o.step == .Asked && (o.win == s.win || (o.loose && gone))) || (!gone && NvSys.sheet(s.win) == 1u64) { continue }
+        app.agent.saves[i - 1u64].step = .Asked
+        // A hidden instance shows none, see `window.input`.
+        if app.agent.hidden || app.is_headless { continue }
+        if NvSys.save_ask(s.win, s.job, nv(s.file).view_of(), nv(sv_source(s.text, s.host, SV_SHOWN)).view_of()) == 0u64 { app.agent.saves[i - 1u64].loose = true }
+    }
+}
+
+/// The copy whose dialog is open.
+priv fn sv_asked(app: BtApp) -> Option<SvCopy> {
+    for s in app.agent.saves { if s.step == .Asked { return .Some(s.clone()) } }
+    .None
+}
+
+/// The user chose the place `to`, "" for Cancel. `replaces`: something is there, and the dialog asked about it.
+priv fn sv_chosen(mut app: BtApp, job: u64, to: str, replaces: bool) needs { NvSys, std.sys.Fs, std.Log } {
+    let .Some(i) = app.agent.saves.find_index(|s| s.job == job && s.step == .Asked) else { return }
+    if !to.starts_with("/") { sv_drop(mut app, i); return }
+    let s: SvCopy = app.agent.saves[i].clone()
+    app.agent.saves[i].step = .Written
+    app.agent.saves[i].to = to.clone()
+    NvSys.save_start(job, nv("${s.folder}/${s.file}").view_of(), nv(to).view_of(), if replaces { 1u64 } else { 0u64 })
+}
+
+/// What came of it, one of `NV_SAVE_*`.
+priv fn sv_saved(mut app: BtApp, job: u64, said: u64, now_ns: u64) needs { BtHost } {
+    let .Some(i) = app.agent.saves.find_index(|s| s.job == job && s.step == .Written) else { return }
+    let s: SvCopy = app.agent.saves[i].clone()
+    sv_drop(mut app, i)
+    let to: str = ch_sanitize_long_middle(s.to, SV_SHORT)
+    let why: str = match said {
+        NV_SAVE_DONE => return,
+        NV_SAVE_FULL => "there is no room on the disk of ${to}",
+        NV_SAVE_TAKEN => "another file has come to ${to} meanwhile",
+        NV_SAVE_UNMARKED => "it cannot be marked as downloaded at ${to}",
+        _ => "cannot write ${to}",
+    }
+    sv_failed(mut app, s.win, s.host, s.text, why, now_ns)
+}
+
+/// Forgets a copy and removes it.
+priv fn sv_drop(mut app: BtApp, i: u64) needs { std.sys.Fs, std.Log } {
+    if app.agent.saves.try_remove(i) is .Some(s) { fp_remove(s.folder) }
+}
+
+/// How well a message in the window is seen: 0 when the window is not on screen, 1 when something lies over it, 2 when nothing does.
+priv fn sv_seen(mut app: BtApp, wi: u64) -> u64 needs { NvSys } {
+    let win: u64 = app.wins[wi].model.win_id
+    if !app.wins[wi].visible || !(app.agent.hidden || app.is_headless || NvSys.window_shown(win) == 1u64) { return 0u64 }
+    bt_look_away(mut app.wins[wi])
+    if app.wins[wi].away || fr_modal(app.wins[wi].model) || NvSys.sheet(win) == 1u64 { 1u64 } else { 2u64 }
+}
+
+/// Whether a notification is shown. `allowed` is the answer of `NvSys.notes_allowed`.
+priv fn sv_noted(banners: bool, allowed: u64) -> bool { banners && allowed != NV_NOTES_REFUSED }
+
+/// Tells that a file was not saved where the user sees it: in the window, in a dialog of macOS when something lies over that or
+/// it is behind others, and as a notification when it is not on screen at all. Without notifications another window tells it.
+priv fn sv_failed(mut app: BtApp, win: u64, host: str, text: str, why: str, now_ns: u64) needs { BtHost } {
+    let at: u64 = win
+    let seen: u64 = match bt_find_win_idx(app.wins.view_of(), win) { .Some(wi) => sv_seen(mut app, wi), .None => 0u64 }
+    let body: str = "${sv_source(text, host, SV_SHOWN)}: ${why}"
+    if seen == 0u64 {
+        if sv_noted(app.cfg.notification_banners, NvSys.notes_allowed(BN_WAIT_MS)) {
+            if simple_notification(SV_TITLE, body) is .Post(ready) { dm_run_notif(.Post(DmReadyNotif { title: ready.title.clone(), body: ready.body.clone(), identifier: .Some("save-failure:${host}:${text}") }), "") }
+            return
+        }
+        for wi in 0..app.wins.len() {
+            let here: u64 = sv_seen(mut app, wi)
+            if here > seen { seen = here; at = app.wins[wi].model.win_id }
+        }
+    }
+    if seen == 1u64 { is_show(mut app, at, IsDialog { title: SV_TITLE.clone(), text: body, warning: true }) }
+    else { bt_set_toast(mut app, at, "Not saved: ${sv_source(text, host, SV_SHORT)}: ${why}", now_ns) }
+}
+
+priv const SV_TITLE: str = "The file was not saved"
+
+/// The regular file at `path`, whole and of any kind, as it is sent to be saved. `.Err` names the reason.
+priv fn sv_read(path: str) -> Result<Vec<u8>, str> needs { NvSys, std.sys.Fs } {
+    if std.os.target_os() != 1u8 { return sv_read_open(path, LI_MAX_MEDIA) }
+    let code: u64 = NvSys.path_open(nv(path).view_of(), NV_FORM_ANY, LI_MAX_MEDIA, 0u64)
+    match li_code(code) {
+        LI_FILE => .Ok(nv_taken(code >> 8u64)),
+        LI_MISSING => .Err("notFound"),
+        LI_LARGE => .Err("tooLarge"),
+        LI_AWAY => .Err("notOpened"),
+        _ => .Err("notAPage"),
+    }
+}
+
+/// The same on Linux. What is read is the file that was measured, also when another one takes its place.
+priv fn sv_read_open(path: str, most: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) { return .Err("notAPage") }
+        if st.len > most { return .Err("tooLarge") }
+        let room: std.bytes.Bytes = std.bytes.Bytes.new()
+        while room.len() < st.len { if std.sys.Fs.read_at(fd, room.len(), st.len - room.len(), mut room)? == 0u64 { return .Err("notAPage") } }
+        .Ok(room.view_of().to_vec())
+    } catch { std.sys.IoError { kind, .. } => .Err(if kind is .NotFound { "notFound" } else { "notAPage" }) }
+}
