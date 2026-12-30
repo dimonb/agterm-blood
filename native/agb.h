@@ -24,6 +24,13 @@ enum : uint64_t {
     NV_FILES = 32768,
 };
 
+/// What `agb_page_switch` shows of the switch between a file and its changes.
+enum : uint64_t {
+    NV_SWITCH_NONE = 0,
+    NV_SWITCH_OFF = 1,
+    NV_SWITCH_ON = 2,
+};
+
 /// What `agb_page_load` loads.
 enum : uint64_t {
     NV_LOAD_TEXT = 0,

@@ -1,0 +1,150 @@
+/// What one file of a Files page changed since the commit that the marks of its tree are for: git's patch of the whole file, and
+/// what the lines do not say. After agterm's `FileChanges`. It runs git, so all of it is on the thread of `src/folder_hub.blood`,
+/// with the rules of `src/folder_read.blood` for a repository that nobody trusts. `src/review_diff.blood` reads and draws the patch.
+namespace bterm
+
+/// What the listing on show says of a file.
+@derive(Eq)
+priv struct FcOf {
+    priv kind: FtKind = .File,
+    priv mark: FtMark = .None,
+    /// The old path of a renamed file.
+    priv from: str = "",
+    priv ignored: bool = false,
+    /// As `FgListing.commit`.
+    priv commit: Option<str> = .None,
+}
+
+priv struct FcGot {
+    /// What the lines do not say: that the file is new, renamed, binary or as it was, or why it is not compared.
+    priv note: str = "",
+    priv text: str = "",
+    /// One file with the lines of `text`, `.None` when no line changed or nobody can tell.
+    priv patch: Option<DgPatch> = .None,
+    /// Git calls the file deleted.
+    priv gone: bool = false,
+}
+
+priv const FC_FAILED: str = "git could not compare it"
+priv const FC_LARGE: str = "too large to compare"
+
+/// Compares the file `path` of the folder `root`, which was opened as `named`.
+priv fn fc_changes(root: str, named: str, path: str, of: FcOf) -> FcGot needs { FgHost } {
+    if of.ignored { return FcGot { note: "ignored by git" } }
+    let .Some(commit) = of.commit else { return FcGot { note: FC_FAILED.clone() } }
+    if of.mark == .None { return FcGot { note: "no changes" } }
+    // Git has nothing to compare these with.
+    let fresh: bool = commit.is_empty() || of.mark == .Untracked
+    let (mark, size): (u64, u64) = (0u64, 0u64)
+    let there: u64 = FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 0u64, mut mark)
+    // `--no-index` opens what it is told to: a link to a folder on the way would lead it out of this one.
+    if there == NV_IN_OUTSIDE || (fresh && there != NV_IN_FILE && there != NV_IN_LINK) { return FcGot { note: FC_FAILED.clone() } }
+    let none: Vec<u8> = Vec.new<u8>()
+    if there == NV_IN_FILE && FgSys.read(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), DG_SHOWN, mut none.view_of_mut(), mut size, mut mark) == NV_IN_LARGE { return FcGot { note: FC_LARGE.clone() } }
+    let .Some(off) = fg_filters(root) else { return FcGot { note: FC_FAILED.clone() } }
+    // Git says with 1 that two files differ, as any file does from none.
+    if fresh { return fc_patch(root, off, ["--no-index", "--", "/dev/null", path.clone()], 1u64) }
+    let old: str = if of.from.is_empty() { path.clone() } else { of.from.clone() }
+    if of.mark != .Added && fc_size(root, "${commit}:./${old}") > DG_SHOWN { return FcGot { note: FC_LARGE.clone() } }
+    let args: Vec<str> = ["--relative", "--ignore-submodules=dirty", "-M", commit.clone(), "--"]
+    if !of.from.is_empty() { args.push(of.from.clone()) }
+    args.push(path.clone())
+    let found: FcGot = fc_patch(root, off, args.view_of(), 0u64)
+    // Of a file that git no longer tracks only the content can be compared: git calls it deleted while it is on disk.
+    if of.mark == .Modified && found.gone { fc_patch(root, off, ["${commit}:./${path}", "--", path.clone()], 0u64) } else { found }
+}
+
+/// How large a file is in a commit, 0 when git does not say.
+priv fn fc_size(root: str, object: str) -> u64 needs { FgHost } {
+    let .Ok(said) = fg_git(root, [], ["cat-file", "-s", object.clone()]) else { return 0u64 }
+    if said.code != 0u64 { 0u64 } else { li_number(fg_text(said.out.view_of()).trim()) ?? 0u64 }
+}
+
+/// Runs `git diff`, whose output has one form whatever the config says. `answers` is a code that is an answer too.
+priv fn fc_patch(root: str, off: Vec<str>, args: [str], answers: u64) -> FcGot needs { FgHost } {
+    let set: Vec<str> = off.clone()
+    for s in ["core.quotePath=false", "diff.suppressBlankEmpty=false", "diff.algorithm=default", "diff.indentHeuristic=true"] { set.push(s.clone()) }
+    let all: Vec<str> = [
+        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "-U1000000", "--src-prefix=a/", "--dst-prefix=b/",
+    ]
+    for a in args { all.push(a.clone()) }
+    let .Ok(said) = fg_git(root, set.view_of(), all.view_of()) else { return FcGot { note: FC_FAILED.clone() } }
+    if said.code != 0u64 && (said.code != answers || said.out.is_empty()) { return FcGot { note: FC_FAILED.clone() } }
+    if said.out.len() > DG_SHOWN { return FcGot { note: FC_LARGE.clone() } }
+    fc_read(dg_clean(said.out.view_of()))
+}
+
+/// Reads the patch of one file. For one that became a link, or the reverse, git writes two: one goes and one comes.
+priv fn fc_read(move text: str) -> FcGot {
+    let p: DgPatch = dg_parse(text)
+    // Beside a file in conflict git can say no more than that.
+    if p.files.len() > 1u64 { p.files.retain(|f| dg_unmerged(text[f.head.0..f.head.1]) is .None) }
+    if p.files.is_empty() { return FcGot { note: "no changes" } }
+    let notes: Vec<str> = Vec.new<str>()
+    if p.files.len() > 1u64 { notes.push("changed its type") }
+    else if p.files[0u64].mark == "A" { notes.push("new file") }
+    else if p.files[0u64].mark == "D" { notes.push("deleted") }
+    let one: DgFile = p.files[0u64].clone()
+    one.first = 0u64
+    for f in p.files { for fact in f.facts { notes.push(fact.clone()) } }
+    for i in 1u64..p.files.len() {
+        let last: DgRow = if one.rows.is_empty() { DgRow { kind: .Same, old: 0u64, new: 0u64, run: 0u64, at: 0u64, end: 0u64 } } else { one.rows[one.rows.len() - 1u64] }
+        for r in p.files[i].rows { one.rows.push(DgRow { old: last.old + r.old, new: last.new + r.new, run: last.run + r.run, ..r }) }
+        one.end = p.files[i].end
+    }
+    let (note, gone): (str, bool) = (std.text.join(notes, ", "), p.files.len() == 1u64 && one.mark == "D")
+    if one.rows.is_empty() { return FcGot { note, gone } }
+    FcGot { note, text, patch: .Some(DgPatch { files: [move one], sorted: [0u64] }), gone }
+}
+
+/// The document of the changes: the whole file, whose facts are in the strip of the page.
+priv fn fc_html(text: str, patch: DgPatch) -> str {
+    std.text.concat(std.text.concat(DP_STYLE, "<style>.agv-facts{display:none}</style>"), dg_html(text, patch, [], true))
+}
+
+/// Another number whenever the changes of a file can be others: it goes by the file on disk and what the listing says of it. 0
+/// when that does not tell, as of a link, whose own text is compared, or of a repository.
+priv fn fc_mark(root: str, named: str, path: str, of: FcOf) -> u64 needs { FgSys } {
+    let (own, to): (u64, u64) = (0u64, 0u64)
+    let there: u64 = FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 0u64, mut own)
+    let _ = FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut to)
+    if of.mark != .None && there != NV_IN_FILE && there != NV_IN_NOTHING { return 0u64 }
+    fg_sum([], "${to} ${ft_letter(of.mark)} ${of.ignored} ${of.commit ?? "-"} ${of.from}")
+}
+
+// ---- What the page says of it
+
+/// What the changes are counted from, for the strip: agterm's words. "" when nothing is compared.
+priv fn fc_since(base: str, commit: Option<str>) -> str {
+    let .Some(c) = commit else { return "" }
+    if c.is_empty() { "no commits yet" } else if base.is_empty() || base == "HEAD" { "since the last commit" } else { "since ${base}" }
+}
+
+/// The same with the commit.
+priv fn fc_compared(base: str, commit: Option<str>) -> str {
+    let .Some(c) = commit else { return "" }
+    if c.len() < 8u64 { return "" }
+    if base.is_empty() || base == "HEAD" { "Compared with the last commit, ${c[0u64..8u64]}" } else { "Compared with ${c[0u64..8u64]}, where the branch left ${base}" }
+}
+
+/// Of the scripts of a Files page: steps through the changes of one file, whose document is as that of a reviewed diff, so this
+/// stands in for what `D` asks of a review. And the switch by its key.
+priv const FC_SCRIPT: str = r#"
+;(()=>{
+const R=globalThis.R={
+  at:null,
+  stand(e){R.at=e??null;V.moved=false},
+  // The line the user is at, until it is scrolled out of view.
+  spot(){const e=R.at,end=e&&(V.ch()[e.run]?.at(-1)??e);return e&&(!V.moved||V.rect(end).bottom>V.H&&V.rect(e).top<innerHeight)?e:null},
+  busy:()=>false,aside:act=>act(),counts:()=>new Map(),replace(){}};
+globalThis.F={
+  // At the first change, or where the page was, with the change `n`.
+  start(y,n){
+    V.parts=()=>[];V.part=()=>0;
+    const land=D.start(true,y==null?undefined:D.files[0].path,y);
+    if(y!=null&&V.ch()[n-1]){V.cur=n;V.mark();R.stand(V.ch()[n-1][0]);V.moved=true}
+    land();V.draw();return{}}};
+addEventListener('keydown',e=>{
+  if(e.key!=='d'||e.repeat||e.metaKey||e.ctrlKey||e.altKey||e.isComposing)return;
+  e.preventDefault();webkit.messageHandlers.agterm.postMessage({...V.state(),diff:true}).catch(()=>{})})})()
+"#

@@ -20,6 +20,7 @@ priv const FV_PICK: str = "Pick a file"
 priv const FV_NOT_HERE: str = "the overlay is not a folder page"
 priv const FV_OWN: str = "the files of a folder page are read by the page alone"
 priv const FV_CHANGED: str = "the page was changed meanwhile"
+priv const FV_NO_GIT: str = "the folder is not in a git repository"
 /// Without git only what is in the open folders is known, so that no folder is read that the user did not open.
 priv const FV_SHALLOW: str = "only open folders are searched"
 
@@ -29,12 +30,14 @@ priv const FV_RULE: TfRule = TfRule { most: 1024u64 }
 @derive(Copy, Eq, Show)
 priv enum FvKeys { Tree, Filter, File }
 
-/// A file that a script opened and waits for, or, with no `conn`, one that a link led to, and the heading in it.
+/// A file that a script opened and waits for, or, with no `conn`, one that a link led to, and the heading in it. With `mode` a
+/// script switches the changes of the file on show instead, and `path` is empty.
 priv struct FvCall {
     priv conn: u64,
     priv session: str,
     priv path: str,
     priv to: Option<str> = .None,
+    priv mode: Option<str> = .None,
     priv until_ns: u64,
     /// How many listings were asked for it.
     priv looked: u64 = 0u64,
@@ -61,6 +64,10 @@ priv struct FvOpening {
     priv until_ns: u64,
 }
 
+/// The switch in the strip between a file and its changes, one of `NV_SWITCH_*`, and the text beside it, each with its tooltip.
+@derive(Eq)
+priv struct FvSwitch { priv state: u64 = NV_SWITCH_NONE, priv help: str = "", priv text: str = "", priv tip: str = "" }
+
 /// The tree of a page and all that goes with it. The page itself, `PgPage`, has the file beside it.
 priv struct FvPage {
     /// The page by its number for the reader, and by the id of its cover.
@@ -79,6 +86,8 @@ priv struct FvPage {
     priv place: Option<FgPlace> = .None,
     priv sum: u64 = 0u64,
     priv base: str = "",
+    /// As `FgListing.commit`.
+    priv commit: Option<str> = .None,
     priv note: str = "",
     /// Why the last listing failed.
     priv trouble: str = "",
@@ -99,11 +108,21 @@ priv struct FvPage {
     priv shown: str = "",
     priv mark: u64 = 0u64,
     priv said: str = "",
+    /// Files show what changed in them. And whether the one on show was asked for so, and what is said of its changes.
+    priv diff: bool = false,
+    priv compared: bool = false,
+    priv fact: str = "",
+    /// The file on show as it was left when its changes took its place.
+    priv parked: Option<(str, VwState)> = .None,
+    /// What the strip of the page with this number shows of it.
+    priv told: Option<(u64, FvSwitch)> = .None,
     /// The path that is on its way, when it is to be asked for, 0 once it was, and the question.
     priv coming: str = "",
     priv due_ns: u64 = 0u64,
     priv file_turn: u64 = 0u64,
     priv file_ns: u64 = 0u64,
+    /// Its changes were asked for.
+    priv compares: bool = false,
     priv call: Option<FvCall> = .None,
     /// A file that a link led to, with the heading that the link named, until it shows; and why a link led nowhere.
     priv heading: Option<(str, str)> = .None,
@@ -312,7 +331,7 @@ priv fn fv_reload(mut app: BtApp, at: PgAt) needs { NvSys } {
 /// Puts a line in the place of the file.
 priv fn fv_note(mut app: BtApp, at: PgAt, text: str) needs { NvSys } {
     let .Some(p) = pg_get(app, at) else { return }
-    let next: PgPage = PgPage { kind: .Folder, look: VwState { wrap: p.look.wrap }, trail: .None, load: p.load + 1u64, state: .Loaded, note: true, url: "", ..p }
+    let next: PgPage = PgPage { kind: .Folder, look: VwState { wrap: p.look.wrap }, trail: .None, patch: false, load: p.load + 1u64, state: .Loaded, note: true, url: "", ..p }
     pg_say(next, text)
     pg_set(mut app, at, move next)
     pg_relabel(app, at)
@@ -328,6 +347,8 @@ priv fn fv_clear(mut app: BtApp, wi: u64, n: u64) needs { NvSys } {
         f.shown = ""
         f.mark = 0u64
         f.said = ""
+        f.fact = ""
+        f.parked = .None
         fv_stay(mut f)
     })
     let .Some(at) = fv_at(app, wi, n) else { return }
@@ -342,6 +363,7 @@ priv fn fv_unshown(mut app: BtApp, wi: u64, n: u64, path: str, why: str, mark: u
         f.shown = path.clone()
         f.said = why.clone()
         f.mark = mark
+        f.parked = .None
     })
     if same { return }
     let .Some(at) = fv_at(app, wi, n) else { return }
@@ -349,20 +371,28 @@ priv fn fv_unshown(mut app: BtApp, wi: u64, n: u64, path: str, why: str, mark: u
     fv_note(mut app, at, why)
 }
 
-/// Shows what the reader made of the file `path`. The same file read again stays as it was left.
+/// Shows what the reader made of the file `path`. The same file read again stays as it was left, and one whose changes took its
+/// place comes back so.
 priv fn fv_show(mut app: BtApp, wi: u64, n: u64, path: str, move doc: FhDoc) needs { NvSys } {
+    fv_on(mut app, wi, n, |mut f| {
+        f.compared = f.compares
+        if !doc.same { f.fact = doc.note.clone() }
+    })
     if doc.same { return }
     if !doc.why.is_empty() { fv_unshown(mut app, wi, n, path, doc.why, doc.mark); return }
     let .Some(at) = fv_at(app, wi, n) else { return }
     let .Some(p) = pg_get(app, at) else { return }
-    let again: bool = app.wins[wi].model.files[n].shown == path && !p.note
-    let next: PgPage = PgPage { kind: doc.kind, source: "${p.folder}/${path}", note: false, url: "", load: p.load + 1u64, state: .Loading(""), ..p.clone() }
+    let stays: bool = app.wins[wi].model.files[n].shown == path && !p.note
+    let again: bool = stays && p.patch == doc.patch
+    let parked: Option<(str, VwState)> = std.mem.replace(mut app.wins[wi].model.files[n].parked, .None)
+    app.wins[wi].model.files[n].parked = if stays && doc.patch { if p.patch { parked.clone() } else { .Some((path.clone(), p.look.clone())) } } else { .None }
+    let next: PgPage = PgPage { kind: doc.kind, patch: doc.patch, source: "${p.folder}/${path}", note: false, url: "", load: p.load + 1u64, state: .Loading(""), ..p.clone() }
     if !again {
         // Wrapping stays as it was set.
-        next.look = VwState { wrap: p.look.wrap, ..vw_first(next, false) }
+        next.look = VwState { wrap: p.look.wrap, ..(match parked { .Some(was) if stays && !doc.patch && was.0 == path => was.1.clone(), _ => vw_first(next, false) }) }
         // Where the viewer starts, see `vw_start`.
         next.trail = match std.mem.replace(mut app.wins[wi].model.files[n].heading, .None) {
-            .Some(led) if led.0 == path => .Some(TlTrail { stops: [TlStop { path: next.source.clone(), to: .Some(led.1.clone()) }], at: 0u64 }),
+            .Some(led) if led.0 == path && !doc.patch => .Some(TlTrail { stops: [TlStop { path: next.source.clone(), to: .Some(led.1.clone()) }], at: 0u64 }),
             _ => .None,
         }
     }
@@ -382,6 +412,12 @@ priv fn fv_show(mut app: BtApp, wi: u64, n: u64, path: str, move doc: FhDoc) nee
 /// The file to be beside the tree: the selected one, or beside a selected folder the last one shown.
 priv fn fv_target(f: FvPage) -> str { if ft_on_file(f.tree) { f.tree.picked.clone() } else { f.shown.clone() } }
 
+/// Whether files are to show their changes: not outside git, which the page may be by now.
+priv fn fv_compares(f: FvPage) -> bool { f.diff && !(f.place is .Some(p) && !p.git) }
+
+/// Whether what shows is what is to show.
+priv fn fv_settled(f: FvPage) -> bool { fv_target(f) == f.shown && (f.shown.is_empty() || f.compared == fv_compares(f)) }
+
 /// No file is on its way any more: an answer that is still to come is of no use.
 priv fn fv_stay(mut f: FvPage) {
     f.coming = ""
@@ -392,7 +428,7 @@ priv fn fv_stay(mut f: FvPage) {
 /// Sends for that file, `after_ns` from now, unless it shows or is on its way.
 priv fn fv_bring(mut f: FvPage, after_ns: u64, now_ns: u64) {
     let want: str = fv_target(f)
-    if want == f.shown { fv_stay(mut f); return }
+    if fv_settled(f) { fv_stay(mut f); return }
     if want == f.coming && f.due_ns == 0u64 { return }
     f.coming = want
     f.due_ns = now_ns + std.num.max(after_ns, 1u64)
@@ -403,10 +439,17 @@ priv fn fv_bring(mut f: FvPage, after_ns: u64, now_ns: u64) {
 priv fn fv_ask_file(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys } {
     let path: str = app.wins[wi].model.files[n].coming.clone()
     app.wins[wi].model.files[n].due_ns = 0u64
-    let node: u64 = ft_find(app.wins[wi].model.files[n].tree.nodes, path)
-    let why: str = if node == 0u64 { "" } else { ft_refusal(app.wins[wi].model.files[n].tree.nodes.nodes[node]) }
+    let node: FtNode = app.wins[wi].model.files[n].tree.nodes.nodes[ft_find(app.wins[wi].model.files[n].tree.nodes, path)]
+    let compares: bool = fv_compares(app.wins[wi].model.files[n])
+    app.wins[wi].model.files[n].compares = compares
+    // What changed in one that cannot be shown can still show.
+    let why: str = if compares { "" } else { ft_refusal(node.kind, node.mark) }
     if !why.is_empty() {
-        app.wins[wi].model.files[n].coming = ""
+        fv_on(mut app, wi, n, |mut f| {
+            f.coming = ""
+            f.compared = false
+            f.fact = ""
+        })
         fv_unshown(mut app, wi, n, path, why, 0u64)
         return
     }
@@ -416,7 +459,8 @@ priv fn fv_ask_file(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys 
         f.file_ns = now_ns
     })
     let f: view FvPage = app.wins[wi].model.files[n]
-    let ask: FhAsk = FhAsk { page: f.no, turn, host, what: .File { root: f.root.clone(), named: f.named.clone(), path: path.clone(), known: if path == f.shown { f.mark } else { 0u64 } } }
+    let of: Option<FcOf> = if compares { .Some(FcOf { kind: node.kind, mark: node.mark, from: ft_old(f.tree.nodes, path), ignored: node.ignored, commit: f.commit.clone() }) } else { .None }
+    let ask: FhAsk = FhAsk { page: f.no, turn, host, what: .File { root: f.root.clone(), named: f.named.clone(), path: path.clone(), known: if path == f.shown && f.compared == compares { f.mark } else { 0u64 }, of } }
     app.agent.folders.asks.push(move ask)
 }
 
@@ -433,7 +477,7 @@ priv fn fv_list(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
     for folder in f.tree.open.items_view() { open.push(folder.clone()) }
     let ignored: bool = f.ignored
     if !f.listed && !f.inside.is_empty() { open.push(f.inside.clone()) }
-    if f.call is .Some(c) && f.listed && !c.found {
+    if f.call is .Some(c) && f.listed && !c.found && c.mode is .None {
         for folder in ft_parents(c.path) { open.push(folder.clone()) }
         ignored = ignored || c.looked > 1u64
     }
@@ -501,7 +545,7 @@ priv fn fv_listed(mut app: BtApp, wi: u64, n: u64, move list: Result<FgListing, 
             return
         }
     }
-    let FgListing { nodes, sum, place, base, note } = move listing
+    let FgListing { nodes, sum, place, base, commit, note } = move listing
     let first: bool = !app.wins[wi].model.files[n].listed
     let broken: bool = !app.wins[wi].model.files[n].trouble.is_empty()
     if move nodes is .Some(new) {
@@ -514,6 +558,7 @@ priv fn fv_listed(mut app: BtApp, wi: u64, n: u64, move list: Result<FgListing, 
         f.sum = sum
         f.place = .Some(place.clone())
         f.base = base.clone()
+        f.commit = commit.clone()
         f.note = note.clone()
         f.listed = true
         if first {
@@ -541,7 +586,7 @@ priv fn fv_settle(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys } 
     if gone { fv_clear(mut app, wi, n) }
     fv_on(mut app, wi, n, |mut f| {
         // The same file is looked at again, and read when it is another one by now.
-        if fv_target(f) != f.shown { fv_bring(mut f, if f.tree.filter.is_empty() { 0u64 } else { FV_TYPED_NS }, now_ns) }
+        if !fv_settled(f) { fv_bring(mut f, if f.tree.filter.is_empty() { 0u64 } else { FV_TYPED_NS }, now_ns) }
         else if !f.shown.is_empty() && f.coming.is_empty() { f.coming = f.shown.clone(); f.due_ns = now_ns }
     })
 }
@@ -591,8 +636,7 @@ priv fn fv_keep_keys(mut app: BtApp, wi: u64, n: u64, keys: FvKeys) {
 
 /// Gives the keys to the file beside the tree, or to the selected one as soon as it shows.
 priv fn fv_enter(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
-    let waits: bool = fv_target(app.wins[wi].model.files[n]) != app.wins[wi].model.files[n].shown
-    if waits { fv_go(mut app, wi, n, 0u64, now_ns) }
+    if !fv_settled(app.wins[wi].model.files[n]) { fv_go(mut app, wi, n, 0u64, now_ns) }
     app.wins[wi].model.files[n].enters = true
     app.wins[wi].model.dirty = true
 }
@@ -600,7 +644,7 @@ priv fn fv_enter(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
 /// Gives the keys to the file that was to have them, once it shows.
 priv fn fv_enters(mut app: BtApp, wi: u64, n: u64) {
     if !app.wins[wi].model.files[n].enters { return }
-    if !app.wins[wi].model.files[n].coming.is_empty() && app.wins[wi].model.files[n].coming != app.wins[wi].model.files[n].shown { return }
+    if !app.wins[wi].model.files[n].coming.is_empty() && !fv_settled(app.wins[wi].model.files[n]) { return }
     let .Some(at) = fv_at(app, wi, n) else { return }
     let .Some(p) = pg_get(app, at) else { return }
     if p.state is .Loading(_) { return }
@@ -632,6 +676,45 @@ priv fn fv_flip_ignored(mut app: BtApp, wi: u64, n: u64) {
     fv_moves(mut app, wi, n)
     app.wins[wi].model.files[n].ignored = !app.wins[wi].model.files[n].ignored
     fv_relist(mut app.wins[wi].model.files[n])
+}
+
+/// Shows what changed in the files, or the files again. The keys stay where the user had them.
+priv fn fv_set_diff(mut app: BtApp, wi: u64, n: u64, on: bool, now_ns: u64) {
+    fv_on(mut app, wi, n, |mut f| {
+        if f.diff != on { fv_stay(mut f) }
+        f.diff = on
+        fv_bring(mut f, 0u64, now_ns)
+    })
+    app.wins[wi].model.dirty = true
+}
+
+/// The user pressed the switch, or its key in the tree or the file.
+priv fn fv_flip_diff(mut app: BtApp, at: PgAt, now_ns: u64) {
+    let .Some((wi, n)) = fv_of(app, at) else { return }
+    if !fv_git(app.wins[wi].model.files[n]) { return }
+    fv_moves(mut app, wi, n)
+    fv_set_diff(mut app, wi, n, !app.wins[wi].model.files[n].diff, now_ns)
+}
+
+/// What the strip is to show of the changes, `.None` while nobody knows whether the folder is in git.
+priv fn fv_switch(f: FvPage) -> Option<FvSwitch> {
+    let .Some(place) = f.place else { return .None }
+    if !place.git { return .Some(FvSwitch {}) }
+    let since: str = fc_since(f.base, f.commit)
+    if !f.diff { return .Some(FvSwitch { state: NV_SWITCH_OFF, help: if since.is_empty() { "Show changes (d)" } else { "Show changes ${since} (d)" } }) }
+    let (text, tip): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
+    for part in [f.fact.clone(), since] { if !part.is_empty() { text.push(ch_spelled(part)) } }
+    for part in [f.fact.clone(), fc_compared(f.base, f.commit)] { if !part.is_empty() { tip.push(ch_spelled(part)) } }
+    .Some(FvSwitch { state: NV_SWITCH_ON, help: "Show the file (d)", text: std.text.join(text, " \u{b7} "), tip: std.text.join(tip, "\n") })
+}
+
+priv fn fv_tell_strip(mut app: BtApp, wi: u64, n: u64) needs { NvSys } {
+    let .Some(at) = fv_at(app, wi, n) else { return }
+    let .Some(p) = pg_get(app, at) else { return }
+    let .Some(now) = fv_switch(app.wins[wi].model.files[n]) else { return }
+    if p.view == 0u64 || (app.wins[wi].model.files[n].told is .Some(was) && was.0 == p.view && was.1 == now) { return }
+    NvSys.page_switch(p.view, now.state, nv(now.help).view_of(), nv(now.text).view_of(), nv(now.tip).view_of())
+    app.wins[wi].model.files[n].told = .Some((p.view, move now))
 }
 
 /// The user closed an Esc's worth of the page: its filter. `false` when there is none, and the page itself goes.
@@ -708,6 +791,7 @@ priv fn fv_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, ime_text:
         "h" => fv_fold(mut app, wi, n, |mut t| ft_step_out(mut t), now_ns),
         "l" => fv_fold(mut app, wi, n, |mut t| ft_step_in(mut t), now_ns),
         "/" => fv_keep_keys(mut app, wi, n, .Filter),
+        "d" => if ev.mods & ui.engine.MOD_REPEAT == 0u32 && fv_at(app, wi, n) is .Some(at) { fv_flip_diff(mut app, at, now_ns) },
         _ => {}
     }
     true
@@ -834,6 +918,19 @@ priv fn fv_open_file(mut app: BtApp, at: CaAt, slot: TrSlot, args: std.json.DocN
     .Later
 }
 
+/// `session.overlay.diff`: shows what changed in the files, or the files. The answer comes once it does.
+priv fn fv_diff(mut app: BtApp, at: CaAt, slot: TrSlot, args: std.json.DocNode, now_ns: u64) -> CaRes needs { NvSys } fails { CaNo } {
+    let mode: str = ca_str(args, "mode") ?? "toggle"
+    if ca_toggle(.Some(mode.clone()), "on", "off", false) is .None { fail .Why("invalid overlay diff mode: ${mode}") }
+    let .Some(k) = pg_cover(app.wins[at.wi].model.tree.sessions[at.i], slot) else { fail .Why("no overlay") }
+    let .Some((wi, n)) = fv_of(app, .Cover { wi: at.wi, i: at.i, k }) else { fail .Why(FV_NOT_HERE) }
+    fv_moves(mut app, wi, n)
+    let session: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    app.wins[wi].model.files[n].call = .Some(FvCall { conn: app.agent.asking, session, path: "", mode: .Some(mode.clone()), until_ns: now_ns + FV_CALL_NS })
+    fv_found(mut app, wi, n, now_ns)
+    .Later
+}
+
 priv fn fv_missing(path: str) -> str { "no such file in the folder shown: ${ay_plain(path, 1024u64)}" }
 
 /// Looks for the file that a script opened in what is listed. One that is not there may be new, in a folder that was not read,
@@ -841,6 +938,14 @@ priv fn fv_missing(path: str) -> str { "no such file in the folder shown: ${ay_p
 priv fn fv_found(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys } {
     let .Some(c) = app.wins[wi].model.files[n].call.clone() else { return }
     if c.found { return }
+    if c.mode is .Some(_) {
+        // Whether the folder is in git is not known before it is listed.
+        let .Some(place) = app.wins[wi].model.files[n].place else { return }
+        if !place.git { fv_reply(mut app, wi, n, .Fail(FV_NO_GIT.clone())); return }
+        app.wins[wi].model.files[n].call = .Some(FvCall { found: true, ..c.clone() })
+        fv_set_diff(mut app, wi, n, ca_toggle(c.mode, "on", "off", app.wins[wi].model.files[n].diff) ?? false, now_ns)
+        return
+    }
     if ft_find(app.wins[wi].model.files[n].tree.nodes, c.path) == 0u64 {
         if c.looked > (if fv_git(app.wins[wi].model.files[n]) { 1u64 } else { 0u64 }) {
             fv_relist(mut app.wins[wi].model.files[n])
@@ -879,6 +984,13 @@ priv fn fv_call_step(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
     let .Some(c) = app.wins[wi].model.files[n].call.clone() else { return }
     if now_ns >= c.until_ns { fv_reply(mut app, wi, n, .Fail(FH_SILENT.clone())); return }
     if !c.found { return }
+    if c.mode is .Some(_) {
+        let f: view FvPage = app.wins[wi].model.files[n]
+        let on: str = if f.diff { "on" } else { "off" }
+        if !fv_settled(f) || (fv_at(app, wi, n) is .Some(at) && pg_get(app, at) is .Some(p) && p.state is .Loading(_)) { return }
+        fv_reply(mut app, wi, n, .Result(ca_texts([("id", c.session.clone()), ("text", on)])))
+        return
+    }
     let folder: bool = !ft_on_file(app.wins[wi].model.files[n].tree)
     if !folder && app.wins[wi].model.files[n].shown != c.path { return }
     let loading: bool = !folder && fv_at(app, wi, n) is .Some(at) && pg_get(app, at) is .Some(p) && p.state is .Loading(_)
@@ -948,6 +1060,7 @@ priv fn fv_look(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys } {
         let path: str = app.wins[wi].model.files[n].shown.clone()
         fv_unshown(mut app, wi, n, path, FH_UNREAD, app.wins[wi].model.files[n].mark)
     }
+    fv_tell_strip(mut app, wi, n)
     fv_enters(mut app, wi, n)
     fv_call_step(mut app, wi, n, now_ns)
 }
@@ -989,6 +1102,7 @@ priv fn fv_node(f: FvPage, root: str) -> str {
         if !f.tree.picked.is_empty() { w.field_str("path", f.tree.picked) }
         if ft_picked(f.tree) is .Some(row) { w.field_str("kind", ft_word(row.kind)) }
         if f.ignored { w.field_bool("ignored", true) }
+        if f.diff { w.field_bool("diff", true) }
         if !f.base.is_empty() { w.field_str("base", f.base) }
         if !f.said.is_empty() { w.field_str("error", f.said) }
     })

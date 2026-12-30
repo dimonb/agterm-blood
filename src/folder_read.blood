@@ -51,8 +51,13 @@ priv struct FgListing {
     priv place: FgPlace,
     /// What the marks compare with: the remote's main branch by its name, or `HEAD`; "" for nothing.
     priv base: str = "",
+    /// The commit itself, "" in a repository without one, `.None` when nothing was compared.
+    priv commit: Option<str> = .None,
     priv note: str = "",
 }
+
+/// What a folder was found to hold, before it is arranged.
+priv struct FgMade { priv entries: Vec<FtEntry>, priv base: str = "", priv commit: Option<str> = .None, priv notes: Vec<str> }
 
 priv struct FgSaid { priv code: u64, priv out: Vec<u8>, priv err: str }
 
@@ -215,13 +220,13 @@ priv fn fg_list(ask: FgAsk) -> Result<FgListing, str> needs { FgHost } {
     let (kind, real): (u64, str) = fg_real(ask.root)
     if kind != NV_IN_FOLDER || real != ask.root { return .Err(FG_UNREAD.clone()) }
     let place: FgPlace = match ask.place { .Some(p) => p.clone(), .None => match fg_place(ask.root) { .Ok(p) => p, .Err(why) => return .Err(why) } }
-    let made: Result<(Vec<FtEntry>, str, Vec<str>), str> = if place.git { fg_listed(ask) } else { fg_plain(ask, place.note) }
+    let made: Result<FgMade, str> = if place.git { fg_listed(ask) } else { fg_plain(ask, place.note) }
     match move made {
         .Err(why) => .Err(why),
-        .Ok((entries, base, notes)) => {
+        .Ok(FgMade { entries, base, commit, notes }) => {
             let sum: u64 = fg_sum(entries.view_of(), "${base}\n${std.text.join(notes, ", ")}")
             let nodes: Option<FtNodes> = if sum == ask.known { .None } else { .Some(ft_nodes(move entries)) }
-            .Ok(FgListing { nodes, sum, place, base, note: std.text.join(notes, ", ") })
+            .Ok(FgListing { nodes, sum, place, base, commit, note: std.text.join(notes, ", ") })
         }
     }
 }
@@ -231,6 +236,7 @@ priv fn fg_sum(entries: [FtEntry], more: str) -> u64 {
     for e in entries {
         h.update(std.bytes.of_str(e.path).view_of())
         h.update([0u8, if e.kind == .File { 1u8 } else if e.kind == .Folder { 2u8 } else { 3u8 }, if e.ignored { 1u8 } else { 0u8 }, if e.mark == .None { 0u8 } else { ft_letter(e.mark).byte(0u64) }])
+        if !e.from.is_empty() { h.update(std.bytes.of_str(e.from).view_of()); h.update([0u8]) }
     }
     h.update(std.bytes.of_str(more).view_of())
     let (all, out): ([u8; 32], u64) = (h.finish(), 0u64)
@@ -241,7 +247,7 @@ priv fn fg_sum(entries: [FtEntry], more: str) -> u64 {
 
 /// The folder as it is on disk, as deep as folders are open: to look into the others could have macOS ask the user about each
 /// folder that it guards.
-priv fn fg_plain(ask: FgAsk, note: str) -> Result<(Vec<FtEntry>, str, Vec<str>), str> needs { FgHost } {
+priv fn fg_plain(ask: FgAsk, note: str) -> Result<FgMade, str> needs { FgHost } {
     let notes: Vec<str> = Vec.new<str>()
     if !note.is_empty() { notes.push(note.clone()) }
     let out: Vec<FtEntry> = Vec.new<FtEntry>()
@@ -249,7 +255,7 @@ priv fn fg_plain(ask: FgAsk, note: str) -> Result<(Vec<FtEntry>, str, Vec<str>),
         .None => return .Err(FG_UNREAD.clone()),
         .Some(cut) => if cut { notes.push("only the first ${FG_MOST} entries are shown") },
     }
-    .Ok((move out, "", move notes))
+    .Ok(FgMade { entries: move out, notes: move notes })
 }
 
 /// Adds what is in the folder `top` and in those below it that are open, until `out` has `most` entries. Says whether there were
@@ -309,21 +315,26 @@ priv fn fg_field(text: str) -> FgField {
     if text.ends_with("/") { FgField { path: text[0u64..text.len() - 1u64].clone(), stage: "", repo: true } } else { FgField { path: text.clone(), stage: "", repo: false } }
 }
 
-/// What differs from the commit that the marks are for, by path. `None` in the map stands for one that was looked up already.
-priv fn fg_changes(bytes: [u8], mut out: std.SecureMap<str, FtMark>) {
+/// How a file differs, and the path that a renamed one had.
+priv struct FgChange { priv mark: FtMark, priv from: str = "" }
+
+/// What differs from the commit that the marks are for, by path.
+priv fn fg_changes(bytes: [u8], mut out: std.SecureMap<str, FgChange>) {
     let (fields, i): (Vec<str>, u64) = (fg_fields(bytes), 0u64)
     while i + 1u64 < fields.len() {
         let (code, path): (str, str) = (fields[i].clone(), fields[i + 1u64].clone())
         i += 2u64
         let mark: FtMark = match code[0u64..1u64].clone() { "R" => .Renamed, "C" | "A" => .Added, "D" => .Deleted, "U" => .Conflict, _ => .Modified }
+        let from: str = ""
         if code.starts_with("R") || code.starts_with("C") {
             if i >= fields.len() { return }
+            if mark == .Renamed { from = path.clone() }
             path = fields[i].clone()
             i += 1u64
         }
         // A file in conflict comes a second time, for its contents.
         if mark == .Modified && out.contains(path) { continue }
-        out.insert(path, mark)
+        out.insert(path, FgChange { mark, from })
     }
 }
 
@@ -360,7 +371,7 @@ priv fn fg_hash(text: str) -> bool {
 
 /// What differs from `commit` in this folder; "" is a repository without one, where nothing does. A file renamed into the folder
 /// from outside is an added one. Nobody asks a submodule whether its own files changed: that would be a second git, in there.
-priv fn fg_compare(root: str, commit: str, mut out: std.SecureMap<str, FtMark>, mut notes: Vec<str>) -> bool needs { FgHost } {
+priv fn fg_compare(root: str, commit: str, mut out: std.SecureMap<str, FgChange>, mut notes: Vec<str>) -> bool needs { FgHost } {
     if commit.is_empty() { return true }
     let .Some(off) = fg_filters(root) else { return false }
     if !fg_differ(root, commit, off.view_of(), mut out) { return false }
@@ -370,13 +381,13 @@ priv fn fg_compare(root: str, commit: str, mut out: std.SecureMap<str, FtMark>, 
 
 /// Whether a file with a filter is among the modified ones. Without the filter git sees a difference as soon as the file was
 /// touched. If git does not say, one could be.
-priv fn fg_in_doubt(root: str, changes: std.SecureMap<str, FtMark>) -> bool needs { FgHost } {
+priv fn fg_in_doubt(root: str, changes: std.SecureMap<str, FgChange>) -> bool needs { FgHost } {
     if changes.keys().is_empty() { return false }
     let .Ok(said) = fg_git(root, [], ["ls-files", "-z", "--", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"]) else { return true }
-    said.code != 0u64 || fg_fields(said.out.view_of()).any(|f| changes.get_cloned(f) == .Some(FtMark.Modified))
+    said.code != 0u64 || fg_fields(said.out.view_of()).any(|f| changes.get_cloned(f) is .Some(c) && c.mark == .Modified)
 }
 
-priv fn fg_differ(root: str, commit: str, set: [str], mut out: std.SecureMap<str, FtMark>) -> bool needs { FgHost } {
+priv fn fg_differ(root: str, commit: str, set: [str], mut out: std.SecureMap<str, FgChange>) -> bool needs { FgHost } {
     // Renames need contents that a partial clone may lack.
     for renames in ["-M", "--no-renames"] {
         let said: Result<FgSaid, str> = fg_git(root, set, ["diff", "--name-status", "-z", renames.clone(), "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty", "--relative", commit.clone(), "--", "."])
@@ -387,7 +398,7 @@ priv fn fg_differ(root: str, commit: str, set: [str], mut out: std.SecureMap<str
 }
 
 /// The entries of a repository, what they compare with, and what is to be said of them.
-priv fn fg_listed(ask: FgAsk) -> Result<(Vec<FtEntry>, str, Vec<str>), str> needs { FgHost } {
+priv fn fg_listed(ask: FgAsk) -> Result<FgMade, str> needs { FgHost } {
     let said: FgSaid = match fg_git(ask.root, [], ["ls-files", "-z", "--stage", "--cached", "--others", "--deleted", "--exclude-standard"]) {
         .Ok(s) => s,
         .Err(why) => return .Err(if why == FG_SLOW { "git did not list the files in time" } else { why }),
@@ -395,7 +406,7 @@ priv fn fg_listed(ask: FgAsk) -> Result<(Vec<FtEntry>, str, Vec<str>), str> need
     if said.code != 0u64 { return .Err(fg_why(said)) }
     // Of an ignored folder that is opened by its name git lists nothing.
     if said.out.is_empty() && fg_git(ask.root, [], ["check-ignore", "-q", "."]) is .Ok(s) && s.code == 0u64 { return fg_plain(ask, "") }
-    let maps: Result<(std.SecureMap<str, FtMark>, std.SecureMap<str, bool>), std.sys.IoError> = try { (std.SecureMap.new<str, FtMark>()?, std.SecureMap.new<str, bool>()?) }
+    let maps: Result<(std.SecureMap<str, FgChange>, std.SecureMap<str, bool>), std.sys.IoError> = try { (std.SecureMap.new<str, FgChange>()?, std.SecureMap.new<str, bool>()?) }
     let .Ok((changes, seen)) = move maps else { return .Err("git failed") }
     let head: Option<(str, str)> = fg_head(ask.root)
     let (commit, base): (str, str) = match head { .Some(h) => h.clone(), .None => ("", "") }
@@ -412,7 +423,7 @@ priv fn fg_listed(ask: FgAsk) -> Result<(Vec<FtEntry>, str, Vec<str>), str> need
     let out: Vec<FtEntry> = Vec.new<FtEntry>()
     let more: bool = false
     for f in fields {
-        let change: Option<FtMark> = changes.remove(f.path)
+        let (change, from): (Option<FtMark>, str) = match changes.remove(f.path) { .Some(c) => (.Some(c.mark), c.from.clone()), .None => (.None, "") }
         // Neither in the commit nor on disk.
         if change is .None && seen.get_cloned(f.path) == .Some(true) { continue }
         if out.len() == FG_GIT_MOST { more = true; continue }
@@ -420,13 +431,13 @@ priv fn fg_listed(ask: FgAsk) -> Result<(Vec<FtEntry>, str, Vec<str>), str> need
             // Out of the index and still on disk, a file counts as deleted for git.
             else if f.stage.is_empty() { if !compared { FtMark.None } else if change is .None { FtMark.Untracked } else { FtMark.Modified } }
             else { FtMark.Conflict }
-        out.push(FtEntry { path: f.path.clone(), kind: if f.repo { .Repo } else { .File }, mark })
+        out.push(FtEntry { path: f.path.clone(), kind: if f.repo { .Repo } else { .File }, mark, from: if mark == .Renamed { from } else { "" } })
     }
     // The map keeps no order.
     let rest: Vec<str> = changes.keys()
     rest.sort()
     for path in rest {
-        let mark: FtMark = changes.get_cloned(path) ?? .Modified
+        let mark: FtMark = match changes.get_cloned(path) { .Some(c) => c.mark, .None => .Modified }
         // Git tracks it no longer, but it can be there still, and ignored.
         if mark == .Deleted && fg_on_disk(ask.root, path) { mark = .Modified }
         seen.insert(path.clone(), false)
@@ -443,7 +454,7 @@ priv fn fg_listed(ask: FgAsk) -> Result<(Vec<FtEntry>, str, Vec<str>), str> need
         }
         for e in found { if e.kind == .Folder || !seen.contains(e.path) { out.push(e.clone()) } }
     }
-    .Ok((move out, if compared { base } else { "" }, move notes))
+    .Ok(FgMade { entries: move out, base: if compared { base } else { "" }, commit: if compared { .Some(commit) } else { .None }, notes: move notes })
 }
 
 /// Whether there is a file or a link at `path`.

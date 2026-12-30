@@ -57,9 +57,9 @@ class App:
 class Page:
     """A page of the app in a tab. `late` holds back what the app answers."""
 
-    def __init__(self, app, browser, name, text, cmd, args):
-        self.app, self.said, self.waiting, self.held = app, [], [], False
-        got = app.ask(file=name, text=text, cmd=json.dumps({"cmd": cmd, "target": SESSION, "args": args}))
+    def __init__(self, app, browser, name, text, cmd, args, **more):
+        self.app, self.said, self.switched, self.waiting, self.held = app, [], 0, [], False
+        got = app.ask(file=name, text=text, cmd=json.dumps({"cmd": cmd, "target": SESSION, "args": args}), **more)
         self.answer = json.loads(got["said"])
         assert self.answer["ok"] and len(got["pages"]) == 1, f"{cmd}: {got['said']}, {len(got['pages'])} pages"
         page = got["pages"][0]
@@ -91,6 +91,7 @@ class Page:
             for m in told:
                 if "review" in m:
                     self.said.append(m["review"])
+                self.switched += "diff" in m
                 self.waiting += self.app.ask(event="view", of={"kind": "view", "page": self.id, **m})["sent"]
             run = [] if self.held else self.waiting
             if run:
@@ -194,11 +195,11 @@ def same(what, got, want):
 class File(Page):
     """A page of a file. The app looks at the disk whether it is one, and reads it from its files in memory."""
 
-    def __init__(self, app, browser, text, name):
+    def __init__(self, app, browser, text, name, **more):
         name = os.path.join(app.home, name)
         with open(name, "w") as f:
             f.write(text)
-        super().__init__(app, browser, name, text, "session.overlay.open", {"textFile": name})
+        super().__init__(app, browser, name, text, "session.overlay.open", {"textFile": name}, **more)
 
     def close(self):
         self.app.ask(cmd=json.dumps({"cmd": "session.overlay.close", "target": SESSION, "args": {}}))
@@ -548,8 +549,8 @@ def a_pick_closes_the_reply_of_another_card(open):
     same("the open field", (p.editor(), p.replies()["A2"][0]), (["both!!", True], ["b"]))
 
 
-def diff(open, *files, cards=None, **more):
-    """A review of a patch of `files`: each its path, the number of its lines, and those that changed."""
+def patch(*files):
+    """A patch of `files`: each its path, the number of its lines, and those that changed."""
     text = ""
     for path, count, changed in files:
         text += f"diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n@@ -1,{count} +1,{count} @@\n"
@@ -559,7 +560,11 @@ def diff(open, *files, cards=None, **more):
             elif n - 1 not in changed:  # git has all old lines of a change before the new ones
                 run = [m for m in range(n, count + 1) if set(range(n, m + 1)) <= set(changed)]
                 text += "".join(f"-{path} {m} old\n" for m in run) + "".join(f"+{path} {m} new\n" for m in run)
-    return open(text, "/p.diff", cards=cards, kind="diff", path="git diff", **more)
+    return text
+
+
+def diff(open, *files, cards=None, **more):
+    return open(patch(*files), "/p.diff", cards=cards, kind="diff", path="git diff", **more)
 
 
 FILE = "[...document.querySelectorAll('section.agv-file')].filter(e => !e.hidden).map(e => e.dataset.p).join()"
@@ -744,6 +749,93 @@ def a_file_without_a_review(open):
     p.tab.wait_for_timeout(200)
     p.settle()
     same("as it was written", (p.text("pre.agv > i")[1], p.text(".agv-count"), p.js("document.body.className")), ('ab,"x, y"', ["1 of 2"], "wrap"))
+
+
+CHANGE = "[...document.querySelectorAll('i[data-on]')].map(e => e.textContent)"
+
+
+def changes(open, *file):
+    """What changed in a file of a Files page."""
+    return open(patch(file), "p.txt", page=File, files=True)
+
+
+@case
+def the_changes_of_a_file_open_at_the_first(open):
+    p = changes(open, "a.c", 200, [90, 91, 150])
+    same("the first change", p.js(CHANGE), ["a.c 90 old", "a.c 91 old", "a.c 90 new", "a.c 91 new"])
+    p.spot(at_row("a.c 90 old"))
+    same("every line is there", (p.js(f"{SHOWN}.length"), p.js(STRIPS)), (203, []))
+    same("both numbers", p.js("['a.c 1', 'a.c 90 old', 'a.c 91 new', 'a.c 200'].map(t => [...document.querySelectorAll('.agv-file i')].find(e => e.textContent === t).dataset.l.trim().split(/ +/).slice(0, 2).join())"),
+         ["1,1", "90,-", "91,+", "200,200"])
+    same("marked words", p.js("[...new Set([...document.querySelectorAll('.agv-file u')].map(e => e.textContent))]"), ["old", "new"])
+    # One file has no list of files, and what is said of it is in the strip of the page.
+    p.key("f")
+    same("no list", (p.js("V.menu.hidden"), p.js("V.bParts.hidden"), p.js("V.state().parts")), (True, True, 0))
+    p.key("w")
+    same("wrapped", p.js("document.body.classList.contains('wrap')"), True)
+
+
+@case
+def keys_step_through_the_changes_of_a_file(open):
+    p = changes(open, "a.c", 200, [10, 90, 150])
+    p.key("]")
+    same("the next", (p.js(CHANGE), p.text(".agv-steps span")), (["a.c 90 old", "a.c 90 new"], ["change 2 of 3"]))
+    p.spot(at_row("a.c 90 old"))
+    p.key("[", "[")
+    same("around to the last", p.js(CHANGE)[0], "a.c 150 old")
+    p.key("]")
+    same("and to the first", p.js(CHANGE)[0], "a.c 10 old")
+    p.click(".agv-steps button:nth-of-type(2)")
+    same("by the mouse", p.js(CHANGE)[0], "a.c 90 old")
+    # Scrolled away, it goes on from what is in view.
+    p.tab.wait_for_timeout(250)
+    p.js("scrollTo(0, document.documentElement.scrollHeight)")
+    p.settle()
+    p.key("[")
+    same("from the end", p.js(CHANGE)[0], "a.c 150 old")
+    p.key("/")
+    p.type("a.c 40")
+    p.tab.wait_for_timeout(200)
+    p.key("Enter", "Escape")
+    p.key("]")
+    same("on from a match", p.js(CHANGE)[0], "a.c 90 old")
+
+
+@case
+def d_goes_back_to_the_file(open):
+    p = changes(open, "a.c", 40, [20])
+    p.key("Shift+D", "Meta+d", "Control+d")
+    same("other keys", p.switched, 0)
+    p.key("d")
+    same("the switch", p.switched, 1)
+    p.key("/")
+    p.type("add")
+    same("typed in Find", (p.switched, p.js("V.field.value")), (1, "add"))
+
+
+@case
+def d_goes_from_a_file_to_its_changes(open):
+    p = open("# One\n\ntwo\n", "a.md", page=File, files=True)
+    p.key("d")
+    same("the switch", p.switched, 1)
+
+
+@case
+def changes_read_again_stay_in_place(open):
+    p = changes(open, "a.c", 200, [10, 90, 150])
+    p.key("]")
+    p.tab.wait_for_timeout(250)
+    p.js("scrollTo(0, 700)")
+    p.settle()
+    p.start()
+    same("in the middle", (p.js("scrollY"), p.js(CHANGE)), (700, ["a.c 90 old", "a.c 90 new"]))
+    p.key("[")
+    same("a step from there", p.js(CHANGE)[0], "a.c 10 old")
+    p.tab.wait_for_timeout(250)
+    p.js("scrollTo(0, 0)")
+    p.settle()
+    p.start()
+    same("at the top", p.js("scrollY"), 0)
 
 
 def run(cases, app, browser):

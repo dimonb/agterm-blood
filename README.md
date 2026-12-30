@@ -142,7 +142,7 @@ paste or submit something, each argument that the command would pass over. Neith
 | Text | `session.type` `.text` `.copy` `.paste` `.paste.text` `.selectall` `.search` |
 | Panes | `session.split` `.split.close` `.split.close.pane` `.focus` `.resize` `.swap` `.scratch` `surface.cursor` `surface.zoom` |
 | Overlays | `session.overlay.open` `.close` `.result` `.resize` `.hide` `.show` `.toggle` `.text` `.copy`, over the session or with `--pane` over one pane |
-| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image` `--pdf` `--folder`, then `.open.file` on a folder, `.page` `.reload` `.navigate` `.submit` `.call` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
+| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image` `--pdf` `--folder`, then `.open.file` and `.diff` on a folder, `.page` `.reload` `.navigate` `.submit` `.call` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
 | [Reviews](#reviews) | `review.open` `.show` `.note` `.answer` `.submit` `.cancel` `.result` |
@@ -1046,18 +1046,24 @@ folder where there is no git. When a program in the pane works in another worktr
 | → ←, `l` `h` | open a folder, close it or go to the one it is in |
 | Return, Tab | to the file; Tab comes back |
 | `/`, ⌘F | filter by name; ⌘F again ends it |
+| `d` | what changed in the file, or the file again; it works in the file too |
 | `.` | show what git ignores, or hide it |
 | Esc | clear the filter, else close the page |
 
 In a git repository a changed file has a mark: `M` modified, `A` added, `U` untracked, `R` renamed, `D` deleted, `!` in conflict; a folder
 with one in it has a dot. They compare with the point where the branch left the main one (`refs/remotes/origin/HEAD`), else with the last
-commit. Without git only the folders you opened are read, so the filter knows only those and says so.
+commit. **Diff** in the strip of the page, `d` or `session overlay diff on|off|toggle` shows what changed in the file since that point, what is not
+committed included: all of its lines, with their old and new numbers, the changed words marked, and the first change in view. `]` and `[` go through the
+changes. The switch stays on for the files you pick next, and the strip says what they are compared with, and of a file without changed lines
+why there are none: `no changes`, `new file`, `renamed from`, a binary one, or `too large to compare` above 4 MB. The file
+comes back where you left it. To write notes on a diff, open a [review](#reviews) of it. Without git only the folders you opened are read, so the filter knows only those and says so.
 
 A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page of a
 web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read. A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the
 window nor the quit; the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without
 any filter, git-lfs and others of your own config included: git starts a filter in the folder of the repository, whose settings and code it
-may load. So a file with a filter that was touched but not changed can show as `M`, and the page says so. The list ends after 20,000 entries,
+may load. So a file with a filter that was touched but not changed can show as `M`, and the page says so; its changes are those of the file as it lies on the disk. No setting
+of git's changes how a diff looks here. The list ends after 20,000 entries,
 or 100,000 files in a git repository, and the page says so.
 
 ## Reviews
@@ -1325,7 +1331,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
   other files do nothing.
-- On a Files page: what changed in a file, places to choose from, notes on the files, and a folder of a session of another Mac.
+- On a Files page: places to choose from, notes on the files, and a folder of a session of another Mac.
   The tree has a fixed width.
 - `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
