@@ -1,0 +1,539 @@
+/// The patch of a reviewed diff: its files and their lines, the places in it that a note or a card can have, and how the page
+/// shows it. As agterm has it in `ReviewPatch` and `ReviewDiff`. The patch comes from `agbloodctl`, which ran git; nothing here runs it.
+///
+/// The words of a patch are those of a repository that nobody has to trust: every number in it is held to what fits, and all of it
+/// reaches the page escaped.
+namespace bterm
+
+/// The largest patch, and how much of one a page shows with its cards.
+priv const DG_PATCH: u64 = 33_554_432u64
+priv const DG_SHOWN: u64 = 4_194_304u64
+/// How many unchanged lines stay around a change when only the changes show, and in the short text around a note and a card too.
+priv const DG_AROUND: u64 = 3u64
+/// The highest number of a line. One above it is no line that git wrote.
+priv const DG_LINES: u64 = 1_000_000_000_000u64
+/// Lines of more words are not compared by them, and all lines of a page together only so far.
+priv const DG_WORDS: u64 = 400u64
+priv const DG_WORK: u64 = 30_000_000u64
+
+@derive(Copy, Eq, Show)
+priv enum DgKind { Same, Added, Removed }
+
+/// A line of a file.
+@derive(Copy)
+priv struct DgRow {
+    priv kind: DgKind,
+    /// Its number on each side. On the side that it is not on, that of the last line before it.
+    priv old: u64,
+    priv new: u64,
+    /// Lines of the file that the patch lacks begin another run.
+    priv run: u64,
+    /// Where its text is in the patch, without git's mark.
+    priv at: u64,
+    priv end: u64,
+    /// The file ends there without a line break.
+    priv bare: bool = false,
+}
+
+/// A file of a patch. Git writes two for a path that changed its type, such as a file that is a link now.
+priv struct DgFile {
+    priv path: str = "",
+    /// `A`, `D`, `M` or `R`.
+    priv mark: str = "M",
+    /// What git says of it beside its lines.
+    priv facts: Vec<str> = Vec.new<str>(),
+    /// Its header in the patch, up to the end of its last line, and where all of the file ends.
+    priv head: (u64, u64),
+    priv end: u64 = 0u64,
+    /// How many lines the files before it have.
+    priv first: u64 = 0u64,
+    /// None for a file that is binary or whose text did not change.
+    priv rows: Vec<DgRow> = Vec.new<DgRow>(),
+}
+
+priv struct DgPatch {
+    priv files: Vec<DgFile> = Vec.new<DgFile>(),
+    /// The files by their paths, and of one path in their order. A list to search in, since a repository could name its files so
+    /// that a map of them takes hours.
+    priv sorted: Vec<u64> = Vec.new<u64>(),
+}
+
+// ---- Reading a patch
+
+/// What git printed as text that is safe to show, with every line still a line: a control character becomes its symbol, and
+/// a byte that is no text the sign for that.
+priv fn dg_clean(data: [u8]) -> str {
+    let odd: bool = for b in data { if b == 127u8 || (b < 32u8 && b != 10u8 && b != 9u8) { break true } } else { false }
+    if !odd { return std.text.from_utf8_lossy(data) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + 64u64)
+    for i in 0u64..data.len {
+        let b: u8 = data[i]
+        if b == 13u8 && i + 1u64 < data.len && data[i + 1u64] == 10u8 { continue }
+        if b == 127u8 { out.push_str("\u{2421}") } else if b < 32u8 && b != 10u8 && b != 9u8 {
+            // The symbols U+2400 to U+241F stand in the order of the characters.
+            for part in [0xE2u8, 0x90u8, 0x80u8 + b] { out.push_byte(part) }
+        } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Where a hunk begins on each side and how many lines it has there.
+@derive(Copy)
+priv struct DgHunk { priv old: u64, priv olds: u64, priv new: u64, priv news: u64 }
+
+/// `@@ -a,b +c,d @@`, where a count of 1 can be left out.
+priv fn dg_hunk(row: str) -> Option<DgHunk> {
+    if !row.starts_with("@@ -") { return .None }
+    let end: u64 = row.find_from(" @@", 4u64) ?? row.len()
+    let mid: u64 = row.find_from(" +", 4u64) ?? row.len()
+    if end == row.len() || mid >= end { return .None }
+    let (.Some((old, olds)), .Some((new, news))) = (dg_counted(row[4u64..mid]), dg_counted(row[mid + 2u64..end])) else { return .None }
+    .Some(DgHunk { old, olds, new, news })
+}
+
+/// `a,b`, or `a` for one line.
+priv fn dg_counted(s: str) -> Option<(u64, u64)> {
+    let comma: u64 = s.find(",") ?? s.len()
+    let .Some(first) = dg_number(s[0u64..comma]) else { return .None }
+    if comma == s.len() { return .Some((first, 1u64)) }
+    let .Some(count) = dg_number(s[comma + 1u64..]) else { return .None }
+    .Some((first, count))
+}
+
+priv fn dg_number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 13u64 { return .None }
+    match li_number(s) { .Some(n) if n <= DG_LINES => .Some(n), _ => .None }
+}
+
+/// Reads a patch that `dg_clean` made. A changed line that looks like a header stays a line, since the lines of a hunk are counted.
+priv fn dg_parse(text: str) -> DgPatch {
+    let files: Vec<DgFile> = Vec.new<DgFile>()
+    // The numbers of the last lines, and how many are still to come in this hunk.
+    let (old, new, olds, news, run): (u64, u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let next: u64 = 0u64
+    while next < text.len() {
+        let (at, end): (u64, u64) = (next, text.find_from("\n", next) ?? text.len())
+        next = end + 1u64
+        let row: view str = text[at..end]
+        if row.starts_with("diff ") || row.starts_with("* Unmerged path ") {
+            if olds == 0u64 && news == 0u64 {
+                if files.len() > 0u64 { files[files.len() - 1u64].end = at }
+                files.push(DgFile { head: (at, end) })
+                old = 0u64
+                new = 0u64
+                run = 0u64
+                continue
+            }
+        }
+        if files.is_empty() { continue }
+        let n: u64 = files.len() - 1u64
+        if row.starts_with("\\") && (olds > 0u64 || news > 0u64 || !files[n].rows.is_empty()) {
+            let last: u64 = files[n].rows.len()
+            if last > 0u64 { files[n].rows[last - 1u64].bare = true }
+            continue
+        }
+        if olds > 0u64 || news > 0u64 {
+            let kind: DgKind = if row.starts_with("-") { .Removed } else if row.starts_with("+") { .Added } else { .Same }
+            if kind != .Added { old += 1u64; olds = olds.saturating_sub(1u64) }
+            if kind != .Removed { new += 1u64; news = news.saturating_sub(1u64) }
+            // Only a patch that git did not write has a line without a mark.
+            let marked: bool = kind != .Same || row.starts_with(" ")
+            files[n].rows.push(DgRow { kind, old, new, run, at: if marked { at + 1u64 } else { at }, end })
+            continue
+        }
+        if dg_hunk(row) is .Some(h) {
+            olds = h.olds
+            news = h.news
+            // A side without lines in the hunk says the line before it.
+            let (a, b): (u64, u64) = (if h.olds == 0u64 { h.old } else { h.old.saturating_sub(1u64) }, if h.news == 0u64 { h.new } else { h.new.saturating_sub(1u64) })
+            if a > old || b > new { run += 1u64 }
+            old = std.num.max(a, old)
+            new = std.num.max(b, new)
+        } else if files[n].rows.is_empty() { files[n].head.1 = end }
+    }
+    if files.len() > 0u64 { files[files.len() - 1u64].end = text.len() }
+    let first: u64 = 0u64
+    for i in 0u64..files.len() {
+        let head: str = text[files[i].head.0..files[i].head.1].clone()
+        files[i].path = dg_path(head)
+        let (mark, facts): (str, Vec<str>) = dg_facts(head, files[i].rows.view_of())
+        files[i].mark = mark
+        files[i].facts = move facts
+        files[i].first = first
+        first += files[i].rows.len()
+    }
+    let sorted: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..files.len() { sorted.push(i) }
+    sorted.sort_by(|a, b| if files[a].path == files[b].path { a.cmp(b) } else { files[a].path.cmp(files[b].path) })
+    DgPatch { files, sorted }
+}
+
+/// The path of a file with a merge conflict, whose lines are not read.
+priv fn dg_unmerged(head: str) -> Option<str> {
+    let row: str = head[0u64..head.find("\n") ?? head.len()].clone()
+    // Git leaves this one without quotes.
+    if row.starts_with("* Unmerged path ") { return .Some(row[16u64..].clone()) }
+    for lead in ["diff --cc ", "diff --combined "] { if row.starts_with(lead) { return .Some(dg_unquoted(row[lead.len()..].clone()).0) } }
+    .None
+}
+
+priv fn dg_path(head: str) -> str {
+    if dg_unmerged(head) is .Some(path) { return path }
+    let rows: Vec<str> = head.split("\n")
+    let (from, to): (str, str) = if rows[0u64].starts_with("diff --git ") { dg_pair(rows[0u64][11u64..].clone()) } else { ("", "") }
+    let prefixed: bool = from.starts_with("a/") && to.starts_with("b/")
+    for i in 1u64..rows.len() {
+        if !rows[i].starts_with("--- ") || i + 1u64 >= rows.len() || !rows[i + 1u64].starts_with("+++ ") { continue }
+        let (old, new): (str, str) = (dg_side(rows[i]), dg_side(rows[i + 1u64]))
+        let path: str = if new == "/dev/null" { old } else { new }
+        return if prefixed && (path.starts_with("a/") || path.starts_with("b/")) { path[2u64..].clone() } else { path }
+    }
+    if prefixed { to[2u64..].clone() } else { to }
+}
+
+/// The path in a `--- ` or `+++ ` row. After one with a space git writes a tab, and `diff -u` the time.
+priv fn dg_side(row: str) -> str { dg_unquoted(row[4u64..row.find("\t") ?? row.len()].clone()).0 }
+
+/// The two paths of a `diff --git` row, each in quotes or not. Without quotes they can have spaces: then halves that name one file
+/// count first, after that the last ` b/`, and then the first space.
+priv fn dg_pair(rest: str) -> (str, str) {
+    if rest.starts_with("\"") {
+        let (first, end): (str, u64) = dg_unquoted(rest)
+        return (first, dg_unquoted(rest[end..].trim().clone()).0)
+    }
+    let (quote, side): (u64, u64) = (rest.rfind(" \"") ?? rest.len(), rest.rfind(" b/") ?? rest.len())
+    if quote < rest.len() { return (rest[0u64..quote].clone(), dg_unquoted(rest[quote + 1u64..].clone()).0) }
+    let half: u64 = rest.len() / 2u64
+    if rest.len() % 2u64 == 1u64 && rest.byte(half) == 32u8 {
+        let (from, to): (str, str) = (rest[0u64..half].clone(), rest[half + 1u64..].clone())
+        if from == to || (from.starts_with("a/") && to.starts_with("b/") && from[2u64..] == to[2u64..]) { return (from, to) }
+    }
+    if rest.starts_with("a/") && side < rest.len() { return (rest[0u64..side].clone(), rest[side + 1u64..].clone()) }
+    let space: u64 = rest.find(" ") ?? rest.len()
+    if space == rest.len() { (rest.clone(), rest.clone()) } else { (rest[0u64..space].clone(), rest[space + 1u64..].clone()) }
+}
+
+/// A name as git quotes an unusual one, and where it ends; one without quotes is all of the text. `\ooo` are bytes of the name.
+priv fn dg_unquoted(text: str) -> (str, u64) {
+    if !text.starts_with("\"") { return (text.clone(), text.len()) }
+    let (from, out, i): (Vec<u8>, std.bytes.Bytes, u64) = (std.bytes.of_str(text), std.bytes.Bytes.new(), 1u64)
+    while i < from.len() {
+        let b: u8 = from[i]
+        i += 1u64
+        if b == 34u8 { return (std.text.from_utf8_lossy(out.view_of()), i) }
+        if b != 92u8 || i == from.len() { out.push_byte(b); continue }
+        let code: u64 = 0u64
+        let digits: u64 = 0u64
+        while digits < 3u64 && i + digits < from.len() && from[i + digits] >= 48u8 && from[i + digits] <= 55u8 { code = code * 8u64 + (from[i + digits] - 48u8).to_u64(); digits += 1u64 }
+        if digits == 3u64 && code < 256u64 { out.push_byte(code.to_u8()); i += 3u64; continue }
+        out.push_byte(match from[i] { 110u8 => 10u8, 116u8 => 9u8, 114u8 => 13u8, 97u8 => 7u8, 98u8 => 8u8, 102u8 => 12u8, 118u8 => 11u8, other => other })
+        i += 1u64
+    }
+    (std.text.from_utf8_lossy(out.view_of()), text.len())
+}
+
+/// The mark of a file and what git says of it beside its lines.
+priv fn dg_facts(head: str, rows: [DgRow]) -> (str, Vec<str>) {
+    if dg_unmerged(head) is .Some(_) { return ("M", ["unmerged file, its changes are not shown: use --diff HEAD"]) }
+    let (mark, facts, mode): (str, Vec<str>, str) = ("M", Vec.new<str>(), "")
+    let lines: Vec<str> = head.split("\n")
+    for i in 1u64..lines.len() {
+        let row: view str = lines[i]
+        if row.starts_with("new file mode ") { mark = "A" }
+        if row.starts_with("deleted file mode ") { mark = "D" }
+        if row.starts_with("old mode ") { mode = row[9u64..].clone() }
+        if row.starts_with("new mode ") && !mode.is_empty() { facts.push("mode ${mode} → ${row[9u64..]}") }
+        if row.starts_with("rename from ") { mark = "R"; facts.push("renamed from ${row[12u64..]}") }
+        if row.starts_with("copy from ") { mark = "A"; facts.push("copied from ${row[10u64..]}") }
+        if row.starts_with("Binary files ") || row.starts_with("GIT binary patch") { facts.push("binary file") }
+    }
+    let (gone, came, both): (bool, bool, bool) = (rows.any(|r| r.bare && r.kind == .Removed), rows.any(|r| r.bare && r.kind == .Added), rows.any(|r| r.bare && r.kind == .Same))
+    if gone && !came && !both && mark != "D" { facts.push("line break added at the end of the file") }
+    if came && !gone && !both { facts.push(if mark == "A" { "no line break at the end of the file" } else { "line break removed at the end of the file" }) }
+    (mark, facts)
+}
+
+/// What stands over the lines of a file.
+priv fn dg_heading(f: DgFile) -> str { if f.facts.is_empty() && f.rows.is_empty() { "no content changes" } else { std.text.join(f.facts, " · ") } }
+
+// ---- Places
+
+/// The places in `sorted` of the files with this path, from the first on up to the second.
+priv fn dg_named(p: DgPatch, path: str) -> (u64, u64) {
+    let (from, to): (u64, u64) = (0u64, p.sorted.len())
+    while from < to {
+        let mid: u64 = (from + to) / 2u64
+        if p.files[p.sorted[mid]].path < path { from = mid + 1u64 } else { to = mid }
+    }
+    while to < p.sorted.len() && p.files[p.sorted[to]].path == path { to += 1u64 }
+    (from, to)
+}
+
+/// The rows from the line `first` to the line `last` of `side`, `.None` unless every line between them is in the patch.
+priv fn dg_rows(f: DgFile, side: str, first: u64, last: u64) -> Option<(u64, u64)> {
+    if first == 0u64 || first > last { return .None }
+    let (.Some(a), .Some(b)) = (dg_row(f, side, first), dg_row(f, side, last)) else { return .None }
+    if f.rows[a].run == f.rows[b].run { .Some((a, b)) } else { .None }
+}
+
+/// The row of the line `n` of `side`. The numbers of a side never fall, so the first that reaches `n` is the one.
+priv fn dg_row(f: DgFile, side: str, n: u64) -> Option<u64> {
+    let (old, from, to): (bool, u64, u64) = (side == "old", 0u64, f.rows.len())
+    while from < to {
+        let mid: u64 = (from + to) / 2u64
+        if (if old { f.rows[mid].old } else { f.rows[mid].new }) < n { from = mid + 1u64 } else { to = mid }
+    }
+    if from < f.rows.len() && dg_number_of(f.rows[from], old) == n { .Some(from) } else { .None }
+}
+
+/// The number of a line on a side, 0 when it is not on it.
+priv fn dg_number_of(r: DgRow, old: bool) -> u64 { if old { if r.kind == .Added { 0u64 } else { r.old } } else if r.kind == .Removed { 0u64 } else { r.new } }
+
+/// The file that `a` is in, and the rows it is about, none for the whole file. Of two files with one path it is the one that has the lines.
+priv fn dg_at(p: DgPatch, a: RvAnchor) -> Option<(u64, Option<(u64, u64)>)> {
+    let (from, to): (u64, u64) = dg_named(p, a.path)
+    if from == to { return .None }
+    if a.first > 0u64 { for i in from..to { if dg_rows(p.files[p.sorted[i]], a.side, a.first, a.last) is .Some(rows) { return .Some((p.sorted[i], .Some(rows))) } } }
+    .Some((p.sorted[from], .None))
+}
+
+/// Why there is no place `a` in the patch, "" when there is one.
+priv fn dg_misplaced(p: DgPatch, a: RvAnchor) -> str {
+    if a.path.is_empty() { return "a diff needs the path of a file in it" }
+    let .Some((_, rows)) = dg_at(p, a) else { return "no file ${a.path} in the diff" }
+    if a.first == 0u64 && a.last == 0u64 { return if a.side.is_empty() { "" } else { "side needs lines" } }
+    if a.side != "old" && a.side != "new" { return "lines in a diff need side old or new" }
+    if rows is .None { "lines ${a.first}${if a.first == a.last { "" } else { "-${a.last}" }} are not on the ${a.side} side of ${a.path}" } else { "" }
+}
+
+/// Where `a` stands among the notes: by its file, the note on all of that first, and then by its lines.
+priv fn dg_rank(p: DgPatch, a: RvAnchor) -> (u64, u64, u64) {
+    let file: u64 = { let (from, to): (u64, u64) = dg_named(p, a.path); if from == to { p.files.len() } else { p.sorted[from] } }
+    match dg_at(p, a) { .Some((n, .Some((first, last)))) => (file, p.files[n].first + first + 1u64, p.files[n].first + last + 1u64), _ => (file, 0u64, 0u64) }
+}
+
+/// What the lines at `a` are: `-` for old ones, `+` when all of them are new, and a space for others and for a whole file.
+priv fn dg_sign(p: DgPatch, a: RvAnchor) -> str {
+    let .Some((n, .Some((first, last)))) = dg_at(p, a) else { return " " }
+    if a.side == "old" { return "-" }
+    if p.files[n].rows.view_of()[first..last + 1u64].any(|r| r.kind == .Same) { " " } else { "+" }
+}
+
+/// The rows that `places` are about, by their file.
+priv fn dg_spots(p: DgPatch, places: [RvAnchor]) -> Map<u64, Vec<(u64, u64)>> {
+    let out: Map<u64, Vec<(u64, u64)>> = Map.new<u64, Vec<(u64, u64)>>()
+    for a in places {
+        let .Some((n, .Some(rows))) = dg_at(p, a) else { continue }
+        let own: Vec<(u64, u64)> = out.get_cloned(n) ?? Vec.new<(u64, u64)>()
+        own.push(rows)
+        out.insert(n, own)
+    }
+    out
+}
+
+/// Which lines of the file `n` show when only the changes do: those with the lines around them, and the lines at `spots` with
+/// `beside` more on each side. The page leaves out the same ones by itself.
+priv fn dg_seen(p: DgPatch, n: u64, spots: Map<u64, Vec<(u64, u64)>>, beside: u64) -> Vec<bool> {
+    let f: view DgFile = p.files[n]
+    let out: Vec<bool> = Vec.filled<bool>(f.rows.len(), false)
+    // Up to here all is done, so a file of nothing but changes takes no longer.
+    let done: u64 = 0u64
+    for i in 0u64..f.rows.len() {
+        if f.rows[i].kind == .Same { continue }
+        for k in std.num.max(done, i.saturating_sub(DG_AROUND))..std.num.min(f.rows.len(), i + DG_AROUND + 1u64) { out[k] = true; done = k + 1u64 }
+    }
+    for (first, last) in spots.get_cloned(n) ?? Vec.new<(u64, u64)>() {
+        for k in first.saturating_sub(beside)..std.num.min(f.rows.len(), last + beside + 1u64) { out[k] = true }
+    }
+    out
+}
+
+/// The patch with only its changes and the lines at `places`, three lines around each, as git writes it.
+priv fn dg_short(text: str, p: DgPatch, places: [RvAnchor]) -> str {
+    let (out, spots): (std.text.Builder, Map<u64, Vec<(u64, u64)>>) = (std.text.Builder.new(), dg_spots(p, places))
+    for n in 0u64..p.files.len() {
+        let f: view DgFile = p.files[n]
+        out.push_str(text[f.head.0..f.head.1])
+        out.push_str("\n")
+        let seen: Vec<bool> = dg_seen(p, n, spots, DG_AROUND)
+        let i: u64 = 0u64
+        while i < f.rows.len() {
+            if !seen[i] { i += 1u64; continue }
+            let from: u64 = i
+            while i < f.rows.len() && seen[i] && f.rows[i].run == f.rows[from].run { i += 1u64 }
+            let last: DgRow = f.rows[i - 1u64]
+            // The numbers before a line are those of a line before it, also when the patch lacks that one.
+            let first: DgRow = f.rows[from]
+            let was: (u64, u64) = (if first.kind == .Added { first.old } else { first.old - 1u64 }, if first.kind == .Removed { first.new } else { first.new - 1u64 })
+            let (olds, news): (u64, u64) = (last.old - was.0, last.new - was.1)
+            out.push_str("@@ -${if olds == 0u64 { was.0 } else { was.0 + 1u64 }},${olds} +${if news == 0u64 { was.1 } else { was.1 + 1u64 }},${news} @@\n")
+            for r in f.rows.view_of()[from..i] {
+                out.push_str(match r.kind { .Same => " ", .Added => "+", .Removed => "-" })
+                out.push_str(text[r.at..r.end])
+                out.push_str(if r.bare { "\n\\ No newline at end of file\n" } else { "\n" })
+            }
+        }
+    }
+    std.text.Builder.finish(move out)
+}
+
+// ---- Changed words
+
+/// A word, a run of spaces, or another character by itself.
+@derive(Copy)
+priv struct DgWord { priv at: u64, priv end: u64, priv blank: bool }
+
+priv fn dg_words(line: str) -> Vec<DgWord> {
+    let (out, at): (Vec<DgWord>, u64) = (Vec.new<DgWord>(), 0u64)
+    // 0 for a word, 1 for spaces, 2 for the rest.
+    let class: u64 = 2u64
+    while at < line.len() && out.len() <= DG_WORDS {
+        let c: std.text.Decoded = std.text.decode_char(line, at)
+        let own: u64 = if std.text.is_alphanumeric(c.c) || line.byte(at) == 95u8 { 0u64 } else if std.text.is_whitespace(c.c) { 1u64 } else { 2u64 }
+        let end: u64 = at + c.len
+        if own != 2u64 && own == class && !out.is_empty() { out[out.len() - 1u64].end = end } else { out.push(DgWord { at, end, blank: own == 1u64 }) }
+        class = own
+        at = end
+    }
+    out
+}
+
+priv fn dg_same(old: str, a: DgWord, new: str, b: DgWord) -> bool { old[a.at..a.end] == new[b.at..b.end] }
+
+/// What differs between a line and the one it became, as places in each. `.None` when they have too little in common for that, or
+/// too many words. `work` is what the page has left for it.
+priv fn dg_differ(old: str, new: str, mut work: u64) -> Option<(Vec<(u64, u64)>, Vec<(u64, u64)>)> {
+    let (a, b): (Vec<DgWord>, Vec<DgWord>) = (dg_words(old), dg_words(new))
+    if a.len() > DG_WORDS || b.len() > DG_WORDS { return .None }
+    let (from, tail, least): (u64, u64, u64) = (0u64, 0u64, std.num.min(a.len(), b.len()))
+    while from < least && dg_same(old, a[from], new, b[from]) { from += 1u64 }
+    while tail < least - from && dg_same(old, a[a.len() - 1u64 - tail], new, b[b.len() - 1u64 - tail]) { tail += 1u64 }
+    let (n, m): (u64, u64) = (a.len() - from - tail, b.len() - from - tail)
+    if n * m > work { return .None }
+    work -= n * m
+    // How much the rest of both lines has in common, from each word of the one and of the other on.
+    let common: Vec<u16> = Vec.filled<u16>((n + 1u64) * (m + 1u64), 0u16)
+    for x in 0u64..n {
+        let i: u64 = n - 1u64 - x
+        for y in 0u64..m {
+            let j: u64 = m - 1u64 - y
+            common[i * (m + 1u64) + j] = if dg_same(old, a[from + i], new, b[from + j]) { common[(i + 1u64) * (m + 1u64) + j + 1u64] + 1u16 } else { std.num.max(common[(i + 1u64) * (m + 1u64) + j], common[i * (m + 1u64) + j + 1u64]) }
+        }
+    }
+    let (gone, came): (Vec<bool>, Vec<bool>) = (Vec.filled<bool>(a.len(), false), Vec.filled<bool>(b.len(), false))
+    let (i, j): (u64, u64) = (0u64, 0u64)
+    while i < n || j < m {
+        if i < n && j < m && dg_same(old, a[from + i], new, b[from + j]) { i += 1u64; j += 1u64 }
+        else if j == m || (i < n && common[(i + 1u64) * (m + 1u64) + j] >= common[i * (m + 1u64) + j + 1u64]) { gone[from + i] = true; i += 1u64 }
+        else { came[from + j] = true; j += 1u64 }
+    }
+    let kept: u64 = 0u64
+    for k in 0u64..a.len() { if !gone[k] { kept += a[k].end - a[k].at } }
+    if kept == 0u64 || kept * 2u64 < std.num.min(old.len(), new.len()) { return .None }
+    .Some((dg_joined(a.view_of(), gone.view_of()), dg_joined(b.view_of(), came.view_of())))
+}
+
+/// The places of the words that `is` names, those side by side as one. Spaces are none.
+priv fn dg_joined(words: [DgWord], is: [bool]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for k in 0u64..words.len {
+        if !is[k] || words[k].blank { continue }
+        let n: u64 = out.len()
+        if n > 0u64 && out[n - 1u64].1 == words[k].at { out[n - 1u64].1 = words[k].end } else { out.push((words[k].at, words[k].end)) }
+    }
+    out
+}
+
+/// The changed words of a file by its rows: of each removed line and the added one that stands for it.
+priv fn dg_changed(text: str, f: DgFile, mut work: u64) -> Map<u64, Vec<(u64, u64)>> {
+    let (out, i): (Map<u64, Vec<(u64, u64)>>, u64) = (Map.new<u64, Vec<(u64, u64)>>(), 0u64)
+    while i < f.rows.len() {
+        let from: u64 = i
+        while i < f.rows.len() && f.rows[i].kind == .Removed && f.rows[i].run == f.rows[from].run { i += 1u64 }
+        let mid: u64 = i
+        if mid == from { i += 1u64; continue }
+        while i < f.rows.len() && f.rows[i].kind == .Added && f.rows[i].run == f.rows[from].run { i += 1u64 }
+        for k in 0u64..std.num.min(mid - from, i - mid) {
+            let (a, b): (DgRow, DgRow) = (f.rows[from + k], f.rows[mid + k])
+            let .Some((gone, came)) = dg_differ(text[a.at..a.end].clone(), text[b.at..b.end].clone(), mut work) else { continue }
+            if !gone.is_empty() { out.insert(from + k, gone.clone()) }
+            if !came.is_empty() { out.insert(mid + k, came.clone()) }
+        }
+    }
+    out
+}
+
+// ---- The page
+
+/// Marks the text at `places` of a line in its HTML, which has pieces in `<b>` and four characters written as entities.
+priv fn dg_marked(html: str, places: [(u64, u64)]) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    let (i, at, k, open): (u64, u64, u64, bool) = (0u64, 0u64, 0u64, false)
+    while i < html.len() {
+        if open && at >= places[k].1 { out.push_str("</u>"); open = false; k += 1u64 }
+        let tag: bool = html.byte(i) == 60u8
+        if tag && open { out.push_str("</u>"); open = false }
+        let end: u64 = if tag { (html.find_from(">", i) ?? html.len() - 1u64) + 1u64 } else if html.byte(i) == 38u8 { (html.find_from(";", i) ?? html.len() - 1u64) + 1u64 } else { i + std.text.decode_char(html, i).len }
+        if !tag {
+            if !open && k < places.len && at >= places[k].0 { out.push_str("<u>"); open = true }
+            at += if html.byte(i) == 38u8 { 1u64 } else { end - i }
+        }
+        out.push_str(html[i..end])
+        i = end
+    }
+    if open { out.push_str("</u>") }
+    std.text.Builder.finish(move out)
+}
+
+priv fn dg_padded(n: u64, wide: u64) -> str { let s: str = if n == 0u64 { "" } else { "${n}" }; "${" ".repeat(wide.saturating_sub(s.len()))}${s}" }
+
+/// The patch as its page: a section for each file, which the page shows one at a time, with a line for each of its lines. A line's
+/// numbers and sign are no text of it, so Find does not come upon them. Where the patch lacks lines, or `whole` is false and they
+/// are far from every change and from `places`, a strip says how many.
+priv fn dg_html(text: str, p: DgPatch, places: [RvAnchor], whole: bool) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    let (most, work, pieces): (u64, u64, u64) = (0u64, DG_WORK, 0u64)
+    for f in p.files { if f.rows.len() > 0u64 { most = std.num.max(most, std.num.max(f.rows[f.rows.len() - 1u64].old, f.rows[f.rows.len() - 1u64].new)) } }
+    let (wide, spots): (u64, Map<u64, Vec<(u64, u64)>>) = ("${most}".len(), dg_spots(p, places))
+    for n in 0u64..p.files.len() {
+        let f: view DgFile = p.files[n]
+        // The path as the app knows it, and as it is shown: what would turn or hide a part of it is spelled out.
+        out.push_str("<section class=agv-file data-p=\"${pg_quoted(f.path)}\" data-n=\"${pg_quoted(ch_spelled(f.path))}\" data-m=${f.mark} data-r=${f.first} style=\"--d:${wide}\">")
+        let heading: str = dg_heading(f)
+        out.push_str("<div class=\"agv agv-facts\">${pg_escape(ch_spelled(heading))}</div><pre class=agv>")
+        let language: str = if f.end - f.head.0 <= CO_BYTES && pieces < CO_PIECES { co_language(f.path) } else { "" }
+        let (old, new): (CoReader, CoReader) = (co_reader(language), co_reader(language))
+        let changed: Map<u64, Vec<(u64, u64)>> = dg_changed(text, f, mut work)
+        let seen: Vec<bool> = if whole { Vec.new<bool>() } else { dg_seen(p, n, spots, 0u64) }
+        let (was, left): ((u64, u64), u64) = ((0u64, 0u64), 0u64)
+        for i in 0u64..f.rows.len() {
+            let r: DgRow = f.rows[i]
+            left += std.num.max(std.num.max(r.old - was.0, r.new - was.1), 1u64) - 1u64
+            if i > 0u64 && r.run != f.rows[i - 1u64].run { pieces += old.pieces + new.pieces; old = co_reader(language); new = co_reader(language) }
+            was = (r.old, r.new)
+            let line: str = text[r.at..r.end].clone()
+            if !whole && !seen[i] {
+                left += 1u64
+                if !language.is_empty() { if r.kind != .Added { co_skip(mut old, line) }; if r.kind != .Removed { co_skip(mut new, line) } }
+                continue
+            }
+            if left > 0u64 { out.push_str("<s data-c=${left} data-r=${f.first + i}></s>"); left = 0u64 }
+            let numbers: str = "  ${dg_padded(dg_number_of(r, true), wide)} ${dg_padded(dg_number_of(r, false), wide)} "
+            out.push_str(match r.kind { .Same => "<i data-l=\"${numbers}  \">", .Added => "<i class=a data-l=\"${numbers}+ \">", .Removed => "<i class=d data-l=\"${numbers}- \">" })
+            let html: str = if language.is_empty() || pieces + old.pieces + new.pieces > CO_PIECES { pg_escape(line) } else {
+                let own: std.text.Builder = std.text.Builder.new()
+                if r.kind == .Removed { co_line(mut old, line, mut own) } else {
+                    if r.kind == .Same { co_skip(mut old, line) }
+                    co_line(mut new, line, mut own)
+                }
+                std.text.Builder.finish(move own)
+            }
+            out.push_str(if changed.get_view(i) is .Some(marks) { dg_marked(html, marks.view_of()) } else { html })
+            out.push_str("</i>")
+        }
+        if left > 0u64 { out.push_str("<s data-c=${left} data-r=${f.first + f.rows.len()}></s>") }
+        pieces += old.pieces + new.pieces
+        out.push_str("</pre></section>")
+    }
+    std.text.Builder.finish(move out)
+}

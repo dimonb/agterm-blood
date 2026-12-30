@@ -1068,6 +1068,21 @@ one pane, and prints the id of the review. With `--wait` it waits for the answer
 submitted, 2 when cancelled, 1 on an error. `review show`, `note`, `answer`, `submit`, `cancel` and `result` take the id or its
 start.
 
+`review open --diff [--staged] [REV [REV]] [-- PATH...]` reviews what `git diff` says in the current directory, one file at a
+time, with old and new line numbers and the changed words marked. `agbloodctl` runs git and hands the patch over; the app runs
+nothing. The repository need not be trusted: none of its hooks, filters, text converters and diff tools run, nor yours, and the `GIT_*`
+variables of the shell do not count. So a file with a filter, as git-lfs has it, is compared as it lies on the disk, and may
+show changes that are none; the command says so then. What changed only inside a submodule is left out. A patch may have 32 MB with its whole files. A page takes 4 MB of
+it: above that it has only the changes, with three lines around each, and when these are more, the command asks for paths.
+
+In a diff `J` and `K` go to the next and previous file, `]` and `[` through the changes of all of them, and Tab, `t` and `f` open
+the list of the files with their state (A, D, M or R) and the number of notes. `v` leaves out what did not change, but for three
+lines around each change and every line with a note or card; a click on such a gap opens it. `c`, or a click on the `+` or `-` of a
+line, writes one note on the whole run of added or removed lines, and `A` one on the file. Going elsewhere saves the open note first.
+A note is on a side: `review note ID --path P --side old|new --lines N[-M] TEXT`, and the answer has it as `## P:N (-)`, `(+)`, or
+`( )` when not all of its lines are new. A card names `path`, and `side` when it has lines. A question stays open on purpose with
+a note on its own file.
+
 The review keeps a copy of the text and of its pictures, so a later change of the file moves no note. The file may have up
 to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the start; `w` turns that off.
 
@@ -1104,7 +1119,7 @@ the ids `A1`, `A2` and on:
 
 A card without lines stands above the text. `multi` lets the user pick several options, or none of them, and `checked` picks one of
 those from the start. Texts, labels and descriptions are markdown, in which HTML shows as it is written; a picture lies in the
-folder of the cards file, and a link opens after a question. `path` and `side`, for a diff, are refused for a document.
+folder of the cards file, and a link opens after a question. `path` and `side` are for a diff.
 
 A question can also be answered in words, which take the place of the pick where only one is asked for; the other cards take a
 reply too. Submit goes to the first question without an answer and says how many there are, unless a note on the whole file says why
@@ -1304,7 +1319,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: a diff, a folder or a rendered page to review, moving a review over
+- In a review: a folder or a rendered page to review, moving a review over
   another session, putting one aside for later, and a review over a session of another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
@@ -1312,7 +1327,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   other files do nothing.
 - On a Files page: what changed in a file, places to choose from, notes on the files, and a folder of a session of another Mac.
   The tree has a fixed width.
-- `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
+- Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
   `command` with arguments.

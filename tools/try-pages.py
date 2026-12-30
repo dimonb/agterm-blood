@@ -548,6 +548,167 @@ def a_pick_closes_the_reply_of_another_card(open):
     same("the open field", (p.editor(), p.replies()["A2"][0]), (["both!!", True], ["b"]))
 
 
+def diff(open, *files, cards=None, **more):
+    """A review of a patch of `files`: each its path, the number of its lines, and those that changed."""
+    text = ""
+    for path, count, changed in files:
+        text += f"diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n@@ -1,{count} +1,{count} @@\n"
+        for n in range(1, count + 1):
+            if n not in changed:
+                text += f" {path} {n}\n"
+            elif n - 1 not in changed:  # git has all old lines of a change before the new ones
+                run = [m for m in range(n, count + 1) if set(range(n, m + 1)) <= set(changed)]
+                text += "".join(f"-{path} {m} old\n" for m in run) + "".join(f"+{path} {m} new\n" for m in run)
+    return open(text, "/p.diff", cards=cards, kind="diff", path="git diff", **more)
+
+
+FILE = "[...document.querySelectorAll('section.agv-file')].filter(e => !e.hidden).map(e => e.dataset.p).join()"
+SHOWN = "[...document.querySelectorAll('section.agv-file:not([hidden]) i:not(.agv-cut)')].map(e => e.textContent)"
+STRIPS = "[...document.querySelectorAll('section.agv-file:not([hidden]) s[data-own]')].map(e => +e.dataset.c)"
+
+
+def at_row(text):
+    """The line with this text, which can be in pieces of several colors."""
+    return f"xpath=//section[not(@hidden)]//i[.='{text}']"
+
+
+def places(p):
+    return [(n["anchor"]["path"], n["anchor"].get("side"), n["anchor"].get("lines", {}).get("first"), n["anchor"].get("lines", {}).get("last"), n["text"]) for n in p.ask("review.show")["review"]["draft"]["notes"]]
+
+
+@case
+def a_diff_shows_one_file_at_a_time(open):
+    p = diff(open, ("a.c", 120, [60, 90]), ("b.c", 9, []), ("c.c", 80, [40]))
+    same("it opens at the first change", (p.js(FILE), p.js(CURRENT)), ("a.c", ["a.c 60 old"]))
+    p.spot(at_row("a.c 60 old"))
+    p.key("]")
+    same("the next change", p.js(CURRENT), ["a.c 90 old"])
+    p.key("]")
+    same("on into another file", (p.js(FILE), p.js(CURRENT)), ("c.c", ["c.c 40 old"]))
+    p.key("]")
+    same("around to the first", (p.js(FILE), p.js(CURRENT)), ("a.c", ["a.c 60 old"]))
+    p.key("[")
+    same("and back", p.js(FILE), "c.c")
+    p.key("K")
+    same("the file before", (p.js(FILE), p.js("scrollY")), ("b.c", 0))
+    p.key("K")
+    same("the first file", p.js(FILE), "a.c")
+    p.key("K")
+    same("there is none before it", p.js(FILE), "a.c")
+    p.key("J", "J", "J")
+    same("the last", p.js(FILE), "c.c")
+    same("marked words", p.js("[...document.querySelectorAll('section:not([hidden]) u')].map(e => e.textContent)"), ["old", "new"])
+
+
+@case
+def a_name_that_turns_text_around_is_spelled_out(open):
+    p = diff(open, ("a.c", 9, [5]), ("x\u202ey.c", 9, [4]))
+    p.key("Tab")
+    same("the list", [t.split()[1] for t in p.text(".agv-row")], ["a.c", "x\\u{202e}y.c"])
+    p.key("Escape")
+    same("opened as it is shown", p.js("V.go('x\\\\u{202e}y.c')")["text"], "2 of 2: x\u202ey.c")
+
+
+@case
+def a_diff_leaves_out_what_did_not_change(open):
+    p = diff(open, ("a.c", 40, [10]))
+    same("all lines", (len(p.js(SHOWN)), p.js(STRIPS)), (41, []))
+    p.key("v")
+    same("only the change", (p.js(SHOWN)[0], p.js(SHOWN)[-1], p.js(STRIPS)), ("a.c 7", "a.c 13", [6, 27]))
+    # A line with a note comes back, and never hides.
+    p.ask("review.note", anchor={"path": "a.c", "side": "new", "lines": {"first": 30, "last": 30}}, text="here")
+    same("around a note", p.js(STRIPS), [6, 16, 10])
+    # The line was not changed, so its row stands for the new side.
+    WHERE = "[...document.querySelectorAll('.agv-where')].map(e => e.textContent)"
+    p.ask("review.note", anchor={"path": "a.c", "side": "old", "lines": {"first": 30, "last": 30}}, text="there")
+    same("which side is meant", p.js(WHERE), ["", "old line 30"])
+    p.ask("review.note", anchor={"path": "a.c", "side": "old", "lines": {"first": 30, "last": 30}}, text="")
+    p.spot(at_row("a.c 30"))
+    p.click("s[data-own]")
+    same("a strip that was opened", p.js(STRIPS), [16, 10])
+    p.key("v")
+    same("all of it again", (len(p.js(SHOWN)), p.js(STRIPS)), (41, []))
+    p.key("v")
+    same("and none is open now", p.js(STRIPS), [6, 16, 10])
+
+
+@case
+def a_note_is_on_the_run_of_changed_lines(open):
+    p = diff(open, ("a.c", 30, [5, 6, 12]))
+    x, y = p.spot(at_row("a.c 6 new"))
+    left = p.js("(() => { const e = document.querySelector('section:not([hidden]) i.a'); return e.getBoundingClientRect().left + parseFloat(getComputedStyle(e).paddingLeft) })()")
+    p.tab.mouse.click(left - 10, y)
+    p.settle()
+    p.type("one note")
+    p.key("Meta+Enter")
+    p.click(at_row("a.c 12 old"))
+    p.type("a line")
+    p.key("Meta+Enter")
+    p.key("c")
+    p.type("by key")
+    p.key("Meta+Enter")
+    p.key("j", "j", "c")
+    same("no run at an unchanged line", (p.js(CURRENT), p.editor()), (["a.c 13"], None))
+    p.key("Shift+A")
+    p.type("all")
+    p.key("Meta+Enter")
+    same("marks beside all lines of a note", p.js("[...document.querySelectorAll('i[data-noted]')].map(e => e.dataset.l.replace(/ +/g, ''))"), ["5+", "6+", "12-"])
+    same("the notes", places(p), [("a.c", None, None, None, "all"), ("a.c", "new", 5, 6, "one note"), ("a.c", "old", 12, 12, "a lineby key")])
+
+
+@case
+def going_to_another_file_saves_the_open_note(open):
+    p = diff(open, ("a.c", 9, [5]), ("b.c", 9, [4]))
+    p.click(at_row("a.c 7"))
+    p.type("mine")
+    # A command has the app close the note first.
+    same("asked to leave", (p.js("V.go('b.c')"), p.js("V.change(1)"), p.js("V.go('x')")), ({"error": "leave"}, {"error": "leave"}, {"error": "no file x"}))
+    p.click("button[aria-label*='Next change'], button[title*='Next change']")
+    same("the other file", (p.js(FILE), p.editor()), ("b.c", None))
+    same("the note", places(p), [("a.c", "new", 7, 7, "mine")])
+    # Its count is in the list, where a click opens a file.
+    p.key("Tab")
+    same("the list", [t.split() for t in p.text(".agv-row")], [["M", "a.c", "1"], ["M", "b.c"]])
+    p.click(".agv-row")
+    same("the picked file", p.js(FILE), "a.c")
+    # A note picked from the list takes the change along.
+    p.ask("review.note", anchor={"path": "b.c", "side": "new", "lines": {"first": 8, "last": 8}}, text="far")
+    p.key("m")
+    p.click(".agv-row:nth-of-type(2)")
+    same("its file and change", (p.js(FILE), p.js("V.cur")), ("b.c", 2))
+    p.key("K")
+    # A page that comes back with a note open shows that one.
+    p.key("J")
+    p.click(at_row("b.c 7"))
+    p.js("D.start(true, '', 0)()")
+    same("the open note", (p.js(FILE), p.editor() is not None), ("b.c", True))
+    p.key("Escape")
+    p.key("K")
+    # Refused text stays, and so does the file.
+    p.click(at_row("a.c 7"))
+    p.js("document.querySelector('.agv-editor textarea').value = 'x'.repeat(70000)")
+    p.type("y")
+    p.click("button[aria-label*='Next change'], button[title*='Next change']")
+    same("still here", (p.js(FILE), p.editor() is not None), ("a.c", True))
+
+
+@case
+def cards_of_a_diff_stand_in_their_file(open):
+    card = {"kind": "remark", "text": "look", "side": "old"}
+    p = diff(open, ("a.c", 30, [5]), ("b.c", 30, [20]), cards=[{**card, "path": "b.c", "lines": "20"}, {"kind": "remark", "text": "whole", "path": "a.c", "lines": None}])
+    same("the card of the open file", p.js("[...document.querySelectorAll('.agv-item')].filter(e => e.offsetHeight).map(e => e.dataset.key)"), ["A2"])
+    p.key("J")
+    same("under its line", p.text(at_row("b.c 20 old") + "/following-sibling::*[1][contains(@class,'agv-item')]")[0].count("look"), 1)
+    # Find goes on into the other file.
+    p.key("/")
+    p.type("a.c 29")
+    p.key("Enter")
+    same("found in the other file", p.js(FILE), "a.c")
+    # A page that is loaded again asks Find before it knows where it was.
+    again = "(to => { V.go(to); D.file.el.hidden = true; V.cur = 0; D.start(true, to, 0)(); return D.files.filter(f => !f.el.hidden).map(f => f.path + ' ' + V.cur) })"
+    same("one file at a time, with its change", [p.js(f"{again}('{f}')") for f in ("a.c", "b.c")], [["a.c 1"], ["b.c 2"]])
+
+
 def table(columns, rows):
     row = lambda cells: "|" + "|".join(cells) + "|\n"
     return row(columns) + row(["---"] * len(columns)) + "".join(row(r) for r in rows)
@@ -606,7 +767,7 @@ def find_opens_a_section_and_scrolls_its_table(open):
 
 @case
 def a_file_without_a_review(open):
-    p = open('name,why\nab,"x, y"\nabcdef,z\n', "try.csv", kind=File)
+    p = open('name,why\nab,"x, y"\nabcdef,z\n', "try.csv", page=File)
     same("the columns", p.text("pre.agv > i"), ["name    why", "ab      x, y", "abcdef  z"])
     same("the bar", p.text(".agv-bar button[aria-pressed=true]:not([hidden])"), ["Columns"])
     p.key("e", "w", "/")
@@ -622,8 +783,8 @@ def run(cases, app, browser):
         pages = []
         signal.alarm(LIMIT)
 
-        def open(*args, kind=Review, **more):
-            pages.append(kind(app, browser, *args, **more))
+        def open(*args, page=Review, **more):
+            pages.append(page(app, browser, *args, **more))
             pages[-1].start()
             return pages[-1]
 
