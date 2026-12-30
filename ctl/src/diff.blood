@@ -1,0 +1,202 @@
+/// `review open --diff`: the patch that git prints for the changes, as agterm asks for it in its `GitDiff`. A repository may be one
+/// that nobody trusts, so git runs none of the programs that a config or an attribute names, and takes no `GIT_*` of the caller.
+namespace agbloodctl
+
+/// The most that is read, with a word more so that a patch over the limit shows, and how long git may take.
+priv const GD_BYTES: u64 = 33_554_432u64
+priv const GD_NS: u64 = 120_000_000_000u64
+/// How many filters and hooks are switched off one by one. More of them fit in no command line.
+priv const GD_OFF_MOST: u64 = 1000u64
+
+/// What git said.
+priv struct GdSaid { priv code: u64, priv out: std.bytes.Bytes, priv err: str }
+
+/// The command as the review names it, ready for a shell.
+priv fn gd_label(folder: str, staged: bool, revisions: Vec<str>, paths: Vec<str>) -> str {
+    let words: Vec<str> = ["git", "-C", gd_quoted(folder), "diff"]
+    if staged { words.push("--staged") }
+    for r in revisions { words.push(gd_quoted(r)) }
+    if !paths.is_empty() { words.push("--"); for p in paths { words.push(gd_quoted(p)) } }
+    std.text.join(words, " ")
+}
+
+/// `text` as one word of a shell, in quotes only where it needs them.
+priv fn gd_quoted(text: str) -> str {
+    let plain: bool = !text.is_empty()
+    for b in std.bytes.of_str(text) {
+        let word: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !word && !"@%+=:,./-_".contains(std.text.from_utf8_lossy([b])) { plain = false }
+    }
+    if plain { text.clone() } else { "'${text.replace("'", "'\"'\"'")}'" }
+}
+
+/// Whole files, with the same prefixes and no colors whatever the config says. A submodule is one line, and nobody asks it whether
+/// its own files changed: that would be a second git, in there.
+priv fn gd_args(staged: bool, revisions: Vec<str>, paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--ignore-submodules=dirty", "-U1000000",
+        "--src-prefix=a/", "--dst-prefix=b/",
+    ]
+    if staged { out.push("--cached") }
+    for r in revisions { out.push(r.clone()) }
+    out.push("--")
+    for p in paths { out.push(p.clone()) }
+    out
+}
+
+/// Asks for the names alone of the files that `gd_args` compares, or of those in the state `only`. Git takes the paths for the same
+/// ones only when the same command reads them.
+priv fn gd_names(only: str, staged: bool, revisions: Vec<str>, paths: Vec<str>) -> Vec<str> {
+    let (out, all): (Vec<str>, Vec<str>) = (["diff", "-z", "--name-only"], gd_args(staged, revisions, paths))
+    if !only.is_empty() { out.push("--diff-filter=${only}") }
+    for i in 1u64..all.len() { out.push(all[i].clone()) }
+    out
+}
+
+/// The patch. `.Failed` says why there is none.
+priv fn gd_patch(folder: str, staged: bool, revisions: Vec<str>, paths: Vec<str>) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    for r in revisions { if r.starts_with("-") { fail .Usage("not a revision: ${fm_one_line(r)}") } }
+    if !gd_has_git() { fail .Failed("git is not installed") }
+    // Without a repository git would compare two paths as plain files.
+    let place: GdSaid = gd_git(folder, [], ["rev-parse", "--git-dir"])?
+    if place.code != 0u64 { fail .Failed("git diff failed: ${gd_why(place)}") }
+    let .Some(off) = gd_filters(folder)? else { fail .Failed("git diff failed: a filter or hook in the git config cannot be switched off") }
+    // The name of an unmerged file stands in the patch as it is, where one with a line break could pass for other rows.
+    let torn: GdSaid = gd_git(folder, off.view_of(), gd_names("U", staged, revisions, paths).view_of())?
+    if torn.code != 0u64 { fail .Failed("git diff failed: ${gd_why(torn)}") }
+    if std.bytes.find_byte(torn.out.view_of(), 0u64, torn.out.len(), 10u8) < torn.out.len() { fail .Failed("git diff failed: an unmerged file has a line break in its name") }
+    let said: GdSaid = gd_git(folder, off.view_of(), gd_args(staged, revisions, paths).view_of())?
+    if said.code != 0u64 { fail .Failed("git diff failed: ${gd_why(said)}") }
+    // What is staged or committed went through its filter already.
+    if !staged && revisions.len() < 2u64 && !revisions.any(|r| r.contains("..")) && off.any(|s| s.starts_with("filter.")) && gd_in_doubt(folder, off.view_of(), revisions, paths)? {
+        complain("note: files with a git filter (git-lfs) are compared without it, so they may show changes that are none")
+    }
+    said.out
+}
+
+/// Whether a file with a filter is among those that differ from what is on the disk. If git does not say, one could be.
+priv fn gd_in_doubt(folder: str, off: [str], revisions: Vec<str>, paths: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CtFail } {
+    let changed: GdSaid = gd_git(folder, off, gd_names("", false, revisions, paths).view_of())?
+    let with: GdSaid = gd_git(folder, [], ["ls-files", "-z", "--full-name", "--", ":(top)", ":(top,exclude,attr:!filter)", ":(top,exclude,attr:-filter)"])?
+    if changed.code != 0u64 || with.code != 0u64 { return true }
+    let names: Vec<str> = gd_fields(with.out.view_of())
+    gd_fields(changed.out.view_of()).any(|f| names.contains(f))
+}
+
+/// Runs git with every program off that a repository could name, but for the filters and hooks, whose names `set` has.
+priv fn gd_git(folder: str, set: [str], args: [str]) -> GdSaid needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CtFail } {
+    let cmd: std.sys.Command = std.sys.command(gd_program())
+    for a in ["-C", folder.clone(), "--no-optional-locks", "--no-pager"] { cmd.args.push(a.clone()) }
+    for s in [
+        "core.quotePath=false", "core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat", "submodule.recurse=false", "diff.orderFile=/dev/null", "diff.suppressBlankEmpty=false",
+        "log.showSignature=false",
+    ] {
+        cmd.args.push("-c")
+        cmd.args.push(s.clone())
+    }
+    for s in set { cmd.args.push("-c"); cmd.args.push(s.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(gd_env(std.sys.Env.vars().view_of()))
+    let until: u64 = std.sys.Clock.now() + GD_NS
+    try {
+        // In the group of the caller, whose Control-C then ends it too.
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+        let (room, more, late): (std.bytes.Bytes, bool, bool) = (std.bytes.Bytes.new(), true, false)
+        while more && !late && room.len() <= GD_BYTES {
+            let left: u64 = until.saturating_sub(std.sys.Clock.now())
+            let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut room, left)
+            match n { .Ok(count) => { more = count > 0u64 }, .Err(_) => { late = true } }
+        }
+        if more && !late { child.abort(); fail CtFail.Failed("the diff is over ${GD_BYTES >> 20u64} MB with its whole files: name the paths to review") }
+        let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = if late { .Ok(.None) } else { try child.wait_within(until.saturating_sub(std.sys.Clock.now())) }
+        let .Ok(.Some(exit)) = ended else { child.abort(); fail CtFail.Failed("git did not answer in time") }
+        let code: u64 = match exit { .Code { code } => code.to_u64(), _ => 255u64 }
+        GdSaid { code, err: child.close()?.stderr.clone(), out: move room }
+    } catch { std.sys.IoError { .. } => fail .Failed("git could not be run"), CtFail.Failed(why) => fail .Failed(why), _ => fail .Failed("git could not be run") }
+}
+
+/// The caller's environment without git's variables, which would lead git to another repository or to a program, and with plain
+/// English for its errors.
+priv fn gd_env(all: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for (name, value) in all {
+        if name.is_empty() || name.starts_with("GIT_") || name == "LC_ALL" || name == "LANGUAGE" { continue }
+        out.push("${name}=${value}")
+    }
+    // Nothing is fetched: a git too old for the first of the two obeys the second, to which no config can add.
+    for own in ["LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0"] { out.push(own.clone()) }
+    out
+}
+
+priv fn gd_program() -> str needs { std.sys.Env, std.sys.Fs } { if std.os.macos() { "/usr/bin/git" } else { std.sys.which("git", .BinaryOnly) ?? "" } }
+
+/// Whether there is a git to ask. A Mac without the developer tools has one that opens a dialog to install them.
+priv fn gd_has_git() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !std.os.macos() { return !gd_program().is_empty() }
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/xcode-select")
+    cmd.args = ["-p"]
+    cmd.timeout_ns = 5_000_000_000u64
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move got { .Ok(o) => o.status is .Code(0u8), .Err(_) => false }
+}
+
+/// Why git refused, by the first line of what it wrote.
+priv fn gd_why(said: GdSaid) -> str {
+    for line in said.err.split("\n") { if !line.trim().is_empty() { return fm_one_line(line.trim().strip_prefix("fatal: ") ?? line.trim().clone()) } }
+    "it gave no reason"
+}
+
+/// The texts that each end with a NUL.
+priv fn gd_fields(bytes: [u8]) -> Vec<str> {
+    let (out, at): (Vec<str>, u64) = (Vec.new<str>(), 0u64)
+    while at < bytes.len {
+        let end: u64 = std.bytes.find_byte(bytes, at, bytes.len, 0u8)
+        if end > at { out.push(std.text.from_utf8_lossy(bytes[at..end])) }
+        at = end + 1u64
+    }
+    out
+}
+
+/// The settings that switch off each filter that cleans files and each hook, which git runs from 2.54 on. Those of the user's own
+/// config are among them, git-lfs too: git starts a filter in the folder of the repository, where it can load code that the
+/// repository brings. `.None` when one cannot be switched off. Whoever can write to the config while git runs could still add one.
+priv fn gd_filters(folder: str) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CtFail } {
+    let said: GdSaid = gd_git(folder, [], ["config", "-z", "--name-only", "--get-regexp", "^(filter|hook)\\."])?
+    // 1 says that nothing matched.
+    if said.code != 0u64 && !(said.code == 1u64 && said.out.is_empty()) { return .None }
+    gd_off(gd_fields(said.out.view_of()).view_of())
+}
+
+priv fn gd_off(keys: [str]) -> Option<Vec<str>> {
+    let (names, out): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
+    for key in keys {
+        let (hook, first, last): (bool, u64, u64) = (key.starts_with("hook."), key.find(".") ?? 0u64, key.rfind(".") ?? 0u64)
+        // A key without a name, as `hook.command`, is a hook with an empty one in git 2.54. A filter needs a name.
+        if !hook && first == last { continue }
+        let name: str = if hook { "hook." } else { "filter." }
+        if first < last { name.push(key[first + 1u64..last]) }
+        if names.contains(name) { continue }
+        // `-c` takes what is before the first sign for the key, and other bytes than text have been replaced by now.
+        if name.contains("=") || name.contains("\n") || name.contains("\u{fffd}") || names.len() == GD_OFF_MOST { return .None }
+        if hook { out.push("${name}.enabled=false") } else { for set in ["clean=", "smudge=", "process=", "required=false"] { out.push("${name}.${set}") } }
+        names.push(name)
+    }
+    .Some(out)
+}
+
+/// Writes the patch where only the user can read it, for the app to take before it answers.
+priv fn gd_kept(patch: [u8]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { CtFail } {
+    try {
+        let name: str = ""
+        for _ in 0..4 { name = "${name}${std.rand.below(1_000_000_000u64)?}-" }
+        let to: str = std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "agterm-review-${name}.diff")
+        // A new file, so no link that lies there is followed.
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o600u32)?
+        let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, patch)
+        std.sys.Fs.close_quiet(move fd)
+        if wrote is .Err(e) { gd_gone(to); fail e.clone() }
+        to
+    } catch { _ => fail .Failed("the diff could not be written to a temporary file") }
+}
+
+priv fn gd_gone(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }

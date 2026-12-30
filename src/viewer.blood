@@ -41,9 +41,13 @@ priv struct VwState {
 }
 
 @derive(Copy, Eq)
-priv enum VwForm { Plain, Diff, Jsonl, Csv, Tsv }
+priv enum VwForm { Plain, Diff, Patch, Jsonl, Csv, Tsv }
+
+/// Whether the page has files and changes to step through. A `Patch` is a reviewed diff, which shows one file at a time.
+priv fn vw_compares(form: VwForm) -> bool { form == .Diff || form == .Patch }
 
 priv fn vw_form(p: PgPage) -> VwForm {
+    if p.patch { return .Patch }
     // A note is on a line of the file as it is written.
     if p.kind != .Text || !p.review.is_empty() { return .Plain }
     let name: str = std.text.ascii_lower_str(p.source).clone()
@@ -150,7 +154,7 @@ priv fn vw_lines(text: str, tail: u64, mark: u64, form: VwForm, path: str) -> st
                 old = co_reader(language)
                 new = co_reader(language)
             } else if l.starts_with("diff --git ") || (l.starts_with("--- ") && !in_head) {
-                class = " class=f data-p=\"${pg_escape(vw_diff_path(lines.view_of(), i)).replace("\"", "&quot;")}\""
+                class = " class=f data-p=\"${pg_quoted(vw_diff_path(lines.view_of(), i))}\""
                 in_head = true
             }
             if !inside && l.starts_with("--- ") { was = co_language(vw_row_path(l)); language = was.clone() }
@@ -398,7 +402,7 @@ priv fn vw_note(mut app: BtApp, at: PgAt, e: std.json.DocNode) {
 priv fn vw_start(mut app: BtApp, at: PgAt, now_ns: u64) needs { NvSys } {
     let .Some(p) = pg_get(app, at) else { return }
     pg_set(mut app, at, PgPage { begun: p.load, look: VwState { sent_ns: std.num.max(now_ns, 1u64), ..p.look.clone() }, ..p.clone() })
-    let form: str = if p.kind == .Markdown { "" } else { match vw_form(p) { .Plain => "plain", .Diff => "diff", .Jsonl => "jsonl", .Csv => "csv", .Tsv => "tsv" } }
+    let form: str = if p.kind == .Markdown { "" } else { match vw_form(p) { .Plain => "plain", .Diff => "diff", .Patch => "patch", .Jsonl => "jsonl", .Csv => "csv", .Tsv => "tsv" } }
     let expand: bool = !p.log && p.look.expand
     // Loaded again it is as it was left. A document that is new here starts where a link or a step led to.
     let stop: TlStop = if p.look.folds is .Some(_) || (!p.folder.is_empty() && p.look.y > 0.0f64) { TlStop { path: "", y: .Some(p.look.y), folds: p.look.folds.clone() } } else { tl_stop(p) ?? TlStop { path: "" } }
@@ -442,7 +446,7 @@ priv fn vw_known(cmd: str) -> bool {
 }
 
 /// `session.overlay.search`, `.wrap`, `.follow`, `.files`, `.changes` and `.expand`.
-priv fn vw_command(mut app: BtApp, cmd: str, at: CaAt, slot: TrSlot, args: std.json.DocNode) -> CaRes needs { NvSys } fails { CaNo } {
+priv fn vw_command(mut app: BtApp, cmd: str, at: CaAt, slot: TrSlot, args: std.json.DocNode) -> CaRes needs { NvSys, std.sys.Fs } fails { CaNo } {
     let word: str = cmd[16u64..].clone()
     let (text, to, mode): (Option<str>, Option<str>, Option<str>) = (ca_str(args, "text"), ca_str(args, "to"), ca_str(args, "mode"))
     match word {
@@ -465,8 +469,8 @@ priv fn vw_command(mut app: BtApp, cmd: str, at: CaAt, slot: TrSlot, args: std.j
     let table: bool = form == .Jsonl || form == .Csv || form == .Tsv
     let why: str = match word {
         "search" => if pg_viewed(p.kind) && p.kind != .Folder { "" } else { "no text page" },
-        "files" => if form == .Diff || p.kind == .Markdown { "" } else { "no diff or markdown page" },
-        "changes" => if form == .Diff { "" } else { "no diff page" },
+        "files" => if vw_compares(form) || p.kind == .Markdown { "" } else { "no diff or markdown page" },
+        "changes" => if vw_compares(form) { "" } else { "no diff page" },
         "follow" => if p.log && fp_filed(p) { "the log is on another Mac; reload the page to read it again" } else if p.log { "" } else { "no log page" },
         "expand" => if !table { "no JSON Lines, CSV or TSV page" } else if p.log { "log page: expand works on a static page" } else { "" },
         _ => if plain { "" } else { "no text page" },
@@ -485,7 +489,13 @@ priv fn vw_command(mut app: BtApp, cmd: str, at: CaAt, slot: TrSlot, args: std.j
         _ => "V.setWrap(${on})",
     }
     let session: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
-    let said: str = vw_run(mut app, .Cover { wi: at.wi, i: at.i, k }, call)?
+    let on_page: PgAt = .Cover { wi: at.wi, i: at.i, k }
+    let said: str = match try vw_run(mut app, on_page, call) {
+        .Ok(text) => text.clone(),
+        // A review with an open note, which closes before its page goes elsewhere.
+        .Err(.Why(why)) if p.patch && why == "leave" => { rw_aside(mut app, on_page)?; vw_run(mut app, on_page, call)? }
+        .Err(no) => fail no.clone(),
+    }
     if said.is_empty() { .Id(session) } else { .Result(ca_texts([("id", session), ("text", said)])) }
 }
 
@@ -512,7 +522,8 @@ priv fn vw_parts_node(mut w: std.json.Writer, v: VwState) {
 priv fn vw_text_node(mut w: std.json.Writer, p: PgPage) {
     w.key("text")
     w.begin_object()
-    w.field_str("file", p.source)
+    // Of a diff the title, as in agterm: its source is a command.
+    w.field_str("file", if p.patch { p.title } else { p.source })
     if p.line > 0u64 { w.field_u64("line", p.line) }
     if p.log {
         w.field_u64("tail", p.tail)
@@ -523,7 +534,7 @@ priv fn vw_text_node(mut w: std.json.Writer, p: PgPage) {
         if p.look.unreadable { w.field_bool("unreadable", true) }
     }
     vw_parts_node(mut w, p.look)
-    if vw_form(p) == .Diff {
+    if vw_compares(vw_form(p)) {
         w.key("changes")
         w.begin_object()
         w.field_u64("count", p.look.changes)

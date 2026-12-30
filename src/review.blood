@@ -1,4 +1,4 @@
-/// Reviews of a file: what one is, the notes on its lines and the replies to its cards (`review_cards.blood`), and how it is kept on the disk until its answer is read. As agterm
+/// Reviews of a file or of a diff (`review_diff.blood`): what one is, the notes on its lines and the replies to its cards (`review_cards.blood`), and how it is kept on the disk until its answer is read. As agterm
 /// has it in `ReviewRegistry`, `ReviewSource`, `ReviewAnchors` and `ReviewAnswer`. Nothing here knows of windows or pages.
 ///
 /// Each review has a folder of its own in `<state>/reviews`, named by its id, that only this user can look into: `source` with
@@ -9,7 +9,7 @@ namespace bterm
 priv const RV_NEAR: u64 = 200u64
 /// How many answers are kept.
 priv const RV_KEPT: u64 = 32u64
-/// The longest note, and the longest text that can be reviewed.
+/// The longest note, and the longest text that can be reviewed. A patch has its own limits.
 priv const RV_NOTE: u64 = 65_536u64
 priv const RV_TEXT: u64 = 4_194_304u64
 /// The most that is read of a file of a review.
@@ -23,10 +23,11 @@ priv enum RvNo { Refused(str), NotSaved(str) }
 
 priv fn rv_why(no: RvNo) -> str { match no { .Refused(why) | .NotSaved(why) => why.clone() } }
 
-/// The lines a note is about, from 1 on. Both are 0 for the whole file.
-@derive(Copy, Eq, Show, std.Json)
+/// The lines a note is about, from 1 on. Both are 0 for the whole file. In a diff they are those of the file `path`, on its side
+/// `old` or `new`; without lines there is no side.
+@derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
-priv struct RvAnchor { priv first: u64 = 0u64, priv last: u64 = 0u64 }
+priv struct RvAnchor { priv path: str = "", priv side: str = "", priv first: u64 = 0u64, priv last: u64 = 0u64 }
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
@@ -48,8 +49,9 @@ priv struct RvDraft {
 priv struct RvReview {
     priv id: str,
     priv title: str,
-    /// The file as the answer names it.
+    /// The file as the answer names it, or the git command that a diff is from.
     priv path: str,
+    /// `document` or `diff`.
     priv kind: str = "document",
     /// A word of the script that asked.
     priv tag: str = "",
@@ -90,6 +92,8 @@ priv struct RvAnswer {
     /// `user` for the page, `control` for a command and for a review that ended with its session, pane or window.
     priv by: str,
     priv notes: Vec<RvNote>,
+    /// Of each note in a diff its sign, see `dg_sign`: the patch is gone by now.
+    priv signs: Vec<str> = Vec.new<str>(),
     priv replies: Vec<RkSaid> = Vec.new<RkSaid>(),
     /// Whether it had cards.
     priv carded: bool = false,
@@ -97,12 +101,13 @@ priv struct RvAnswer {
     priv ended_ms: u64,
 }
 
-/// The reviewed text as it was opened.
+/// The reviewed text as it was opened, or the patch of a diff.
 priv struct RvText {
     /// Every line ends with a line feed.
     priv text: str,
-    /// Of each line, whether there is nothing on it.
+    /// Of each line, whether there is nothing on it. A diff has none.
     priv blank: Vec<bool>,
+    priv patch: Option<DgPatch> = .None,
     /// The pictures of a markdown text by their paths beside it, as the addresses a page shows them by. "" for one that does not show.
     priv pictures: Map<str, str> = Map.new<str, str>(),
     /// Those of the cards, see `rk_gather`.
@@ -144,13 +149,20 @@ priv fn rv_text(text: str, move pictures: Map<str, str>) -> RvText {
     RvText { text: plain, blank, pictures }
 }
 
-priv fn rv_markdown(r: RvReview) -> bool { pg_ends_as(r.path, .Markdown) }
+/// The same for the patch of a diff.
+priv fn rv_patch(text: str) -> RvText { RvText { text: text.clone(), blank: Vec.new<bool>(), patch: .Some(dg_parse(text)) } }
+
+priv fn rv_diff(r: RvReview) -> bool { r.kind == "diff" }
+
+priv fn rv_markdown(r: RvReview) -> bool { !rv_diff(r) && pg_ends_as(r.path, .Markdown) }
 
 /// `N` or `N-M`, "" for the whole file.
 priv fn rv_lines(a: RvAnchor) -> str { if a.first == 0u64 { "" } else if a.first == a.last { "${a.first}" } else { "${a.first}-${a.last}" } }
 
 /// Why there is no place `a` in the text, "" when there is one. In markdown a note needs a line that shows.
 priv fn rv_misplaced(t: RvText, markdown: bool, a: RvAnchor) -> str {
+    if t.patch is .Some(p) { return dg_misplaced(p, a) }
+    if !a.path.is_empty() || !a.side.is_empty() { return "path and side are for a diff" }
     if a.first == 0u64 && a.last == 0u64 { return "" }
     if a.first < 1u64 || a.first > a.last || a.last > t.blank.len() { return "lines ${a.first}${if a.first == a.last { "" } else { "-${a.last}" }} are outside 1-${t.blank.len()}" }
     if !markdown { return "" }
@@ -166,9 +178,13 @@ priv fn rv_around(t: RvText, a: RvAnchor) -> (u64, u64) {
     (from, to)
 }
 
-/// Puts `n` among the notes, which stand in the order of the file.
-priv fn rv_put_in(mut notes: Vec<RvNote>, n: RvNote) {
-    let to: u64 = notes.find_index(|x| x.anchor.first > n.anchor.first || (x.anchor.first == n.anchor.first && x.anchor.last > n.anchor.last)) ?? notes.len()
+/// Where `a` stands among the notes, which are in the order of the text.
+priv fn rv_rank(t: Option<RvText>, a: RvAnchor) -> (u64, u64, u64) { if t is .Some(own) && own.patch is .Some(p) { dg_rank(p, a) } else { (0u64, a.first, a.last) } }
+
+/// Puts `n` among the notes on the text `t`.
+priv fn rv_put_in(mut notes: Vec<RvNote>, n: RvNote, t: Option<RvText>) {
+    let own: (u64, u64, u64) = rv_rank(t, n.anchor)
+    let to: u64 = notes.find_index(|x| { let at: (u64, u64, u64) = rv_rank(t, x.anchor); at.0 > own.0 || (at.0 == own.0 && (at.1 > own.1 || (at.1 == own.1 && at.2 > own.2))) }) ?? notes.len()
     let all: Vec<RvNote> = Vec.new<RvNote>()
     for x in notes[0u64..to] { all.push(x.clone()) }
     all.push(n.clone())
@@ -177,20 +193,28 @@ priv fn rv_put_in(mut notes: Vec<RvNote>, n: RvNote) {
 }
 
 /// Puts `text` in the place of the note at `a`; one of nothing but space takes the note away. Returns whether that changed anything.
-priv fn rv_put_note(mut d: RvDraft, a: RvAnchor, text: str) -> bool {
+priv fn rv_put_note(mut d: RvDraft, a: RvAnchor, text: str, t: Option<RvText>) -> bool {
     let kept: str = text.trim_end().clone()
     if d.notes.find_index(|n| n.anchor == a) is .Some(at) {
         if d.notes[at].text == kept { return false }
         if kept.is_empty() { let _ = d.notes.try_remove(at) } else { d.notes[at].text = kept }
     } else {
         if kept.is_empty() { return false }
-        rv_put_in(mut d.notes, RvNote { anchor: a, text: kept })
+        rv_put_in(mut d.notes, RvNote { anchor: a.clone(), text: kept }, t)
     }
     d.revision += 1u64
     true
 }
 
 priv fn rv_note_at(d: RvDraft, a: RvAnchor) -> str { match d.notes.find_index(|n| n.anchor == a) { .Some(at) => d.notes[at].text.clone(), .None => "" } }
+
+/// The places that the page of a review has to show whatever else it leaves out: those of its cards and notes, and the open one.
+priv fn rv_places(e: RvEntry) -> Vec<RvAnchor> {
+    let out: Vec<RvAnchor> = rk_places(e.review.cards.view_of())
+    for n in e.draft.notes { out.push(n.anchor.clone()) }
+    if e.desk.editor is .Some(ed) && ed.on.card.is_empty() { out.push(ed.on.anchor.clone()) }
+    out
+}
 
 // ---- The answer
 
@@ -203,6 +227,8 @@ priv fn rv_json(a: RvAnswer) -> str {
         w.begin_array()
         for n in a.notes {
             w.begin_object()
+            if !n.anchor.path.is_empty() { w.field_str("path", n.anchor.path) }
+            if !n.anchor.side.is_empty() { w.field_str("side", n.anchor.side) }
             w.key("lines")
             if n.anchor.first == 0u64 { ca_raw(mut w, "null") } else { w.str(rv_lines(n.anchor)) }
             w.field_str("text", n.text)
@@ -341,7 +367,7 @@ priv fn rv_load(state_dir: str) -> RvStore needs { std.sys.Fs, std.Log } {
         }
         // With an answer that nobody can read it ended all the same.
         let ended: bool = try { std.sys.Fs.exists("${folder}/answer.json")? } catch { std.sys.IoError { .. } => true }
-        if !ended && rv_read("${folder}/review.json") is .Some(text) && (try std.json.decode<RvStored>(text)) is .Ok(r) && r.review.id == f.name && r.review.kind == "document" {
+        if !ended && rv_read("${folder}/review.json") is .Some(text) && (try std.json.decode<RvStored>(text)) is .Ok(r) && r.review.id == f.name && (r.review.kind == "document" || rv_diff(r.review)) {
             let to: u64 = s.open.find_index(|x| x.opened_ms > r.opened_ms) ?? s.open.len()
             try { s.open.insert(to, RvEntry { review: r.review.clone(), place: r.place.clone(), draft: r.draft.clone(), opened_ms: r.opened_ms, desk: RvDesk { heard: r.draft.revision } })? } catch { std.NotFound { .. } => {} }
             continue
@@ -362,7 +388,7 @@ priv fn rv_has_text(mut s: RvStore, at: u64) -> bool needs { std.sys.Fs } {
     if s.dir.is_empty() { return false }
     let folder: str = rv_folder(s, s.open[at].review.id)
     let .Some(text) = rv_read("${folder}/source") else { return false }
-    let t: RvText = rv_text(text, rv_pictures("${folder}/pictures.json"))
+    let t: RvText = if rv_diff(s.open[at].review) { rv_patch(text) } else { rv_text(text, rv_pictures("${folder}/pictures.json")) }
     if !s.open[at].review.cards.is_empty() { t.card_pictures = rv_pictures("${folder}/card-pictures.json") }
     s.open[at].text = .Some(move t)
     true
@@ -414,7 +440,9 @@ priv fn rv_note(mut s: RvStore, at: u64, a: RvAnchor, text: str) -> bool needs {
     let why: str = match s.open[at].text { .Some(t) => rv_misplaced(t, markdown, a), .None => RV_LOST.clone() }
     if !why.is_empty() { fail .Refused(why) }
     if text.len() > RV_NOTE { fail .Refused("text is over ${RV_NOTE / 1024u64} KB") }
-    let changed: bool = rv_put_note(mut s.open[at].draft, a, rv_breaks(text))
+    let d: RvDraft = s.open[at].draft.clone()
+    let changed: bool = rv_put_note(mut d, a, rv_breaks(text), s.open[at].text)
+    s.open[at].draft = move d
     if changed || !s.open[at].unsaved.is_empty() { rv_save(mut s, at) }
     if !s.open[at].unsaved.is_empty() { fail .NotSaved(s.open[at].unsaved.clone()) }
     changed
@@ -444,9 +472,11 @@ priv fn rv_end(
         let left: Vec<str> = rk_blocking(e.review, d)
         if !left.is_empty() { fail .Refused("${std.text.join(left, ", ")} not answered: answer ${if left.len() == 1u64 { "it" } else { "them" }}, or leave a file note saying why not") }
     }
+    let signs: Vec<str> = Vec.new<str>()
+    if submitted && e.text is .Some(t) && t.patch is .Some(p) { for n in d.notes { signs.push(dg_sign(p, n.anchor)) } }
     let a: RvAnswer = RvAnswer {
         review: RvReview { cards: Vec.new<RkCard>(), ..e.review.clone() }, outcome: if submitted { "submitted" } else { "cancelled" }, by: by.clone(),
-        notes: if submitted { d.notes.clone() } else { Vec.new<RvNote>() }, replies: if submitted { rk_said(e.review, d) } else { Vec.new<RkSaid>() },
+        notes: if submitted { d.notes.clone() } else { Vec.new<RvNote>() }, signs, replies: if submitted { rk_said(e.review, d) } else { Vec.new<RkSaid>() },
         carded: !e.review.cards.is_empty(), revision: d.revision, ended_ms: now_ms,
     }
     if !s.dir.is_empty() {

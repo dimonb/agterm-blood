@@ -4,7 +4,7 @@ description: >
   Drive agterm via agtermctl:
   manage/move/snooze sessions, companions, workspaces, top-level sessions; checked close; split panes; toggle scratch; run/hide/show overlays;
   read exit status; show HTML/file drops, URLs/dev servers in overlays/page rows, find/read/call pages;
-  post a HUD/caption/notification/sidebar activity line/progress bar/HTML panel; message panes; show a picker/question/input dialog; get a text or markdown file reviewed; show images/markdown/code/JSONL/PDF; type
+  post a HUD/caption/notification/sidebar activity line/progress bar/HTML panel; message panes; show a picker/question/input dialog; get a text or markdown file or a git diff reviewed; show images/markdown/code/JSONL/PDF; type
   into a pane by id or a page/question field, restart a pane, copy selection, set clipboard, paste files/images, search scrollback; manage windows/font size/
   theme; reload/edit keymap/event hooks/agterm-scoped ghostty config; run a custom command/file renderer; read
   a closed window's screen; subscribe to status/lifecycle/selection/
@@ -792,7 +792,7 @@ with exit 2. `--no-block` returns an id for `ask result ID` or `ask cancel ID`; 
 match its owner. Tree exposes terminal asks on session nodes as `ask: {id, pane?}` and GUI asks as
 top-level `askPending`. See [reference.md](reference.md#ask) for result formats and command details.
 
-**review**: `review open FILE` shows a text or markdown file for notes, see [Asking for a review](#asking-for-a-review) ·
+**review**: `review open FILE` or `review open --diff` shows a text or markdown file or a git diff for notes, see [Asking for a review](#asking-for-a-review) ·
 `review show|result ID` · `review note ID ...` · `review answer ID ...` · `review submit|cancel ID`.
 
 **quick** — `quick [show|hide|toggle]` (visibility; read back from the tree's `quickVisible`; a panel YOU open
@@ -978,11 +978,12 @@ resolves the DEFAULT socket, which may be another app. The same identity is on t
 
 ## Asking for a review
 
-When the user should read a text or markdown file and comment on it, such as a plan or a draft, or when a question needs the
+When the user should read a text or markdown file or a git diff and comment on it, such as a plan or your changes, or when a question needs the
 text around it, open a review instead of asking in the terminal:
 
 ```bash
 agtermctl review open plan.md --cards cards.json --wait     # exit 0 submitted, 2 cancelled, 1 error
+agtermctl review open --diff HEAD~1 --wait                  # what git diff says here; --staged, two revisions, -- PATH...
 ```
 
 The user writes notes on lines and answers your cards; the command prints them. Cards are optional, in a JSON array:
@@ -991,7 +992,7 @@ The user writes notes on lines and answers your cards; the command prints them. 
 [{"kind": "question", "lines": "12", "text": "Where should the cache live?", "options": [{"label": "sqlite"}, {"label": "memory"}]}]
 ```
 
-`remark` and `change` cards pin a comment and take no `options`. The id is printed on stderr. Run the wait in the background
+In a diff a card also names `path`, and `side` (`old` or `new`) when it has lines. `remark` and `change` cards pin a comment and take no `options`. The id is printed on stderr. Run the wait in the background
 when your tool calls have a time limit; `review result ID --wait` picks it up again. The session reads `blocked` until the
 review ends, so set no status for it. When you edited the text for the user's notes, a next round can say what changed in
 `change` cards. A submit is feedback, never permission to push, post or merge. Formats: [reference.md](reference.md#review).

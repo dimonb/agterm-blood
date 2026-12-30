@@ -1,4 +1,4 @@
-/// `review`: a file the user looks through, answers questions about and writes notes on, and the answer that comes of it. As agterm has it in
+/// `review`: a file or a diff (`diff.blood`) the user looks through, answers questions about and writes notes on, and the answer that comes of it. As agterm has it in
 /// `ReviewCommands` and `ReviewAnswer`.
 namespace agbloodctl
 
@@ -24,9 +24,14 @@ priv fn re_line(text: str) -> Option<u64> {
 
 priv fn re_check(l: CtLine) fails { CtFail } {
     match l.row.path {
-        "review open" => ck_need(!(val(l, "file") ?? "").is_empty(), "name one file to review")?,
+        "review open" => if !has(l, "diff") {
+            ck_need(!has(l, "staged"), "--staged requires --diff")?
+            ck_need(!(val(l, "file") ?? "").is_empty() && !has(l, "revision") && l.tail.is_empty(), "name one file to review, or use --diff")?
+        },
         "review note" => {
             ck_need(has(l, "file") != has(l, "lines"), "use either --file or --lines")?
+            ck_need(!has(l, "side") || (has(l, "path") && has(l, "lines")), "--side needs --path and --lines")?
+            ck_need(ck_in("old new", val(l, "side") ?? "new"), "--side must be old or new")?
             if val(l, "lines") is .Some(text) { ck_need(re_lines(text) is .Some(_), "--lines must be N or N-M")? }
         }
         "review answer" | "review submit" => {
@@ -74,12 +79,8 @@ priv fn re_answers(text: str) -> str fails { CtFail } {
 priv fn re_request(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Env } {
     if l.row.path == "review open" {
         let file: str = rq_absolute(val(l, "file") ?? "")
-        let open: Vec<str> = ["\"kind\":\"document\"", "\"file\":${js(file)}", "\"path\":${js(file)}"]
-        if val(l, "title") is .Some(title) { open.push("\"title\":${js(title)}") }
-        if val(l, "tag") is .Some(tag) { open.push("\"tag\":${js(tag)}") }
-        if val(l, "cards") is .Some(cards) { open.push("\"cards\":${js(rq_absolute(cards))}") }
-        if has(l, "fit") { open.push("\"fit\":true") }
-        rq_put(mut r, "review", "{\"open\":{${std.text.join(open, ",")}}}")
+        // Of a diff `re_run` says what to open, when there is one.
+        if !has(l, "diff") { rq_put(mut r, "review", re_open(l, "document", file, file)) }
         // An agent in the background asks over its own session, never the one the user is looking at.
         let own: Option<str> = if has(l, "window") { .None } else { std.sys.Env.var_non_empty("AGTERM_SESSION_ID") }
         r.target = .Some(val(l, "target") ?? (own ?? "active"))
@@ -89,7 +90,13 @@ priv fn re_request(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Env } {
     if has(l, "content") { said.push("\"content\":true") }
     if l.row.path == "review note" {
         let lines: Option<(u64, u64)> = match val(l, "lines") { .Some(text) => re_lines(text), .None => .None }
-        said.push(match lines { .Some((first, last)) => "\"anchor\":{\"lines\":{\"first\":${first},\"last\":${last}}}", .None => "\"anchor\":{}" })
+        let at: Vec<str> = Vec.new<str>()
+        if val(l, "path") is .Some(path) {
+            at.push("\"path\":${js(path)}")
+            if lines is .Some(_) { at.push("\"side\":${js(val(l, "side") ?? "new")}") }
+        }
+        if lines is .Some((first, last)) { at.push("\"lines\":{\"first\":${first},\"last\":${last}}") }
+        said.push("\"anchor\":{${std.text.join(at, ",")}}")
         said.push("\"text\":${js(val(l, "text") ?? "")}")
     }
     if l.row.path == "review answer" || l.row.path == "review submit" {
@@ -112,11 +119,40 @@ priv fn re_request(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Env } {
     rq_put(mut r, "review", "{${std.text.join(said, ",")}}")
 }
 
+/// What to open: the file to read, and what the review calls it.
+priv fn re_open(l: CtLine, kind: str, file: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let open: Vec<str> = ["\"kind\":${js(kind)}", "\"file\":${js(file)}", "\"path\":${js(path)}"]
+    if val(l, "title") is .Some(title) { open.push("\"title\":${js(title)}") }
+    if val(l, "tag") is .Some(tag) { open.push("\"tag\":${js(tag)}") }
+    if val(l, "cards") is .Some(cards) { open.push("\"cards\":${js(rq_absolute(cards))}") }
+    if has(l, "fit") { open.push("\"fit\":true") }
+    "{\"open\":{${std.text.join(open, ",")}}}"
+}
+
+/// Asks for a review; one of a diff takes the patch from git in the folder `here` and hands it over in a file.
+priv fn re_opened(l: CtLine, w: CtWire, r: CtReq, here: str) -> CtReply
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CtFail }
+{
+    if !has(l, "diff") { return ask(w, r)? }
+    let revisions: Vec<str> = Vec.new<str>()
+    for name in ["file", "revision"] { if val(l, name) is .Some(rev) { revisions.push(rev) } }
+    let staged: bool = has(l, "staged")
+    let kept: str = gd_kept(gd_patch(here, staged, revisions, l.tail)?.view_of())?
+    let with: CtReq = r.clone()
+    rq_put(mut with, "review", re_open(l, "diff", kept, gd_label(here, staged, revisions, l.tail)))
+    let got: Result<CtReply, CtFail> = try ask(w, with)
+    gd_gone(kept)
+    match move got { .Ok(a) => move a, .Err(no) => fail no }
+}
+
 /// Opens, shows or reads a review. `.None` for a command that is one request with the usual reply.
-priv fn re_run(l: CtLine, w: CtWire, r: CtReq) -> Option<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+priv fn re_run(l: CtLine, w: CtWire, r: CtReq) -> Option<u8>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CtFail }
+{
     match l.row.path {
-        "review open" if has(l, "wait") => {
-            let opened: CtReply = ask(w, r)?
+        "review open" => {
+            let opened: CtReply = re_opened(l, w, r, rq_cwd())?
+            if !has(l, "wait") { return .Some(rn_print(l, opened, true)?) }
             rn_agreed(l, opened)?
             let .Some(id) = nd_str(opened.result, "id") else { complain("error: review.open result missing the id"); return .Some(1u8) }
             complain(id)
@@ -159,7 +195,7 @@ priv fn re_ended(l: CtLine, a: CtReply) -> Option<u8> needs { std.sys.Stdio } fa
     let .Some(review) = nd(a.result, "review") else { complain("error: review.result missing the review"); return .Some(1u8) }
     let .Some(answer) = nd(review, "answer") else { return .None }
     let submitted: bool = nd_str(answer, "outcome") == .Some("submitted")
-    if has(l, "json") || (submitted && nd_bool(review, "hasCards")) { say(answer.encode())? } else if submitted { re_out(re_records(answer))? }
+    if has(l, "json") || (submitted && nd_bool(review, "hasCards")) { say(answer.encode())? } else if submitted { re_out(re_records(answer, nd_strs(review, "signs")))? }
     .Some(if submitted { 0u8 } else { 2u8 })
 }
 
@@ -191,15 +227,19 @@ priv fn re_wait(l: CtLine, w: CtWire, id: str) -> u8 needs { std.sys.Unix, std.s
     }
 }
 
-/// The answer as text: a record for each note, with the file and the lines. A line of a note that looks like the head of a
+/// The answer as text: a record for each note, with the file, the lines and in a diff their sign, which the app gives beside the answer. A line of a note that looks like the head of a
 /// record gets a space, so nobody takes it for the next note, and a name of several lines is one line.
-priv fn re_records(answer: std.json.Value) -> str {
-    let path: str = fm_one_line(nd_or(answer, "path", ""))
-    std.text.join(nd_map(answer, "notes", |n| {
-        let head: str = match nd_str(n, "lines") { .Some(lines) => "## ${path}:${lines} ( )", .None => "## ${path} (file-level)" }
+priv fn re_records(answer: std.json.Value, signs: Vec<str>) -> str {
+    let (whole, out): (str, Vec<str>) = (nd_or(answer, "path", ""), Vec.new<str>())
+    let .Some(notes) = nd(answer, "notes") else { return "" }
+    for i in 0u64..(if notes.is_array() { notes.len() } else { 0u64 }) {
+        let .Some(n) = notes.at_view(i) else { continue }
+        let path: str = fm_one_line(nd_str(n, "path") ?? whole)
+        let head: str = match nd_str(n, "lines") { .Some(lines) => "## ${path}:${lines} (${if i < signs.len() { signs[i] } else { " " }})", .None => "## ${path} (file-level)" }
         let body: Vec<str> = nd_or(n, "text", "").split("\n").map(|line| if line.trim_start().starts_with("## ") { " ${line}" } else { line.clone() })
-        "${head}\n${std.text.join(body, "\n")}\n"
-    }), "\n")
+        out.push("${head}\n${std.text.join(body, "\n")}\n")
+    }
+    std.text.join(out, "\n")
 }
 
 /// The place of a card or a note, "" for the whole document.
@@ -241,7 +281,7 @@ priv fn re_shown(review: std.json.Value) -> str {
     ]
     if nd_str(review, "tag") is .Some(tag) { lines.push("tag: ${fm_one_line(tag)}") }
     if nd_bool(review, "unsaved") { lines.push("not saved: the last change is only in memory") }
-    if nd(review, "answer") is .Some(answer) { lines.push(""); lines.push(if nd_bool(review, "hasCards") { answer.encode() } else { re_records(answer) }); return std.text.join(lines, "\n") }
+    if nd(review, "answer") is .Some(answer) { lines.push(""); lines.push(if nd_bool(review, "hasCards") { answer.encode() } else { re_records(answer, nd_strs(review, "signs")) }); return std.text.join(lines, "\n") }
     if nd(review, "draft") is .Some(draft) {
         let replies: std.json.Value = nd_copy(draft, "replies")
         for card in nd_map(review, "cards", |c| re_card(c, replies)) { lines.push(card.clone()) }

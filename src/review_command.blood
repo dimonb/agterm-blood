@@ -3,6 +3,13 @@ namespace bterm
 
 /// The text of the file at `path`, which a script asks to review or has its cards in, as `named` in what is said of it.
 priv fn ro_read(path: str, named: str, most: u64 = RV_TEXT) -> str needs { std.sys.Fs } fails { CaNo } {
+    match try std.text.from_utf8_slice(ro_bytes(path, named, most)?.view_of()) {
+        .Ok(text) if !text.contains("\u{0}") => text.clone(),
+        _ => fail .Why("review.open: ${named} is not a UTF-8 text file"),
+    }
+}
+
+priv fn ro_bytes(path: str, named: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { CaNo } {
     if !path.starts_with("/") { fail .Why("review.open: ${named} must be named by an absolute path") }
     let read: Result<std.bytes.Bytes, str> = try {
         let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlock)?
@@ -20,10 +27,7 @@ priv fn ro_read(path: str, named: str, most: u64 = RV_TEXT) -> str needs { std.s
     } catch { std.sys.IoError { .. } => .Err("cannot read ${named}") }
     match move read {
         .Err(why) => fail .Why("review.open: ${why}"),
-        .Ok(data) => match try std.text.from_utf8_slice(data.view_of()) {
-            .Ok(text) if !text.contains("\u{0}") => text.clone(),
-            _ => fail .Why("review.open: ${named} is not a UTF-8 text file"),
-        },
+        .Ok(data) => move data,
     }
 }
 
@@ -41,7 +45,9 @@ priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux
     if over_pane && (sized || fit) { fail .Why("${cmd}: --pane is mutually exclusive with --size-percent") }
     if sized && fit { fail .Why("${cmd}: --fit and --size-percent exclude each other") }
     // Rather than a review without what was asked for.
-    if ca_str(open, "kind") is .Some(kind) && kind != "document" { fail .Why("${cmd}: only a text or markdown file can be reviewed, no ${kind}") }
+    let kind: str = ca_str(open, "kind") ?? "document"
+    let diff: bool = kind == "diff"
+    if kind != "document" && !diff { fail .Why("${cmd}: only a text or markdown file or a diff can be reviewed, no ${kind}") }
     let asked: str = ca_str(open, "cards") ?? ""
     if rf_has(open, "cards") && asked.is_empty() { fail .Why("${cmd}: cards must name a file") }
     let at: CaAt = ca_resolve(app, false, to, ca_str(args, "window"))?
@@ -52,18 +58,22 @@ priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux
     let pane: str = match slot { .Pane(p) => tr_pane_id(app.wins[at.wi].model.tree, p), .Nowhere => fail .Why("${cmd}: pane not visible"), .Session => "" }
     if over_pane && pane.is_empty() { fail .Why("${cmd}: pane not visible") }
     let named: str = ca_str(open, "path") ?? file
-    let text: str = ro_read(file, named)?
+    let text: str = if diff { dg_clean(ro_bytes(file, "the diff", DG_PATCH)?.view_of()) } else { ro_read(file, named)? }
     let title: str = rn_clean(ca_str(open, "title") ?? "")
-    if title.is_empty() { title = rn_clean(pg_file_name(named)) }
-    let r: RvReview = RvReview { id: bt_fresh_id(), title, path: named, tag: ca_str(open, "tag") ?? "" }
+    if title.is_empty() { title = if diff { "git diff" } else { rn_clean(pg_file_name(named)) } }
+    let r: RvReview = RvReview { id: bt_fresh_id(), title, path: named, kind, tag: ca_str(open, "tag") ?? "" }
+    let whole: RvText = if diff { rv_patch(text) } else { rv_text(text, Map.new<str, str>()) }
+    if whole.patch is .Some(p) && p.files.is_empty() { fail .Why("${cmd}: no changes to review") }
     let of_cards: Map<str, str> = Map.new<str, str>()
     if !asked.is_empty() {
-        match try ro_cards(asked, text, rv_markdown(r)) { .Ok((cards, pictures)) => { r.cards = cards.clone(); of_cards = pictures.clone() }, .Err(no) => fail .Why("${cmd}: ${ca_why(no)}") }
+        match try ro_cards(asked, whole, rv_markdown(r)) { .Ok((cards, pictures)) => { r.cards = cards.clone(); of_cards = pictures.clone() }, .Err(no) => fail .Why("${cmd}: ${ca_why(no)}") }
+    }
+    if whole.patch is .Some(p) && dg_short(text, p, rk_places(r.cards.view_of()).view_of()).len() + rk_size(r.cards.view_of()) > DG_SHOWN {
+        fail .Why("${cmd}: the diff is too large to show (over ${DG_SHOWN >> 20u64} MB): name the paths to review")
     }
     let id: str = r.id.clone()
-    let pictures: Map<str, str> = if rv_markdown(r) { vw_gather(rs_page(rv_text(text, Map.new<str, str>())), file, false, r.path) } else { Map.new<str, str>() }
+    if rv_markdown(r) { whole.pictures = vw_gather(rs_page(whole), file, false, r.path) }
     let place: RvPlace = RvPlace { session, pane, window: app.wins[at.wi].model.uuid.clone(), size_percent: percent, fit }
-    let whole: RvText = rv_text(text, move pictures)
     whole.card_pictures = move of_cards
     let draft: RvDraft = RvDraft { replies: rk_seeds(r.cards.view_of()) }
     let made: Result<(), RvNo> = try rv_create(mut app.agent.reviews, RvEntry { review: r.clone(), place: place.clone(), draft, opened_ms: bt_wall_ms(), text: .Some(move whole) })
@@ -85,9 +95,9 @@ priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux
 }
 
 /// The cards of the file at `path` for the reviewed `text`, and their pictures.
-priv fn ro_cards(path: str, text: str, markdown: bool) -> (Vec<RkCard>, Map<str, str>) needs { NvSys, std.sys.Fs } fails { CaNo } {
+priv fn ro_cards(path: str, text: RvText, markdown: bool) -> (Vec<RkCard>, Map<str, str>) needs { NvSys, std.sys.Fs } fails { CaNo } {
     let cards: Vec<RkCard> = rk_parse(ro_read(path, "the cards file", RK_FILE)?)?
-    let why: str = rk_misplaced(cards.view_of(), rv_text(text, Map.new<str, str>()), markdown)
+    let why: str = rk_misplaced(cards.view_of(), text, markdown)
     if !why.is_empty() { fail .Why(why) }
     let pictures: Map<str, str> = rk_gather(cards.view_of(), path)?
     (cards, pictures)
@@ -139,16 +149,19 @@ priv fn ro_command(mut app: BtApp, cmd: str, args: std.json.DocNode, mux: view B
     .Result(ro_node(app, id, false))
 }
 
-/// The place `args.review.anchor` names, `.None` without one. One in a file of a diff or a folder is for a later kind of review.
+/// The place `args.review.anchor` names, `.None` without one.
 priv fn ro_anchor(said: std.json.DocNode) -> Option<RvAnchor> fails { CaNo } {
     let .Some(a) = said.get("anchor") else { return .None }
-    if rf_any(a, ["path", "side"]) { fail .Why("path and side are for a diff") }
-    let .Some(lines) = a.get("lines") else { return .Some(RvAnchor {}) }
-    if lines.is_null() { return .Some(RvAnchor {}) }
+    let (path, side): (str, str) = (ca_str(a, "path") ?? "", ca_str(a, "side") ?? "")
+    // One that names nothing is no note on the whole file.
+    if rf_has(a, "path") && path.is_empty() { fail .Why("path must name a file of the diff") }
+    if rf_has(a, "side") && side != "old" && side != "new" { fail .Why("side must be old or new") }
+    let .Some(lines) = a.get("lines") else { return .Some(RvAnchor { path, side }) }
+    if lines.is_null() { return .Some(RvAnchor { path, side }) }
     let (.Some(first), .Some(last)) = (ca_u64(lines, "first"), ca_u64(lines, "last")) else { return .None }
     // 0 is no line; as both ends it would be the whole file.
     if first == 0u64 { fail .Why("lines ${first}-${last} are outside the file") }
-    .Some(RvAnchor { first, last })
+    .Some(RvAnchor { path, side, first, last })
 }
 
 /// The review `id` as the commands answer with it: its draft while it is open, its answer after that.
@@ -168,7 +181,7 @@ priv fn ro_node(app: BtApp, id: str, content: bool) -> str {
                 w.field_str("id", c.id)
                 w.field_str("kind", c.kind)
                 w.field_str("text", c.text)
-                ro_place(mut w, c.path, c.side, c.anchor)
+                ro_place(mut w, rk_at(c))
                 w.key("options")
                 w.begin_array()
                 for o in c.options {
@@ -191,7 +204,7 @@ priv fn ro_node(app: BtApp, id: str, content: bool) -> str {
             w.begin_array()
             for x in e.draft.notes {
                 w.begin_object()
-                ro_place(mut w, "", "", x.anchor)
+                ro_place(mut w, x.anchor)
                 w.field_str("text", x.text)
                 w.end_object()
             }
@@ -214,7 +227,8 @@ priv fn ro_node(app: BtApp, id: str, content: bool) -> str {
             w.end_object()
             if !e.unsaved.is_empty() { w.field_bool("unsaved", true) }
             if content && e.text is .Some(t) {
-                w.field_str("content", t.text)
+                // Of a diff it is what matters: the changes, and what the cards and notes are on.
+                w.field_str("content", match t.patch { .Some(p) => dg_short(t.text, p, rv_places(e).view_of()), .None => t.text.clone() })
                 w.field_bool("pictures", !t.pictures.is_empty() || !t.card_pictures.is_empty())
             }
         } else if rv_answer(app.agent.reviews, id) is .Some(n) {
@@ -224,17 +238,18 @@ priv fn ro_node(app: BtApp, id: str, content: bool) -> str {
             if a.carded { w.field_bool("hasCards", true) }
             w.key("answer")
             ca_raw(mut w, rv_json(a))
+            if !a.signs.is_empty() { ca_write_strings(mut w, "signs", a.signs.view_of()) }
         }
         w.end_object()
     })
 }
 
 /// The place of a card or a note, which is empty for the whole file.
-priv fn ro_place(mut w: std.json.Writer, path: str, side: str, a: RvAnchor) {
+priv fn ro_place(mut w: std.json.Writer, a: RvAnchor) {
     w.key("anchor")
     w.begin_object()
-    if !path.is_empty() { w.field_str("path", path) }
-    if !side.is_empty() { w.field_str("side", side) }
+    if !a.path.is_empty() { w.field_str("path", a.path) }
+    if !a.side.is_empty() { w.field_str("side", a.side) }
     if a.first > 0u64 {
         w.key("lines")
         w.begin_object()
