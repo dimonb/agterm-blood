@@ -94,6 +94,12 @@ priv const HD_BOUND_WORDS_NS: u64 = 60_000_000_000u64
 /// How long after traffic the password-prompt state is looked at again; an idle holder never wakes.
 priv const HD_SETTLE_NS: u64 = 100_000_000u64
 priv const HD_PTY_TOKEN: u64 = 3u64
+/// Old history is packed this long after the first output or new size, not after the last. Then page by page, for one takes
+/// 2 ms, and only while nothing comes from the program or the user.
+priv const HD_PACK_AFTER_NS: u64 = 3_000_000_000u64
+priv const HD_PACK_STEP_NS: u64 = 10_000_000u64
+/// A program that never pauses gets a page packed all the same, this long after it was due.
+priv const HD_PACK_LATE_NS: u64 = 1_000_000_000u64
 /// An escape that goes on for longer is no control sequence waiting for its end.
 priv const HD_MAX_CSI: u64 = 64u64
 /// The same for a string: OSC, DCS or APC. The library drops an OSC over 16384 bytes.
@@ -270,12 +276,8 @@ priv const HD_CURSOR_BLINKS: str = "\x1b[?12h"
 /// The pane's screen as the holder knows it.
 priv struct HdScreen {
     priv term: vt.Terminal,
+    /// So many lines of history a window gets.
     priv rows: u64,
-    /// The ordinary screen as it was when a full-screen program covered it: the formatter writes only
-    /// the screen on show.
-    priv under: str,
-    /// The same without its history.
-    priv under_brief: str = "",
     /// The beginning of a control sequence, a string or a character the program's last output was cut in. No window has
     /// it yet either.
     priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -285,7 +287,32 @@ priv struct HdScreen {
     priv born: u64 = 0u64,
     /// The program picked the cursor's shape, see `hd_shapes`.
     priv shaped: bool = false,
+    /// Output or a new size came since old history was last looked at: there may be some to pack.
+    priv loose: bool = false,
 }
+
+/// How many lines to ask a terminal of this size for to have at least `lines`. The library counts no more than 240
+/// columns.
+priv fn hd_lines(size: vt.GridSize, lines: u64) -> u64 {
+    if lines == 0u64 || size.cols <= 240u64 { return lines }
+    let fit: u64 = vt.PAGE_CELLS / std.num.min(size.cols, vt.MAX_COLS)
+    let pages: u64 = (std.num.min(lines, vt.MAX_SCROLLBACK_LINES) + size.rows) / fit + 2u64
+    pages * vt.PAGE_CELL_BYTES / vt.row_budget_bytes(240u64) + 1u64
+}
+
+/// Call this before `t` gets a new size. A terminal turns its limit of lines into bytes once, for the width it is made with,
+/// and a wider one would keep only a part of them. The limit never shrinks: a pane that is narrow for a moment, as in the
+/// dashboard, has more rows then and would lose the oldest.
+priv fn hd_room_for(mut t: vt.Terminal, size: vt.GridSize, lines: u64) {
+    let bytes: u64 = vt.default_scrollback_bytes(size.rows, size.cols, hd_lines(size, lines))
+    if !t.primary.has_scrollback || bytes <= t.primary.max_bytes { return }
+    t.primary.max_bytes = bytes
+    // A reset makes the screen anew with this one.
+    t.scrollback_bytes = bytes
+}
+
+/// Whether to pack a page that is due at `due`, 0 for none. `busy`: something came from the program or the user a moment ago.
+priv fn hd_may_pack(due: u64, now_ns: u64, busy: bool) -> bool { due != 0u64 && now_ns >= if busy { due + HD_PACK_LATE_NS } else { due } }
 
 /// What the program announced while no window was attached, ready to be sent: the first window that comes gets it.
 priv struct HdMissed {
@@ -364,30 +391,12 @@ priv fn hd_give_back(mut m: HdMissed, move given: HdMissed) {
     if bell { m.bell = true }
 }
 
-/// What an escape in the program's output does to the alternate screen. `Cut` is a control sequence or a string whose
-/// end is not here yet.
-@derive(Copy, Eq, Show)
-priv enum HdEsc { Other, Enter, Leave, Cut }
-
-/// The control sequence that starts with the escape at `data[at]`.
-priv fn hd_esc(data: [u8], at: u64) -> HdEsc {
+/// Whether the control sequence, escape or string that starts at `data[at]` has no end here yet.
+priv fn hd_cut(data: [u8], at: u64) -> bool {
     let n: u64 = std.num.min(data.len(), at + HD_MAX_CSI)
-    let cut: HdEsc = if n == data.len() { .Cut } else { .Other }
-    if at + 1u64 >= n { return cut }
-    if data[at + 1u64] != '[' { return if hd_string_cut(data, at) || hd_escape_cut(data, at) { .Cut } else { .Other } }
-    if at + 2u64 >= n { return cut }
-    let private: bool = data[at + 2u64] == '?'
-    let (num, alt): (u64, bool) = (0u64, false)
-    for i in at + 2u64..n {
-        let c: u8 = data[i]
-        if c >= '0' && c <= '9' { num = std.num.min(num * 10u64 + (c - '0').to_u64(), 100_000u64); continue }
-        if num == 1049u64 || num == 1047u64 || num == 47u64 { alt = true }
-        num = 0u64
-        if c >= 0x20u8 && c <= 0x3Fu8 { continue }
-        if !private || !alt { return .Other }
-        return if c == 'h' { .Enter } else if c == 'l' { .Leave } else { .Other }
-    }
-    cut
+    if at + 1u64 < n && data[at + 1u64] != '[' { return hd_string_cut(data, at) || hd_escape_cut(data, at) }
+    for i in at + 2u64..n { if data[i] < 0x20u8 || data[i] > 0x3Fu8 { return false } }
+    n == data.len()
 }
 
 /// Whether the short escape at `data[at]`, such as the choice of a character set, still waits for its last byte.
@@ -438,31 +447,13 @@ priv fn hd_whole_chars(data: [u8]) -> u64 {
 }
 
 /// Feeds all of `data` but a control sequence, a string or a character cut at its end, which waits in `tail` for the
-/// rest. The ordinary screen is written down each time a full-screen program that stays covers it.
+/// rest.
 priv fn hd_feed(mut s: HdScreen, data: [u8]) {
-    let left: u64 = 0u64
-    for i in 0u64..data.len() { if data[i] == 0x1Bu8 && hd_esc(data, i) == .Leave { left = i } }
-    let from: u64 = 0u64
-    for i in 0u64..data.len() {
-        if data[i] != 0x1Bu8 { continue }
-        let esc: HdEsc = hd_esc(data, i)
-        if esc == .Cut {
-            s.term.feed(data[from..i])
-            s.tail.push_bytes(data[i..data.len()])
-            return
-        }
-        if esc != .Enter || i < left { continue }
-        s.term.feed(data[from..i])
-        from = i
-        if !s.term.is_alt_screen() {
-            let flags: str = hd_kitty_vt(s.term)
-            s.under = std.text.concat(vt.format_terminal_vt(s.term, s.rows), flags)
-            s.under_brief = std.text.concat(vt.format_terminal_vt(s.term, 0u64), flags)
-        }
-    }
-    let end: u64 = std.num.max(from, hd_whole_chars(data))
-    s.term.feed(data[from..end])
+    let end: u64 = hd_whole_chars(data)
+    for i in 0u64..data.len() { if data[i] == 0x1Bu8 && hd_cut(data, i) { end = i; break } }
+    s.term.feed(data[0u64..end])
     s.tail.push_bytes(data[end..data.len()])
+    s.loose = true
 }
 
 /// Takes the program's output and returns the part the windows get now, which is what the screen here has too, and what
@@ -473,7 +464,6 @@ priv fn hd_screen_feed(mut s: HdScreen, data: [u8], alone: bool) -> (std.bytes.B
     hd_feed(mut s, whole.view_of())
     whole.truncate(whole.len() - s.tail.len())
     if hd_shapes(whole.view_of()) is .Some(own) { s.shaped = own }
-    if !s.term.is_alt_screen() { s.under = ""; s.under_brief = "" }
     let events: Vec<vt.Event> = Vec.new<vt.Event>()
     s.term.drain_events(mut events)
     let replies: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -488,17 +478,28 @@ priv const HD_CLEAR: str = "\x1b[?2026h\x1b[0m\x1b[?1049l${HD_PLAIN}\x1b[H\x1b[2
 
 /// What a terminal of the same size must be fed to look like this one: a fresh one, or with `again` one that already
 /// showed the pane. `brief` leaves the history out.
-priv fn hd_replay(s: HdScreen, brief: bool, again: bool) -> str {
+priv fn hd_replay(mut s: HdScreen, brief: bool, again: bool) -> str {
     let out: str = ""
+    let rows: u64 = if brief { 0u64 } else { s.rows }
     // The other screen has keyboard flags of its own, which the end of a program that was missed left on.
     if again && !s.term.is_alt_screen() { out.push("\x1b[?2026h\x1b[?1049h\x1b[=0;1u") }
     if again { out.push(HD_CLEAR) }
     if s.term.is_alt_screen() {
-        out.push(if brief { s.under_brief } else { s.under })
+        // The formatter writes only the screen on show, so the ordinary one is that for a moment, without the modes that the
+        // full-screen program has set. The end of the program brings back the origin mode from before it, and the side margins
+        // are those of both screens.
+        let modes: vt.Modes = s.term.modes()
+        let own: vt.Modes = vt.Modes.default()
+        if s.term.primary.saved is .Some(at) { own.origin = at.origin }
+        own.left_right_margin = modes.left_right_margin
+        s.term.modes = own
+        out.push(vt.format_terminal_vt(s.term, rows))
+        out.push(hd_kitty_vt(s.term))
+        s.term.modes = modes
         // The margins come along to the other screen, and its own old color fills it.
         out.push("\x1b[0m\x1b[?1049h${HD_PLAIN}\x1b[H\x1b[2J")
     }
-    out.push(vt.format_terminal_vt(s.term, if brief { 0u64 } else { s.rows }))
+    out.push(vt.format_terminal_vt(s.term, rows))
     out.push(hd_modes_vt(s.term))
     // The formatter names the shape in any case.
     if !s.shaped { out.push("\x1b[0 q\x1b[?12${if s.term.cursor().blink { "h" } else { "l" }}") }
@@ -691,11 +692,13 @@ priv fn hd_fit(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, mut held: V
     let same: bool = screen.term.rows() == size.rows && screen.term.cols() == size.cols
     // A hello knows no pixels, and a change in them alone would make the program draw everything again.
     if px is .None && same { px = screen.term.pixel_size() }
+    hd_room_for(mut screen.term, size, screen.rows)
     screen.term.resize_with_pixels(size, px)
+    if !same { screen.loose = true }
     if held.len() > 0u64 { try { held[0u64].resize(size, px)? } catch { err => dm_report_io("holder: cannot resize the terminal", err) } }
     if repaint && (!same || peers[i].strayed) {
         let brief: bool = peers[i].brief
-        hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen, brief, true)))
+        hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(mut screen, brief, true)))
         peers[i].replay = hd_backlog(peers[i].wire)
         peers[i].strayed = false
     }
@@ -760,7 +763,7 @@ priv fn hd_greet(mut peers: Vec<HdPeer>, i: u64, mut screen: HdScreen, secret: b
     hd_number(mut peers[i], screen)
     hd_pass_missed(mut peers, i, mut screen)
     let brief: bool = peers[i].brief
-    hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(screen, brief, again)))
+    hd_send_output(mut peers[i].wire, std.bytes.of_str(hd_replay(mut screen, brief, again)))
     if brief { hd_put(mut peers[i].wire.tx, HD_MORE, [if resized { 1u8 } else { 0u8 }]) }
     if secret { hd_put(mut peers[i].wire.tx, HD_SECRET, [1u8]) }
     peers[i].strayed = false
@@ -947,13 +950,15 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
     let pty_watch: u8 = 0u8
     let screen: HdScreen = HdScreen {
         term: vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 24u64, cols: 80u64 }, scrollback: .Lines(scrollback) }),
-        rows: scrollback, under: "", born: bt_wall_ms(),
+        rows: scrollback, born: bt_wall_ms(),
     }
     screen.term.feed_str(HD_CURSOR_BLINKS)
     let reign: HdReign = HdReign {}
     let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HD_CHUNK)
     let secret: bool = false
     let settle_ns: u64 = 0u64
+    // When to pack old history next, 0 while there is none to pack.
+    let pack_ns: u64 = 0u64
     let eof: bool = false
     let ended: bool = false
     // A program that is gone refuses every key, and one line in the log says so.
@@ -1056,7 +1061,7 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                                         hd_greet(mut peers, i, mut screen, secret, again, rows != screen.term.rows() || cols != screen.term.cols())
                                     } else {
                                         let started: Option<ui.terminal.LocalSession> = try {
-                                            .Some(ui.terminal.LocalSession.spawn_with_env(words[3u64], words[4u64..words.len()], words[2u64], size, [])?)
+                                            .Some(ui.terminal.LocalSession.spawn_with_env(words[3u64], words[4u64..words.len()], words[2u64], size, [], .None, [KP_MALLOC.clone()])?)
                                         } catch { err => { dm_report_io("holder: cannot start the program", err); .None } }
                                         match move started {
                                             .Some(l) => { held.push(move l); hd_number(mut peers[i], screen) }
@@ -1163,6 +1168,14 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
         }
         if alone { break }
         if again { continue }
+        if screen.loose {
+            screen.loose = false
+            if pack_ns == 0u64 { pack_ns = now_ns + HD_PACK_AFTER_NS }
+        }
+        if hd_may_pack(pack_ns, now_ns, settle_ns != 0u64) {
+            pack_ns = if screen.term.compress_cold_scrollback(1u64).has_more { now_ns + HD_PACK_STEP_NS } else { 0u64 }
+            if pack_ns == 0u64 { let _ = std.mem.trim_heap() }
+        }
         if held.len() > 0u64 {
             if held[0u64].wait_handle().as_raw_fd() is .Some(fd) {
                 let sends: bool = held[0u64].has_pending_tx()
@@ -1170,10 +1183,12 @@ priv fn hd_serve(listener: std.os.Fd, mut poller: std.sys.Poller, words: [str], 
                 let _ = dm_sync_pty_watch_token(mut poller, fd, std.sys.Token { raw: HD_PTY_TOKEN }, want, mut pty_watch)
             }
         }
-        let timeout: Option<u64> = if eof { .Some(dm_EXIT_REAP_POLL_NS) }
+        let nap: Option<u64> = if eof { .Some(dm_EXIT_REAP_POLL_NS) }
             else if settle_ns != 0u64 { .Some(HD_SETTLE_NS) }
             else if held.len() == 0u64 { .Some(1_000_000_000u64) }
             else { .None }
+        // While something comes and goes the holder wakes up often enough.
+        let timeout: Option<u64> = if pack_ns == 0u64 || settle_ns != 0u64 { nap } else { .Some(std.num.min(nap ?? std.u64.MAX, pack_ns.saturating_sub(now_ns))) }
         if !dm_poll_wait(mut poller, mut events, timeout, mut reported) { dm_sleep_backoff_ms(20u64) }
     }
     // The window gets the last output and the exit status before the socket closes. A program that is to be ended does not go
