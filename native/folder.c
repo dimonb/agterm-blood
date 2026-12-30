@@ -238,7 +238,7 @@ uint64_t agb_in_read(const uint8_t *root, size_t root_len, const uint8_t *named,
 }
 
 /// Reads the file at `rel` in the folder `root` from the byte `from` on, as much as `out` takes: `got` bytes, none at its end.
-/// `size` and `mark` are of the whole file, as in `agb_in_read`; an `out` of no length asks for these alone. `rel` is no link and
+/// `size` and `mark` are of the whole file, and this mark changes also when only the file's times were put back; an `out` of no length asks for these alone. `rel` is no link and
 /// leads through none. What a system would first fetch from a server is `NV_IN_UNREAD`.
 uint64_t agb_in_part(const uint8_t *root, size_t root_len, const uint8_t *rel, size_t rel_len, uint64_t from, uint8_t *out, size_t cap, uint64_t *got,
                      uint64_t *size, uint64_t *mark) {
@@ -257,7 +257,12 @@ uint64_t agb_in_part(const uint8_t *root, size_t root_len, const uint8_t *rel, s
     }
     if (code == NV_IN_FILE) {
         *size = (uint64_t)st.st_size;
-        *mark = mark_of(&st);
+#ifdef __APPLE__
+        const struct timespec *t = &st.st_ctimespec;
+#else
+        const struct timespec *t = &st.st_ctim;
+#endif
+        *mark = (mark_of(&st) * 31 + (uint64_t)t->tv_sec * 1000000000ull + (uint64_t)t->tv_nsec) << 1 | 1;
         while (*got < cap) {
             ssize_t n = pread(fd, out + *got, cap - *got, (off_t)(from + *got));
             if (n < 0 && errno == EINTR) continue;
