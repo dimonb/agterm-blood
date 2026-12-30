@@ -29,13 +29,18 @@ class Server:
         env.update(HOME=home, SHELL="/bin/sh", AGTERM_BLOOD_STATE_DIR=home + "/state", AGTERM_BLOOD_HIDDEN="1", AGTERM_BLOOD_HOLD=hold)
         if threads:
             env["BLOOD_THREADS"] = threads
-        self.log = open(home + "/log", "w+")
+        self.log = open(home + "/log", "a+")  # a second start on this home adds to it
         self.process = subprocess.Popen([exe, "--config", home + "/config.toml", "--serve"], env=env, cwd=home,
                                         stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
 
     def said(self):
-        with open(self.log.name) as f:
-            return f.read()
+        """What all servers and shell holders of this home said."""
+        said = ""
+        for name in [self.log.name, self.home + "/state/hold/holders.log"]:
+            if os.path.exists(name):
+                with open(name) as f:
+                    said += f.read()
+        return said
 
     def ask(self, cmd, **args):
         with socket.socket(socket.AF_UNIX) as s:
@@ -111,8 +116,6 @@ def shell_goes_on(server):
         servers[1].until("what the shell said before", lambda: said[0] in text(servers[1]))
         servers[1].ask("session.type", text="echo again-$$\n")
         servers[1].until("the same shell", lambda: f"again-{said[1]}" in text(servers[1]))
-    except Exception as err:
-        raise AssertionError(f"{err or type(err).__name__}\n" + "".join(s.said() for s in servers)) from err
     finally:
         for s in servers:
             if s.process.poll() is None:
