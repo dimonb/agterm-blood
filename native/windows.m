@@ -88,6 +88,12 @@ uint64_t agb_window_seen(uint64_t win) {
     return (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
 
+/// 1 while the window is on screen, also behind others: not closed, hidden or in the Dock.
+uint64_t agb_window_shown(uint64_t win) {
+    AGB_POOL;
+    return agb_window(win).isVisible;
+}
+
 /// Whether it is one that `agb_claim` has found.
 BOOL agb_is_window(NSWindow *w) { return [g_windows.objectEnumerator.allObjects containsObject:w]; }
 
