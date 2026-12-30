@@ -3,6 +3,12 @@
 #import "agb.h"
 #import <WebKit/WebKit.h>
 
+@interface WKWebView (AgbCalls)
+/// As the public one, which has `gesture` on: what the page does in the call then counts as a press of the user.
+- (void)_callAsyncJavaScript:(NSString *)body arguments:(NSDictionary *)args inFrame:(WKFrameInfo *)frame inContentWorld:(WKContentWorld *)world
+             withUserGesture:(BOOL)gesture completionHandler:(void (^)(id, NSError *))done;
+@end
+
 /// The `expose` of a page and the function that calls what it offers, as agterm has them. The token of a registration keeps a late
 /// call from a handler that took the place of the one it was for. `encode` bounds an answer and refuses what JSON cannot
 /// carry, other than undefined. The page can change what these scripts stand on, so nothing they send is trusted here.
@@ -100,7 +106,7 @@ static NSMutableDictionary<NSNumber *, NSData *> *g_answers;
 static NSData *one_line(NSString *json) {
     NSMutableData *text = [[json dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
     if (!text || ![NSJSONSerialization JSONObjectWithData:text options:NSJSONReadingFragmentsAllowed error:nil]) return nil;
-    // It lets a comma before a closing bracket and a mark of the byte order through. A line break is right between two values, and
+    // It lets a comma before a closing bracket, a mark of the byte order and -NaN through. A line break is right between two values, and
     // would end the reply.
     uint8_t *p = text.mutableBytes, last = 0;
     BOOL quoted = NO;
@@ -116,7 +122,7 @@ static NSData *one_line(NSString *json) {
         }
         if (c == '\n' || c == '\r' || c == '\t') p[i] = c = ' ';
         if (c == ' ') continue;
-        if (c < ' ' || c > '~') return nil;
+        if (c < ' ' || c > '~' || c == 'N') return nil;
         if (c == '"') quoted = YES;
         if ((c == '[' || c == '{') && ++depth > NV_MOST_DEPTH) return nil;
         if (c == ']' || c == '}') {
@@ -163,17 +169,21 @@ uint64_t agb_value_test(const uint8_t *json, size_t len) {
 }
 
 /// Calls what a page offers as `method` under `token`, with `params`, a JSON object, for a caller who waits `wait` milliseconds. 0
-/// without such a page, else the event `called` comes once, unless the page is closed by then. As in agterm the page may take the
-/// call for a press of the user, which is why only pages of this Mac have any, and why it gets no question about a link by that.
+/// without such a page, else the event `called` comes once, unless the page is closed by then. The call is no press of the user, with
+/// which a page could bring up the question about a link.
 uint64_t agb_page_call(uint64_t ident, uint64_t n, const uint8_t *token, size_t token_len, const uint8_t *method, size_t method_len,
                        const uint8_t *params, size_t params_len, uint64_t wait) {
     AGB_POOL;
     WKWebView *web = agb_page_web(ident);
     if (!web) return 0;
-    agb_page_lend(ident);
     NSDictionary *args = @{ @"token" : str(token, token_len), @"method" : str(method, method_len), @"params" : str(params, params_len), @"wait" : @(wait) };
-    [web callAsyncJavaScript:@"return await window.__agtermInvoke(token,method,params,wait)" arguments:args inFrame:nil
-              inContentWorld:WKContentWorld.pageWorld completionHandler:^(id said, NSError *e) { answered(ident, n, said); }];
+    NSString *body = @"return await window.__agtermInvoke(token,method,params,wait)";
+    WKContentWorld *world = WKContentWorld.pageWorld;
+    void (^done)(id, NSError *) = ^(id said, NSError *e) { answered(ident, n, said); };
+    if ([web respondsToSelector:@selector(_callAsyncJavaScript:arguments:inFrame:inContentWorld:withUserGesture:completionHandler:)])
+        [web _callAsyncJavaScript:body arguments:args inFrame:nil inContentWorld:world withUserGesture:NO completionHandler:done];
+    else
+        [web callAsyncJavaScript:body arguments:args inFrame:nil inContentWorld:world completionHandler:done];
     return 1;
 }
 

@@ -15,17 +15,17 @@ import time
 
 PAGE = """<!doctype html><title>Loading</title><script type="module">
 const said = [], note = (name, work) => work().then(() => said.push(name + ': taken'), e => said.push(name + ': ' + String(e.message ?? e)))
-let open = []
+const open = []
 const remove = await agterm.expose('t', {
   echo: p => p, nothing() {}, async later({v}) { await new Promise(r => setTimeout(r, 50)); return v }, self() { return this === undefined ? 0 : typeof this.echo },
   bad() { throw new Error('no such note') }, line() { throw 'a\\nb\\u009b2J' }, hard() { throw {toString() { throw 1 }} }, long() { throw new Error('e'.repeat(5000)) },
   fn: () => () => 1, big: () => 1n, nan: () => NaN, date: () => new Date(), loop() { const a = {}; a.a = a; return a }, odd: () => ({a: undefined, b: [undefined]}),
   size: ({n}) => 'x'.repeat(n), deep({n}) { let v = 0; for (let i = 0; i < n; i++) v = [v]; return v }, wide: ({n}) => 'é'.repeat(n),
-  lone: () => '\\ud800', held: () => new Promise(r => open.push(r)), free() { open.forEach(r => r(1)); return open.length },
-  said: () => said, title({v}) { document.title = v; return true }, leave() { setTimeout(() => location.reload(), 0); return new Promise(() => {}) },
+  lone: () => '\\ud800', held: () => new Promise(r => open.push(r)), holds: () => open.length, cut() { document.title = 'Half \\ud83d' },
+  said: () => said, leave() { setTimeout(() => location.reload(), 0); return new Promise(() => {}) },
   gone: () => remove(), again: () => agterm.expose('t', {echo: () => 'other'}), more: ({n}) => agterm.expose('m' + n, Object.fromEntries(Array.from({length: n}, (_, i) => ['a' + i, () => i]))).then(() => n),
   call: ({to}) => agterm.request('session.overlay.call', {target: to, args: {method: 't.echo'}}).then(r => r, e => String(e.message ?? e)),
-  spoil({text}) { JSON.stringify = () => text; return {a: 1} },
+  spoil({text}) { const real = JSON.stringify; JSON.stringify = () => text; setTimeout(() => JSON.stringify = real, 0); return 1 },
   half() { throw new Error('a'.repeat(999) + '\\u{1f600} more') }, broken() { throw 'x\\ud800y' },
   mark({v}) { window.marked = v; return true }, marked: () => window.marked, go({to}) { setTimeout(() => location.href = to, 0); return true },
 })
@@ -38,6 +38,7 @@ const post = body => webkit.messageHandlers.agtermCalls.postMessage(body)
 await note('post twice', () => post({token: 'x', names: ['t.echo']}))
 await note('post name', () => post({token: 'x', names: ['a\\u202e.b']}))
 await note('post shape', () => post({token: 7, names: 'a.b'}))
+await note('post half', () => post({token: 'x', names: ['a\\ud800.b']}))
 await note('post long', () => post({token: 'x', names: ['a.' + 'b'.repeat(400)]}))
 await note('frame', () => new Promise((_, refused) => {
   addEventListener('message', e => refused(e.data))
@@ -120,9 +121,13 @@ def try_all(app):
     # An app at rest answers as fast as the page does.
     time.sleep(2)
     start = time.monotonic()
+    for _ in range(10):
+        app.pages()
+    middle = time.monotonic()
     for i in range(10):
         same("echo", call("echo", v=i), {"v": i})
-    assert time.monotonic() - start < 3, f"10 calls took {time.monotonic() - start} s"
+    asks, calls = middle - start, time.monotonic() - middle
+    assert calls < 2 * asks + 2, f"10 calls took {calls} s, 10 other requests {asks} s"
 
     names = app.pages()[page]["methods"]
     assert names == sorted(names) and "t.echo" in names and all(n.startswith("t.") for n in names), names
@@ -150,13 +155,15 @@ def try_all(app):
     said = dict(line.split(": ", 1) for line in call("said"))
     for name in said:
         assert said[name] != "taken", (name, said)
-    same("what a page is told", (said["twice"], said["post twice"], said["post name"], said["post shape"]),
-         ("expose: t.echo is already registered", "expose: a method is already registered", "invalid registration", "invalid registration"))
+    same("what a page is told", (said["twice"], said["post twice"], said["post name"], said["post shape"], said["post half"]),
+         ("expose: t.echo is already registered", "expose: a method is already registered", "invalid registration", "invalid registration", "invalid registration"))
     assert "at most" in said["post long"], said
     same("what a frame is told", said["frame"], "requests from frames are refused")
     assert not any(n.startswith("f.") for n in app.pages()[page]["methods"])
     for to in (page, other):
         assert "not available to a page" in json.dumps(call("call", to=to)), "a page called a page"
+    call("cut")
+    app.until("a title with half a letter", lambda: app.pages()[page]["title"] == "Half \ufffd")
     same("more than there is room for", call("more", n=257)[0], "failed")
 
     plain, code = app.open("plain.html", "--js"), app.open("plain.html")
@@ -210,14 +217,14 @@ def try_all(app):
     same("a page that leaves", call("leave"), ("gone", "the page closed or loaded another document"))
     app.until("its methods again", lambda: call("echo", v=3) == {"v": 3})
     # The scripts of the page can undo what this app's script stands on.
-    for text in ('1}\n{"ok":true', '"a\nb"', '"\0\na"\0', '"\0\x1ba"\0', "[1,]", 'NaN'):  # the third and fourth can be read as UTF-16
+    for text in ('1}\n{"ok":true', '"a\nb"', '"\0a\0\n""\0', '"\0a\0\x1b""\0', "[1,]", "-NaN"):  # the third and fourth are read as UTF-16
         same(f"no JSON {text!r}", call("spoil", text=text), ("failed", "t.spoil answered a value that is not JSON"))
 
     ends = []
     last = threading.Thread(target=lambda: ends.append(call("held")), daemon=True)
-    session = app.session(page)
+    session, holds = app.session(page), call("holds")
     last.start()
-    time.sleep(1)
+    app.until("the call to reach the page", lambda: call("holds") > holds)
     app.ask("session", "close", "--target", session, "--json")
     last.join(20)
     same("a call of a page that closes", ends, [("gone", "the page closed or loaded another document")])

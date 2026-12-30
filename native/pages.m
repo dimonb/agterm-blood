@@ -86,16 +86,12 @@ static NSString *const kFilesScript = @"(()=>{const h=webkit.messageHandlers.agt
 @property(nonatomic) BOOL placing;
 /// The user said no to opening a link; the page may ask again once they press something in it.
 @property(nonatomic) BOOL refused;
-/// When the user pressed or let go of something in the page last, and when a script called the page last.
-@property(nonatomic) NSTimeInterval used, called;
 /// The key that went down in this view and is still held, or -1.
 @property(nonatomic) NSInteger pressed;
 @end
 
 /// The window of the page the user pressed a key or the mouse in last, until `agb_page_used` is asked about it.
 static __weak NSWindow *g_used;
-
-static NSTimeInterval uptime(void) { return NSProcessInfo.processInfo.systemUptime; }
 
 @implementation AgbWebView
 // A page's script could read the contents of a dropped or pasted file, where a terminal gets no more than its path. So no page
@@ -155,13 +151,8 @@ static NSTimeInterval uptime(void) { return NSProcessInfo.processInfo.systemUpti
         item.action = @selector(pasteFrom:);
     }
 }
-- (void)otherMouseDown:(NSEvent *)event { self.refused = NO; self.used = uptime(); [super otherMouseDown:event]; }
-- (void)mouseDown:(NSEvent *)event { g_used = self.window; self.refused = NO; self.used = uptime(); [super mouseDown:event]; }
-- (void)otherMouseUp:(NSEvent *)event { self.used = uptime(); [super otherMouseUp:event]; }
-- (void)mouseUp:(NSEvent *)event { self.used = uptime(); [super mouseUp:event]; }
-/// Whether what counts as a press of the user may be a script's: WebKit lends one to each call, for a moment, and to all that the
-/// page does in it. A press of the user's own is a second old at most when it gets to a link.
-- (BOOL)borrows { return self.called && uptime() - self.called < 5 && uptime() - self.used > 1; }
+- (void)otherMouseDown:(NSEvent *)event { self.refused = NO; [super otherMouseDown:event]; }
+- (void)mouseDown:(NSEvent *)event { g_used = self.window; self.refused = NO; [super mouseDown:event]; }
 - (BOOL)acceptsFirstResponder { return !self.quiet && super.acceptsFirstResponder; }
 - (BOOL)canBecomeKeyView { return !self.quiet && super.canBecomeKeyView; }
 - (BOOL)becomeFirstResponder {
@@ -224,7 +215,6 @@ static NSTimeInterval uptime(void) { return NSProcessInfo.processInfo.systemUpti
     else if ((event.keyCode == kVK_Tab || event.keyCode == kVK_Escape) && self.pressed != event.keyCode) return;
     if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
     self.refused = NO;
-    self.used = uptime();
     [super keyDown:event];
 }
 - (void)keyUp:(NSEvent *)event {
@@ -517,7 +507,6 @@ static uint64_t host_kind(NSURL *url) {
     NSWindow *window = self.box.window;
     if (a.navigationType != WKNavigationTypeLinkActivated) return NO;
     if ([a respondsToSelector:@selector(_isUserInitiated)] && !a._isUserInitiated) return NO;
-    if (self.web.borrows) return NO;
     if (!([scheme isEqual:@"http"] || [scheme isEqual:@"https"])) return NO;
     if ((self.web.refused && !astray) || !window.isVisible || window.attachedSheet || self.web.isHiddenOrHasHiddenAncestor) return NO;
     NSAlert *alert = [NSAlert new];
@@ -1098,8 +1087,6 @@ BOOL agb_page_tell(uint64_t ident, NSString *kind, NSDictionary *more) {
     if (p) emit(p, kind, more);
     return p != nil;
 }
-
-void agb_page_lend(uint64_t ident) { ((AgbPage *)g_pages[@(ident)]).web.called = uptime(); }
 
 /// The page that lies in front at a point of a window, nil when the app's own view does. One behind a floating overlay leaves it to
 /// that view.

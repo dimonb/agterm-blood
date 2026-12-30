@@ -264,8 +264,6 @@ NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why);
 WKWebView *agb_page_web(uint64_t ident);
 /// Tells the app something about a page. NO when the page is closed.
 BOOL agb_page_tell(uint64_t ident, NSString *kind, NSDictionary *more);
-/// A script calls the page now, which lends it a press of the user: for a moment a link needs one of their own.
-void agb_page_lend(uint64_t ident);
 WKWebView *agb_page_over(NSWindow *w, NSPoint at);
 /// Runs a script in a page's main frame and waits up to 5 seconds for what it returns. nil when it failed, or when it was `late`,
 /// which may be NULL.
