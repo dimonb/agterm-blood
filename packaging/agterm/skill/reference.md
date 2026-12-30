@@ -2262,7 +2262,7 @@ agterm-blood has no `--diff`, `--folder` or `--render` yet, and no `review move`
   `{lines?: {first, last}}`, on each card too. This is not the shape of the answer below.
   `review result ID [--wait]`: the answer of an ended one. agterm keeps the newest 32.
 - `review show ID --content`: the text under review instead, as opened. With `--json` it is `content`, and `pictures: true`
-  says that the review holds picture files its markdown names. Refused after the end.
+  says that the review holds picture files its markdown or cards name. Refused after the end.
 - `review note ID (--file | --lines N[-M]) TEXT`: writes a note; empty text removes it. Exits 1 with
   `the review could not be saved` when the disk refuses it; the note is then in the review, but only in memory.
 - `review answer ID CARD [--pick LABEL]... [--none] [--text T] | --clear`: answers a card.
@@ -2560,7 +2560,7 @@ a server pane cannot message each other yet: a Mac send to a server row is rejec
 ## insert
 
 `agtermctl insert --window W (--page ID [--submit] | --ask ID) (TEXT | --stdin)` (`insert`, `insert.submit` with `--submit`, args `window`, `page` or `ask`,
-`text`) types text into the focused text field of an HTML page, the open note of a review (`--page` with its
+`text`) types text into the focused text field of an HTML page, the open note or reply of a review (`--page` with its
 page id) or a question dialog through the native typing path:
 it replaces the selection and the page gets `beforeinput` and `input`, so a page that keeps a draft keeps it.
 

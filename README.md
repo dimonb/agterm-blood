@@ -1043,13 +1043,13 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 | Tab, ⇧Tab | next and previous card; `j` and `k` go through the cards too, choice by choice |
 | Space, a click | pick the choice or take it back; elsewhere Space goes by a screen |
 | Return, a click on a card | reply in words |
-| `u`, `i` | the next question without an answer; the list of questions and remarks, the open ones first |
-| ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
-| Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
+| `u`, `i` | the next question without an answer; the list of questions and remarks, the open ones first, where a pick opens the reply |
+| ⌘Return, `q` | submit; in the note or reply being written ⌘Return saves it |
+| Esc, `Q`, ⌘W | cancel the review; in the note or reply being written Esc takes back what was typed since it opened, and on a card it goes back to its line first |
 
 Esc, `Q` and ⌘W, also as Close Session in the menu, ask for a second press within 3 seconds in every review. In agterm one press is enough while there is no note,
-and an Esc meant for the terminal could end the review. Once a note is written, Cancel and the keys that submit ask as well.
-In its first half second a review takes no answer: the key may have been meant for the terminal under it. While a note is open, the
+and an Esc meant for the terminal could end the review. Once there is a note or an answer, Cancel and the keys that submit ask as well.
+In its first half second a review takes no answer: the key may have been meant for the terminal under it. While a note or reply is open, the
 keys of a review only bring the keyboard back to it. The other keys are those of the [viewer](#pages), with `t` for the list
 of headings; records and tables are reviewed as the plain lines of their file, without `e`.
 
@@ -1075,7 +1075,7 @@ they stay open. The answer is then one JSON object, in which `replies` names eac
 
 What the user types is saved half a second later, in `reviews` in the state directory, in folders that only this user can
 read. A review waits while its page is hidden, its window closed or the app not running, and comes back with its notes, its
-place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
+answers, its place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
 pane, with its window when that is deleted, and by `session overlay close`. When the disk refuses the last change, the page
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
 
