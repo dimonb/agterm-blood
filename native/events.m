@@ -3,6 +3,7 @@
 #import "agb.h"
 #import <AppKit/AppKit.h>
 #import <Network/Network.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 
@@ -67,10 +68,48 @@ size_t agb_event(uint8_t *out, size_t cap) {
 
 // MARK: - the wait for events
 
+/// Between the first and the last line of `agb_rest`. For the UI thread alone.
+static bool g_rests;
+/// Whether the main run loop is in the run of `agb_rest`, and in none inside of it, as of a menu. `agb_text` stops no other.
+static bool g_resting;
+static pthread_mutex_t g_rest_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/// Follows the runs of a rest. The mark is set from inside the run: a stop that comes before it began is forgotten.
+static void watch_runs(void) {
+    static int depth;
+    CFOptionFlags both = kCFRunLoopEntry | kCFRunLoopExit;
+    CFRunLoopObserverRef watch = CFRunLoopObserverCreateWithHandler(NULL, both, true, 0, ^(CFRunLoopObserverRef o, CFRunLoopActivity now) {
+        (void)o;
+        if (!g_rests) return;
+        depth += now == kCFRunLoopEntry ? 1 : -1;
+        pthread_mutex_lock(&g_rest_mu);
+        g_resting = depth == 1;
+        pthread_mutex_unlock(&g_rest_mu);
+    });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), watch, kCFRunLoopCommonModes);
+    CFRelease(watch);
+}
+
 /// Sleeps in the main run loop, where events, wakes and timers arrive as ever, and returns 1 if `ms` passed without any.
-/// AppKit's own wait does the same with much more around it. Whatever ended this one is still to be taken from AppKit.
+/// AppKit's own wait does the same with much more around it. Returns 2 if `agb_text` ended it and nothing else came: a run that
+/// served anything says so, also when it was stopped. After 0 what ended it is still to be taken from AppKit.
 uint64_t agb_rest(uint64_t ms) {
-    @autoreleasepool { return CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)ms / 1000.0, true) == kCFRunLoopRunTimedOut; }
+    AGB_POOL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ watch_runs(); });
+    g_rests = true;
+    CFRunLoopRunResult ended = CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)ms / 1000.0, true);
+    g_rests = false;
+    return ended == kCFRunLoopRunTimedOut ? 1 : ended == kCFRunLoopRunStopped ? 2 : 0;
+}
+
+/// Ends `agb_rest` for output of a shell, from any thread. 0 while the app does not rest: then an event has to wake it.
+uint64_t agb_text(void) {
+    pthread_mutex_lock(&g_rest_mu);
+    bool rested = g_resting;
+    if (rested) CFRunLoopStop(CFRunLoopGetMain());
+    pthread_mutex_unlock(&g_rest_mu);
+    return rested;
 }
 
 void agb_end_wait(void) {
