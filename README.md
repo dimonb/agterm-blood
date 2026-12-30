@@ -761,6 +761,11 @@ pane to the left.
 `Aa` minds the case. Esc closes. A strip on top, such as that of a lost connection, moves
 below an open bar that it would cover.
 
+Over a question of the session or the pane ⌘F opens Find too, as in agterm: it lies above the question and has the keys
+until it closes or the question is clicked. So it does when the question comes while you type in Find. While Find has the
+keys ⌘W passes the question by and closes what is next, such as the session. Under a question of the window, a picker, or a
+question that covers a page, ⌘F does nothing.
+
 A program with a screen of its own, such as `less`, `vim` or Claude Code, keeps its earlier lines to itself. Over one the
 bar says that only the visible screen is searched. `agtermctl session search` goes to the first match at once.
 
@@ -1027,9 +1032,10 @@ another layout inside the app is undone at once; with `"switch-on-focus"` it sta
 
 ⌃1 and ⌃2 go to the first and the second pane of a split, wherever `keymap.conf` gives them to nothing else.
 
-⌘W closes one thing at a time, whatever lies on top: a palette, dialog or question, the zoom, the quick terminal (which it
-hides), the dashboard, a HUD, an overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the
-session with both its panes, after a question when something runs in it. ⌘⌥W closes only the pane in focus.
+⌘W closes one thing at a time, whatever lies on top: a palette, dialog or question
+([not one under Find](#find-in-a-terminal)), the zoom, the quick terminal (which it hides), the dashboard, a HUD, an
+overlay, the scratch terminal (which it hides), the overlay of the pane in focus, and then the session with both its panes,
+after a question when something runs in it. ⌘⌥W closes only the pane in focus.
 
 A command from `keymap.conf` that is chosen in the palette or in the list of the title bar is about the session's own pane,
 the one that has or last had the focus, whatever covers it. One started by a key is about the terminal the key was typed in:
