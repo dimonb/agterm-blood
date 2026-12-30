@@ -315,7 +315,8 @@ the configured color or shape — the tint and the silhouette report the per-cal
 omitted before any set, and refreshed by every set including idle and a re-push of the SAME status, so
 `now - statusChangedAt` is how long ago the status was last written; automatic and manual clears count
 too; retained for a restored completion), `statusSince` (when the status last CHANGED to its current value, idle
-included, so `now - statusSince` is how long it has been in that state), `lastSelectedAt` (when the session last became or
+included, so `now - statusSince` is how long it has been in that state), `reportedStatus`/`reportedStatusPane` (only while a
+review is open, which keeps the session `blocked`: the status under it, `idle` included), `lastSelectedAt` (when the session last became or
 stopped being its window's selected session, on the same clock; persisted, omitted when no selection has
 been recorded, so find sessions nobody has looked at in a while by age, not by absence), `background` (the background
 spec — image/text watermark or solid color — set via `session background`, omitted when none — the read side of set/clear),
@@ -984,7 +985,8 @@ agtermctl review open plan.md --wait     # exit 0 submitted, 2 cancelled, 1 erro
 ```
 
 The user writes notes on lines; the command prints them, each under its file and lines. The id is printed on stderr. Run the
-wait in the background when your tool calls have a time limit; `review result ID --wait` picks it up again. A submit is
+wait in the background when your tool calls have a time limit; `review result ID --wait` picks it up again. The session reads
+`blocked` until the review ends, so set no status for it. A submit is
 feedback, never permission to push, post or merge. Formats: [reference.md](reference.md#review).
 
 ## Sidebar projections
