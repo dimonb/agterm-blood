@@ -235,7 +235,8 @@ static __weak NSWindow *g_used;
 @property(nonatomic, strong) NSView *lid;
 @end
 
-/// A button of a page's strip, with the hand over it. AppKit asks a view for its pointer also where another one covers it.
+/// A button of a page's strip, with the hand over it, or the arrow while it is dimmed. AppKit asks a view for its pointer also
+/// where another one covers it.
 @interface AgbStripButton : NSButton
 @end
 
@@ -276,8 +277,13 @@ static const size_t kHole = 6;
     for (size_t i = 0; i < self.count; i++) if (NSIntersectsRect(part, [self hole:i])) return YES;
     return self.lid != nil;
 }
-/// The pointer left the web view, where WebKit would leave it as it was. A button of the strip has set its own by now.
+/// The pointer left the web view, where WebKit would leave it as it was. A button of the strip has set its own by now, and so has
+/// the app behind a floating overlay and in the hole of a message or a HUD: this comes also where something covers the edge.
 - (void)mouseExited:(NSEvent *)event {
+    // `leave_pointer` has seen to a page that is gone or covered.
+    if (self.lid || self.hidden || !self.window) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    for (size_t i = 0; i < self.count; i++) if ([self at:i][5] == 0 && NSPointInRect(p, [self hole:i])) return;
     if (![[self hitTest:[self.superview convertPoint:event.locationInWindow fromView:nil]] isKindOfClass:AgbStripButton.class]) [NSCursor.arrowCursor set];
 }
 /// Cuts the holes out of what is drawn.
@@ -306,7 +312,8 @@ static const size_t kHole = 6;
 - (void)resetCursorRects {
     NSView *box = self;
     while (box && ![box isKindOfClass:AgbBox.class]) box = box.superview;
-    if (![(AgbBox *)box covers:[self convertRect:self.bounds toView:box]]) [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+    if ([(AgbBox *)box covers:[self convertRect:self.bounds toView:box]]) return;
+    [self addCursorRect:self.bounds cursor:self.enabled ? NSCursor.pointingHandCursor : NSCursor.arrowCursor];
 }
 @end
 
@@ -325,6 +332,7 @@ static const size_t kHole = 6;
 @property(strong) AgbBox *box;
 @property(strong) NSView *strip;
 @property(strong) NSTextField *label, *source;
+@property(strong) NSButton *back, *forward;
 @property(strong) AgbWebView *web;
 // `file` is the one the page was opened with, none for a web address.
 @property(strong) NSURL *home, *grant, *file;
@@ -350,6 +358,9 @@ static void emit(AgbPage *page, NSString *kind, NSDictionary *more) {
     [e addEntriesFromDictionary:more ?: @{}];
     agb_post(page.host, page.wake, e);
 }
+
+/// What a page watches of its web view.
+static NSArray<NSString *> *watched(void) { return @[ @"title", @"URL", @"canGoBack", @"canGoForward" ]; }
 
 static const void *kLoad = &kLoad, *kGiven = &kGiven, *kNote = &kNote;
 
@@ -718,8 +729,10 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             [rest setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
             NSMutableArray *views = [NSMutableArray new];
             if (flags & NV_NAVIGATION) {
-                [views addObject:strip_button(p, @"chevron.left", @"Back", @selector(backTapped))];
-                [views addObject:strip_button(p, @"chevron.right", @"Forward", @selector(forwardTapped))];
+                p.back = strip_button(p, @"chevron.left", @"Back", @selector(backTapped));
+                p.forward = strip_button(p, @"chevron.right", @"Forward", @selector(forwardTapped));
+                p.back.enabled = p.forward.enabled = NO;
+                [views addObjectsFromArray:@[ p.back, p.forward ]];
             }
             if (flags & (NV_NAVIGATION | NV_ROW)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             [views addObjectsFromArray:@[ p.label, p.source, rest ]];
@@ -738,8 +751,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             p.strip = row;
             [p.box addSubview:row];
         }
-        [p.web addObserver:p forKeyPath:@"title" options:0 context:NULL];
-        [p.web addObserver:p forKeyPath:@"URL" options:0 context:NULL];
+        for (NSString *k in watched()) [p.web addObserver:p forKeyPath:k options:0 context:NULL];
         [window.contentView addSubview:p.box positioned:NSWindowAbove relativeTo:nil];
         g_pages[@(ident)] = p;
     }
@@ -756,6 +768,14 @@ void agb_page_label(uint64_t ident, const uint8_t *title, size_t title_len, cons
     p.source.stringValue = source_len ? [@"·  " stringByAppendingString:str(source, source_len)] : @"";
     p.source.hidden = source_len == 0;
     p.label.toolTip = p.source.toolTip = str(tip, tip_len);
+}
+
+/// Whether Back and Forward of the strip have somewhere to go. AppKit dims a button that is not enabled.
+void agb_page_steps(uint64_t ident, uint64_t back, uint64_t forward) {
+    AgbPage *p = g_pages[@(ident)];
+    p.back.enabled = back != 0;
+    p.forward.enabled = forward != 0;
+    for (NSView *b in p.strip.subviews) [p.box.window invalidateCursorRectsForView:b];
 }
 
 void agb_page_zoom(uint64_t ident, float zoom) {
@@ -873,7 +893,10 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
 /// Before a page goes from under the pointer, or something comes over it: the arrow, as in `mouseExited:` of its box.
 static void leave_pointer(AgbPage *p) {
     NSWindow *w = p.box.window;
-    if (w.isKeyWindow && agb_page_over(w, w.mouseLocationOutsideOfEventStream) == p.web) [NSCursor.arrowCursor set];
+    if (!w.isKeyWindow || agb_page_over(w, w.mouseLocationOutsideOfEventStream) != p.web) return;
+    [NSCursor.arrowCursor set];
+    // The app may want another one there, and sets it only when that changes.
+    if (p.web.shell) [w invalidateCursorRectsForView:p.web.shell];
 }
 
 /// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one.
@@ -968,8 +991,7 @@ void agb_page_close(uint64_t ident) {
     p.web.onFiles = nil;
     NSWindow *w = p.box.window;
     BOOL had = agb_holds_keys(p.box);
-    [p.web removeObserver:p forKeyPath:@"title"];
-    [p.web removeObserver:p forKeyPath:@"URL"];
+    for (NSString *k in watched()) [p.web removeObserver:p forKeyPath:k];
     p.web.navigationDelegate = nil;
     p.web.UIDelegate = nil;
     [p.web stopLoading];
