@@ -22,8 +22,10 @@ priv enum FhWhat {
     Check(str),
     List(FgAsk),
     /// The file `path` of the folder `root`, which was opened as `named`, unless it still has the mark `known`; or with `of` what
-    /// changed in it.
-    File { root: str, named: str, path: str, known: u64, of: Option<FcOf> },
+    /// changed in it. A review `keep`s what it shows.
+    File { root: str, named: str, path: str, known: u64, of: Option<FcOf>, keep: Option<RxKeep> },
+    /// Copies of files for a review, which none of the pages asks for.
+    Copy(RxWant),
     /// Whether `path` stays in the folder `root`, wherever its links lead.
     Inside { root: str, named: str, path: str },
 }
@@ -45,13 +47,21 @@ priv struct FhDoc {
     /// `html` is what changed in the file. And what is to be said of its changes, also when it shows itself.
     priv patch: bool = false,
     priv note: str = "",
+    /// For the page of a review, whose cards go before `html`: which version of the file this is, 0 when it is none, and that one if it is new.
+    priv version: u64 = 0u64,
+    priv made: Option<RxMade> = .None,
 }
+
+/// What is in a file, or in `why` the reason that it cannot show.
+priv struct FhRead { priv kind: PgKind, priv mark: u64 = 0u64, priv same: bool = false, priv why: str = "", priv text: str = "", priv data: Vec<u8> = Vec.new<u8>() }
 
 priv enum FhGot {
     Place(Result<FgSpot, str>),
     List(Result<FgListing, str>),
     File(FhDoc),
     Inside(bool),
+    /// With the review that they are for.
+    Copy(str, Result<RxGot, str>),
 }
 
 priv struct FhAnswer { priv page: u64, priv turn: u64, priv took_ns: u64, priv got: FhGot }
@@ -105,6 +115,8 @@ priv struct FhDesk {
     priv next: u64 = 1u64,
     /// Pages that open once their folder was looked at.
     priv opening: Vec<FvOpening> = Vec.new<FvOpening>(),
+    /// Notes of scripts that wait for a copy of their file.
+    priv notes: Vec<RyNote> = Vec.new<RyNote>(),
 }
 
 priv fn fh_number(mut d: FhDesk) -> u64 {
@@ -150,7 +162,8 @@ priv fn fh_answer(ask: FhAsk) -> FhAnswer needs { FgHost } {
         .Start { folder, programs } => .Place(fg_start(folder, programs.view_of())),
         .Check(folder) => { let why: str = fg_refusal(folder); .Place(if why.is_empty() { .Ok(fg_seen(FgSpot { root: fg_real(folder).1, named: folder.clone() })) } else { .Err(why) }) }
         .List(of) => .List(fg_list(of)),
-        .File { root, named, path, known, of } => .File(match of { .Some(o) => fh_changes(root, named, path, known, o), .None => fh_file(root, named, path, known) }),
+        .File { root, named, path, known, of, keep } => .File(match of { .Some(o) => fh_changes(root, named, path, known, o, keep), .None => match keep { .Some(k) => rx_doc(root, named, path, known, k), .None => fh_file(root, named, path, known) } }),
+        .Copy(want) => .Copy(want.keep.review.clone(), rx_gather(want)),
         .Inside { root, named, path } => { let mark: u64 = 0u64; .Inside(FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark) != NV_IN_OUTSIDE) }
     }
     FhAnswer { page: ask.page, turn: ask.turn, took_ns: dm_elapsed_ns(from, std.sys.Clock.now()), got: move got }
@@ -172,49 +185,59 @@ priv fn fh_page(root: str, path: str) -> PgPage {
 
 priv const FH_UNREAD: str = "The file could not be read"
 
-/// Reads a file and makes the document that shows it, or says why there is none.
-priv fn fh_file(root: str, named: str, path: str, known: u64) -> FhDoc needs { FgSys } {
-    let p: PgPage = fh_page(root, path)
-    let (media, mark, seen): (bool, u64, u64) = (pg_is(p.kind).media, 0u64, 0u64)
+/// Reads a file, unless it still has the mark `known`.
+priv fn fh_look(root: str, named: str, path: str, known: u64) -> FhRead needs { FgSys } {
+    let kind: PgKind = fh_kind(path)
+    let (media, mark, seen): (bool, u64, u64) = (pg_is(kind).media, 0u64, 0u64)
     let there: u64 = FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark)
-    if there == NV_IN_FILE && known != 0u64 && mark == known { return FhDoc { kind: p.kind, mark, same: true } }
+    if there == NV_IN_FILE && known != 0u64 && mark == known { return FhRead { kind, mark, same: true } }
     let data: Vec<u8> = Vec.new<u8>()
     let read: u64 = fh_read(root, named, path, if media { LI_MAX_MEDIA } else { LI_MAX_TEXT }, mut data, mut seen)
-    let none: FhDoc = FhDoc { kind: p.kind, mark: if there == NV_IN_FILE { mark } else { 0u64 } }
+    let none: FhRead = FhRead { kind, mark: if there == NV_IN_FILE { mark } else { 0u64 } }
     match read {
         NV_IN_FILE => {}
-        NV_IN_OUTSIDE => return FhDoc { why: "Outside the folder, not shown", ..none },
-        NV_IN_LARGE => return FhDoc { why: "Too large to show", ..none },
-        _ => return FhDoc { why: FH_UNREAD.clone(), ..none },
+        NV_IN_OUTSIDE => return FhRead { why: "Outside the folder, not shown", ..none },
+        NV_IN_LARGE => return FhRead { why: "Too large to show", ..none },
+        _ => return FhRead { why: FH_UNREAD.clone(), ..none },
     }
-    let kind: str = fh_magic(data.view_of())
     if media {
-        let fits: bool = if p.kind == .Pdf { kind == "pdf" } else { !kind.is_empty() && kind != "pdf" }
-        return if fits { FhDoc { kind: p.kind, mark: seen, data: move data } } else { FhDoc { why: "Not what its name says", ..none } }
+        let is: str = fh_magic(data.view_of())
+        let fits: bool = if kind == .Pdf { is == "pdf" } else { !is.is_empty() && is != "pdf" }
+        return if fits { FhRead { kind, mark: seen, data: move data } } else { FhRead { why: "Not what its name says", ..none } }
     }
     let text: str = try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { .. } => "\u{0}" }
-    if text.contains("\u{0}") { return FhDoc { why: "Not a text file", ..none } }
-    let html: str = if p.kind == .Markdown {
+    if text.contains("\u{0}") { return FhRead { why: "Not a text file", ..none } }
+    FhRead { kind, mark: seen, text }
+}
+
+/// Reads a file and makes the document that shows it, or says why there is none.
+priv fn fh_file(root: str, named: str, path: str, known: u64) -> FhDoc needs { FgSys } {
+    let FhRead { kind, mark, same, why, text, data } = fh_look(root, named, path, known)
+    if same || !why.is_empty() || !data.is_empty() { return FhDoc { kind, mark, same, why, data: move data } }
+    let p: PgPage = fh_page(root, path)
+    let html: str = if kind == .Markdown {
         let made: str = co_fences(mf_page(text))
         vw_with_pictures(made, p.source, fh_pictures(p, named, path, made))
     } else { vw_lines(text, 0u64, 0u64, vw_form(p), p.source) }
-    FhDoc { kind: p.kind, mark: seen, html: li_sealed(pg_dressed(p.kind, html)) }
+    FhDoc { kind, mark, html: li_sealed(pg_dressed(kind, html)) }
 }
 
 /// Makes the document of what changed in a file. One without lines to compare shows itself, and the note says why. What git could
 /// not compare it is not asked again until something else changed: a repository that makes git slow would hold the thread at each
 /// listing.
-priv fn fh_changes(root: str, named: str, path: str, known: u64, of: FcOf) -> FhDoc needs { FgHost } {
+priv fn fh_changes(root: str, named: str, path: str, known: u64, of: FcOf, keep: Option<RxKeep> = .None) -> FhDoc needs { FgHost } {
     let mark: u64 = fc_mark(root, named, path, of)
     if known != 0u64 && mark == known { return FhDoc { kind: .Text, mark, same: true } }
     let FcGot { note, text, patch, .. } = fc_changes(root, named, path, of)
-    let html: str = match patch { .Some(p) => li_sealed(pg_dressed(.Text, fc_html(text, p))), .None => "" }
+    let html: str = match patch { .Some(p) => if keep is .Some(_) { pg_marked(fc_html(text, p)) } else { li_sealed(pg_dressed(.Text, fc_html(text, p))) }, .None => "" }
     let doc: FhDoc = if !html.is_empty() { FhDoc { kind: .Text, html: move html, patch: true } } else {
         let why: str = ft_refusal(of.kind, of.mark)
-        if why.is_empty() { fh_file(root, named, path, 0u64) } else { FhDoc { kind: .Text, why } }
+        // Of a review it is the version that takes notes, unless there is nothing.
+        if keep is .Some(k) && (why.is_empty() || (k.copy is .Some(_))) { rx_doc(root, named, path, 0u64, RxKeep { has: 0u64, ..k.clone() }) }
+        else if why.is_empty() { fh_file(root, named, path, 0u64) } else { FhDoc { kind: .Text, why } }
     }
     if mark == 0u64 { mark = fg_sum([], "${doc.mark} ${note} ${text}") }
-    if known != 0u64 && mark == known { return FhDoc { kind: .Text, mark, same: true } }
+    if known != 0u64 && mark == known { return FhDoc { kind: .Text, mark, same: true, made: doc.made } }
     FhDoc { mark, note, ..doc }
 }
 

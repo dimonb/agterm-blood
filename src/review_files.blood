@@ -1,0 +1,349 @@
+/// The files of a folder under review: a copy of each one that a card or a note is on, in the text that it was written about. As agterm
+/// has it in `ReviewVersions` and `ReviewFiles`.
+///
+/// The page shows a file in a numbered version, which the reader (`folder_hub.blood`) has written to `files/<number>` in the review's own
+/// folder before the page has it. The first note makes that version the review's copy of the file, and from then on the page shows
+/// nothing else of it, whatever became of the file. A version that nothing needs any more goes. The main thread gives the numbers and
+/// decides what stays; it never looks into the folder under review.
+namespace bterm
+
+/// How much the versions of a review may take together.
+priv const RX_ROOM: u64 = 67_108_864u64
+priv const RX_FULL: str = "the review's copies of its files are full (64 MB)"
+
+/// A file as it was at a time.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RxFile {
+    priv path: str,
+    priv version: u64,
+    priv bytes: u64 = 0u64,
+    /// Why there is nothing of it to show, "" for a file that shows. It has no lines then, and nothing on the disk.
+    priv problem: str = "",
+    /// There are pictures beside its text.
+    priv pictures: bool = false,
+}
+
+priv struct RxVersion {
+    priv file: RxFile,
+    /// Of a text; after a restart it is read when it is first needed.
+    priv text: Option<RvText> = .None,
+    /// It was too large for what is left of `RX_ROOM`, so it is not on the disk and takes no note.
+    priv roomy: bool = true,
+    /// A card or a note is on it, and `review.json` says so.
+    priv copy: bool = false,
+    priv saved: bool = false,
+}
+
+priv struct RxFiles {
+    priv all: Vec<RxVersion> = Vec.new<RxVersion>(),
+    /// The one in the page, 0 for none, and the file there.
+    priv shown: u64 = 0u64,
+    priv path: str = "",
+    /// The last number.
+    priv last: u64 = 0u64,
+}
+
+/// What the reader has to know to show or copy a file for a review.
+priv struct RxKeep {
+    priv review: str,
+    /// The review's own folder.
+    priv dir: str,
+    /// The number of a new version, and how much it may take.
+    priv version: u64,
+    priv room: u64,
+    /// The version to show, whatever the file is by now.
+    priv copy: Option<RxFile> = .None,
+    /// The version that the page has, 0 for one that is to be read again.
+    priv has: u64 = 0u64,
+}
+
+/// A version that the reader made.
+priv struct RxMade { priv review: str, priv file: RxFile, priv text: Option<RvText> = .None, priv roomy: bool = true }
+
+/// The files that a script wants copied, for its cards or for a note: each path with who needs it, "" for a note.
+priv struct RxWant { priv folder: str, priv keep: RxKeep, priv files: Vec<(str, str)> }
+
+/// What came of it, and where the folder is.
+priv struct RxGot { priv review: str, priv spot: FgSpot, priv made: Vec<RxMade> }
+
+priv fn rv_folded(r: RvReview) -> bool { r.kind == "folder" }
+
+/// A path as a message has it.
+priv fn rx_named(path: str) -> str { ay_plain(path, 1024u64) }
+
+priv fn rx_media(path: str) -> bool { pg_is(fh_kind(path)).media }
+
+// ---- Which versions there are
+
+priv fn rx_at(f: RxFiles, version: u64) -> Option<u64> { if version == 0u64 { .None } else { f.all.find_index(|v| v.file.version == version) } }
+
+/// The review's copy of a file.
+priv fn rx_copy(f: RxFiles, path: str) -> Option<u64> { f.all.find_index(|v| v.copy && v.file.path == path) }
+
+/// The version that a note is being written on.
+priv fn rx_editing(e: RvEntry) -> u64 { match e.desk.editor { .Some(ed) if ed.on.card.is_empty() => ed.version, _ => 0u64 } }
+
+/// The version that a file has to show in: the copy, or before the first note is saved the one that it is written on.
+priv fn rx_held(e: RvEntry, path: str) -> Option<u64> {
+    if rx_copy(e.files, path) is .Some(n) { return .Some(n) }
+    match rx_at(e.files, rx_editing(e)) { .Some(n) if e.files.all[n].file.path == path => .Some(n), _ => .None }
+}
+
+/// The file on show, and whether its notes can: not while the page still has another text than the one that they are on.
+priv fn rx_shown(e: RvEntry) -> Option<(u64, bool)> {
+    let .Some(n) = rx_at(e.files, e.files.shown) else { return .None }
+    .Some((n, match rx_held(e, e.files.all[n].file.path) { .Some(held) => held == n, .None => true }))
+}
+
+priv fn rx_stays(e: RvEntry, v: RxVersion) -> bool { v.copy || v.saved || v.file.version == rx_editing(e) }
+
+/// What the versions take that stay whatever the page shows, without the version `but`.
+priv fn rx_taken(e: RvEntry, but: u64) -> u64 {
+    let n: u64 = 0u64
+    for v in e.files.all { if v.roomy && v.file.version != but && rx_stays(e, v) { n += v.file.bytes } }
+    n
+}
+
+/// What the reader is told for the file `path` of the open review at `at`. `has` is the version in the page.
+priv fn rx_keep(mut s: RvStore, at: u64, path: str, has: u64) -> RxKeep {
+    s.open[at].files.last += 1u64
+    let e: view RvEntry = s.open[at]
+    RxKeep {
+        review: e.review.id.clone(), dir: rv_folder(s, e.review.id), version: e.files.last, room: RX_ROOM.saturating_sub(rx_taken(e, 0u64)),
+        copy: match rx_held(e, path) { .Some(n) => .Some(e.files.all[n].file.clone()), .None => .None }, has,
+    }
+}
+
+/// Takes in what the reader made. When its review has ended meanwhile, nothing of it stays.
+priv fn rx_take(mut s: RvStore, move made: RxMade) needs { std.sys.Fs } {
+    let RxMade { review, file, text, roomy } = move made
+    let .Some(at) = rv_find(s, review) else {
+        if !s.dir.is_empty() { rx_remove("${rv_folder(s, review)}/files") }
+        return
+    }
+    if rx_at(s.open[at].files, file.version) is .None { s.open[at].files.all.push(RxVersion { file: move file, text: move text, roomy }) }
+}
+
+priv fn rx_remove(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => {} } }
+
+/// Lets go of what nothing needs any more.
+priv fn rx_sweep(mut s: RvStore, at: u64) needs { std.sys.Fs } {
+    let gone: Vec<u64> = Vec.new<u64>()
+    for v in s.open[at].files.all { if v.file.version != s.open[at].files.shown && !rx_stays(s.open[at], v) { gone.push(v.file.version) } }
+    for version in gone {
+        if rx_at(s.open[at].files, version) is .Some(n) { let _ = s.open[at].files.all.try_remove(n) }
+        if !s.dir.is_empty() { rx_remove("${rv_folder(s, s.open[at].review.id)}/files/${version}") }
+    }
+}
+
+/// The page shows the version `version` now, 0 for none.
+priv fn rx_show(mut s: RvStore, at: u64, version: u64) needs { std.sys.Fs } {
+    s.open[at].files.shown = version
+    rx_sweep(mut s, at)
+}
+
+/// The copies as `review.json` has them.
+priv fn rx_copies(f: RxFiles) -> Vec<RxFile> {
+    let out: Vec<RxFile> = Vec.new<RxFile>()
+    for v in f.all { if v.copy { out.push(v.file.clone()) } }
+    out
+}
+
+/// The copies are in `review.json` now, and only those: until then the ones before are not taken from the disk.
+priv fn rx_saved(mut s: RvStore, at: u64) needs { std.sys.Fs } {
+    if s.open[at].files.all.is_empty() { return }
+    for n in 0..s.open[at].files.all.len() { s.open[at].files.all[n].saved = s.open[at].files.all[n].copy }
+    rx_sweep(mut s, at)
+}
+
+/// The copies that an earlier run left, and nothing else in their folder.
+priv fn rx_load(folder: str, files: [RxFile]) -> RxFiles needs { std.sys.Fs } {
+    let out: RxFiles = RxFiles {}
+    for f in files {
+        out.last = std.num.max(out.last, f.version)
+        out.all.push(RxVersion { file: f.clone(), copy: true, saved: true })
+    }
+    for left in try { std.sys.Fs.list("${folder}/files")? } catch { std.sys.IoError { .. } => { return out } } {
+        if !files.any(|f| "${f.version}" == left.name) { rx_remove("${folder}/files/${left.name}") }
+    }
+    out
+}
+
+/// Has the text of the version at `n` in memory, when it has one.
+priv fn rx_has_text(mut s: RvStore, at: u64, n: u64) needs { std.sys.Fs } {
+    let v: view RxVersion = s.open[at].files.all[n]
+    if v.text is .Some(_) || !v.file.problem.is_empty() || rx_media(v.file.path) || s.dir.is_empty() { return }
+    let .Some(text) = rv_read("${rv_folder(s, s.open[at].review.id)}/files/${v.file.version}/content") else { return }
+    s.open[at].files.all[n].text = .Some(rv_text(text, Map.new<str, str>()))
+}
+
+/// Why the version has no place `a`, "" when it has.
+priv fn rx_misplaced(v: RxVersion, a: RvAnchor) -> str {
+    if !a.side.is_empty() { return "side is for a diff" }
+    if a.first == 0u64 && a.last == 0u64 { return "" }
+    if !v.file.problem.is_empty() || rx_media(v.file.path) { return "${rx_named(v.file.path)} has no lines" }
+    let .Some(t) = v.text else { return "the review's copy of ${rx_named(v.file.path)} cannot be read" }
+    rv_misplaced(t, pg_ends_as(v.file.path, .Markdown), RvAnchor { first: a.first, last: a.last })
+}
+
+// ---- Notes
+
+/// `rv_note` in a folder. `version` is the one to copy when nothing holds the file yet.
+priv fn rx_note(mut s: RvStore, at: u64, a: RvAnchor, text: str, version: u64) -> bool needs { std.sys.Fs } fails { RvNo } {
+    if a.path.is_empty() { fail .Refused("a folder needs the path of a file in it") }
+    if !a.side.is_empty() { fail .Refused("side is for a diff") }
+    let kept: str = rv_breaks(text)
+    // Nothing is copied for a note that is none.
+    if rk_blank(kept) && rv_note_at(s.open[at].draft, a).is_empty() { return false }
+    let held: Option<u64> = match rx_held(s.open[at], a.path) { .Some(n) => .Some(n), .None => rx_at(s.open[at].files, version) }
+    let .Some(n) = held else { fail .Refused("the file as it was shown is gone, show it again") }
+    if s.open[at].files.all[n].file.path != a.path { fail .Refused("the file as it was shown is gone, show it again") }
+    rx_has_text(mut s, at, n)
+    let why: str = rx_misplaced(s.open[at].files.all[n], a)
+    if !why.is_empty() { fail .Refused(why) }
+    if kept.len() > RV_NOTE { fail .Refused("text is over ${RV_NOTE / 1024u64} KB") }
+    let d: RvDraft = s.open[at].draft.clone()
+    let changed: bool = rv_put_note(mut d, a, kept, .None)
+    if !s.open[at].files.all[n].copy && !rk_blank(kept) {
+        if !rx_fits(s.open[at], n) { fail .Refused(RX_FULL.clone()) }
+        s.open[at].files.all[n].copy = true
+    }
+    s.open[at].draft = move d
+    for k in 0..s.open[at].files.all.len() {
+        let path: str = s.open[at].files.all[k].file.path.clone()
+        if !s.open[at].draft.notes.any(|x| x.anchor.path == path) && !s.open[at].review.cards.any(|c| c.path == path) { s.open[at].files.all[k].copy = false }
+    }
+    if changed || !s.open[at].unsaved.is_empty() { rv_save(mut s, at) }
+    if !s.open[at].unsaved.is_empty() { fail .NotSaved(s.open[at].unsaved.clone()) }
+    changed
+}
+
+/// Whether the version at `n` can be a copy beside the others.
+priv fn rx_fits(e: RvEntry, n: u64) -> bool {
+    let v: view RxVersion = e.files.all[n]
+    v.roomy && rx_taken(e, v.file.version) + v.file.bytes <= RX_ROOM
+}
+
+/// Whether the user can write at `a` in the version on show, and why not when there is something to say.
+priv fn rx_opens(mut s: RvStore, at: u64, a: RvAnchor) -> Result<u64, str> needs { std.sys.Fs } {
+    let .Some((n, right)) = rx_shown(s.open[at]) else { return .Err("") }
+    if !right || s.open[at].files.all[n].file.path != a.path { return .Err("") }
+    rx_has_text(mut s, at, n)
+    if !rx_misplaced(s.open[at].files.all[n], a).is_empty() { return .Err("") }
+    if !s.open[at].files.all[n].copy && !rx_fits(s.open[at], n) { return .Err(RX_FULL.clone()) }
+    .Ok(s.open[at].files.all[n].file.version)
+}
+
+/// Why a card has no place in the copies, with its id.
+priv fn rx_lost(cards: [RkCard], f: RxFiles) -> str {
+    for c in cards {
+        let .Some(n) = rx_copy(f, c.path) else { return "${c.id}: the review has no copy of ${rx_named(c.path)}" }
+        let why: str = rx_misplaced(f.all[n], rk_at(c))
+        if !why.is_empty() { return "${c.id}: ${why}" }
+    }
+    ""
+}
+
+// ---- What the reader does
+
+/// The version `r` of the file `path` on the disk, with its pictures. What does not fit into the room is not written.
+priv fn rx_write(keep: RxKeep, path: str, r: FhRead, pictures: Map<str, str>) -> Result<RxMade, str> needs { std.sys.Fs } {
+    let file: RxFile = RxFile { path: path.clone(), version: keep.version }
+    if !r.why.is_empty() { return .Ok(RxMade { review: keep.review.clone(), file: RxFile { problem: r.why.clone(), ..file } }) }
+    let beside: str = if pictures.is_empty() { "" } else { std.json.encode(pictures) }
+    let media: bool = pg_is(r.kind).media
+    let text: Option<RvText> = if media { .None } else { .Some(rv_text(r.text, Map.new<str, str>())) }
+    let bytes: u64 = (if text is .Some(t) { t.text.len() } else { r.data.len() }) + beside.len()
+    let made: RxMade = RxMade { review: keep.review.clone(), file: RxFile { bytes, pictures: !pictures.is_empty(), ..file }, text: move text, roomy: bytes <= keep.room }
+    if !made.roomy { return .Ok(move made) }
+    let to: str = "${keep.dir}/files/${keep.version}"
+    try {
+        // Without `files` the review has ended.
+        std.sys.Fs.create_dir_mode(to, 0o700u32)?
+        if made.text is .Some(t) { rv_write("${to}/content", t.text)? } else { rv_write_bytes("${to}/content", r.data.view_of())? }
+        if !beside.is_empty() { rv_write("${to}/pictures.json", beside)? }
+        .Ok(move made)
+    } catch { err => { rx_remove(to); .Err("${rx_named(path)} could not be copied: ${err}") } }
+}
+
+/// A copy as it was read, with its pictures.
+priv fn rx_read(dir: str, file: RxFile) -> (FhRead, Map<str, str>) needs { std.sys.Fs } {
+    let (kind, from): (PgKind, str) = (fh_kind(file.path), "${dir}/files/${file.version}")
+    let lost: str = "The review's copy of the file cannot be read"
+    if !file.problem.is_empty() { return (FhRead { kind, why: file.problem.clone() }, Map.new<str, str>()) }
+    if pg_is(kind).media { return (match rv_read_bytes("${from}/content") { .Some(data) => FhRead { kind, data: move data }, .None => FhRead { kind, why: lost } }, Map.new<str, str>()) }
+    (match rv_read("${from}/content") { .Some(text) => FhRead { kind, text: move text }, .None => FhRead { kind, why: lost } }, if file.pictures { rv_pictures("${from}/pictures.json") } else { Map.new<str, str>() })
+}
+
+/// The pictures of a markdown file as its text is now.
+priv fn rx_pictures(root: str, named: str, path: str, r: FhRead) -> Map<str, str> needs { FgSys } {
+    if r.kind != .Markdown || !r.why.is_empty() { return Map.new<str, str>() }
+    let p: PgPage = fh_page(root, path)
+    fh_pictures(p, named, path, mf_page(r.text))
+}
+
+/// The file `path` of the folder `root` for the page of a review: the version it has to show in, or else a new one of what is there now.
+/// The document is not sealed, as the cards go before it.
+priv fn rx_doc(root: str, named: str, path: str, known: u64, keep: RxKeep) -> FhDoc needs { FgSys, std.sys.Fs } {
+    if keep.copy is .Some(c) {
+        if keep.has == c.version { return FhDoc { kind: fh_kind(path), mark: known, same: true } }
+        let (r, pictures): (FhRead, Map<str, str>) = rx_read(keep.dir, c)
+        return FhDoc { kind: r.kind, html: rx_html(root, path, r, pictures), why: r.why, version: c.version }
+    }
+    let r: FhRead = fh_look(root, named, path, known)
+    if r.same { return FhDoc { kind: r.kind, mark: r.mark, same: true } }
+    let pictures: Map<str, str> = rx_pictures(root, named, path, r)
+    match rx_write(keep, path, r, pictures) {
+        .Ok(made) => FhDoc { kind: r.kind, mark: r.mark, html: rx_html(root, path, r, pictures), why: r.why, version: made.file.version, made: .Some(move made) },
+        .Err(why) => FhDoc { kind: r.kind, mark: r.mark, why },
+    }
+}
+
+/// What shows of a file under its cards.
+priv fn rx_html(root: str, path: str, r: FhRead, pictures: Map<str, str>) -> str {
+    if !r.why.is_empty() { return "" }
+    // With a review in it a patch is one text, see `vw_form`.
+    let p: PgPage = PgPage { review: "-", ..fh_page(root, path) }
+    match r.kind {
+        .Pdf => std.text.join(["<embed class=agv-pdf type=\"application/pdf\" src=\"data:application/pdf;base64,", std.enc.base64_str(r.data.view_of(), .Standard), "\">"], ""),
+        .Image => std.text.join(["<img class=agv-lone alt=\"\" src=\"", vw_address(fh_magic(r.data.view_of())), std.enc.base64_str(r.data.view_of(), .Standard), "\">"], ""),
+        .Markdown => pg_marked(vw_with_pictures(rs_page(rv_text(r.text, Map.new<str, str>())), p.source, pictures)),
+        _ => pg_marked(vw_lines(rv_breaks(r.text), 0u64, 0u64, vw_form(p), p.source)),
+    }
+}
+
+/// Looks at a folder and copies the files in it that a script names. All of them have to be in the folder's tree, git's ignored files too.
+priv fn rx_gather(want: RxWant) -> Result<RxGot, str> needs { FgHost } {
+    let refused: str = fg_refusal(want.folder)
+    if !refused.is_empty() { return .Err(refused) }
+    let spot: FgSpot = fg_seen(FgSpot { root: fg_real(want.folder).1, named: want.folder.clone() })
+    let got: RxGot = RxGot { review: want.keep.review.clone(), spot, made: Vec.new<RxMade>() }
+    if want.files.is_empty() { return .Ok(move got) }
+    let open: Set<str> = Set.new<str>()
+    for (_, path) in want.files { for folder in ft_parents(path) { open.insert(folder.clone()) } }
+    let folders: Vec<str> = Vec.new<str>()
+    for folder in open.items_view() { folders.push(folder.clone()) }
+    let listing: FgListing = match fg_list(FgAsk { root: got.spot.root.clone(), open: move folders, ignored: true, place: got.spot.place.clone() }) { .Ok(l) => move l, .Err(why) => return .Err(why) }
+    let .Some(nodes) = listing.nodes else { return .Err(FG_UNREAD.clone()) }
+    let left: u64 = want.keep.room
+    for (who, path) in want.files {
+        let lead: str = if who.is_empty() { "" } else { "${who}: " }
+        if got.made.any(|m| m.file.path == path) { continue }
+        let node: u64 = if ft_plain(path) { ft_find(nodes, path) } else { 0u64 }
+        if node == 0u64 || nodes.nodes[node].kind == .Folder { return .Err("${lead}no file ${rx_named(path)} in the folder's tree") }
+        let r: FhRead = fh_look(got.spot.root, got.spot.named, path, 0u64)
+        let gone: str = ft_refusal(nodes.nodes[node].kind, nodes.nodes[node].mark)
+        if !gone.is_empty() { r = FhRead { kind: r.kind, why: gone } }
+        let keep: RxKeep = RxKeep { version: want.keep.version + got.made.len(), room: left, ..want.keep.clone() }
+        match rx_write(keep, path, r, rx_pictures(got.spot.root, got.spot.named, path, r)) {
+            .Err(why) => return .Err("${lead}${why}"),
+            .Ok(made) => {
+                if !made.roomy { return .Err("${lead}${RX_FULL}") }
+                left -= made.file.bytes
+                got.made.push(move made)
+            }
+        }
+    }
+    .Ok(move got)
+}
