@@ -23,8 +23,11 @@ from collections import Counter
 WAIT_S = 30
 # Some answers wait for the user: a request that has none by now counts as one without, if the app still answers others.
 LATE_S = 5
+# A run in which fewer commands get a good answer shows little.
+GOOD_LEAST = 130
 ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-TIMES = re.compile(r'"(\w+At|\w+Since|\w*Until|idleMs|ts|now|pid)":-?[0-9.eE+]+')
+TIMES = re.compile(r'"(\w+At|\w+Since|\w*Until|ts|now)":-?([0-9]+)[0-9.eE+]*')
+NUMBERS = re.compile(r'"(idleMs|pid)":[0-9]+')
 # What a shell or the clock may still change is asked again until both say the same, SETTLE_S at most.
 SETTLE_S = 1
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -71,7 +74,8 @@ class App:
         if '"cmd": "session.close"' in line and '"ok":true' in raw and (closed := ID.search(line)):
             self.gone = closed.group()
         said = ID.sub(lambda m: f"<id {self.ids.setdefault(m.group().lower(), len(self.ids))}{'' if m.group().islower() else ' upper'}>", raw)
-        return raw, TIMES.sub(r'"\1":<time>', said.replace(self.home, "<home>"))
+        said = TIMES.sub(lambda m: f'"{m.group(1)}":<{len(m.group(2))} digits>', NUMBERS.sub(r'"\1":<number>', said))
+        return raw, said.replace(self.home, "<home>")
 
     def request(self, cmd, target, args):
         """The line with this app's own ids for `$name` in it."""
@@ -158,8 +162,9 @@ GOOD = {
     "remote.state": (None, {"id": "1", "state": "ok", "text": "{}"}), "remote.run": ("$op", {}), "remote.page": ("$op", {}), "remote.file": ("$op", {"path": "$home/notes.md"}),
     "remote.clear": ("$s0", {"reason": "key", "daemon": "x"}), "catalog.op": ("$op", {}),
 }
-# What has to be there first, and is asked again before every request of the command. What closes comes only before its first one: a new
-# web view for each request once kept the power service of the Mac busy, and with it every program that opens its first.
+# What has to be there first, and is asked again before every request of the command. NONE_OVER comes only
+# before its first one: hundreds of new web views in a short time can keep the power service of the Mac busy, and an app that opens its
+# first one then hangs.
 SPLIT, OVER, PAGE, TEXT = ("session.split", "$s0", {"mode": "on"}), ("session.overlay.open", "$s0", {"command": "exec sleep 100000"}), ("session.overlay.open", "$s0", {"html": "$home/page.html"}), ("session.overlay.open", "$s0", {"textFile": "$home/notes.md"})
 NONE_OVER, PANEL = ("session.overlay.close", "$s0", {}), ("sidebar.panel.open", None, {"html": "$home/page.html"})
 ASK, PICK = ("ask.open", *GOOD["ask.open"]), ("pick.open", *GOOD["pick.open"])
@@ -290,7 +295,9 @@ def main():
     print("no answer yet from either:", "; ".join(waits) or "none")
     print("never answered with a yes:", ", ".join(c for c in commands() if not good[c]))
     print(f"{asked} requests, {len(good)} commands with a good answer, {len(refusals)} different refusals, {len(differ)} answers differ")
-    sys.exit(1 if differ else 0)
+    if len(good) < GOOD_LEAST:
+        print(f"that is too little to show anything: at least {GOOD_LEAST} commands should get a good answer")
+    sys.exit(1 if differ or len(good) < GOOD_LEAST else 0)
 
 
 main()
