@@ -1,7 +1,159 @@
-/// What can be done to a session of another Mac only there: a copy or a companion of it, a new shell in one of its panes,
-/// its scratch terminal. The request goes to its host and what comes of it shows on this Mac's rows. When the host cannot be
-/// asked nothing happens here in its place, and a request without an answer is not sent again. As in agterm.
+/// What can be done to a session of another Mac only there: a new name, its end, a copy or a companion of it, a new shell in one of
+/// its panes, its scratch terminal. The request goes to its host and what comes of it shows on this Mac's rows. When the host cannot
+/// be asked nothing happens here in its place, and a request without an answer is not sent again. As in agterm.
 namespace bterm
+
+/// A `session.terminate` on its way to one or more hosts.
+priv struct RmEnding {
+    priv id: u64,
+    /// The control connection waiting for the answer, 0 when the UI asked.
+    priv conn: u64,
+    priv win_id: u64,
+    /// Hosts that have not answered yet.
+    priv waits: u64,
+    priv closed: Vec<str>,
+    priv failures: Vec<str>,
+    /// The request said `undoable`, and whether all that ended so far can be undone where it ran.
+    priv undoable: bool = false,
+    priv kept: Option<bool> = .None,
+}
+
+/// agterm's own limit.
+priv const RH_NAME_CHARS: u64 = 1024u64
+
+/// Renames an attached session where it runs. An empty name brings back the automatic one.
+priv fn rh_rename(mut app: BtApp, at: CaAt, name: str) -> CaRes needs { std.sys.Env, std.sys.Process } fails { CaNo } {
+    let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { fail .Why("not an attached session") }
+    if far.conn.link != .Connected { fail .Why("the origin of this session is not connected") }
+    if name.char_count() > RH_NAME_CHARS { fail .Why("a session name sent to its origin is limited to ${RH_NAME_CHARS} Unicode code points") }
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    let job: RmJob = rm_job(mut app.agent, .Rename, win_id, far.host, far.session)
+    job.select = false
+    job.row = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    rm_send(mut app.agent, move job, mn_request("session.rename", far.session, [("name", rn_clean(name))]))?
+}
+
+/// The host took the new name, so a name given only here gives way to it.
+priv fn rh_renamed(mut app: BtApp, job: RmJob) {
+    for at in rm_rows(app, job.host, .Some(job.session.clone())) {
+        let name: str = match app.wins[at.0].model.tree.sessions[at.1].far { .Some(f) => f.name.clone(), .None => "" }
+        app.wins[at.0].model.tree.sessions[at.1].name = name
+    }
+}
+
+/// `session.terminate`: ends sessions where they run, one request per host, and closes the local ones.
+priv fn rh_terminate(
+    mut app: BtApp, named: [(u64, str)], undoable: bool, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } fails { CaNo } {
+    let own: Vec<(u64, str)> = Vec.new<(u64, str)>()
+    let hosts: Vec<(str, Vec<str>)> = Vec.new<(str, Vec<str>)>()
+    for n in named {
+        let .Some(at) = ca_there(app, n.0, n.1) else { continue }
+        let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { if !own.contains((n.0, n.1.clone())) { own.push((n.0, n.1.clone())) }; continue }
+        let k: Option<u64> = .None
+        for i in 0..hosts.len() { if hosts[i].0 == far.host { k = .Some(i) } }
+        match k {
+            .Some(i) => { if !hosts[i].1.contains(far.session) { hosts[i].1.push(far.session.clone()) } }
+            .None => hosts.push((far.host.clone(), [far.session.clone()])),
+        }
+    }
+    if hosts.is_empty() { return ca_close(mut app, named, undoable, mux, now_ns) }
+    let id: u64 = app.agent.remote.next
+    app.agent.remote.next += 1u64
+    let ending: RmEnding = RmEnding { id, conn: app.agent.asking, win_id: ca_front_window(app) ?? 0u64, waits: 0u64, closed: Vec.new<str>(), failures: Vec.new<str>(), undoable }
+    if !own.is_empty() {
+        // A companion named with its session is no second one.
+        let roots: u64 = 0u64
+        for n in own { if ca_there(app, n.0, n.1) is .Some(at) && !own.contains((n.0, app.wins[at.wi].model.tree.sessions[at.i].parent.clone())) { roots += 1u64 } }
+        ending.closed = ca_close_all(mut app, own.view_of(), mux, now_ns)
+        if !undoable && roots < 2u64 { rc_end(mut app.agent, ending.closed.view_of(), now_ns) }
+        // The quick terminal's are not kept at all.
+        let kept: Option<u64> = if ending.closed.is_empty() { .None } else { rc_at(app.agent, ending.closed[0u64]) }
+        ending.kept = .Some(if kept is .Some(k) { rc_live(app.agent.recent[k], now_ns) } else { false })
+    }
+    for h in hosts {
+        let job: RmJob = rm_job(mut app.agent, .Terminate { ending: id }, ending.win_id, h.0, "")
+        job.conn = 0u64
+        let line: str = rq("session.terminate", .None, |mut w| {
+            ca_write_strings(mut w, "targets", h.1.view_of())
+            if undoable { w.field_bool("undoable", true) }
+        })
+        match try rm_send(mut app.agent, move job, line) { .Ok(_) => { ending.waits += 1u64 }, .Err(no) => ending.failures.push(ca_why(no)) }
+    }
+    if ending.waits == 0u64 { return rh_ending_result(ending)? }
+    let waited: bool = ending.conn != 0u64
+    app.agent.remote.endings.push(move ending)
+    if waited { .Later } else { .Done }
+}
+
+priv fn rh_ending_result(e: RmEnding) -> CaRes fails { CaNo } {
+    if !e.failures.is_empty() {
+        let done: str = if e.closed.is_empty() { "" } else { "; closed ${std.text.join(e.closed, ", ")}" }
+        fail .Why("${std.text.join(e.failures, "; ")}${done}")
+    }
+    .Result(ca_object(|mut w| {
+        w.field_u64("affected", e.closed.len())
+        ca_write_strings(mut w, "closed", e.closed.view_of())
+        // Without an `undoID`, as in agterm: the hosts have their own.
+        if e.undoable && e.kept is .Some(kept) { w.field_bool("undoable", kept) }
+    }))
+}
+
+/// One host answered `session.terminate`. `sure` when it was the host that said `why`: without its answer
+/// nobody knows whether the sessions ended, so nothing closes here and nothing is sent again.
+priv fn rh_ended(
+    mut app: BtApp, ending: u64, host: str, root: std.json.DocNode, why: str, sure: bool, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let k: Option<u64> = .None
+    for i in 0..app.agent.remote.endings.len() { if app.agent.remote.endings[i].id == ending { k = .Some(i) } }
+    let .Some(i) = k else { return }
+    if why.is_empty() {
+        let (ended, kept): (Vec<str>, bool) = if root.get("result") is .Some(r) { (ca_strings(r, "closed"), ca_bool(r, "undoable")) } else { (Vec.new<str>(), false) }
+        app.agent.remote.endings[i].kept = .Some((app.agent.remote.endings[i].kept ?? true) && kept)
+        for id in rh_close_rows(mut app, host, ended.view_of(), mux, now_ns) { app.agent.remote.endings[i].closed.push(id.clone()) }
+    } else {
+        app.agent.remote.endings[i].failures.push(if sure { "${host}: ${why}" } else { "${host} did not confirm the terminate: ${why}" })
+    }
+    app.agent.remote.endings[i].waits -= 1u64
+    if app.agent.remote.endings[i].waits > 0u64 { return }
+    let .Some(all) = app.agent.remote.endings.try_remove(i) else { return }
+    let res: CaRes = ca_answer(try rh_ending_result(all))
+    if all.conn != 0u64 { app.agent.remote.replies.push((all.conn, ca_line(res))) }
+    else if res is .Fail(e) { bt_set_toast(mut app, all.win_id, e, now_ns) }
+}
+
+/// Closes the rows of sessions their host ended, and no others. A remote window follows its host's listing instead.
+/// They do not go to the closed sessions: there is nothing left to attach.
+priv fn rh_close_rows(
+    mut app: BtApp, host: str, ended: [str], mux: view BtMux, now_ns: u64,
+) -> Vec<str> needs { BtHost } {
+    let (rows, ids): (Vec<(u64, TabId)>, Vec<str>) = (Vec.new<(u64, TabId)>(), Vec.new<str>())
+    for at in rm_rows(app, host, .None) {
+        let m: view BtWinModel = app.wins[at.0].model
+        let s: view TrSession = m.tree.sessions[at.1]
+        if m.tree.mirror is .Some(_) || !(s.far is .Some(f) && ended.any(|e| e == f.session)) { continue }
+        rows.push((m.win_id, s.tab))
+        ids.push(s.id.clone())
+    }
+    let closed: Vec<(u64, TabId)> = rm_close_tabs(mut app, rows.view_of(), mux, now_ns)
+    let out: Vec<str> = Vec.new<str>()
+    for k in 0..rows.len() { if closed.contains(rows[k]) { out.push(ids[k].clone()) } }
+    out
+}
+
+/// What `session.remote.new` cannot do, in agterm's words; "" when there is no such thing in the request.
+priv fn rh_new_refusal(target: Option<str>, args: std.json.DocNode) -> str {
+    if target is .Some(_) || rf_any(args, ["targets", "createWorkspace", "after", "before", "parent"]) {
+        return "a remote session takes no target or placement: it lands in the window's current workspace"
+    }
+    if rf_any(args, ["wait", "name", "tint", "tintOn"]) { return "a remote session takes no --wait, --name or tint" }
+    if rf_any(args, ["opID"]) { return "a remote session takes no operation id" }
+    if ca_str(args, "workspaceName") is .Some(name) {
+        if rn_clean(name).is_empty() { return "workspace name must not be blank" }
+        if rf_any(args, ["workspace"]) { return "use either --workspace or --workspace-name, not both" }
+    }
+    ""
+}
 
 /// The row and its host when `cmd` is one that goes to it.
 priv fn og_row(app: BtApp, cmd: str, target: str, args: std.json.DocNode) -> Option<(CaAt, TrFar)> {

@@ -1,0 +1,226 @@
+/// `__attach`, started on the host by ssh: it shows a kept shell in ssh's terminal. What its end tells this Mac is here too.
+namespace bterm
+
+priv fn fr_size() -> Option<std.bytes.Bytes> needs { NvSys } {
+    let raw: u64 = NvSys.tty_size()
+    let (cols, rows) = (raw & 0xFFFFu64, (raw >> 16u64) & 0xFFFFu64)
+    if cols == 0u64 || rows == 0u64 { return .None }
+    let pixels: vt.PixelSize = vt.PixelSize { width: ((raw >> 32u64) & 0xFFFFu64).to_u32(), height: ((raw >> 48u64) & 0xFFFFu64).to_u32() }
+    .Some(hd_size_payload(vt.GridSize { rows, cols }, .Some(pixels)))
+}
+
+/// How the pane is attached to the shell `name`: it takes the lead when somebody here just asked for it, and else wants
+/// back only what it had. The program of an overlay is not there yet.
+priv fn fr_attach_words(t: TrTree, pane: PaneId, name: str) -> Vec<str> {
+    if rm_run(t, pane) is .Some(r) { return ["__run", r.id.clone(), "${r.offer}", tr_holder(t, pane)] }
+    ["__attach", name.clone(), if rh_retry_of(t, pane).lead { "claim" } else { "back" }, tr_holder(t, pane)]
+}
+
+/// Input on its way to a holder, with the start of a claim that has not ended (see `le_claim`).
+priv struct FrTyped {
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv since_ns: u64 = 0u64,
+    /// The terminal here was told that it follows, and may send a claim until then even if it leads again.
+    priv follows: bool = false,
+    priv until_ns: u64 = 0u64,
+}
+
+/// How long the start of a claim waits for its rest, where it may be a key.
+priv const FR_CLAIM_NS: u64 = 100_000_000u64
+
+/// For how long after it got the lead a claim of this terminal can still come.
+priv const FR_LATE_NS: u64 = 10_000_000_000u64
+
+/// Passes on what was typed, and `claim` as what it means: the program must never see it. It may come in pieces. Three bytes
+/// are enough to wait for more; fewer can be a key, and wait only where a claim is to be expected.
+priv fn fr_typed(mut t: FrTyped, mut tx: std.bytes.Bytes, data: [u8], claim: str, now_ns: u64) {
+    let all: std.bytes.Bytes = std.mem.replace(mut t.tail, std.bytes.Bytes.new())
+    all.push_bytes(data)
+    let (mark, n): ([u8], u64) = (std.bytes.of_str(claim), all.len())
+    let from: u64 = 0u64
+    let at: u64 = 0u64
+    while !claim.is_empty() && at < n {
+        if all.view_of()[at] != mark[0u64] { at += 1u64; continue }
+        let len: u64 = std.num.min(mark.len(), n - at)
+        if !std.bytes.eq(all.view_of()[at..at + len], mark[0u64..len]) { at += 1u64; continue }
+        if len < mark.len() {
+            if len < 3u64 && !t.follows && now_ns >= t.until_ns { break }
+            t.tail.push_bytes(all.view_of()[at..n])
+            t.since_ns = now_ns
+            n = at
+            break
+        }
+        if at > from { hd_put(mut tx, HD_INPUT, all.view_of()[from..at]) }
+        hd_put(mut tx, HD_CLAIM, [])
+        at += len
+        from = at
+    }
+    if n > from { hd_put(mut tx, HD_INPUT, all.view_of()[from..n]) }
+}
+
+/// What waited in vain for the rest of a claim was typed. While this terminal follows, nobody types here, and while a claim
+/// can still come, three bytes of one are taken for one.
+priv fn fr_typed_late(mut t: FrTyped, mut tx: std.bytes.Bytes, now_ns: u64) {
+    if t.tail.len() == 0u64 || t.follows || (t.tail.len() >= 3u64 && now_ns < t.until_ns) || dm_elapsed_ns(t.since_ns, now_ns) < FR_CLAIM_NS { return }
+    hd_put(mut tx, HD_INPUT, t.tail.view_of())
+    t.tail.clear()
+}
+
+/// Where the program's output stands: outside, after an ESC, or in an OSC, with how much of each private mark was just read.
+@derive(Copy)
+priv struct FrHeard {
+    priv state: u8 = 0u8,
+    priv role: u64 = 0u64,
+    priv noted: u64 = 0u64,
+}
+
+/// Where to break the marks that only `__attach` may write, for the program printed one: its last letter goes. The bytes
+/// before may be on the screen already, so a mark that comes in pieces is broken as well. Counts what the terminal's parser
+/// counts: it skips control characters in an OSC.
+priv fn fr_heard(mut h: FrHeard, data: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let (role, noted): ([u8], [u8]) = (std.bytes.of_str(LE_MARK), std.bytes.of_str(TA_MARK))
+    let at: u64 = 0u64
+    while at < data.len() {
+        if h.state == 0u8 {
+            at = std.bytes.find_byte(data, at, data.len(), 0x1Bu8)
+            if at < data.len() { h.state = 1u8 }
+            at += 1u64
+            continue
+        }
+        let c: u8 = data[at]
+        if c == 0x1Bu8 { h.state = 1u8 }
+        else if c == 0x18u8 || c == 0x1Au8 || (c == 0x07u8 && h.state == 2u8) { h.state = 0u8 }
+        else if c < 0x20u8 || c == 0x7Fu8 {}
+        else if h.state == 1u8 { h = FrHeard { state: if c == ']' { 2u8 } else { 0u8 } } }
+        else {
+            // The start of either mark comes only once in it, so no other one can hide in a broken one.
+            let now: FrHeard = FrHeard {
+                role: if c == role[h.role] { h.role + 1u64 } else if c == role[0u64] { 1u64 } else { 0u64 },
+                noted: if c == noted[h.noted] { h.noted + 1u64 } else if c == noted[0u64] { 1u64 } else { 0u64 }, ..h
+            }
+            // The terminal still has the letters before this one, so a second last letter would complete the mark as well.
+            if now.role == role.len() || now.noted == noted.len() { out.push(at) } else { h = now }
+        }
+        at += 1u64
+    }
+    out
+}
+
+/// One `__attach`: what it knows of the shell and of the terminal it runs in.
+priv struct FrAttach {
+    /// The pane it is there for.
+    priv who: str,
+    priv typed: FrTyped = FrTyped {},
+    priv heard: FrHeard = FrHeard {},
+    /// The program ended.
+    priv ended: bool = false,
+    /// Another holder takes the place of this one.
+    priv again: bool = false,
+    priv numbered: bool = false,
+    /// It asked only for what it had, and has heard no role: what is pressed meanwhile becomes a claim after the first.
+    priv back: bool = false,
+    /// How the program ended.
+    priv exit: Option<pty.ExitStatus> = .None,
+}
+
+/// What a frame of the holder puts on the terminal here. The program's output has no private mark in it, those are ours.
+priv fn fr_frame(mut a: FrAttach, kind: u8, data: [u8], now_ns: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match kind {
+        HD_OUTPUT => {
+            let from: u64 = 0u64
+            for at in fr_heard(mut a.heard, data) { out.push_bytes(data[from..at]); from = at + 1u64 }
+            out.push_bytes(data[from..data.len()])
+        }
+        HD_COPIED => out.push_str(cp_osc("c", data, "\x07")),
+        HD_NOTED => {
+            a.numbered = true
+            if ta_parse(std.text.from_utf8_lossy(data)) is .Some((born, last)) { out.push_str(ta_mark(born, last)) }
+        }
+        HD_ROLE => if data.len() > 0u64 {
+            let leads: bool = data[0u64] == HD_LEADS
+            // Only a terminal that followed, or was covered until now, can send a claim that comes late.
+            if leads && (a.typed.follows || a.back) { a.typed.until_ns = now_ns + FR_LATE_NS }
+            a.typed.follows = !leads
+            a.back = false
+            out.push_str(le_mark(a.who, leads))
+        },
+        HD_EXIT => { a.ended = true; a.exit = .Some(hd_parse_exit(data)) }
+        HD_AGAIN => { a.again = true }
+        _ => {}
+    }
+    out
+}
+
+/// `__attach NAME back|claim WHO`: this terminal becomes a window onto the kept shell, as the pane `WHO`. 0 when the shell
+/// ended, 3 when there is none by that name, and 4 when the holder let it go and the shell may live, or another takes its
+/// place.
+priv fn fr_attach_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.len() < 3u64 || !kp_is_name(words[0u64]) { return 2u8 }
+    let path: str = kp_socket(fr_state_dir(), words[0u64])
+    let .Some(fd) = kp_connect(path) else { return RM_EXIT_GONE.to_u8() }
+    let wire: HdWire = hd_wire(move fd)
+    let holder: KpHolder = kp_holder(wire.raw)
+    let claims: bool = words[1u64] == "claim"
+    let a: FrAttach = FrAttach { who: words[2u64].clone(), back: !claims }
+    let done: bool = fr_show(mut wire, mut a, if claims { HD_CLAIMS } else { HD_BACK }, if claims { 0u8 } else { HD_LIVING })
+    let HdWire { fd: open, .. } = move wire
+    std.os.close_quiet(move open)
+    let _ = NvSys.tty_raw(0u64)
+    // A holder from before the numbers cannot say that another one takes its place: the next try finds out.
+    if !done && (a.again || !a.numbered || kp_outlives(path, holder)) { RM_EXIT_LET_GO.to_u8() } else { 0u8 }
+}
+
+/// Makes this terminal a window onto the holder at `wire` until one of them ends, with the wish and the `how` of its hello.
+/// `false` when the holder went without a word. The terminal stays raw.
+priv fn fr_show(mut wire: HdWire, mut a: FrAttach, wish: u8, how: u8) -> bool needs { NvSys, std.os.Libc, std.sys.Clock } {
+    let _ = NvSys.tty_raw(1u64)
+    let seen: u64 = NvSys.tty_size()
+    let hello: std.bytes.Bytes = fr_size() ?? hd_size_payload(vt.GridSize { rows: 24u64, cols: 80u64 }, .None)
+    let first: std.bytes.Bytes = hd_hello_payload(move hello, HD_TAKES_OSC, how)
+    hd_put(mut wire.tx, HD_HELLO, hd_wish_payload(move first, wish, a.who).view_of())
+    let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
+    let done: bool = false
+    while !done && !wire.gone {
+        hd_flush(mut wire)
+        // A holder that takes no more keys may have left its last words, so only the reading says that it is gone.
+        if wire.gone {
+            wire.gone = false
+            wire.tx.clear()
+            wire.tx_off = 0u64
+        }
+        let ready: u64 = NvSys.wait_two(wire.raw, if hd_backlog(wire) > 0u64 { 1u64 } else { 0u64 }, if a.typed.tail.len() > 0u64 && !a.typed.follows { 50i32 } else { 1_000i32 })
+        fr_typed_late(mut a.typed, mut wire.tx, std.sys.Clock.now())
+        let size: u64 = NvSys.tty_size()
+        if size != seen {
+            seen = size
+            if fr_size() is .Some(p) { hd_put(mut wire.tx, HD_SIZE, p.view_of()) }
+        }
+        if ready & 1u64 != 0u64 {
+            let got: Result<i64, std.os.Errno> = try std.os.Libc.read(0i32, mut std.buf.slice_u8_mut(mut chunk, 0u64, HD_CHUNK))
+            match got {
+                .Ok(n) => { if n <= 0i64 { done = true } else { fr_typed(mut a.typed, mut wire.tx, std.buf.slice_u8(chunk, 0u64, n.to_u64()), le_claim(a.who), std.sys.Clock.now()) } }
+                .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { done = true } }
+            }
+        }
+        if ready & 2u64 != 0u64 { let _ = hd_recv(mut wire) }
+        while hd_frame(wire.rx.view_of(), wire.rx_off) is .Some(f) {
+            if f.kind == 0u8 { wire.gone = true }
+            let out: std.bytes.Bytes = fr_frame(mut a, f.kind, wire.rx.view_of()[f.start..f.end], std.sys.Clock.now())
+            if out.len() > 0u64 && !fr_write(1i32, out.view_of()) { done = true }
+            hd_take(mut wire, f.end)
+            if wire.gone { break }
+        }
+        // Only `__run` watches for the end of its connection; that of an `__attach` ends it at once.
+        if a.ended || NvSys.term_asked() != 0u64 { done = true }
+    }
+    done
+}
+
+/// Exit status of `__attach` when there is no such shell, when the holder let it go and the shell may live, and of ssh
+/// when its connection is lost.
+priv const RM_EXIT_GONE: u32 = 3u32
+
+priv const RM_EXIT_LET_GO: u32 = 4u32
+priv const RM_EXIT_LOST: u32 = 255u32

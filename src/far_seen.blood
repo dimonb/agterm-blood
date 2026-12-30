@@ -1,0 +1,120 @@
+/// That a status or a badge of another Mac's session was seen here, which its host is told, and what is typed there.
+namespace bterm
+
+/// Leaves a request about a row for `rm_tick`, where it goes to the row's host.
+priv fn rh_ask(mut app: BtApp, wi: u64, si: u64, reason: str, daemon: str) {
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    mi_todo(mut app, wi, "remote.clear", id, [("reason", reason.clone()), ("daemon", daemon.clone())])
+}
+
+/// Typing in an attached pane, told to the host when it may end the status there: the host's own setting decides which
+/// key does. Once for a status, and Return once more after another key.
+priv fn rh_typed(mut app: BtApp, wi: u64, si: u64, pane: PaneId, typed: TrTyped) {
+    let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
+    let daemon: str = tr_pane_far(app.wins[wi].model.tree.sessions[si], pane)
+    // The host's status counts also while the row shows one set on this Mac.
+    if daemon.is_empty() || far.conn.link != .Connected || (far.said is .Idle) || far.hushed || rh_quiet(app, far.host) { return }
+    let running: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) { .Some(pi) => app.wins[wi].model.panes[pi].running, .None => false }
+    if !running { return }
+    if typed == .Interrupt { if far.cut_told { return } }
+    else if (if typed == .Submit { far.submit_told } else { far.typed_told }) || far.said_pane != daemon || !tr_typed_ends(far.said, typed, .FirstKey) { return }
+    // The same word about a pane waits for the first, however often the host reports meanwhile.
+    let word: RmWord = match typed { .Other => .Key, .Submit => .Submit, .Interrupt => .Interrupt }
+    if rm_under_way(app.agent, far, |k| if k is .Told { word: w, daemon: d } { d == daemon && (w == word || (word == .Key && w == .Submit)) } else { false }) { return }
+    rm_know(mut app.wins[wi].model.tree.sessions[si], |mut f| { match typed {
+        .Interrupt => { f.cut_told = true }
+        .Submit => { f.typed_told = true; f.submit_told = true }
+        .Other => { f.typed_told = true }
+    } })
+    rh_ask(mut app, wi, si, rm_word_name(word), daemon)
+}
+
+/// The user looks at the row: its badge on the host has been seen too.
+priv fn rh_seen(mut app: BtApp, wi: u64, si: u64) {
+    let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
+    if far.conn.link != .Connected || far.unseen <= far.seen_told || rh_quiet(app, far.host) { return }
+    // One at a time; the next one brings the latest count.
+    if rm_under_way(app.agent, far, |k| k is .Told { word: .Viewed, .. }) { return }
+    rm_know(mut app.wins[wi].model.tree.sessions[si], |mut f| { f.seen_told = f.unseen })
+    rh_ask(mut app, wi, si, rm_word_name(.Viewed), "")
+}
+
+/// The row shows its host's status, which names no pane here, and not one set on this Mac.
+priv fn rh_shown(s: TrSession) -> bool { (s.far is .Some(_)) && !(s.mark.status is .Idle) && s.mark.pane is .None }
+
+/// Whether the host's status is from that pane, or of the whole session, which names none.
+priv fn rh_owns(s: TrSession, pane: PaneId) -> bool {
+    let .Some(far) = s.far else { return false }
+    let daemon: str = tr_pane_far(s, pane)
+    !daemon.is_empty() && (far.said_pane.is_empty() || far.said_pane == daemon)
+}
+
+/// The host's status goes off the row, by `word`, before the host itself ends it.
+priv fn rh_hush(mut app: BtApp, wi: u64, si: u64, word: RmWord) {
+    let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+    if !(s.far is .Some(f) && f.conn.link == .Connected && rh_shown(s)) { return }
+    rm_know(mut app.wins[wi].model.tree.sessions[si], |mut f| { f.hushed = true })
+    rh_ask(mut app, wi, si, rm_word_name(word), "")
+}
+
+/// Selecting the row is about to end a status that goes when it is seen.
+priv fn rh_visited(mut app: BtApp, wi: u64, si: u64) { rh_hush(mut app, wi, si, .Select) }
+
+/// The row's status is about to be cleared by hand or by a script.
+priv fn rh_cleared(mut app: BtApp, at: CaAt) { rh_hush(mut app, at.wi, at.i, .Manual) }
+
+/// `remote.clear`: on an attached row it goes on to the host, and there the reason ends what it ends by that
+/// Mac's own rules, since the status may be another one by now.
+priv fn rh_clear(
+    mut app: BtApp, target: str, args: std.json.DocNode,
+) -> CaRes needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { CaNo } {
+    let at: CaAt = ca_resolve(app, false, target, .None)?
+    let reason: str = ca_str(args, "reason") ?? ""
+    let daemon: str = ca_str(args, "daemon") ?? ""
+    if app.wins[at.wi].model.tree.sessions[at.i].far.clone() is .Some(far) {
+        if reason == "split" { ec_tell_split(mut app, at.wi, at.i); return .Done }
+        let .Some(word) = rm_word(reason) else { fail .Why("invalid reason: ${reason}") }
+        if far.conn.link != .Connected || (word != .Manual && rh_quiet(app, far.host)) {
+            rh_told(mut app, far.host, far.session, word)
+            rh_untold(mut app, far.host, far.session)
+            return .Done
+        }
+        let line: str = match word {
+            .Manual => mn_request("session.status", far.session, [("status", "idle")]),
+            .Viewed => mn_request("session.seen", far.session, []),
+            _ => mn_request("remote.clear", far.session, [("reason", reason.clone()), ("daemon", daemon.clone())]),
+        }
+        let win_id: u64 = app.wins[at.wi].model.win_id
+        let job: RmJob = rm_job(mut app.agent, .Told { word, daemon: daemon.clone() }, win_id, far.host, far.session)
+        // Nobody waits for it.
+        job.conn = 0u64
+        let res: Result<CaRes, CaNo> = try rm_send(mut app.agent, move job, line)
+        if res is .Err(_) {
+            rh_told(mut app, far.host, far.session, word)
+            rh_untold(mut app, far.host, far.session)
+        }
+        return res?
+    }
+    let typed: TrTyped = match rm_word(reason) {
+        .Some(.Select) => {
+            if app.wins[at.wi].model.tree.sessions[at.i].mark.auto_reset { bt_end_mark(mut app, at.wi, at.i) }
+            return .Done
+        }
+        .Some(.Key) => .Other,
+        .Some(.Submit) => .Submit,
+        .Some(.Interrupt) => .Interrupt,
+        _ => fail .Why("invalid reason: ${reason}"),
+    }
+    let .Some(k) = tr_pane_held(app.wins[at.wi].model.tree.sessions[at.i], daemon) else { fail .Why("no such pane") }
+    let pane: PaneId = app.wins[at.wi].model.tree.sessions[at.i].panes[k].pane
+    bt_typed(mut app, at.wi, pane, typed)
+    .Done
+}
+
+/// The host answered what took its status off the row, or nobody will: one it still has may show there again.
+priv fn rh_told(mut app: BtApp, host: str, session: str, word: RmWord) {
+    if word == .Manual || word == .Select { rm_edit(mut app, host, .Some(session.clone()), |mut far| { far.hushed = false }) }
+}
+
+/// The word about typing did not get to the host, so a key after its next report may send another.
+priv fn rh_untold(mut app: BtApp, host: str, session: str) { rm_edit(mut app, host, .Some(session.clone()), |mut far| { far.tell_again = true }) }

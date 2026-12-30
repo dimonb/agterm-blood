@@ -1,0 +1,175 @@
+/// The menu and the picker that attach a session of another Mac.
+namespace bterm
+
+/// Picker ids of this file's own dialogs.
+priv const RM_PICK_HOST: str = "remote-host:"
+
+priv const RM_PICK_SESSION: str = "remote-session:"
+
+/// `remotes.conf`: a destination per line, then an optional label.
+priv fn rm_parse_hosts(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    for raw in text.split("\n") {
+        let line: str = std.text.replace(raw, "\t", " ").trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let cut: u64 = line.find(" ") ?? line.len()
+        let host: str = line[0u64..cut].clone()
+        if !fr_host_ok(host) { continue }
+        let label: str = line[cut..line.len()].trim().clone()
+        out.push((host.clone(), if label.is_empty() { host } else { label }))
+    }
+    out
+}
+
+/// Whether the destination names this Mac, by name only: ssh aliases are not resolved.
+priv fn rm_is_self(host: str, own: str) -> bool {
+    let at: u64 = host.find("@") ?? host.len()
+    let name: str = std.text.ascii_lower_str(if at < host.len() { host[at + 1u64..host.len()].clone() } else { host.clone() })
+    let me: str = std.text.ascii_lower_str(own)
+    name == "localhost" || (!me.is_empty() && (name == me || "${name}.local" == me || name == "${me}.local"))
+}
+
+priv fn rm_hosts(agent: BtAgent) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let dir: str = cd_dir(agent)
+    if dir.is_empty() { return Vec.new<(str, str)>() }
+    let notes: Vec<KfNote> = Vec.new<KfNote>()
+    rm_parse_hosts(jb_read("${dir}/remotes.conf", mut notes))
+}
+
+/// The File menu's way in: pick a host, then for an attach one of its sessions.
+priv fn rm_menu(
+    mut app: BtApp, win_id: u64, mode: str, host: str, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } fails { CaNo } {
+    let one: str = host.clone()
+    if one.is_empty() {
+        let own: str = bt_local_hostname()
+        let items: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
+        for h in rm_hosts(app.agent) { if !rm_is_self(h.0, own) { items.push((h.0.clone(), h.1.clone(), if h.0 == h.1 { "" } else { h.0.clone() })) } }
+        if items.is_empty() { fail .Why("no hosts in ${cd_dir(app.agent)}/remotes.conf") }
+        if items.len() > 1u64 { return rm_offer(mut app, win_id, "${RM_PICK_HOST}${mode}", if mode == "new" { "New session on" } else if mode == "window" { "Open a window of" } else { "Attach from" }, items.view_of(), mux, now_ns)? }
+        one = items[0u64].0.clone()
+    }
+    if mode == "window" { return ca_do(mut app, mn_request("window.remote.open", "", [("host", one)]), mux, now_ns)? }
+    if mode == "new" { return ca_do(mut app, mn_request("session.remote.new", "", [("host", one)]), mux, now_ns)? }
+    let job: RmJob = rm_job(mut app.agent, .Choose, win_id, one, "")
+    job.attention = mode == "attention"
+    let sent: CaRes = rm_send(mut app.agent, move job, RM_LIST)?
+    bt_set_toast(mut app, win_id, "Asking ${one} for its sessions…", now_ns)
+    sent
+}
+
+/// A row of one of this file's pickers.
+priv struct RmItem {
+    priv id: str,
+    priv label: str,
+    priv detail: str = "",
+    priv mark: TrMark = TrMark {},
+}
+
+/// Opens the app's picker for this file. Items are id, label, detail.
+priv fn rm_offer(
+    mut app: BtApp, win_id: u64, id: str, prompt: str, items: [(str, str, str)], mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } fails { CaNo } {
+    let rows: Vec<RmItem> = Vec.new<RmItem>()
+    for i in items { rows.push(RmItem { id: i.0.clone(), label: i.1.clone(), detail: i.2.clone() }) }
+    rm_offer_rows(mut app, win_id, id, prompt, rows.view_of(), mux, now_ns)?
+}
+
+priv fn rm_offer_rows(
+    mut app: BtApp, win_id: u64, id: str, prompt: str, items: [RmItem], mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } fails { CaNo } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { fail .Why("no such window") }
+    let window: str = app.wins[wi].model.uuid.clone()
+    let line: str = rq("pick.open", .None, |mut w| {
+        w.field_str("window", window)
+        w.field_str("prompt", prompt)
+        w.key("items")
+        w.begin_array()
+        for i in items {
+            w.begin_object()
+            w.field_str("id", i.id)
+            // Names of another Mac may hold control characters, which a script's rows are refused for.
+            w.field_str("label", dm_sanitize_line_bounded(i.label, PK_TEXT_MAX, false))
+            if !i.detail.is_empty() { w.field_str("subtitle", dm_sanitize_line_bounded(i.detail, PK_TEXT_MAX, false)) }
+            if !(i.mark.status is .Idle) {
+                w.field_str("status", tr_status_name(i.mark.status))
+                if i.mark.color is .Some(c) { w.field_str("statusColor", sb_hex(c)) }
+                if i.mark.shape is .Some(k) { w.field_str("statusShape", TR_SHAPES[k].0) }
+            }
+            w.end_object()
+        }
+        w.end_array()
+    })
+    let shown: CaRes = ca_do(mut app, line, mux, now_ns)?
+    if shown is .Id(_) { pl_change(mut app.wins[wi].model, |mut l| { if l.of is .Caller(p) { l.of = .Caller(BtPick { id: id.clone(), ..p.clone() }) } }) }
+    shown
+}
+
+/// What the picker shows of a host's listing: every session, or with `attention` those that have a status, the most urgent
+/// first and else in the host's order. The id is that of the session after a `g`, or after an `s` for a companion, which
+/// comes alone. A companion that is a page has no row: it is attached under its parent's.
+priv fn rm_choices(list: std.json.DocNode, attention: bool) -> Vec<RmItem> {
+    // A companion's parent may have no row of its own here.
+    let names: Map<str, str> = Map.new<str, str>()
+    for i in 0..list.len() { if list.at(i) is .Some(s) { names.insert(ca_str(s, "id") ?? "", rm_line(s, "name")) } }
+    let out: Vec<RmItem> = Vec.new<RmItem>()
+    let seen: Set<str> = Set.new<str>()
+    for i in 0..list.len() {
+        let .Some(s) = list.at(i) else { continue }
+        let (id, parent, mark): (str, str, TrMark) = (ca_str(s, "id") ?? "", ca_str(s, "parent") ?? "", ec_mark(s))
+        if (!parent.is_empty() && ca_str(s, "content") is .Some(_)) || (attention && (mark.status is .Idle)) || !seen.insert(id.clone()) { continue }
+        let name: str = rm_line(s, "name")
+        if name.is_empty() { name = ch_truncate_utf8(id, 8u64) }
+        if !parent.is_empty() && names.get_view(parent) is .Some(up) && !up.is_empty() { name = "${up} › ${name}" }
+        out.push(RmItem { id: "${if parent.is_empty() { "g" } else { "s" }}${id}", label: name, detail: rm_detail(s), mark })
+    }
+    if !attention { return out }
+    let ranked: Vec<RmItem> = Vec.new<RmItem>()
+    for rank in 0u64..3u64 { for o in out { if tr_status_rank(o.mark.status) == rank { ranked.push(o.clone()) } } }
+    ranked
+}
+
+/// The second line of a session's row: where it is, its context, its folder and what runs in it.
+priv fn rm_detail(e: std.json.DocNode) -> str {
+    // A window that was never named has no name.
+    let (window, workspace): (str, str) = (rm_line(e, "windowName"), if ca_bool(e, "workspaceRoot") { "" } else { rm_line(e, "workspaceName") })
+    let programs: Vec<str> = Vec.new<str>()
+    if e.get("panes") is .Some(panes) {
+        for k in 0..std.num.min(panes.len(), 2u64) {
+            let .Some(p) = panes.at(k) else { continue }
+            let argv: Vec<str> = ca_strings(p, "foreground")
+            if !argv.is_empty() { programs.push(dm_sanitize_line_bounded(rp_base(argv[0u64]), 64u64, true)) }
+        }
+    }
+    let parts: Vec<str> = [
+        if window.is_empty() || workspace.is_empty() { "${window}${workspace}" } else { "${window}/${workspace}" },
+        rm_line(e, "context"), rm_line(e, "cwd"), std.text.join(programs.filter(|p| !p.is_empty()), " | "),
+    ]
+    std.text.join(parts.filter(|p| !p.is_empty()), "  ·  ")
+}
+
+/// Takes the answer of one of this file's pickers. `false` when it was someone else's.
+priv fn rm_picked(mut app: BtApp, wi: u64, id: str, said: PkSaid) -> bool {
+    let win_id: u64 = app.wins[wi].model.win_id
+    let window: str = app.wins[wi].model.uuid.clone()
+    if id.starts_with(RM_PICK_HOST) {
+        let mode: str = id[RM_PICK_HOST.len()..id.len()].clone()
+        if said.row is .Some(_) { app.agent.todo.push((win_id, mn_request("remote.menu", "", [("mode", mode), ("host", said.item.clone()), ("window", window)]))) }
+        return true
+    }
+    if id.starts_with(MI_PICK) {
+        let host: str = id[MI_PICK.len()..id.len()].clone()
+        if said.row is .Some(_) { app.agent.todo.push((win_id, mn_request("window.remote.open", "", [("host", host), ("originWindow", said.item.clone())]))) }
+        return true
+    }
+    if id.starts_with(MI_PICK_HIDDEN) {
+        if said.row is .Some(_) { mi_todo(mut app, wi, if said.item.starts_with("w") { "workspace.reattach" } else { "session.reattach" }, said.item[1u64..said.item.len()].clone(), []) }
+        return true
+    }
+    if id.starts_with(RM_PICK_SESSION) {
+        let host: str = id[RM_PICK_SESSION.len()..id.len()].clone()
+        if said.row is .Some(_) { app.agent.todo.push((win_id, mn_request(if said.item.starts_with("g") { "zmx.attach.group" } else { "zmx.attach" }, said.item[1u64..said.item.len()].clone(), [("host", host), ("window", window)]))) }
+        return true
+    }
+    false
+}
