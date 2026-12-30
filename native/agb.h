@@ -155,12 +155,12 @@ uint64_t agb_host_kind(const uint8_t *host, size_t len);
 /// Whether this is a test run without a visible window, which has to leave alone what is the user's. In posix.c.
 uint64_t agb_hidden(void);
 
-// The rest is for `native/*.m` alone: what more than one of them needs. All of these names begin with `agb_`, as those that Blood
-// calls, since the libraries of the app are in one program with them.
+// The rest is for `native/*.m` alone: what more than one of them needs. A name that the linker sees begins with
+// `agb_`, as those that Blood calls, since the libraries of the app are in one program with them.
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
-@class NSColor, NSEvent, NSPasteboard, NSView, NSWindow, WKContentWorld, WKWebView;
+@class NSColor, NSEvent, NSPasteboard, NSView, NSWindow, WKContentWorld, WKUserContentController, WKWebView;
 
 /// Puts an event in the queue of the window library.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -195,6 +195,10 @@ enum : uint64_t {
 uint64_t agb_held(NSEvent *event);
 /// Gives the window library a press of a key that did not come to it, as `event` had it.
 void agb_press(uint64_t host, uint64_t held, int64_t key, NSEvent *event);
+
+// insert.m
+/// Notes which field of a page the user is in, for `agb_insert`.
+void agb_insert_track(WKUserContentController *ucc);
 
 // files.m
 NSString *agb_picture_kind(NSData *d);

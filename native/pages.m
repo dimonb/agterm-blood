@@ -6,8 +6,6 @@
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 
-void agb_insert_track(WKUserContentController *ucc);
-
 uint64_t agb_page_do(uint64_t ident, uint64_t op);
 
 static NSMutableDictionary<NSNumber *, id> *g_pages;

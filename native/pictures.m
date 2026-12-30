@@ -1,6 +1,7 @@
-// Colors by name, and the pictures that the app draws itself: backgrounds and lines of text.
+// Colors from `#rrggbb`, and the pictures that the app draws itself: backgrounds and lines of text.
 #import "agb.h"
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 
 static NSString *css_color(NSString *hex) {
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"^#[0-9a-fA-F]{6}$" options:0 error:nil];
