@@ -23,7 +23,7 @@ void agb_page_steps(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1;
 void agb_page_zoom(uint64_t a0, float a1) { (void)a0; (void)a1; }
 uint64_t agb_page_load(uint64_t a0, uint64_t a1, uint64_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0; }
 void agb_page_under(uint64_t a0, uint64_t a1, float a2, const float *p3, size_t n3) { (void)a0; (void)a1; (void)a2; (void)p3; (void)n3; }
-void agb_page_place(uint64_t a0, float a1, float a2, float a3, float a4, float a5, float a6, uint64_t a7, uint64_t a8) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; }
+void agb_page_place(uint64_t a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, uint64_t a8, uint64_t a9) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; }
 uint64_t agb_page_reload(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 void agb_page_close(uint64_t a0) { (void)a0; }
@@ -105,6 +105,8 @@ uint64_t agb_started(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_page_used(uint64_t a0) { (void)a0; return 0; }
 uint64_t agb_proc_alive(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_front(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_front_dirs(uint64_t a0) { (void)a0; return 0; }
+void agb_give(const void *a0, size_t a1) { (void)a0; (void)a1; }
 uint64_t agb_running(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_build(void) { return 0; }
 uint64_t agb_typed_key(uint64_t a0) { (void)a0; return 0; }

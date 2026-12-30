@@ -143,6 +143,37 @@ NSArray<NSString *> *agb_dirs_of(uint64_t shell) {
     return out;
 }
 
+/// The directories of the programs in the foreground of `shell`'s terminal, each ended by a NUL: a program before those that it
+/// started. Nothing while the shell itself is there.
+uint64_t agb_front_dirs(uint64_t shell) {
+    @autoreleasepool {
+        struct proc_bsdinfo b;
+        if (shell < 2 || !info_of((pid_t)shell, &b) || b.e_tpgid < 2 || b.e_tpgid == b.pbi_pgid) return agb_answer(nil);
+        NSData *data = procs(KERN_PROC_PGRP, (int)b.e_tpgid);
+        const struct kinfo_proc *all = data.bytes;
+        size_t n = data.length / sizeof *all;
+        NSMutableIndexSet *left = [NSMutableIndexSet new];
+        for (size_t i = 0; i < n; i++) [left addIndex:(NSUInteger)all[i].kp_proc.p_pid];
+        NSMutableData *out = [NSMutableData new];
+        // Each round takes those whose parent is out already or is none of them; of processes in a ring, none.
+        for (bool more = true; more;) {
+            more = false;
+            NSIndexSet *before = [left copy];
+            for (size_t i = 0; i < n; i++) {
+                NSUInteger pid = (NSUInteger)all[i].kp_proc.p_pid;
+                if (![left containsIndex:pid] || [before containsIndex:(NSUInteger)all[i].kp_eproc.e_ppid]) continue;
+                [left removeIndex:pid];
+                more = true;
+                NSString *dir = cwd_of((pid_t)pid);
+                if (!dir.length) continue;
+                [out appendData:[dir dataUsingEncoding:NSUTF8StringEncoding]];
+                [out appendBytes:"" length:1];
+            }
+        }
+        return agb_answer(out.length ? out : nil);
+    }
+}
+
 /// Of a process group whose leader's arguments cannot be read: those of the leader's own child, since the others of a
 /// pipeline are not what it runs. Once the leader is gone any of the group will do. The lowest pid first.
 static NSData *args_of_group(pid_t leader) {
