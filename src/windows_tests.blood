@@ -79,7 +79,7 @@ test "a window with sessions asks before it closes, running or not, unless closi
         bt_confirm_cancel(mut app, 1u64, mux, FWT_S)
         assert app.wins.len() == 2u64 && app.wins[0u64].model.overlay is .None
         // The sessions of a remote window run on over there, and it asks all the same.
-        app.wins[1u64].model.tree.mirror = .Some(TrMirror { host: "mac", window: "w1", state: "connected" })
+        ts_mirrored(mut app.wins[1u64].model.tree, TrMirror { host: "mac", window: "w1" }, .Connected)
         bt_exec_action(mut app, 2u64, .CloseWindow, mux, FWT_S)
         assert app.wins[1u64].model.overlay is .Confirm { kind: .CloseWindow, .. }
         bt_confirm_accept(mut app, 2u64, mux, FWT_S)
@@ -317,6 +317,10 @@ test "a pane whose program cannot start leaves nothing behind, whatever it was f
                 assert wnt_shape(app) == shape && fwt_at(app, 0u64) == "a" && ctt_broken(app) == ""
                 bt_sync_tree(mut app, mux, FWT_S)
                 assert ect_kinds(app, from) == "" && wnt_shape(app) == shape
+                // A program over a session changes nothing in the tree, whether it starts or not.
+                let told: bool = false
+                for k in from..app.agent.events.len() { if app.agent.events[k].kind == "tree.changed" { told = true } }
+                assert !(told && (cmd == "session.scratch" || cmd == "session.overlay.open"))
             }
         }
         for action in [BtAction.NewTab, BtAction.SplitRight] {
@@ -327,7 +331,193 @@ test "a pane whose program cannot start leaves nothing behind, whatever it was f
             bt_sync_tree(mut app, mux, FWT_S)
             assert ect_kinds(app, from) == ""
         }
+        // Nor does the clean-up swallow what else closed in the turn.
+        for id in ["b", "c"] {
+            if id == "c" { ts_more(mut app, "c", mux) }
+            let from: u64 = app.agent.events.len()
+            bt_close_tab_force(mut app, 1u64, app.wins[0u64].model.tree.sessions[1u64].tab, mux, FWT_S)
+            if id == "b" { bt_exec_action(mut app, 1u64, .NewTab, mux, FWT_S) }
+            else { assert agt_run(mut app, "{\"cmd\":\"session.page\",\"target\":\"a\",\"args\":{\"url\":\"https://example.com\"}}", mux).contains("could not create page session") }
+            bt_sync_tree(mut app, mux, FWT_S)
+            assert ect_kinds(app, from) == "session.closed" && wnt_shape(app) == "a:1+0 1"
+        }
     } }
+}
+
+/// Another session of the first window, with a terminal, behind the one on screen.
+priv fn ts_more(mut app: BtApp, id: str, mux: view BtMux) needs { BtHost } {
+    let on: u64 = app.wins[0u64].model.ws.active
+    let .Some(_) = ly_new_tab(mut app.wins[0u64].model.ws) else { assert false; return }
+    let made: u64 = app.wins[0u64].model.ws.active
+    let tab: TabId = app.wins[0u64].model.ws.tabs[made].id
+    let _ = tr_adopt(mut app.wins[0u64].model.tree, tab, id, tr_place_default())
+    let _ = ly_select_tab(mut app.wins[0u64].model.ws, on)
+    bt_adopt_tabs(mut app.wins[0u64].model, tr_place_default())
+    fwt_terminals(mut app, 0u64)
+    bt_sync_tree(mut app, mux, FWT_S)
+}
+
+test "a saved session whose shell cannot start is told of, and a saved scratch terminal takes nothing else along" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("SHELL", "/agterm-blood-no-such-shell")])?
+    provide { TsMem } { provide { std.sys.Env.Fixed(move env) } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
+        defer ts_end(move app)
+        for (cmd, args) in [("session.scratch", "\"mode\":\"on\""), ("session.overlay.open", "\"command\":\"make\"")] {
+            assert agt_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"b\",\"args\":{${args}}}", mux).contains("\"ok\":true")
+        }
+        bt_sync_tree(mut app, mux, FWT_S)
+        app.is_demo = false
+        app.cfg.shell_integration = false
+        // As after a start: the shells of a session behind the first one are not started yet.
+        let b: u64 = snt_i(app, "b")
+        bt_drop_terminal(mut app, 0u64, bnt_pane(app, app.wins[0u64].model.tree.sessions[b].covers[0u64].pane), mux)
+        app.wins[0u64].model.tree.sessions[b].covers[0u64].hidden = true
+        assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"b\",\"args\":{\"mode\":\"on\"}}", mux).contains("failed to start the scratch terminal")
+        assert app.wins[0u64].model.tree.sessions[b].covers.map(|c| c.kind) == [TrCoverKind.Overlay]
+        bt_close_pane_force(mut app, 1u64, app.wins[0u64].model.tree.sessions[b].covers[0u64].pane, mux, FWT_S)
+        bt_sync_tree(mut app, mux, FWT_S)
+        bt_drop_terminal(mut app, 0u64, ts_pane(app, "b", 0u64), mux)
+        let from: u64 = app.agent.events.len()
+        bt_realize_tab(mut app, 1u64, snt_tab(app, "b"), mux, FWT_S)
+        bt_sync_tree(mut app, mux, FWT_S)
+        assert ect_kinds(app, from) == "session.closed" && wnt_shape(app) == "a:1+0 1"
+    } }
+}
+
+/// The panes whose programs were ended after the first `seen` commands to the worker, by their numbers.
+priv fn wnt_ended(mux: view BtMux, mut seen: u64) -> Vec<u64> {
+    let .Active { shared, .. } = mux else { assert false; return Vec.new<u64>() }
+    let (ids, all): (Vec<u64>, u64) = bt_hub_with(shared) { mut st =>
+        let out: Vec<u64> = Vec.new<u64>()
+        for i in seen..st.cmds.len() { if st.cmds[i] is .Remove { mux_id } { out.push(mux_id) } }
+        (move out, st.cmds.len())
+    }
+    seen = all
+    ids
+}
+
+priv fn wnt_number(app: BtApp, pane: PaneId) -> u64 { app.wins[0u64].model.panes[bnt_pane(app, pane)].mux_id }
+
+test "whatever way a terminal goes, its program ends, and no other" {
+    provide { TsApp } { provide { std.sys.Poll.Live } {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: 1u64 })?
+        let mux: BtMux = BtMux.Active { shared: bt_hub_new(bt_wait_new(move poller)), waker: move waker }
+        defer bt_mux_release(move mux)
+        for way in ["pane", "tab", "window", "again"] {
+            let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
+            defer ts_end(move app)
+            let _ = ts_split(mut app, "a")
+            assert agt_run(mut app, "{\"cmd\":\"session.scratch\",\"target\":\"a\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
+            if way == "again" { ts_attach(mut app, .Connected) }
+            for i in 0..app.wins[0u64].model.panes.len() { app.wins[0u64].model.panes[i].mux_id = 41u64 + i }
+            let own: Vec<PaneId> = ly_tab_panes(app.wins[0u64].model.ws.tabs[snt_tab(app, "a")])
+            let left: u64 = wnt_number(app, own[0u64])
+            let all: Vec<u64> = [left, wnt_number(app, own[1u64]), wnt_number(app, app.wins[0u64].model.tree.sessions[0u64].covers[0u64].pane)]
+            let every: Vec<u64> = app.wins[0u64].model.panes.map(|p| p.mux_id)
+            let seen: u64 = 0u64
+            let _ = wnt_ended(mux, mut seen)
+            let want: Vec<u64> = match way { "tab" => all, "window" => every, _ => [left] }
+            match way {
+                "pane" => bt_close_pane_force(mut app, 1u64, own[0u64], mux, FWT_S),
+                "tab" => bt_close_tab_force(mut app, 1u64, app.wins[0u64].model.tree.sessions[0u64].tab, mux, FWT_S),
+                "window" => bt_close_window_force(mut app, 1u64, mux),
+                _ => {
+                    let pi: u64 = bnt_pane(app, own[0u64])
+                    app.wins[0u64].model.panes[pi].running = false
+                    app.wins[0u64].model.panes[pi].exited_banner = true
+                    rm_revive(mut app, TS_HOST, true, mux, FWT_S)
+                }
+            }
+            if !app.wins.is_empty() { bt_drop_closed(mut app, 0u64) }
+            let ended: Vec<u64> = wnt_ended(mux, mut seen)
+            assert ended.len() == want.len() && want.all(|id| ended.contains(id))
+        }
+    } }
+}
+
+test "a window whose first program cannot start does not open, and one that may start at home does" {
+    for (shell, strict, opens) in [("/bin/sh", false, true), ("/bin/sh", true, false), ("/agterm-blood-no-such-shell", false, false)] {
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("SHELL", shell.clone())])?
+        provide { TsMem } { provide { std.sys.Env.Fixed(move env) } {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = ts_app(["a"]) else { assert false; return }
+            defer ts_end(move app)
+            app.is_demo = false
+            app.is_headless = true
+            app.serving = true
+            app.cfg.shell_integration = false
+            app.home = "/"
+            app.next_win_id = 5u64
+            let from: u64 = app.agent.events.len()
+            // There for the app, but not for a process.
+            std.sys.Fs.make_dir_all("/agterm-blood-no-such-directory")?
+            let made: Option<u64> = bt_open_window(mut app, BtOpen { cwd: "/agterm-blood-no-such-directory", strict }, mux, FWT_S)
+            assert made is .Some(_) == opens && app.wins.len() == (if opens { 2u64 } else { 1u64 }) && ect_kinds(app, from) == ""
+            if opens { assert app.wins[1u64].model.panes[0u64].cwd == "/"; bt_close_window_force(mut app, 5u64, mux) }
+        } }
+    }
+}
+
+test "a new window starts outside the workspaces when the session in front does" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for top in [false, true] {
+            let .Some(app) = ts_app(["a"]) else { assert false; return }
+            defer ts_end(move app)
+            app.is_headless = true
+            app.serving = true
+            app.next_win_id = 5u64
+            tr_ensure_root(mut app.wins[0u64].model.tree, "root")
+            if top { app.wins[0u64].model.tree.sessions[0u64].workspace = "root" }
+            assert bt_starts_top(app) == top
+            assert agt_run(mut app, "{\"cmd\":\"window.new\"}", mux).contains("\"ok\":true")
+            assert tr_is_top(app.wins[1u64].model.tree, 0u64) == top
+            app.focused_win_id = 1u64
+            bt_new_window(mut app, 1u64, bt_starts_top(app), mux, FWT_S)
+            assert app.wins.len() == 3u64 && tr_is_top(app.wins[2u64].model.tree, 0u64) == top
+        }
+    }
+}
+
+test "the question before a window closes knows whether the shells stay" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.cfg.confirm_close = true
+        for holder in ["", "/holder"] {
+            app.agent.holder = holder.clone()
+            bt_request_close_window(mut app, 1u64, mux, FWT_S)
+            assert app.wins[0u64].model.overlay is .Confirm { shells_stay, .. } && shells_stay == !holder.is_empty()
+            app.wins[0u64].model.overlay = .None
+        }
+        app.agent.holder = ""
+    }
+}
+
+test "an overlay over a pane of a session behind starts at the size of that pane" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
+        defer ts_end(move app)
+        let _ = ts_split(mut app, "b")
+        // A small one floats over the session on screen.
+        assert agt_run(mut app, "{\"cmd\":\"session.overlay.open\",\"target\":\"a\",\"args\":{\"command\":\"make\",\"sizePercent\":30}}", mux).contains("\"ok\":true")
+        assert agt_run(mut app, "{\"cmd\":\"session.overlay.open\",\"target\":\"b\",\"args\":{\"command\":\"make\",\"pane\":\"left\"}}", mux).contains("\"ok\":true")
+        let at: u64 = snt_tab(app, "b")
+        let panes: Vec<PaneId> = ly_tab_panes(app.wins[0u64].model.ws.tabs[at])
+        let .Some(front) = ly_over(app.wins[0u64].model.ws, panes[0u64]) else { assert false; return }
+        let size: vt.GridSize = app.wins[0u64].model.panes[bnt_pane(app, front)].state.term.size()
+        // The pane beside it takes the other half of the window.
+        assert size == bt_pane_grid(app, 0u64, at, panes[1u64])
+    }
 }
 
 test "every row that goes tells so, also the one that takes its window along" {
@@ -338,7 +528,7 @@ test "every row that goes tells so, also the one that takes its window along" {
             let .Some(app) = ts_app(["a", "b"]) else { assert false; return }
             defer ts_end(move app)
             app.cfg.confirm_close = false
-            for i in 0..2u64 { app.wins[0u64].model.tree.sessions[i].far = .Some(TrFar { host: TS_HOST.clone(), session: "5e550000-0000-4000-8000-00000000000${i}", name: "far", link: .Connected }) }
+            for i in 0..2u64 { app.wins[0u64].model.tree.sessions[i].far = .Some(TrFar { session: "5e550000-0000-4000-8000-00000000000${i}", ..ts_far(.Connected) }) }
             let from: u64 = app.agent.events.len()
             if way == "ended" {
                 assert rh_close_rows(mut app, TS_HOST, ["5e550000-0000-4000-8000-000000000000", "5e550000-0000-4000-8000-000000000001"], mux, FWT_S) == ["a", "b"]
@@ -394,7 +584,7 @@ test "every question lets go of the pointer, and has its own box" {
         app.cfg.confirm_quit = .Some(true)
         assert agt_run(mut app, "{\"cmd\":\"session.flag\",\"target\":\"a\",\"args\":{\"mode\":\"on\"}}", mux).contains("\"ok\":true")
         let (tab, space): (TabId, str) = (app.wins[0u64].model.tree.sessions[0u64].tab, app.wins[0u64].model.tree.sessions[0u64].workspace.clone())
-        for what in ["quit", "flags", "workspace", "tab", "sessions", "window"] {
+        for what in ["quit", "flags", "workspace", "tab", "pane", "sessions", "window", "delete"] {
             app.wins[0u64].pane_buttons_down = 1u8
             app.wins[0u64].model.dirty = false
             match what {
@@ -402,6 +592,8 @@ test "every question lets go of the pointer, and has its own box" {
                 "flags" => bt_exec_request(mut app, 1u64, ("clearFlagged", "", "", ""), mux, FWT_S),
                 "workspace" => bt_menu_close(mut app, 1u64, true, space, "one", mux, FWT_S),
                 "tab" => bt_request_close_tab(mut app, 1u64, tab, mux, FWT_S),
+                "pane" => bt_request_close_pane(mut app, 1u64, app.wins[0u64].model.panes[0u64].id, mux, FWT_S),
+                "delete" => { let _ = bt_ask_window_gone(mut app, 0u64, .DeleteWindow) }
                 "sessions" => sl_close(mut app, 1u64, ["a", "b"], mux, FWT_S),
                 _ => bt_request_close_window(mut app, 1u64, mux, FWT_S),
             }

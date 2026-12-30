@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tries a built app as a server without windows, on Linux and macOS: python3 tools/try-serve.py build/agterm-blood
 
-It uses a shell in it over the control socket and stops it, and checks that a system with one thread gets a message and exit
+It uses a shell in it over the control socket, stops it and starts it again with what it saved, and checks that a system with one thread gets a message and exit
 code 1. Each server has a home, settings and state of its own in a temporary folder and is stopped by its own process, so a
 running app is not touched. Every wait has a limit; when something fails, what the server said is printed.
 """
@@ -19,8 +19,9 @@ WAIT_S = 30
 
 class Server:
     def __init__(self, exe, home, threads=None):
+        self.exe, self.home = exe, home
         self.socket = home + "/state/agterm.sock"
-        os.mkdir(home + "/state", 0o700)
+        os.makedirs(home + "/state", 0o700, exist_ok=True)
         open(home + "/config.toml", "w").close()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AGTERM_", "BLOOD_", "XDG_"))}
         env.update(HOME=home, SHELL="/bin/sh", AGTERM_BLOOD_STATE_DIR=home + "/state", AGTERM_BLOOD_HIDDEN="1", AGTERM_BLOOD_HOLD="0")
@@ -66,6 +67,27 @@ def use_a_shell(server):
     assert code == 0, f"stopped, the server ended with {code}"
 
 
+def start_again(server):
+    def shown(s):
+        windows = [w["id"] for w in s.ask("window.list")["windows"] if w["open"]]
+        return windows, [[r["id"] for p in s.ask("tree", window=w)["tree"]["workspaces"] for r in p["sessions"]] for w in windows]
+
+    server.until("a session in the tree", lambda: any(shown(server)[1]))
+    server.ask("window.new")
+    server.until("a session in both windows", lambda: [len(rows) for rows in shown(server)[1]] == [1, 1])
+    before = shown(server)
+    server.process.terminate()
+    server.process.wait(WAIT_S)
+    again = Server(server.exe, server.home)
+    try:
+        again.until("a window", lambda: shown(again)[0])
+        assert shown(again) == before, f"it had {before} and came back with {shown(again)}"
+    finally:
+        again.process.kill()
+        again.process.wait()
+        again.log.close()
+
+
 def one_thread(server):
     code = server.process.wait(WAIT_S)
     assert code == 1, f"with one thread the server ended with {code}"
@@ -76,7 +98,7 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__.splitlines()[0])
     exe = os.path.abspath(sys.argv[1])
-    for name, check, threads in [("a shell over the socket", use_a_shell, None), ("one thread", one_thread, "1")]:
+    for name, check, threads in [("a shell over the socket", use_a_shell, None), ("a second start", start_again, None), ("one thread", one_thread, "1")]:
         # Not in $TMPDIR: the path of a socket has to be short.
         home = tempfile.mkdtemp(prefix="serve-", dir="/tmp")
         try:
