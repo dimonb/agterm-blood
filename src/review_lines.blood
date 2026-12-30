@@ -1,0 +1,192 @@
+/// Which lines of a markdown file each block of its page came from, for the notes of a review. The renderer does not say, so
+/// the page is walked beside the blocks that the parser found: both have them in the same order. Were they ever not to agree,
+/// the page stays without lines, and notes stand at its top.
+namespace bterm
+
+@derive(Copy, Eq, Show)
+priv enum RsKind { Heading, Para, Tight, Rule, Code, Raw, Table }
+
+/// A block of the page that holds no other, with its lines, from 1 on.
+@derive(Copy, Eq, Show)
+priv struct RsBlock {
+    priv kind: RsKind,
+    priv first: u64,
+    priv last: u64,
+    /// Of code: the line where it starts, below its fence.
+    priv code: u64 = 0u64,
+}
+
+/// How many of `at`, which are in their order, are `to` or less.
+priv fn rs_upto(at: [u64], to: u64) -> u64 {
+    let (a, b): (u64, u64) = (0u64, at.len())
+    while a < b { let m: u64 = (a + b) / 2u64; if at[m] <= to { a = m + 1u64 } else { b = m } }
+    a
+}
+
+/// Where the byte `at` of the text `m` is in the file that `m` was made of. `end` is for one just past the last of a piece.
+priv fn rs_from(m: Option<MfMarked>, at: u64, end: bool) -> u64 {
+    let .Some(marked) = m else { return at }
+    let n: u64 = rs_upto(marked.at.view_of(), if end { at.saturating_sub(1u64) } else { at })
+    if n == 0u64 { return at }
+    let b: view MfBlock = marked.blocks[n - 1u64]
+    let past: u64 = marked.at[n - 1u64] + "<!--${marked.mark}-${n - 1u64}-->".len()
+    if at >= past { b.to + (at - past) } else if end { b.to } else { b.from }
+}
+
+/// The lines of the bytes `from` to `to`, see `rs_from`.
+priv fn rs_lines(starts: [u64], m: Option<MfMarked>, from: u64, to: u64) -> (u64, u64) {
+    let (a, z): (u64, u64) = (rs_from(m, from, false), rs_from(m, to, true))
+    let first: u64 = std.num.max(rs_upto(starts, a), 1u64)
+    (first, std.num.max(first, rs_upto(starts, std.num.max(z, a + 1u64) - 1u64)))
+}
+
+/// The blocks of a markdown text in their order. `folded`: the sections of its raw HTML show as such, see `mf_page`.
+priv fn rs_blocks(text: str, folded: bool) -> Vec<RsBlock> {
+    let starts: Vec<u64> = [0u64]
+    for i in 0..text.len() { if text.byte(i) == 10u8 { starts.push(i + 1u64) } }
+    let marked: Option<MfMarked> = if folded { mf_mark(text) } else { .None }
+    let source: str = match marked { .Some(m) => m.text.clone(), .None => text.clone() }
+    let next: u64 = 0u64
+    let out: Vec<RsBlock> = Vec.new<RsBlock>()
+    md.parse_events(source, .Gfm) { batch, mut _ =>
+        for n in 0..batch.events.len() {
+            let at: md.Span = batch.sources[n]
+            let (first, last): (u64, u64) = rs_lines(starts.view_of(), marked, at.start, at.end)
+            match batch.events[n] {
+                .Heading { .. } => out.push(RsBlock { kind: .Heading, first, last }),
+                .Para { .. } => out.push(RsBlock { kind: if md.is_tight_para(batch.events, n) { .Tight } else { .Para }, first, last }),
+                .Rule => out.push(RsBlock { kind: .Rule, first, last }),
+                .Table { .. } => out.push(RsBlock { kind: .Table, first, last }),
+                .Code { text: span, .. } => {
+                    // A fence has a line of its own above the code.
+                    let lines: u64 = 0u64
+                    for i in span.start..span.end { if batch.text[i] == 10u8 { lines += 1u64 } }
+                    let lead: str = source[at.start..std.num.min(at.end, source.find_from("\n", at.start) ?? source.len())].clone()
+                    let fenced: bool = lines < last + 1u64 - first && (lead.contains("```") || lead.contains("~~~"))
+                    out.push(RsBlock { kind: .Code, first, last, code: if fenced { first + 1u64 } else { first } })
+                }
+                .Raw { .. } => {
+                    let texts: u64 = 1u64
+                    if marked is .Some(m) && next < m.at.len() && m.at[next] >= at.start && m.at[next] <= at.end {
+                        texts = 0u64
+                        for t in m.blocks[next].tokens { if t.kind == .Text { texts += 1u64 } }
+                        next += 1u64
+                    }
+                    for _ in 0..texts { out.push(RsBlock { kind: .Raw, first, last }) }
+                }
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// Tags that hold blocks, those of single blocks, and the rest of a table.
+priv const RS_AROUND: [str; 5] = ["ul", "ol", "li", "blockquote", "details"]
+priv const RS_BLOCKS: [str; 11] = ["p", "pre", "table", "summary", "hr", "h1", "h2", "h3", "h4", "h5", "h6"]
+
+/// The name of the tag at `at`, with a `/` before that of a closing one; "" for one inside a line.
+priv fn rs_tag(html: str, at: u64) -> str {
+    if html.byte(at) != 60u8 { return "" }
+    let from: u64 = if at + 1u64 < html.len() && html.byte(at + 1u64) == 47u8 { at + 2u64 } else { at + 1u64 }
+    let end: u64 = from
+    while end < html.len() && end < from + 12u64 && (std.text.is_ascii_alpha(html.byte(end)) || (html.byte(end) >= 48u8 && html.byte(end) <= 57u8)) { end += 1u64 }
+    let name: str = html[from..end].clone()
+    if bk_known(RS_AROUND, name) || bk_known(RS_BLOCKS, name) { html[at + 1u64..end].clone() } else { "" }
+}
+
+priv fn rs_at(first: u64, last: u64) -> str { " data-ls=\"${first}\" data-le=\"${last}\"" }
+
+/// The page's HTML with the lines on every block, `.None` when it does not have these blocks.
+priv fn rs_marked(html: str, blocks: [RsBlock], blank: [bool]) -> Option<str> {
+    let out: std.text.Builder = std.text.Builder.new()
+    let (at, n): (u64, u64) = (0u64, 0u64)
+    while at < html.len() {
+        if std.bytes.is_space(html.byte(at)) { out.push_str(html[at..at + 1u64]); at += 1u64; continue }
+        let tag: str = rs_tag(html, at)
+        let close: u64 = html.find_from(">", at) ?? html.len() - 1u64
+        if tag.starts_with("/") || bk_known(RS_AROUND, tag) { out.push_str(html[at..close + 1u64]); at = close + 1u64; continue }
+        if tag == "summary" {
+            let end: u64 = html.find_from("</summary>", at) ?? html.len()
+            out.push_str(html[at..end])
+            at = end
+            continue
+        }
+        // The box of a task whose text is a block of its own.
+        if tag.is_empty() && html[at..].starts_with("<input ") {
+            let after: u64 = close + 1u64
+            while after < html.len() && std.bytes.is_space(html.byte(after)) { after += 1u64 }
+            if after == html.len() || !rs_tag(html, after).is_empty() { out.push_str(html[at..after]); at = after; continue }
+        }
+        if n == blocks.len() { return .None }
+        let b: RsBlock = blocks[n]
+        n += 1u64
+        let fits: bool = match tag {
+            "" => b.kind == .Tight, "p" => b.kind == .Para || b.kind == .Raw, "pre" => b.kind == .Code, "table" => b.kind == .Table, "hr" => b.kind == .Rule, _ => b.kind == .Heading,
+        }
+        if !fits { return .None }
+        let lines: str = rs_at(b.first, b.last)
+        if tag.is_empty() {
+            let end: u64 = at
+            while end < html.len() && rs_tag(html, end).is_empty() { end = html.find_from("<", end + 1u64) ?? html.len() }
+            while std.bytes.is_space(html.byte(end - 1u64)) { end -= 1u64 }
+            for piece in ["<span class=\"agv-tight\"", lines, ">", html[at..end].clone(), "</span>"] { out.push_str(piece) }
+            at = end
+            continue
+        }
+        if tag == "hr" { out.push_str("<hr${lines}>"); at = close + 1u64; continue }
+        let last: str = "</${tag}>"
+        let end: u64 = html.find_from(last, at) ?? html.len()
+        if end == html.len() { return .None }
+        match b.kind {
+            .Table => rs_rows(html[at..end].clone(), b.first, mut out),
+            .Code => {
+                let from: u64 = html.find_from(">", close + 1u64) ?? end
+                out.push_str(html[at..from + 1u64])
+                rs_code(html[from + 1u64..end].clone(), b.code, blank, mut out)
+            }
+            _ => { out.push_str("<${tag}${lines}>"); out.push_str(html[close + 1u64..end]) }
+        }
+        out.push_str(last)
+        at = end + last.len()
+    }
+    if n < blocks.len() { return .None }
+    .Some(std.text.Builder.finish(move out))
+}
+
+/// A table with the line on each of its rows. The one under the head draws nothing.
+priv fn rs_rows(html: str, first: u64, mut out: std.text.Builder) {
+    let (at, row): (u64, u64) = (0u64, 0u64)
+    loop {
+        let from: u64 = html.find_from("<tr>", at) ?? html.len()
+        out.push_str(html[at..from])
+        if from == html.len() { return }
+        let line: u64 = first + (if row == 0u64 { 0u64 } else { row + 1u64 })
+        out.push_str("<tr${rs_at(line, line)}>")
+        at = from + 4u64
+        row += 1u64
+    }
+}
+
+/// Code, up to the end of its `<code>`, with an element for each line. An empty line has no place for a note.
+priv fn rs_code(html: str, first: u64, blank: [bool], mut out: std.text.Builder) {
+    let end: u64 = html.rfind("</code>") ?? html.len()
+    let code: str = html[0u64..end].clone()
+    if code.ends_with("\n") { code = code[0u64..code.len() - 1u64].clone() }
+    let line: u64 = first
+    for l in code.split("\n") {
+        let empty: bool = l.trim().is_empty() || line > blank.len() || blank[line - 1u64]
+        out.push_str(if empty { "<div class=\"agv-cl\">" } else { "<div class=\"agv-cl\"${rs_at(line, line)}>" })
+        out.push_str(if l.is_empty() { " " } else { l })
+        out.push_str("</div>")
+        line += 1u64
+    }
+    out.push_str(html[end..])
+}
+
+/// The page of the reviewed markdown `t`, colored and with its lines, before its pictures.
+priv fn rs_page(t: RvText) -> str {
+    let html: str = co_fences(mf_page(t.text))
+    for folded in [true, false] { if rs_marked(html, rs_blocks(t.text, folded).view_of(), t.blank.view_of()) is .Some(marked) { return marked } }
+    html
+}
