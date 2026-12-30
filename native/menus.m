@@ -166,6 +166,7 @@ static NSMenuItem *menu_top(NSString *title) {
 }
 
 void agb_menu(const uint8_t *title, size_t title_len, uint64_t host, uint64_t wake, const uint8_t *rows, size_t rows_len) {
+    AGB_POOL;
     g_menu_host = host;
     g_menu_wake = wake;
     NSString *name = str(title, title_len);
@@ -204,6 +205,7 @@ static NSMenu *menu_named(NSString *title) {
 }
 
 uint64_t agb_menu_test(const uint8_t *menu, size_t menu_len, const uint8_t *item, size_t item_len) {
+    AGB_POOL;
     NSMenu *in = menu_named(str(menu, menu_len));
     NSArray<NSString *> *way = [str(item, item_len) componentsSeparatedByString:@"\n"];
     for (NSUInteger i = 0; i < way.count; i++) {
@@ -245,6 +247,7 @@ static NSArray *menu_said(NSMenu *menu) {
 }
 
 uint64_t agb_menu_read(void) {
+    AGB_POOL;
     NSMutableArray *all = [NSMutableArray new];
     for (NSMenuItem *top in NSApp.mainMenu.itemArray) if (top.submenu) [all addObject:@{ @"menu" : top.submenu.title, @"rows" : menu_said(top.submenu) }];
     if (g_dock) [all addObject:@{ @"menu" : @"Dock", @"rows" : menu_said(g_dock) }];
@@ -252,6 +255,7 @@ uint64_t agb_menu_read(void) {
 }
 
 uint64_t agb_menu_takes(const uint8_t *key, size_t key_len, uint64_t mods) {
+    AGB_POOL;
     NSString *k = str(key, key_len);
     NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:menu_mods(mods) timestamp:0 windowNumber:0 context:nil
                                     characters:k charactersIgnoringModifiers:k isARepeat:NO keyCode:0xFFFF];
@@ -286,6 +290,7 @@ uint64_t agb_menu_takes(const uint8_t *key, size_t key_len, uint64_t mods) {
 @end
 
 void agb_open_test(const uint8_t *paths, size_t paths_len) {
+    AGB_POOL;
     NSMutableArray<NSURL *> *urls = [NSMutableArray new];
     for (NSString *path in [str(paths, paths_len) componentsSeparatedByString:@"\n"]) {
         NSURL *url = [path hasPrefix:@"/"] ? [NSURL fileURLWithPath:path] : [NSURL URLWithString:path];
@@ -295,6 +300,7 @@ void agb_open_test(const uint8_t *paths, size_t paths_len) {
 }
 
 void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_t *place, size_t place_len, const uint8_t *message, size_t message_len) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w || w.attachedSheet) return;
     NSString *to = str(place, place_len);
@@ -335,6 +341,7 @@ static NSAlert *alert_with(BOOL warning, NSString *title, NSString *text, NSArra
 }
 
 void agb_alert(uint64_t win, uint64_t warning, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len, const uint8_t *more, size_t more_len) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w) return;
     NSAlert *alert = alert_with(warning, str(title, title_len), str(text, text_len), [str(more, more_len) componentsSeparatedByString:@"\n"]);
@@ -389,6 +396,7 @@ static NSAlert *welcome_with(NSString *title, NSString *text, NSArray<NSString *
 }
 
 uint64_t agb_welcome(uint64_t win, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len, const uint8_t *options, size_t options_len) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w) return 0;
     NSMutableArray<NSButton *> *boxes = [NSMutableArray new];
@@ -404,6 +412,7 @@ uint64_t agb_welcome(uint64_t win, const uint8_t *title, size_t title_len, const
 /// The menu bar takes its keys before the app sees them. Full screen is the app's own action, whose key can be another
 /// one or stand for something else. Globe-F stays with the menu: no line of `keymap.conf` can name it.
 void agb_menu_keys(void) {
+    AGB_POOL;
     for (NSMenuItem *top in NSApp.mainMenu.itemArray)
         for (NSMenuItem *item in top.submenu.itemArray)
             if (item.action == @selector(toggleFullScreen:) && (item.keyEquivalentModifierMask & NSEventModifierFlagCommand)) item.keyEquivalent = @"";

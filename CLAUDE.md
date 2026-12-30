@@ -35,4 +35,5 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - Write no path of a drawn element (`ui.key("bt_root").child(…)`) outside the function for it, such as `sb_list_id()`, which stands beside the code that draws the element: a wrong path gives no error
 - `ui` scene fields keep mouse selection to themselves and know only single clicks; the palette field sends the mouse to `ui.TextField.pointer_event`
 - A focused scene field also moves the IME cursor; `bt_sync_cursor_and_ime` runs after present and must set it again. A field's unfinished text is in the model (`src/compose.blood`), and the scene gets a copy only while it draws the text it belongs to: a changed text makes it cancel the input method
+- A function in `native/*.m` that Blood calls begins with `AGB_POOL` (`native/agb.h`): Blood's loop has no autorelease pool, and without it a closed page or window stays in memory until the app quits
 - The user's app runs from `build/AgtermBlood.app` in the main checkout: rebuild it, but never restart it yourself
