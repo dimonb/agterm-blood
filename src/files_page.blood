@@ -3,7 +3,8 @@
 /// its place, of the kind that the file has, so all that the viewer can do works in it.
 ///
 /// Nothing here waits for a disk: a page asks the reader (`src/folder_hub.blood`) and takes what comes back, unless something
-/// newer was asked since. Nobody asks for a page that nobody can see.
+/// newer was asked since. Nobody asks for a page that nobody can see, unless a script waits
+/// for a file in it.
 namespace bterm
 
 /// How long after a listing the next one is asked for, or this many times as long as it took.
@@ -67,6 +68,8 @@ priv struct FvPage {
     priv id: str,
     /// Where the folder really was when the page opened. The page itself has the path that it was given.
     priv root: str,
+    /// The path that it was opened by, for the links in it that are written so; "" when that is not known.
+    priv named: str = "",
     /// The folder in the root to show open at first.
     priv inside: str = "",
     priv tree: FtTree = FtTree {},
@@ -246,10 +249,10 @@ priv fn fv_unopened(mut app: BtApp, o: FvOpening, why: str, now_ns: u64) {
 }
 
 /// The reader has looked at the folder of a page that is to open. The session may have changed meanwhile.
-priv fn fv_opened(mut app: BtApp, no: u64, move got: Result<(str, str), str>, mux: view BtMux, now_ns: u64) needs { BtHost } {
+priv fn fv_opened(mut app: BtApp, no: u64, move got: Result<FgSpot, str>, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(at) = app.agent.folders.opening.find_index(|o| o.no == no) else { return }
     let .Some(o) = app.agent.folders.opening.try_remove(at) else { return }
-    let (root, inside): (str, str) = match move got { .Ok(where_to) => where_to, .Err(why) => { fv_unopened(mut app, o, why, now_ns); return } }
+    let FgSpot { root, inside, named } = match move got { .Ok(spot) => move spot, .Err(why) => { fv_unopened(mut app, o, why, now_ns); return } }
     for wi in 0..app.wins.len() {
         let .Some(i) = tr_find_session(app.wins[wi].model.tree, o.session) else { continue }
         let taken: str = ov_taken(app.wins[wi].model.tree.sessions[i], o.slot)
@@ -268,6 +271,7 @@ priv fn fv_opened(mut app: BtApp, no: u64, move got: Result<(str, str), str>, mu
             fv_on(mut app, wi, n, |mut f| {
                 f.root = root.clone()
                 f.inside = inside.clone()
+                f.named = named.clone()
             })
         }
         if o.conn != 0u64 { app.agent.remote.replies.push((o.conn, ca_line(res))) }
@@ -412,7 +416,7 @@ priv fn fv_ask_file(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys 
         f.file_ns = now_ns
     })
     let f: view FvPage = app.wins[wi].model.files[n]
-    let ask: FhAsk = FhAsk { page: f.no, turn, host, what: .File { root: f.root.clone(), path: path.clone(), known: if path == f.shown { f.mark } else { 0u64 } } }
+    let ask: FhAsk = FhAsk { page: f.no, turn, host, what: .File { root: f.root.clone(), named: f.named.clone(), path: path.clone(), known: if path == f.shown { f.mark } else { 0u64 } } }
     app.agent.folders.asks.push(move ask)
 }
 
@@ -473,6 +477,8 @@ priv fn fv_answer(mut app: BtApp, move got: FhAnswer, mux: view BtMux, now_ns: u
             let .Some((wi, n)) = fv_numbered(app, page) else { return }
             let .Some(c) = app.wins[wi].model.files[n].call.clone() else { return }
             if c.turn != turn || c.found { return }
+            // The listing for it may have had git's ignored files.
+            if !is_in && c.looked > 1u64 { fv_relist(mut app.wins[wi].model.files[n]) }
             if !is_in { fv_reply(mut app, wi, n, .Fail(fv_missing(c.path))); return }
             app.wins[wi].model.files[n].call = .Some(FvCall { inside: true, ..c })
             fv_found(mut app, wi, n, now_ns)
@@ -650,15 +656,6 @@ priv fn fv_clicked(mut app: BtApp, no: u64, take: u64, node: u64, mux: view BtMu
     }, now_ns)
 }
 
-/// A click in the filter.
-priv fn fv_point(mut app: BtApp, wi: u64, n: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
-    let (from, to): (u64, u64) = (app.wins[wi].model.files[n].field.selection.anchor, app.wins[wi].model.files[n].field.selection.caret)
-    fv_focus(mut app, wi, n, .Filter, mux, now_ns)
-    // Where the click was, and not all of it as after a key.
-    app.wins[wi].model.files[n].field.select(from, to)
-    app.wins[wi].model.dirty = true
-}
-
 /// The user went to the tree or its filter: its pane gets the focus, and it the keys.
 priv fn fv_focus(mut app: BtApp, wi: u64, n: u64, keys: FvKeys, mux: view BtMux, now_ns: u64) needs { BtHost } {
     fv_keep_keys(mut app, wi, n, keys)
@@ -718,8 +715,8 @@ priv fn fv_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, ime_text:
 
 priv fn fv_scalar(typed: str) -> i32 { for c in typed.chars() { return c.to_i32() } else { 0i32 } }
 
-/// The letter that a typed text stands for in the tree. `key` types it, as `ak_hotkey` has it.
-priv fn fv_letter(typed: str, shift: bool, key: u64) -> str { if shift { typed.clone() } else { ak_hotkey(typed, fv_scalar(typed), key) } }
+/// The letter that a typed text stands for in the tree, also with Caps Lock on. `key` types it, as `ak_hotkey` has it.
+priv fn fv_letter(typed: str, shift: bool, key: u64) -> str { if shift { typed.clone() } else { std.text.ascii_lower_str(ak_hotkey(typed, fv_scalar(typed), key)) } }
 
 priv fn fv_field_event(mut app: BtApp, wi: u64, n: u64, ev: ui.engine.HostEvent, ime_text: str, held: bool, now_ns: u64) -> bool needs { BtHost } {
     let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
@@ -861,7 +858,7 @@ priv fn fv_found(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys } {
         let (turn, host): (u64, u64) = (fh_number(mut app.agent.folders), app.wins[wi].sh.host_handle())
         app.wins[wi].model.files[n].call = .Some(FvCall { turn, ..c.clone() })
         let f: view FvPage = app.wins[wi].model.files[n]
-        app.agent.folders.asks.push(FhAsk { page: f.no, turn, host, what: .Inside { root: f.root.clone(), path: c.path.clone() } })
+        app.agent.folders.asks.push(FhAsk { page: f.no, turn, host, what: .Inside { root: f.root.clone(), named: f.named.clone(), path: c.path.clone() } })
         return
     }
     fv_on(mut app, wi, n, |mut f| {
@@ -1006,5 +1003,6 @@ priv fn fv_foot(f: FvPage) -> str {
     }
     if !f.refusal.is_empty() { parts.push(f.refusal.clone()) }
     if f.silent { parts.push(FH_SILENT.clone()) } else if f.listed && !f.trouble.is_empty() { parts.push("${f.trouble}; the list is old") } else if !f.note.is_empty() { parts.push(f.note.clone()) }
+    if f.tree.nodes.cut { parts.push(FG_DEEP.clone()) }
     ch_spelled(std.text.join(parts, ", "))
 }

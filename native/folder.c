@@ -66,10 +66,14 @@ static bool real_root(const uint8_t *root, size_t len, char *real) {
 
 /// Where `rel` in the folder leads, as a path from the folder with no link left in it. Links are followed by hand, and one that
 /// leads out of the folder is not even looked at: a disk of another machine could be there. Without `last` the last name is
-/// taken as it is, a link too.
-static int lead(const char *real, const char *rel, bool last, char *out) {
-    char at[PATH_MAX], rest[2 * PATH_MAX], next[2 * PATH_MAX], link[PATH_MAX];
+/// taken as it is, a link too. The folder can have been opened by a path with a link in it: `named` is that path, and only tells
+/// that a link written so goes on in the folder. Nothing looks at it or opens it.
+static int lead(const char *real, const uint8_t *named, size_t named_len, const char *rel, bool last, char *out) {
+    char at[PATH_MAX], rest[2 * PATH_MAX], next[2 * PATH_MAX], link[PATH_MAX], also[PATH_MAX];
     const size_t top = strlen(real);
+    while (named_len > 1 && named[named_len - 1] == '/') named_len--;
+    // / is no name for the folder, and "" would be one for everything.
+    if (named_len < 2 || *named != '/' || !text_of(named, named_len, also)) *also = 0;
     int links = 0;
     if (!plain(rel)) return NV_IN_OUTSIDE;
     strcpy(at, real);
@@ -111,9 +115,9 @@ static int lead(const char *real, const char *rel, bool last, char *out) {
                     link[got] = 0;
                     const char *to = link;
                     if (*link == '/') {
-                        bool own = within(link, real);
+                        size_t own = within(link, real) ? top : *also && within(link, also) ? strlen(also) : 0;
                         strcpy(at, own ? real : "");
-                        to = own ? link + top : link;
+                        to = link + own;
                     }
                     size_t a = strlen(to), b = strlen(rest);
                     if (a + b + 2 > sizeof rest) return NV_IN_NOTHING;
@@ -177,12 +181,12 @@ uint64_t agb_in_real(const uint8_t *path, size_t path_len, uint8_t *out, size_t 
 }
 
 /// What is at `rel` in the folder `root`, a link as such. With `follow` 1 what the link leads to, and `mark` for a file.
-uint64_t agb_in_look(const uint8_t *root, size_t root_len, const uint8_t *rel, size_t rel_len, uint64_t follow, uint64_t *mark) {
+uint64_t agb_in_look(const uint8_t *root, size_t root_len, const uint8_t *named, size_t named_len, const uint8_t *rel, size_t rel_len, uint64_t follow, uint64_t *mark) {
     char real[PATH_MAX], path[PATH_MAX], at[PATH_MAX];
     struct stat st;
     *mark = 0;
     if (!real_root(root, root_len, real) || !text_of(rel, rel_len, path)) return NV_IN_NOTHING;
-    int why = lead(real, path, follow != 0, at);
+    int why = lead(real, named, named_len, path, follow != 0, at);
     if (why != NV_IN_FILE) return (uint64_t)why;
     if (strlen(real) + strlen(at) + 1 >= PATH_MAX) return NV_IN_NOTHING;
     size_t n = strlen(real);
@@ -197,13 +201,13 @@ uint64_t agb_in_look(const uint8_t *root, size_t root_len, const uint8_t *rel, s
 
 /// Reads the file at `rel` in the folder `root` into `out`: `NV_IN_FILE` when all of it is there. `size` is its length and
 /// `mark` as in `agb_in_look`. `NV_IN_ROOM` when `out` is too short for it, and `NV_IN_LARGE` when it is longer than `most`.
-uint64_t agb_in_read(const uint8_t *root, size_t root_len, const uint8_t *rel, size_t rel_len, uint64_t most,
+uint64_t agb_in_read(const uint8_t *root, size_t root_len, const uint8_t *named, size_t named_len, const uint8_t *rel, size_t rel_len, uint64_t most,
                      uint8_t *out, size_t cap, uint64_t *size, uint64_t *mark) {
     char real[PATH_MAX], path[PATH_MAX], at[PATH_MAX];
     struct stat st;
     *size = *mark = 0;
     if (!real_root(root, root_len, real) || !text_of(rel, rel_len, path)) return NV_IN_NOTHING;
-    int why = lead(real, path, true, at);
+    int why = lead(real, named, named_len, path, true, at);
     if (why != NV_IN_FILE) return (uint64_t)why;
     int fd = open_in(real, at, O_RDONLY);
     if (fd < 0) return errno == ENOENT ? NV_IN_NOTHING : NV_IN_UNREAD;

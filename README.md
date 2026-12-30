@@ -1008,7 +1008,7 @@ Forward are in the strip, and in `session overlay navigate`. `session overlay re
 
 **File ▸ Files**, also in the palette and as `open_files` for `keymap.conf`, shows the folder of a session: a tree on the left, and
 beside it the picked file in the viewer that its kind has. It opens the whole checkout with the folder of the pane unfolded, or that
-folder where there is no git. `session overlay open --folder DIR` shows just DIR, and `session overlay open-file PATH` picks a file in it.
+folder where there is no git. When a program in the pane works in another worktree of the repository, that one opens. `session overlay open --folder DIR` shows just DIR, and `session overlay open-file PATH` picks a file in it.
 
 | Key | In the tree |
 |---|---|
