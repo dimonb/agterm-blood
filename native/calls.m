@@ -170,7 +170,7 @@ uint64_t agb_value_test(const uint8_t *json, size_t len) {
 
 /// Calls what a page offers as `method` under `token`, with `params`, a JSON object, for a caller who waits `wait` milliseconds. 0
 /// without such a page, else the event `called` comes once, unless the page is closed by then. The call is no press of the user, with
-/// which a page could bring up the question about a link.
+/// which a page could bring up the question about a link. Only without WebKit's private method does the public one lend it that.
 uint64_t agb_page_call(uint64_t ident, uint64_t n, const uint8_t *token, size_t token_len, const uint8_t *method, size_t method_len,
                        const uint8_t *params, size_t params_len, uint64_t wait) {
     AGB_POOL;
