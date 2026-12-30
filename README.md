@@ -494,7 +494,8 @@ blocked, else the last report, and goes back to a pane still at work when anothe
 the focus into the pane that waits.
 
 Typing in a pane ends its `blocked` or `completed`; Esc and Ctrl+C also end its `active`. `session status idle` without
-`--pane` clears the whole session. A status set again with nothing new sends no event.
+`--pane` clears the whole session. A status set again with nothing new sends no event. A session with an open
+[review](#reviews) is `blocked` until that ends, whatever its panes report.
 
 Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 
@@ -995,6 +996,12 @@ read. A review waits while its page is hidden, its window closed or the app not 
 place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
 pane, with its window when that is deleted, and by `session overlay close`. When the disk refuses the last change, the page
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
+
+An open review keeps its session `blocked`, also while its page is hidden: in the sidebar, in the attention list, for
+auto-follow, for a [snoozed](#snoozed-sessions) session and on another Mac that shows it. Typing, Clear Status and
+`session status` change nothing of that until the last review ends. Then the session has the status that it would have
+without the review, which `tree` gives meanwhile as `reportedStatus` and `reportedStatusPane`. After a restart it is
+blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
 note that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as

@@ -40,7 +40,9 @@ The event kinds and payloads are:
   boolean, and optional `pane`, `color` and `shape` (the last two being the per-call `--color`/`--shape`
   overrides). An event fires whenever the whole indicator changes, not just the state name — so a
   change to `blink`, `pane`, `color` or `shape` alone is a real event you can watch, while re-asserting
-  an identical indicator emits nothing. Clearing emits `idle`.
+  an identical indicator emits nothing. Clearing emits `idle`. A review that opens over a session emits `blocked`
+  before its `review.opened`, and one that ends emits the status that shows from then on; what is set in between emits
+  nothing.
 - `notify`: `name`, effective `title`, and `body`. It is emitted after target and foreground-focus
   suppression checks, including when desktop banners are disabled.
 - `session.created` / `session.closed`: session `name`, emitted when the session enters or leaves a
@@ -285,6 +287,9 @@ A restored or promoted completion keeps this timestamp),
 the same status leaves it, so `now - statusSince` is how long the row has been in that state. A row from another
 host carries that host's time when it sends one (agterm 0.49.0 or later, on a Mac or agterm-server), and this Mac's
 otherwise; retained for a restored completion),
+`reportedStatus` and `reportedStatusPane` (only while a review of the session is open: the status under the `blocked` that
+the review causes, `idle` included, and the pane that set it; `session status` changes these then, and the fields above,
+the times among them, are those of the review's block),
 `lastSelectedAt` (when the session last became or stopped being its window's selected session, in epoch
 seconds on the same clock; persisted, omitted when no selection has been recorded, which includes a
 session restored from a build that did not record it, so absence is not proof of never being used.
@@ -2265,7 +2270,9 @@ A cancelled review prints nothing; with `--json`, the object with empty lists. `
 for a command or for a review that ended with its session, pane or window; it is the route, no proof. A submit is feedback
 on the text; it approves no push, post or merge.
 
-Read-back: `reviews` on the session node, `{id, title, kind, pane?, open, notes, hidden?, waiting?, tag?}`. `waiting` is true
+Read-back: `reviews` on the session node, `{id, title, kind, pane?, open, notes, hidden?, waiting?, tag?}`; the session reads
+`blocked` while one is open, hidden or not, and `reportedStatus` and `reportedStatusPane` hold the status under it, `idle`
+included. `session status` succeeds meanwhile and shows once the last review has ended. `waiting` is true
 while no window shows it. `overlay close` cancels it at once, `overlay submit` is refused.
 
 Errors: `no such review`; `the review was already submitted` or `cancelled`; a file over 4 MB or not UTF-8; a note over 64 KB

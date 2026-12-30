@@ -1,0 +1,219 @@
+/// Tests of what an open review does to the status of its session: it is blocked by it, whatever its panes report meanwhile.
+namespace bterm
+
+/// The status events, each as `previous>status` with the pane that it names.
+priv fn rmt_told(app: BtApp) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for e in app.agent.events {
+        if e.kind.starts_with("review.") && e.kind != "review.changed" { out.push(e.kind.clone()) }
+        if e.kind != "status" { continue }
+        let .Ok(doc) = (try std.json.Doc.parse(e.payload)) else { return e.payload.clone() }
+        let (from, to, pane): (str, str, str) = (ca_str(doc.root(), "previous") ?? "", ca_str(doc.root(), "status") ?? "", ca_str(doc.root(), "pane") ?? "")
+        out.push("${from}>${to}${if pane.is_empty() { "" } else { "@${pane}" }}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn rmt_row(app: BtApp, id: str) -> TrSession { app.wins[0u64].model.tree.sessions[ts_session(app, id)].clone() }
+
+priv fn rmt_status(mut app: BtApp, id: str, status: str, more: str, mux: view BtMux) needs { BtHost } {
+    assert ts_do(mut app, "session.status", id, "\"status\":\"${status}\"${more}", mux).contains("\"ok\":true")
+}
+
+/// The tree from the node of the session `id` on.
+priv fn rmt_node(mut app: BtApp, id: str, mux: view BtMux) -> str needs { BtHost } {
+    let tree: str = ts_run(mut app, "{\"cmd\":\"tree\"}", mux)
+    let parts: Vec<str> = tree.split("\"id\":\"${id}\"")
+    if parts.len() < 2u64 { "" } else { parts[parts.len() - 1u64].clone() }
+}
+
+test "a session with an open review is blocked, and what is reported under it shows after that" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        assert !rmt_node(mut app, "a", mux).contains("reportedStatus")
+        let id: str = rwt_open(mut app, "/plan.md", "a", ",\"pane\":\"right\"", mux)
+        assert rmt_told(app) == "idle>blocked@right review.opened"
+        let node: str = rmt_node(mut app, "a", mux)
+        assert node.contains("\"status\":\"blocked\"") && node.contains("\"statusPane\":\"right\"") && node.contains("\"statusBlink\":true")
+        assert node.contains("\"reportedStatus\":\"idle\"") && !node.contains("reportedStatusPane")
+        // The clock of the tests stands still.
+        let since: TrTimes = TrTimes { changed_ms: 5000u64, since_ms: 5000u64 }
+        app.wins[0u64].model.tree.sessions[ts_session(app, "a")].review_times = since
+        assert rmt_node(mut app, "a", mux).contains("\"statusSince\":5")
+
+        // Every one of these succeeds, and none of them is seen or told.
+        for (status, more) in [("active", ",\"pane\":\"left\""), ("completed", ",\"pane\":\"left\",\"autoReset\":true"), ("blocked", ",\"color\":\"#0a84ff\""), ("idle", ""), ("completed", ",\"pane\":\"left\",\"autoReset\":true,\"ifIdle\":true")] {
+            rmt_status(mut app, "a", status, more, mux)
+            assert rmt_row(app, "a").reported.status == (tr_status_parse(status) ?? .Idle) && tr_mark(rmt_row(app, "a")) == TrMark { status: .Blocked, blink: true, pane: .Some(rmt_row(app, "a").panes[1u64].pane) }
+        }
+        // `ifIdle` asks what is reported.
+        rmt_status(mut app, "a", "active", ",\"pane\":\"left\",\"ifIdle\":true", mux)
+        assert rmt_row(app, "a").reported.status is .Completed
+        assert rmt_node(mut app, "a", mux).contains("\"reportedStatus\":\"completed\",\"reportedStatusPane\":\"left\"")
+
+        // Neither does the user end the block: by selecting the session, by typing in it, or with Clear Status.
+        let (si, left): (u64, PaneId) = (ts_session(app, "a"), rmt_row(app, "a").panes[0u64].pane)
+        bt_seen_mark(mut app, 0u64, si)
+        assert rmt_row(app, "a").reported.status is .Idle
+        rmt_status(mut app, "a", "blocked", ",\"pane\":\"left\"", mux)
+        bt_typed(mut app, 0u64, left, .Submit)
+        assert rmt_row(app, "a").reported.status is .Idle
+        let labels: Vec<str> = Vec.new<str>()
+        for i in mn_items(app.wins[0u64].model, false, rmt_row(app, "a").id) { labels.push(i.label.clone()) }
+        assert labels.contains("Clear Status") && !labels.contains("Mark for Attention")
+        assert tr_mark(rmt_row(app, "a")).status is .Blocked && tr_times(rmt_row(app, "a")) == since
+        assert rmt_told(app) == "idle>blocked@right review.opened"
+
+        // It ends: the session shows what was reported last, and that is told once.
+        rmt_status(mut app, "a", "active", ",\"pane\":\"left\"", mux)
+        assert rwt_ask(mut app, "review.cancel", id, "", mux).contains("\"ok\":true")
+        assert rmt_told(app) == "idle>blocked@right review.opened review.ended blocked>active@left"
+        let after: str = rmt_node(mut app, "a", mux)
+        assert after.contains("\"status\":\"active\"") && !after.contains("reportedStatus") && !after.contains("statusBlink")
+        assert tr_times(rmt_row(app, "a")) == TrTimes {} && !after.contains("statusSince")
+    }
+}
+
+test "the oldest review says where a session waits, and the last one to end frees it" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        let right: str = rwt_open(mut app, "/plan.md", "a", ",\"pane\":\"right\"", mux)
+        let times: TrTimes = TrTimes { changed_ms: 5u64, since_ms: 5u64 }
+        app.wins[0u64].model.tree.sessions[ts_session(app, "a")].review_times = times
+        let left: str = rwt_open(mut app, "/log.txt", "a", ",\"pane\":\"left\"", mux)
+        assert rmt_told(app) == "idle>blocked@right review.opened review.opened" && tr_times(rmt_row(app, "a")) == times
+        // The pane keeps its review where it goes.
+        assert ts_do(mut app, "session.swap", "a", "", mux).contains("\"ok\":true")
+        assert rmt_node(mut app, "a", mux).contains("\"statusPane\":\"left\"")
+        assert ts_do(mut app, "session.swap", "a", "", mux).contains("\"ok\":true")
+        assert rwt_ask(mut app, "review.cancel", right, "", mux).contains("\"ok\":true")
+        assert rmt_told(app).ends_with("review.ended blocked>blocked@left")
+        assert rwt_ask(mut app, "review.submit", left, "", mux).contains("\"ok\":true")
+        assert rmt_told(app).ends_with("review.ended blocked>idle")
+        // One over the whole session names no pane.
+        let _ = rwt_open(mut app, "/log.txt", "a", "", mux)
+        assert rmt_told(app).ends_with("idle>blocked review.opened") && !rmt_node(mut app, "a", mux).contains("statusPane")
+    }
+}
+
+test "attention, auto-follow and the pickers go by the block of a review" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        snt_go(mut app, "a")
+        app.wins[0u64].model.tree.sidebar_visible = true
+        let b: u64 = ts_session(app, "b")
+        assert tr_waiting(app.wins[0u64].model.tree).is_empty() && fw_target(app.wins[0u64].model.tree, .None, true) is .None
+        let id: str = rwt_open(mut app, "/log.txt", "b", "", mux)
+        let t: view TrTree = app.wins[0u64].model.tree
+        assert tr_waiting(t) == [b] && fw_target(t, .None, true) == .Some(b) && tr_step_attention(t, .Some(ts_session(app, "a")), true, false) == .Some(b)
+        assert tr_session_badge(t, b).mark.status is .Blocked && sb_pulses(app.wins[0u64].model)
+        // Hidden it waits all the same.
+        assert ts_do(mut app, "session.overlay.hide", "b", "", mux).contains("\"ok\":true")
+        assert rwt_state(app, id) == "hidden" && tr_waiting(app.wins[0u64].model.tree) == [b]
+        assert rwt_ask(mut app, "review.cancel", id, "", mux).contains("\"ok\":true")
+        assert tr_waiting(app.wins[0u64].model.tree).is_empty() && !sb_pulses(app.wins[0u64].model)
+    }
+}
+
+test "a review wakes a snoozed session as any other block does" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rwt_app() else { assert false; return }
+        defer ts_end(move app)
+        snt_go(mut app, "a")
+        for (wake, held, snoozed) in [("never", true, true), ("while-blocked", false, true), ("on-blocked", false, false)] {
+            assert ts_do(mut app, "session.snooze", "b", "\"for\":\"1h\",\"wake\":\"${wake}\"", mux).contains("\"ok\":true")
+            let id: str = rwt_open(mut app, "/log.txt", "b", "", mux)
+            let b: u64 = ts_session(app, "b")
+            assert tr_snoozed(app.wins[0u64].model.tree, b) == held && (rmt_row(app, "b").snooze_ms > 0u64) == snoozed && rmt_row(app, "b").followed == held
+            // What is reported under it is no other wait.
+            rmt_status(mut app, "b", "idle", "", mux)
+            assert tr_snoozed(app.wins[0u64].model.tree, b) == held
+            assert rwt_ask(mut app, "review.cancel", id, "", mux).contains("\"ok\":true")
+            assert tr_snoozed(app.wins[0u64].model.tree, b) == snoozed
+        }
+    }
+}
+
+test "a session comes back blocked by its review since that opened, and nothing tells of it" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let saved: Option<SsWindow> = .None
+        let opened: u64 = 0u64
+        {
+            let .Some(app) = rwt_app() else { assert false; return }
+            defer ts_end(move app)
+            app.cfg.confirm_close = false
+            let _ = rwt_open(mut app, "/log.txt", "b", "", mux)
+            let _ = rwt_open(mut app, "/plan.md", "a", ",\"pane\":\"right\"", mux)
+            app.agent.reviews.open[0u64].opened_ms = 77u64
+            opened = app.agent.reviews.open[1u64].opened_ms
+            // An undo brings the session back with it.
+            assert ts_do(mut app, "session.close", "b", "\"undoable\":true", mux).contains("\"ok\":true")
+            let told: str = rmt_told(app)
+            assert ts_do(mut app, "session.undo", "b", "", mux).contains("\"ok\":true")
+            assert tr_mark(rmt_row(app, "b")).status is .Blocked && tr_times(rmt_row(app, "b")) == TrTimes { changed_ms: 77u64, since_ms: 77u64 } && rmt_row(app, "b").followed && rmt_told(app) == told
+            rwt_turn(mut app, mux, 0u64)
+            assert rmt_told(app) == told
+            let windows: Vec<SsWindow> = lb_capture(mut app, [])
+            saved = .Some(windows[0u64].clone())
+        }
+        let .Some(app) = rwt_app() else { assert false; return }
+        // Its sessions come from the file, and have no terminals here.
+        defer bt_consume_app(move app)
+        app.wins[0u64].model.tree.sessions.clear()
+        app.wins[0u64].model.ws.tabs.clear()
+        assert bt_restore_layout(mut app, app.wins[0u64].model.win_id, saved)
+        let a: TrSession = rmt_row(app, "a")
+        assert tr_mark(a) == TrMark { status: .Blocked, blink: true, pane: .Some(a.panes[1u64].pane) } && a.reported == TrMark {} && a.followed
+        assert tr_times(a) == TrTimes { changed_ms: opened, since_ms: opened } && rmt_told(app) == ""
+    }
+}
+
+test "another Mac shows the block of a review, also after the user there clears it" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(host) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move host)
+        let _ = ts_split(mut host, "a")
+        // Without its page: this is about the listing.
+        let pane: str = host.wins[0u64].model.tree.sessions[0u64].panes[1u64].id.clone()
+        for p in host.wins[0u64].model.tree.sessions[0u64].panes.clone() { host.agent.kept.push(kp_name(p.id)) }
+        bt_set_reviews(mut host, 0u64, 0u64, [pane.clone()])
+        host.wins[0u64].model.tree.sessions[0u64].review_times = TrTimes { changed_ms: 9000u64, since_ms: 9000u64 }
+        let list: str = rm_own_tree(mut host, "zsh")
+        assert list.contains("\"status\":\"blocked\"") && list.contains("\"statusDaemon\":\"${kp_name(pane)}\"") && list.contains("\"statusBlink\":true") && list.contains("\"statusSince\":9")
+        // What the user of the other Mac does reaches what is reported here, and leaves the block.
+        let id: str = host.wins[0u64].model.tree.sessions[0u64].id.clone()
+        for reason in ["select", "submit", "interrupt"] { assert ts_run(mut host, mn_request("remote.clear", id, [("reason", reason.clone()), ("daemon", kp_name(pane))]), mux).contains("\"ok\":true") }
+        assert ts_run(mut host, mn_request("session.status", id, [("status", "idle")]), mux).contains("\"ok\":true")
+        assert rm_own_tree(mut host, "zsh") == list
+        bt_set_reviews(mut host, 0u64, 0u64, [])
+
+        let .Some(here) = ts_app(["row"]) else { assert false; return }
+        defer ts_end(move here)
+        ts_attach(mut here, .Connected)
+        let said: str = ts_listing([ts_entry(TS_FAR, [TS_DAEMON_A], ",\"status\":\"blocked\",\"statusBlink\":true,\"statusSince\":5.5")], "")
+        ts_report(mut here, said, mux)
+        assert tr_mark(rmt_row(here, "row")).status is .Blocked
+        assert ts_do(mut here, "session.status", "row", "\"status\":\"idle\"", mux).contains("\"ok\":true")
+        ts_report(mut here, said, mux)
+        assert tr_mark(rmt_row(here, "row")).status is .Idle
+        // The host has answered, and its next report is the same.
+        rh_told(mut here, TS_HOST, TS_FAR, .Manual)
+        ts_report(mut here, said, mux)
+        assert tr_mark(rmt_row(here, "row")).status is .Blocked
+    }
+}
