@@ -16,6 +16,8 @@ priv const MT_SLOW_NS: u64 = 200_000_000u64
 priv const MT_GONE_NS: u64 = 30_000_000_000u64
 /// How long a program may take to draw again for a new size.
 priv const MT_REDRAW_NS: u64 = 500_000_000u64
+/// How long a pane has kept its width before it asks its holder again: longer than between two steps of a drag.
+priv const MT_WIDE_NS: u64 = 500_000_000u64
 /// How long a command waits for a holder that accepted.
 priv const MT_WAIT_NS: u64 = 2_000_000_000u64
 
@@ -27,6 +29,22 @@ priv enum MtHave {
     Screen,
     /// A replay is on its way, or the pane waits for the connection that will bring one.
     Coming,
+}
+
+/// A holder sends as many rows as `scrollback_lines` says, and in a narrow pane a line takes several. So a pane that got its
+/// history while narrow lacks lines once it is wider, and asks its holder for all of it again.
+@derive(Copy)
+priv struct MtWide {
+    /// The widest it was while it had all lines its holder would send. A pane that has shown all its program ever wrote lacks none
+    /// at any width.
+    priv cols: u64 = std.u64.MAX,
+    /// At a width over `cols` it lacks some.
+    priv short: bool = false,
+    /// When its width last changed.
+    priv since_ns: u64 = 0u64,
+    /// The history on its way replaces one, and the user was so many lines up in that when it began to come.
+    priv again: bool = false,
+    priv up: u64 = 0u64,
 }
 
 /// A connection whose holder has not answered yet. Its pane is not realized before that.
@@ -188,12 +206,12 @@ priv fn mt_still(mut app: BtApp, now_ns: u64) -> bool {
 /// The background's share of a turn of the loop. Returns whether it did anything.
 priv fn mt_step(mut app: BtApp, mux: view BtMux) -> bool needs { BtHost } {
     let start_ns: u64 = std.sys.Clock.now()
-    if mt_due_ms(app, start_ns) is .None { return false }
+    let did: bool = mt_widen(mut app, mux, start_ns)
+    if mt_due_ms(app, start_ns) is .None { return did }
     if !app.agent.meet.started && mt_still(mut app, start_ns) {
         app.agent.meet.started = true
         app.agent.meet.names = mt_restored(app)
     }
-    let did: bool = false
     loop {
         let now_ns: u64 = std.sys.Clock.now()
         while app.meeting.len() < MT_AT_ONCE && !app.agent.meet.names.is_empty() {
@@ -239,6 +257,77 @@ priv fn mt_settle(mut app: BtApp, wi: u64, panes: [PaneId], mux: view BtMux, now
     true
 }
 
+/// The pane's holder is asked for the history, laid out for the size the pane has now.
+priv fn mt_asked(mut e: BtPaneEntry) {
+    e.have = .Coming
+    e.wide = MtWide { cols: e.state.term.cols(), since_ns: e.wide.since_ns }
+}
+
+/// Lets a pane take its new size when it is time, and do what else is due. `lines`: the setting `scrollback_lines`. Every pane of a
+/// window gets its size here.
+priv fn mt_tick(mut e: BtPaneEntry, lines: u64, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) {
+    if e.state.pending_resize is .None { e.state.tick(now_ns, mut actions); return }
+    let was: u64 = e.state.term.cols()
+    // The rows a holder sends at most, and maybe not all it has.
+    let full: bool = lines > 0u64 && e.state.term.primary.scrollback_len() + e.state.term.rows() >= lines
+    // As in `hd_resize`: the lines under a full-screen program that wraps none are not to be cut.
+    let wraps: bool = e.state.term.modes().autowrap
+    if e.state.term.is_alt_screen() { e.state.term.modes.autowrap = true }
+    e.state.tick(now_ns, mut actions)
+    e.state.term.modes.autowrap = wraps
+    let cols: u64 = e.state.term.cols()
+    if cols == was { return }
+    e.wide.since_ns = now_ns
+    if e.have == .All && cols > e.wide.cols && !e.wide.short { if full { e.wide.short = true } else { e.wide.cols = cols } }
+}
+
+/// Whether the pane lacks lines, and asking for them now takes nothing from the user: the answer empties the terminal first, so not
+/// while they are scrolled up, select or search. A full-screen program shows no history, and ends some time.
+priv fn mt_lacks(e: BtPaneEntry) -> bool {
+    let s: view ui.terminal.PaneState = e.state
+    e.wide.short && s.term.cols() > e.wide.cols && e.have == .All && e.running && !le_covered(e) && !s.term.is_alt_screen()
+        && s.term.primary.scroll_offset == 0u64 && s.selection is .None && s.drag is .None && s.overlay is .None && s.pending_resize is .None
+}
+
+/// Asks for the whole history once more. What the program writes meanwhile comes before the answer, and is in it, or after it.
+priv fn mt_again(mut e: BtPaneEntry, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    mt_asked(mut e)
+    e.wide.again = true
+    bt_mux_send_cmd(mux, BtMuxCmd.History { mux_id: e.mux_id, size: e.state.term.size(), shown: false })
+}
+
+/// In how many milliseconds a pane on the screen is to ask again.
+priv fn mt_wide_ms(app: BtApp, now_ns: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for w in app.wins {
+        if !w.model.panes.any(|p| p.wide.short) { continue }
+        for pi in bt_seen_panes(w.model) {
+            if !mt_lacks(w.model.panes[pi]) { continue }
+            let ms: u64 = (w.model.panes[pi].wide.since_ns.saturating_add(MT_WIDE_NS).saturating_sub(now_ns) + 999_999u64) / 1_000_000u64
+            due = .Some(std.num.min(due ?? ms, ms))
+        }
+    }
+    due
+}
+
+/// Panes on the screen that lack lines ask again once their width is still. Others do when they are shown, or when a command needs
+/// their history. Returns whether one did.
+priv fn mt_widen(mut app: BtApp, mux: view BtMux, now_ns: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if mt_wide_ms(app, now_ns) != .Some(0u64) { return false }
+    for wi in 0..app.wins.len() {
+        for pi in bt_seen_panes(app.wins[wi].model) {
+            let still: bool = now_ns >= app.wins[wi].model.panes[pi].wide.since_ns.saturating_add(MT_WIDE_NS)
+            if still && mt_lacks(app.wins[wi].model.panes[pi]) { mt_again(mut app.wins[wi].model.panes[pi], mux) }
+        }
+    }
+    true
+}
+
+/// Output for the pane, which was scrolled `up` before it: the beginning of a history that replaces its own took it to the end.
+priv fn mt_heard(mut e: BtPaneEntry, up: u64) {
+    if e.wide.again && up > 0u64 && e.state.term.primary.scroll_offset == 0u64 { e.wide.up = up }
+}
+
 /// Asks for the history of a pane that has only its screen. `shown`: someone looks at it, so it gets the size of its place.
 priv fn mt_fetch(mut app: BtApp, wi: u64, pane: PaneId, shown: bool, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
@@ -250,11 +339,14 @@ priv fn mt_fetch(mut app: BtApp, wi: u64, pane: PaneId, shown: bool, mux: view B
         let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
         bt_size_pane(mut app.wins[wi].model.panes[pi].state, rect, app.cfg.scrollback_lines, now_ns, mut actions)
         // Now, not a moment later: the replay is laid out for this size.
-        app.wins[wi].model.panes[pi].state.tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+        mt_tick(mut app.wins[wi].model.panes[pi], app.cfg.scrollback_lines, now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
         let win_id: u64 = app.wins[wi].model.win_id
         if actions.len() > 0u64 { bt_dispatch_pane_actions(mut app, win_id, pane, mut actions, mux, now_ns, false, false) }
     }
-    if bt_mux_at(app, mux_id) is .Some((w, k)) { bt_mux_send_cmd(mux, BtMuxCmd.History { mux_id, size: app.wins[w].model.panes[k].state.term.size(), shown }) }
+    if bt_mux_at(app, mux_id) is .Some((w, k)) {
+        mt_asked(mut app.wins[w].model.panes[k])
+        bt_mux_send_cmd(mux, BtMuxCmd.History { mux_id, size: app.wins[w].model.panes[k].state.term.size(), shown })
+    }
 }
 
 /// A replay is in. After a `brief` one, of a connection made again, the history follows if the pane was shown meanwhile.
@@ -262,6 +354,13 @@ priv fn mt_whole(mut app: BtApp, mux_id: u64, brief: bool, mux: view BtMux, now_
     rl_done(mut app, mux_id)
     let .Some((wi, pi)) = bt_mux_at(app, mux_id) else { return }
     app.wins[wi].model.panes[pi].have = if brief { .Screen } else { .All }
+    let wide: MtWide = app.wins[wi].model.panes[pi].wide
+    app.wins[wi].model.panes[pi].wide.again = false
+    app.wins[wi].model.panes[pi].wide.up = 0u64
+    // The user went up between the question and the answer.
+    if wide.up > 0u64 && app.wins[wi].model.panes[pi].state.term.primary.scroll_offset == 0u64 { fi_scroll_back(mut app.wins[wi].model.panes[pi].state, wide.up) }
+    // It grew while its history came, and nobody counted the rows.
+    if app.wins[wi].model.panes[pi].state.term.cols() > wide.cols { app.wins[wi].model.panes[pi].wide.short = app.wins[wi].model.panes[pi].state.term.primary.scrollback_len() > 0u64 }
     if brief && bt_seen_panes(app.wins[wi].model).contains(pi) { mt_fetch(mut app, wi, app.wins[wi].model.panes[pi].id, true, mux, now_ns) }
 }
 
@@ -325,9 +424,11 @@ priv fn mt_before(mut app: BtApp, line: str, mux: view BtMux) -> Option<str> nee
     if !ids.is_empty() { mt_now(mut app, ids.view_of(), mux, since_ns) }
     let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { return .None }
     let have: MtHave = app.wins[at.wi].model.panes[pi].have
-    if have == .All { return .None }
+    if have == .All && !mt_lacks(app.wins[at.wi].model.panes[pi]) { return .None }
     let deep: bool = cmd == "session.text" && (ca_bool(args, "all") || (ca_u64(args, "lines") ?? 0u64) > mt_rows(app.wins[at.wi].model.panes[pi].state.term))
-    if !(spec.term == .WantsAll || deep || (spec.term == .WantsSettled && have == .Coming)) { return .None }
+    let all: bool = spec.term == .WantsAll || deep
+    if !(all || (spec.term == .WantsSettled && have == .Coming)) { return .None }
+    if have == .All { mt_again(mut app.wins[at.wi].model.panes[pi], mux) }
     // A search shows the session.
     mt_fetch(mut app, at.wi, pane, cmd == "session.search", mux, since_ns)
     let mux_id: u64 = app.wins[at.wi].model.panes[pi].mux_id
