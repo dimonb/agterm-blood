@@ -20,7 +20,52 @@ priv struct PlAround {
     priv commands: bool = false,
 }
 
+/// Whose rows an open palette has.
+@derive(Eq, Show)
+priv enum PlOf { App(BtPaletteList), Caller(BtPick) }
+
+/// An open palette with all it lists, `BtOverlay.Palette`.
+@derive(Eq, Show)
+priv struct PlOpen {
+    priv of: PlOf,
+    priv rows: Vec<BtPaletteEntry>,
+    /// The `rows` that what is typed finds, in the order they are shown.
+    priv shown: Vec<u64>,
+    /// The selected one of `shown`.
+    priv at: u64 = 0u64,
+    /// The text changed, and the rows of other windows are to be listed anew.
+    priv typed: bool = false,
+    /// The actions open under a row of the snoozed sessions.
+    priv menu: Option<PlMenu> = .None,
+}
+
+priv fn pl_new(move of: PlOf, move rows: Vec<BtPaletteEntry>, query: str) -> PlOpen needs { NvSys } {
+    let shown: Vec<u64> = pl_find_rows(of, rows.view_of(), query)
+    PlOpen { of, rows, shown }
+}
+
+/// The rows that `query` finds.
+priv fn pl_find_rows(of: PlOf, rows: [BtPaletteEntry], query: str) -> Vec<u64> needs { NvSys } {
+    // An answer may be a long text, and every word is looked for in every row.
+    let words: str = tf_cut(query, BT_QUERY_RULE.most)
+    match of { .Caller(_) => km_filter_pick(rows, words), .App(_) => km_filter_palette(rows, words) }
+}
+
+priv fn pl_of(m: BtWinModel) -> Option<view PlOpen> from { m } { match m.overlay { .Palette(l) => .Some(l), _ => .None } }
+
+/// Changes the open palette.
+priv fn pl_change(mut m: BtWinModel, change: (mut PlOpen) -> ()) {
+    if !(m.overlay is .Palette(_)) { return }
+    if std.mem.replace(mut m.overlay, .None) is .Palette(l) {
+        let list: PlOpen = move l
+        change(mut list)
+        m.overlay = .Palette(move list)
+    }
+    m.dirty = true
+}
+
 /// The actions of the snoozed session `id`, open under its row.
+@derive(Eq, Show)
 priv struct PlMenu {
     priv window: str,
     priv id: str,
@@ -304,50 +349,53 @@ priv fn pl_refresh(mut app: BtApp, wi: u64, now_ns: u64) needs { NvSys, std.sys.
     if list == .Commands { app.wins[wi].model.closed = rc_closed(app, wi, now_ns) }
     let wall: u64 = bt_wall_ms()
     let theme: u64 = th_shown(app.cfg.theme, app.system_dark)
-    for k in 0..app.wins[wi].model.palette_entries.len() {
-        let e: view BtPaletteEntry = app.wins[wi].model.palette_entries[k]
-        if !(e.asks is .Nothing) {
-            let (ready, on): (bool, bool) = pl_ask_state(app.wins[wi].model, e)
-            let sub: str = match e.asks { .Focus(id) if ready => pl_sessions_in(app.wins[wi].model.tree, id), _ => e.sub.clone() }
-            if ready == e.off || on != e.on || sub != e.sub {
-                app.wins[wi].model.palette_entries[k].off = !ready
-                app.wins[wi].model.palette_entries[k].on = on
-                app.wins[wi].model.palette_entries[k].sub = sub
-                app.wins[wi].model.dirty = true
-            }
-            continue
+    let news: Vec<(u64, PlLook)> = Vec.new<(u64, PlLook)>()
+    if pl_of(app.wins[wi].model) is .Some(l) {
+        for k in 0..l.rows.len() {
+            let e: view BtPaletteEntry = l.rows[k]
+            let look: PlLook = pl_look(app, wi, list, e, wall, theme)
+            if look.off != e.off || look.on != e.on || look.mark != e.mark || look.sub != e.sub { news.push((k, move look)) }
         }
-        if e.session.is_empty() {
-            if e.theme_idx is .Some(t) {
-                let on: bool = theme == t
-                if on != e.on { app.wins[wi].model.palette_entries[k].on = on; app.wins[wi].model.dirty = true }
-                continue
-            }
-            let off: bool = !pl_ready(app, wi, e.action)
-            if off != e.off {
-                app.wins[wi].model.palette_entries[k].off = off
-                app.wins[wi].model.dirty = true
-            }
-            continue
-        }
-        let (off, mark, sub): (bool, TrMark, str) = match pl_find(app, e.window, e.session) {
-            .Some((w, i)) => {
-                let t: view TrTree = app.wins[w].model.tree
-                let covered: bool = pl_covered(app, wi, w)
-                match list {
-                    .Attention => (covered, t.sessions[i].mark, pl_attention_sub(app, w, i)),
-                    .Snoozed => (covered || pl_owner(t, i) is .None, t.sessions[i].mark, pl_snoozed_sub(app, w, i, wall)),
-                    _ => (false, t.sessions[i].mark, e.sub.clone()),
-                }
-            }
-            .None => (true, TrMark {}, e.sub.clone()),
-        }
-        if off == e.off && mark == e.mark && sub == e.sub { continue }
-        app.wins[wi].model.palette_entries[k].off = off
-        app.wins[wi].model.palette_entries[k].mark = mark
-        app.wins[wi].model.palette_entries[k].sub = sub
-        app.wins[wi].model.dirty = true
     }
+    if news.is_empty() { return }
+    pl_change(mut app.wins[wi].model, |mut l| {
+        for n in news {
+            l.rows[n.0].off = n.1.off
+            l.rows[n.0].on = n.1.on
+            l.rows[n.0].mark = n.1.mark
+            l.rows[n.0].sub = n.1.sub.clone()
+        }
+    })
+}
+
+/// What of a row changes while its list is open.
+priv struct PlLook { priv off: bool, priv on: bool, priv mark: TrMark, priv sub: str }
+
+priv fn pl_look(app: BtApp, wi: u64, list: BtPaletteList, e: BtPaletteEntry, wall: u64, theme: u64) -> PlLook needs { NvSys } {
+    let now: PlLook = PlLook { off: e.off, on: e.on, mark: e.mark, sub: e.sub.clone() }
+    if !(e.asks is .Nothing) {
+        let (ready, on): (bool, bool) = pl_ask_state(app.wins[wi].model, e)
+        if ready && e.asks is .Focus(id) { now.sub = pl_sessions_in(app.wins[wi].model.tree, id) }
+        now.off = !ready
+        now.on = on
+        return now
+    }
+    if e.session.is_empty() {
+        if e.theme_idx is .Some(t) { now.on = theme == t } else { now.off = !pl_ready(app, wi, e.action) }
+        return now
+    }
+    let .Some((w, i)) = pl_find(app, e.window, e.session) else {
+        now.off = true
+        now.mark = TrMark {}
+        return now
+    }
+    let t: view TrTree = app.wins[w].model.tree
+    let covered: bool = pl_covered(app, wi, w)
+    now.off = match list { .Attention => covered, .Snoozed => covered || pl_owner(t, i) is .None, _ => false }
+    now.mark = t.sessions[i].mark
+    if list == .Attention { now.sub = pl_attention_sub(app, w, i) }
+    if list == .Snoozed { now.sub = pl_snoozed_sub(app, w, i, wall) }
+    now
 }
 
 /// Keeps the rows of every open palette true. What was typed lists the sessions of other windows anew: they come and go
@@ -355,22 +403,20 @@ priv fn pl_refresh(mut app: BtApp, wi: u64, now_ns: u64) needs { NvSys, std.sys.
 priv fn pl_tick(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Clock } {
     for wi in 0..app.wins.len() {
         let .Some(list) = bt_list_shown(app.wins[wi].model) else { continue }
-        if pl_menu_shown(app.wins[wi].model) { pl_refresh(mut app, wi, now_ns); continue }
-        if app.wins[wi].model.palette_typed && (list == .Attention || list == .Snoozed) {
+        if (list == .Attention || list == .Snoozed) && !pl_menu_shown(app.wins[wi].model) && pl_of(app.wins[wi].model) is .Some(l) && l.typed {
             let rows: Vec<BtPaletteEntry> = pl_rows(app, wi, list)
-            app.wins[wi].model.palette_entries = move rows
-            app.wins[wi].model.palette_filtered = km_filter_palette(app.wins[wi].model.palette_entries.view_of(), app.wins[wi].model.field.value)
-            app.wins[wi].model.dirty = true
+            let shown: Vec<u64> = pl_find_rows(.App(list), rows.view_of(), app.wins[wi].model.field.value)
+            pl_change(mut app.wins[wi].model, |mut l| { l.rows = rows.clone(); l.shown = shown.clone(); l.typed = false })
         }
-        app.wins[wi].model.palette_typed = false
         pl_refresh(mut app, wi, now_ns)
     }
 }
 
 /// The entry of row `row` of the palette in window `wi`.
 priv fn pl_entry(m: BtWinModel, row: u64) -> Option<u64> {
-    if row >= m.palette_filtered.len() || m.palette_filtered[row] >= m.palette_entries.len() { return .None }
-    .Some(m.palette_filtered[row])
+    let .Some(l) = pl_of(m) else { return .None }
+    if row >= l.shown.len() || l.shown[row] >= l.rows.len() { return .None }
+    .Some(l.shown[row])
 }
 
 /// The pane a session waits for the user in. The host of an attached one names it by the holder it shows.
@@ -455,22 +501,22 @@ priv fn pl_menu_open(mut app: BtApp, wi: u64, row: u64, now_ns: u64) -> bool nee
     if bt_list_shown(app.wins[wi].model) != .Some(.Snoozed) { return false }
     pl_refresh(mut app, wi, now_ns)
     let .Some(k) = pl_entry(app.wins[wi].model, row) else { return false }
-    if app.wins[wi].model.palette_entries[k].off { return true }
-    let (window, id): (str, str) = (app.wins[wi].model.palette_entries[k].window.clone(), app.wins[wi].model.palette_entries[k].session.clone())
+    let .Some(l) = pl_of(app.wins[wi].model) else { return false }
+    if l.rows[k].off { return true }
+    let (window, id): (str, str) = (l.rows[k].window.clone(), l.rows[k].session.clone())
     let items: Vec<MnItem> = pl_menu_items(app, window, id)
-    if !items.is_empty() { app.wins[wi].model.palette_menu = .Some(PlMenu { window, id, items: move items, picked: .Some(0u64) }) }
-    app.wins[wi].model.dirty = true
+    if items.is_empty() { return true }
+    pl_change(mut app.wins[wi].model, |mut l| { l.menu = .Some(PlMenu { window: window.clone(), id: id.clone(), items: items.clone(), picked: .Some(0u64) }) })
     true
 }
 
-/// Whether a row's actions are open. What took the palette's place took theirs.
-priv fn pl_menu_shown(m: BtWinModel) -> bool { m.palette_menu is .Some(_) && bt_list_shown(m) == .Some(.Snoozed) }
+/// Whether a row's actions are open.
+priv fn pl_menu_shown(m: BtWinModel) -> bool { pl_of(m) is .Some(l) && l.menu is .Some(_) }
 
 /// Closes the row's actions and leaves the palette. `false` when they are not open.
 priv fn pl_menu_close(mut m: BtWinModel) -> bool {
     if !pl_menu_shown(m) { return false }
-    m.palette_menu = .None
-    m.dirty = true
+    pl_change(mut m, |mut l| { l.menu = .None })
     true
 }
 
@@ -479,8 +525,8 @@ priv fn pl_menu_key(
     mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64,
 ) -> bool needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
-    if !pl_menu_shown(app.wins[wi].model) { return false }
-    let .Some(menu) = app.wins[wi].model.palette_menu else { return false }
+    let .Some(l) = pl_of(app.wins[wi].model) else { return false }
+    let .Some(menu) = l.menu else { return false }
     let picked: Option<u64> = menu.picked
     if ev.a == ui.engine.HOST_KEY_ESCAPE { return pl_menu_close(mut app.wins[wi].model) }
     if ev.a == ui.engine.HOST_KEY_ENTER {
@@ -490,8 +536,7 @@ priv fn pl_menu_key(
     let back: bool = ev.a == ui.engine.HOST_KEY_UP
     if back || ev.a == ui.engine.HOST_KEY_DOWN {
         let next: Option<u64> = mn_step(menu.items.view_of(), picked, back)
-        if std.mem.replace(mut app.wins[wi].model.palette_menu, .None) is .Some(old) { app.wins[wi].model.palette_menu = .Some(PlMenu { picked: next, ..old }) }
-        app.wins[wi].model.dirty = true
+        pl_change(mut app.wins[wi].model, |mut l| { if l.menu.clone() is .Some(old) { l.menu = .Some(PlMenu { picked: next, ..old }) } })
     }
     true
 }
@@ -502,9 +547,9 @@ priv fn pl_menu_pick(
     mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64,
 ) needs { BtHost } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(menu) = std.mem.replace(mut app.wins[wi].model.palette_menu, .None) else { return }
-    app.wins[wi].model.overlay = BtOverlay.None
-    app.wins[wi].model.dirty = true
+    let .Some(l) = pl_of(app.wins[wi].model) else { return }
+    let .Some(menu) = l.menu.clone() else { return }
+    ov_close(mut app, wi)
     let now: Vec<MnItem> = pl_menu_items(app, menu.window, menu.id)
     if i >= now.len() || i >= menu.items.len() || now[i].label != menu.items[i].label { return }
     if now[i].act is .Run(line) { bt_run_request(mut app, win_id, line, mux, now_ns) }

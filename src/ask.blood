@@ -66,13 +66,16 @@ priv enum AkAt { Window, Session(u64) }
 priv const AK_MAX_TEXT: u64 = 65_536u64
 priv const AK_MAX_CONTEXT: u64 = 4_096u64
 
-/// What a key did: nothing visible, a change to redraw, a button press, or Esc. The clipboard is the window's to do.
+/// What a key did: nothing visible, a change to redraw, a button press, or Esc.
 @derive(Copy, Eq, Show)
-priv enum AkDid { Nothing, Changed, Press(u64), Escape, Copy, Cut, Paste }
+priv enum AkDid { Nothing, Changed, Press(u64), Escape }
 
 priv fn ak_on_other(a: AkAsk) -> bool { a.other is .Some(_) && a.cursor == a.choices.len() }
 
 priv fn ak_takes_text(a: AkAsk) -> bool { !(a.input is .None) || ak_on_other(a) }
+
+/// What its text field takes, as agterm's does.
+priv fn ak_rule(a: AkAsk) -> TfRule { TfRule { most: AK_MAX_TEXT, whole: true, many: a.input is .Multiline } }
 
 priv fn ak_mark_other(mut a: AkAsk, on: bool) {
     if a.other_on == on { return }
@@ -110,68 +113,43 @@ priv fn ak_text(a: AkAsk) -> str { if a.input is .Multiline { ln_text(a.field.va
 /// The free-form row is marked as long as it has a text.
 priv fn ak_edited(mut a: AkAsk) { if a.other is .Some(_) { ak_mark_other(mut a, !a.field.value.trim().is_empty()) } }
 
-/// Whether a text has what the field refuses. Line ends make a one-line field put spaces there instead.
-priv fn ak_forbidden(text: str, many: bool) -> bool {
-    ak_controls(if many { std.text.replace(text, "\t", " ") } else { text }, true)
+/// Heeds what became of the text field.
+priv fn ak_did(mut a: AkAsk, did: TfDid) -> TfDid {
+    if did is .Edited { ak_edited(mut a) }
+    did
 }
 
-/// How long the text is once `text` is in the place of the selection.
-priv fn ak_grown(a: AkAsk, text: str) -> u64 {
-    let selected: str = if a.input is .Multiline { ln_text(a.field.selected()) } else { a.field.selected() }
-    ak_text(a).len() - selected.len() + text.len()
-}
-
-/// Puts a text in the place of the selection. One with control characters or too much of it is refused whole.
-priv fn ak_insert(mut a: AkAsk, text: str, now_ns: u64, pasted: bool = false) -> AkDid {
-    let many: bool = a.input is .Multiline
-    let line: str = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
-    if ak_forbidden(line, many) { return .Nothing }
-    if ak_grown(a, line) > AK_MAX_TEXT { return .Nothing }
+/// Puts typed text in the place of the selection.
+priv fn ak_insert(mut a: AkAsk, text: str, now_ns: u64) -> TfDid {
     a.lines.goal = .None
-    let put: str = if many { ln_pack(line) } else { line }
-    let did: ui.FieldAction = if pasted { a.field.paste(put) } else { a.field.commit(put, now_ns) }
-    if did is .Changed { ak_edited(mut a) }
-    .Changed
+    ak_did(mut a, tf_put(mut a.field, ak_rule(a), text, now_ns))
 }
 
 /// Typed text. A letter is a hotkey only while no text field takes it.
 priv fn ak_type(mut a: AkAsk, text: str, now_ns: u64 = 0u64) -> AkDid {
-    if ak_takes_text(a) { return ak_insert(mut a, text, now_ns) }
+    if ak_takes_text(a) { return if ak_insert(mut a, text, now_ns) is .Edited { .Changed } else { .Nothing } }
     for i in 0..a.buttons.len() { if !a.buttons[i].hotkey.is_empty() && a.buttons[i].hotkey == tr_lower(text) { return .Press(i) } }
     .Nothing
 }
 
-/// A key as the text field has it: caret, selection, erasing, undo and clipboard. `.None` for one that is the dialog's.
-priv fn ak_edit(mut a: AkAsk, ev: ui.engine.HostEvent) -> Option<AkDid> {
-    if !ak_takes_text(a) { return .None }
+/// A key as the text field has it. With several lines Return and the arrows are its own, and in one line Up and Down go to
+/// the ends. `Pass` for a key that is the dialog's.
+priv fn ak_edit(mut a: AkAsk, mut sh: ui.Window, ev: ui.engine.HostEvent, now_ns: u64) -> TfDid needs { ui.WindowHost } {
+    if !ak_takes_text(a) { return .Pass }
     let mods: ui.Mods = ui.engine.mac_mods(ev.mods)
     let many: bool = a.input is .Multiline
-    if ev.a == ui.engine.HOST_KEY_ENTER {
-        if !many || mods.cmd { return .None }
-        return .Some(ak_insert(mut a, "\n", ev.t_ns))
-    }
-    if ev.a == ui.engine.HOST_KEY_SPACE {
-        if mods.cmd || mods.ctrl { return .None }
-        // As the system has it, Option and the space bar are a space that breaks no line.
-        return .Some(ak_insert(mut a, if mods.opt { "\u{a0}" } else { " " }, ev.t_ns))
-    }
+    if ev.a == ui.engine.HOST_KEY_ENTER { return if !many || mods.cmd { .Pass } else { ak_insert(mut a, "\n", now_ns) } }
     if a.input is .Line && (ev.a == ui.engine.HOST_KEY_UP || ev.a == ui.engine.HOST_KEY_DOWN) {
-        let end: u64 = if ev.a == ui.engine.HOST_KEY_UP { 0u64 } else { a.field.value.len() }
-        ln_place(mut a.field, end, mods.shift)
-        return .Some(.Changed)
+        ln_place(mut a.field, if ev.a == ui.engine.HOST_KEY_UP { 0u64 } else { a.field.value.len() }, mods.shift)
+        return .Kept
     }
-    let did: ui.FieldAction = if many { ln_key(mut a.field, mut a.lines, ev) } else { a.field.key(ev) }
-    match did {
-        .Pass => .None,
-        .Changed => {
-            ak_edited(mut a)
-            .Some(.Changed)
-        }
-        .Handled => .Some(.Changed),
-        .Copy => .Some(.Copy),
-        .Cut => .Some(.Cut),
-        .Paste => .Some(.Paste),
+    let did: TfDid = if many && ev.a != ui.engine.HOST_KEY_SPACE {
+        tf_do(mut a.field, ak_rule(a), mut sh, ln_key(mut a.field, mut a.lines, ui.engine.HostEvent { t_ns: now_ns, ..ev }), now_ns)
+    } else {
+        a.lines.goal = .None
+        tf_key(mut a.field, ak_rule(a), mut sh, ev, now_ns)
     }
+    ak_did(mut a, did)
 }
 
 priv fn ak_step_button(mut a: AkAsk, back: bool) {
@@ -227,7 +205,7 @@ priv fn ak_answer(a: AkAsk, button: Option<u64>) -> str {
     std.json.Writer.finish(move w)
 }
 
-priv fn ak_plain(outcome: str) -> str { "{\"ask\":{\"result\":\"${outcome}\"}}" }
+priv fn ak_plain(outcome: str) -> str { an_plain(false, outcome) }
 
 /// The question at a place.
 priv fn ak_of(m: BtWinModel, at: AkAt) -> view Option<AkAsk> from { m } {
@@ -260,34 +238,6 @@ priv fn ak_release(mut m: BtWinModel, at: AkAt) {
     let a: AkAsk = move ask
     a.field.release()
     ak_put(mut m, at, move a)
-}
-
-/// The question a window shows and the one that has its keys, by `ak_mark`, and since when. A time of 0 is unknown.
-priv struct AkWatch {
-    priv seen: str = "",
-    priv seen_ns: u64 = 0u64,
-    priv keyed: str = "",
-    priv keyed_ns: u64 = 0u64,
-}
-
-/// Notes which question is in sight and which has the keys. One can wait long in another session, under a sheet or beside
-/// the terminal in use, and come up under the hands of the user. So it can when another window closes or a name has been typed.
-priv fn ak_look(mut win: BtWin, now_ns: u64) {
-    // One that comes back later with the same id was not clicked.
-    if fi_front(win.model) is .None || ak_marked(win.model, win.model.ask_first) is .None { win.model.ask_first = "" }
-    let free: bool = win.model.overlay is BtOverlay.None && (win.visible || !win.model.is_quick)
-    let seen: str = if free { ak_mark(win.model, av_top(win.model)) } else { "" }
-    let keyed: str = match fr_keys(win.model) { .Ask(mark) if free && win.model.is_focused => mark.clone(), _ => "" }
-    if seen != win.ask_watch.seen {
-        // The button may come up over another question, or none.
-        if ak_marked(win.model, win.ask_watch.seen) is .Some(at) { ak_release(mut win.model, at) }
-        win.ask_watch.seen = seen
-        win.ask_watch.seen_ns = now_ns
-    }
-    if keyed != win.ask_watch.keyed {
-        win.ask_watch.keyed = keyed
-        win.ask_watch.keyed_ns = now_ns
-    }
 }
 
 /// What tells the question at `at` from all others, "" for none: two Macs can ask with one id.
@@ -401,7 +351,7 @@ priv fn ak_parse(cmd: str, args: std.json.DocNode, id: str, now_ns: u64, placed:
     let input: AkInput = match kind { .None => .None, .Some("line") => .Line, .Some("multiline") => .Multiline, .Some(_) => return .Err("unknown input") }
     let text: str = ca_str(args, "value") ?? ""
     if text.len() > AK_MAX_TEXT { return .Err("ask text too long (max ${AK_MAX_TEXT} bytes)") }
-    if ak_forbidden(text, input is .Multiline) || (input is .Line && text.contains("\n")) || ak_controls(ca_str(args, "placeholder") ?? "", false) { return .Err("ask text must not contain control characters") }
+    if tf_forbidden(TfRule { most: AK_MAX_TEXT, many: input is .Multiline }, text) || (input is .Line && text.contains("\n")) || ak_controls(ca_str(args, "placeholder") ?? "", false) { return .Err("ask text must not contain control characters") }
     let multiple: bool = ca_bool(args, "multiple")
     let checked: Vec<str> = ca_strings(args, "checked")
     let choices: Vec<AkChoice> = Vec.new<AkChoice>()
@@ -541,8 +491,8 @@ priv fn ak_on_screen(m: BtWinModel, si: u64) -> bool { tr_active_session(m.tree,
 /// Puts a question over the whole window, which has none and no picker.
 priv fn ak_over_window(mut app: BtApp, wi: u64, move ask: AkAsk, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
     // The app's own lists give way. A confirmation has to be answered first, and the question waits under it.
-    let list: bool = match app.wins[wi].model.overlay { .Palette { .. } | .Pop { .. } | .Menu(_) => true, _ => false }
-    if list { app.wins[wi].model.overlay = BtOverlay.None }
+    let list: bool = match app.wins[wi].model.overlay { .Palette(_) | .Pop { .. } | .Menu(_) => true, _ => false }
+    if list { ov_close(mut app, wi) }
     sw_close(mut app.wins[wi].model)
     bt_clear_win_pointer_state(mut app.wins[wi])
     app.wins[wi].model.ask = .Some(move ask)
@@ -552,7 +502,7 @@ priv fn ak_over_window(mut app: BtApp, wi: u64, move ask: AkAsk, mux: view BtMux
 /// Brings the window of a new question to the front when asked to. As in agterm that selects no session.
 priv fn ak_opened(mut app: BtApp, wi: u64, move id: str, side: str, follow: bool, mux: view BtMux, now_ns: u64) -> CaRes needs { BtPaneHost } {
     app.wins[wi].model.dirty = true
-    ak_look(mut app.wins[wi], now_ns)
+    fr_look(mut app.wins[wi], now_ns)
     if follow { bt_raise_for_script(mut app, wi, mux, now_ns) }
     ak_said(id, side)
 }
@@ -563,29 +513,7 @@ priv fn ca_ask(
     mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtPaneHost, std.sys.Random } {
     if cmd == "ask.open" { return ak_open(mut app, target, args, mux, now_ns) }
-    let .Some(id) = target else { return .Fail("${cmd} requires an ask id") }
-    let window: Option<str> = ca_str(args, "window")
-    for wi in 0..app.wins.len() {
-        let .Some(at) = ak_find(app.wins[wi].model, id) else { continue }
-        if ca_elsewhere(app, window, app.wins[wi].model.uuid) is .Some(e) { return .Fail(if e.is_empty() { "unknown ask: ${id}" } else { e }) }
-        if cmd == "ask.result" { return .Result(ak_plain("pending")) }
-        bt_ask_end(mut app, wi, at, ak_plain("cancelled"))
-        return .Done
-    }
-    for k in 0..app.agent.remote.work.len() {
-        let i: view WkItem = app.agent.remote.work[k]
-        if i.kind is .Pick || i.id != tr_lower(id) { continue }
-        if ca_elsewhere(app, window, i.window) is .Some(e) { return .Fail(if e.is_empty() { "unknown ask: ${id}" } else { e }) }
-        if cmd == "ask.result" { return .Result(ak_plain("pending")) }
-        wk_cancel(mut app, k)
-        return .Done
-    }
-    for d in app.agent.asked {
-        if tr_lower(d.0) != tr_lower(id) { continue }
-        if ca_elsewhere(app, window, d.2) is .Some(e) { return .Fail(if e.is_empty() { "unknown ask: ${id}" } else { e }) }
-        return if cmd == "ask.cancel" { .Done } else { .Result(d.1.clone()) }
-    }
-    .Fail("unknown ask: ${id}")
+    an_command(mut app, false, cmd, target, args)
 }
 
 /// The place of an open question with this id.
@@ -595,18 +523,12 @@ priv fn ak_find(m: BtWinModel, id: str) -> Option<AkAt> {
     .None
 }
 
-/// Closes the dialog and keeps `result` for `ask.result`. That of a question of another Mac goes there.
+/// Closes the dialog with this `result`.
 priv fn bt_ask_end(mut app: BtApp, wi: u64, at: AkAt, result: str) {
     if ak_take(mut app.wins[wi].model, at) is .Some(a) {
-        if !a.note.from.is_empty() { wo_give(mut app, a.note.from, a.id, if result == ak_plain("cancelled") { "" } else { result }) } else { bt_ask_keep(mut app.agent, a.id, result, app.wins[wi].model.uuid) }
+        an_end(mut app, wi, false, a.note.from, a.id, result)
     }
     app.wins[wi].model.dirty = true
-}
-
-/// `window` is the id of the window that had it.
-priv fn bt_ask_keep(mut agent: BtAgent, id: str, result: str, window: str) {
-    agent.asked.push((id.clone(), result.clone(), window.clone()))
-    if agent.asked.len() > AG_ANSWER_CAP { let _ = agent.asked.try_remove(0u64) }
 }
 
 /// Closes a question without an answer. One of another Mac only goes off the screen, and waits for its next place.
@@ -627,8 +549,6 @@ priv fn bt_ask_end_all(mut app: BtApp, wi: u64) {
 priv enum AkEvent {
     Key { key: i32, shift: bool },
     Type(str),
-    /// Pasted text goes only into a text field, never to a hotkey.
-    Paste(str),
     Press(u64),
     Row(u64),
     /// A click on the text of the free-form row.
@@ -639,15 +559,12 @@ priv enum AkEvent {
 
 /// Does it to the question that is at `at`, which the pointer may reach while the keys go elsewhere.
 priv fn ak_apply(mut app: BtApp, wi: u64, at: AkAt, event: AkEvent, now_ns: u64) {
-    // Text from a script has no time, and presses nothing.
-    if now_ns > 0u64 { ak_look(mut app.wins[wi], now_ns) }
-    let clicked: bool = event is .Press(_)
+    let early: bool = fr_early(mut app.wins[wi], event is .Press(_), now_ns)
     let .Some(ask) = ak_take(mut app.wins[wi].model, at) else { return }
     let a: AkAsk = move ask
     let did: AkDid = match event {
         .Key { key, shift } => ak_key(mut a, key, shift),
         .Type(text) => ak_type(mut a, text, now_ns),
-        .Paste(text) => if ak_takes_text(a) { ak_insert(mut a, text, now_ns, true) } else { AkDid.Nothing },
         .Press(i) => if i < a.buttons.len() { AkDid.Press(i) } else { AkDid.Nothing },
         .Row(i) => {
             ak_toggle(mut a, i)
@@ -662,15 +579,11 @@ priv fn ak_apply(mut app: BtApp, wi: u64, at: AkAt, event: AkEvent, now_ns: u64)
             AkDid.Changed
         }
     }
-    // A click or a key this soon may have been meant for what the question covers.
-    let w: view AkWatch = app.wins[wi].ask_watch
-    let mark: str = wv_key(a.note.from, a.id)
-    let unseen: bool = w.seen == mark && w.seen_ns > 0u64 && dm_elapsed_ns(w.seen_ns, now_ns) < CP_SETTLE_NS
-    let early: bool = unseen || (!clicked && w.keyed == mark && w.keyed_ns > 0u64 && dm_elapsed_ns(w.keyed_ns, now_ns) < CP_SETTLE_NS)
     let result: str = if early { "" } else { match did { .Press(i) => ak_answer(a, .Some(i)), .Escape => ak_answer(a, .None), _ => "" } }
+    let over: bool = an_over(a.until_ns, now_ns)
     ak_put(mut app.wins[wi].model, at, move a)
     app.wins[wi].model.dirty = true
-    if !result.is_empty() { bt_ask_end(mut app, wi, at, result) }
+    if !result.is_empty() { bt_ask_end(mut app, wi, at, if over { ak_plain("cancelled") } else { result }) }
 }
 
 /// The same to the question that has the keys.
@@ -702,30 +615,24 @@ priv fn bt_ask_field_key(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, now_n
     av_fit_at(mut app.wins[wi], at)
     let .Some(ask) = ak_take(mut app.wins[wi].model, at) else { return false }
     let a: AkAsk = move ask
-    let did: Option<AkDid> = ak_edit(mut a, ui.engine.HostEvent { t_ns: now_ns, ..ev })
+    let did: TfDid = ak_edit(mut a, mut app.wins[wi].sh, ev, now_ns)
     ak_put(mut app.wins[wi].model, at, move a)
-    match did {
-        .None => return false,
-        .Some(.Copy) => ak_clipboard(mut app, wi, .Copy, now_ns),
-        .Some(.Cut) => ak_clipboard(mut app, wi, .Cut, now_ns),
-        .Some(.Paste) => ak_clipboard(mut app, wi, .Paste, now_ns),
-        .Some(_) => {}
-    }
+    if did is .Pass { return false }
     app.wins[wi].model.dirty = true
     true
 }
 
-/// Copies or cuts what is selected in the question's field, or pastes over it. `false` when no question has the keys.
-priv fn ak_clipboard(mut app: BtApp, wi: u64, what: AkDid, now_ns: u64) -> bool needs { ui.WindowHost } {
+/// Copies what is selected in the text of the question that has the keys, or pastes over it. `false` when none has them.
+priv fn ak_clipboard(mut app: BtApp, wi: u64, paste: bool, now_ns: u64) -> bool needs { ui.WindowHost } {
     let .Some(at) = ak_shown(app.wins[wi].model) else { return false }
-    if what is .Paste {
-        if app.wins[wi].sh.clipboard_read() is .Some(clip) { ak_apply(mut app, wi, at, .Paste(clip), now_ns) }
-        return true
-    }
     let .Some(ask) = ak_take(mut app.wins[wi].model, at) else { return false }
     let a: AkAsk = move ask
-    let text: str = if !ak_takes_text(a) { "" } else if a.input is .Multiline { ln_text(a.field.selected()) } else { a.field.selected() }
-    if !text.is_empty() && app.wins[wi].sh.clipboard_write(text) && what is .Cut && a.field.cut() is .Changed { ak_edited(mut a) }
+    if ak_takes_text(a) {
+        if paste {
+            a.lines.goal = .None
+            let _ = ak_did(mut a, tf_paste(mut a.field, ak_rule(a), mut app.wins[wi].sh, now_ns))
+        } else { let _ = tf_copy(a.field, ak_rule(a), mut app.wins[wi].sh) }
+    }
     ak_put(mut app.wins[wi].model, at, move a)
     app.wins[wi].model.dirty = true
     true
@@ -759,9 +666,9 @@ priv fn ak_action(mut app: BtApp, win_id: u64, action: BtAction, now_ns: u64) ->
     if !(m.overlay is BtOverlay.None) || ak_shown(m) is .None { return false }
     let whole: bool = m.ask is .Some(_)
     match action {
-        .Paste => ak_clipboard(mut app, wi, .Paste, now_ns),
+        .Paste => ak_clipboard(mut app, wi, true, now_ns),
         // Without a text field it is still the terminal's selection.
-        .Copy => (whole || ak_types(m)) && ak_clipboard(mut app, wi, .Copy, now_ns),
+        .Copy => (whole || ak_types(m)) && ak_clipboard(mut app, wi, false, now_ns),
         .CloseWindow | .QuitApp => false,
         _ => whole && mb_covered(m, action),
     }
@@ -797,14 +704,14 @@ priv fn ak_adrift(m: BtWinModel, at: AkAt, a: AkAsk) -> bool {
 
 /// Cancels questions and pickers whose time is up, and questions that lost their place.
 priv fn bt_ask_expire(mut app: BtApp, now_ns: u64) {
-    pk_expire(mut app, now_ns)
     for wi in 0..app.wins.len() {
+        if pk_of(app.wins[wi].model) is .Some(p) && an_over(p.until_ns, now_ns) { ov_close(mut app, wi) }
         let places: Vec<AkAt> = [AkAt.Window]
         for si in 0..app.wins[wi].model.tree.sessions.len() { places.push(.Session(si)) }
         for at in places {
-            let over: bool = match ak_of(app.wins[wi].model, at) { .Some(a) => (a.until_ns > 0u64 && now_ns >= a.until_ns) || ak_adrift(app.wins[wi].model, at, a), .None => false }
+            let over: bool = match ak_of(app.wins[wi].model, at) { .Some(a) => an_over(a.until_ns, now_ns) || ak_adrift(app.wins[wi].model, at, a), .None => false }
             if over { ak_lose(mut app, wi, at) }
         }
-        ak_look(mut app.wins[wi], now_ns)
+        fr_look(mut app.wins[wi], now_ns)
     }
 }
