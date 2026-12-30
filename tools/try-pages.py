@@ -614,6 +614,116 @@ def a_name_that_turns_text_around_is_spelled_out(open):
     same("opened as it is shown", p.js("V.go('x\\\\u{202e}y.c')")["text"], "2 of 2: x\u202ey.c")
 
 
+TURNS = [0x61C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)]
+ORDER = """text => { const e = [...document.querySelectorAll('pre.agv i, p')].find(e => e.offsetHeight && e.textContent === text), w = document.createTreeWalker(e, 4), at = []
+  while (w.nextNode()) for (let k = 0; k < w.currentNode.length; k++) { const r = new Range(); r.setStart(w.currentNode, k); r.setEnd(w.currentNode, k + 1); if (r.getBoundingClientRect().width) at.push([r.getBoundingClientRect().left, w.currentNode.data[k]]) }
+  return at.sort((a, b) => a[0] - b[0]).map(x => x[1]).join('') }"""
+MARKS = "[...document.querySelectorAll('bdi[data-u]')].map(e => e.dataset.u)"
+
+
+def reads(p, text):
+    """The line in the order in which it is seen, without the marks."""
+    return p.tab.evaluate(ORDER, text)
+
+
+def copied(p, at):
+    return p.js(f"(() => {{ const s = getSelection(); s.selectAllChildren({at}); const t = s.toString(); s.removeAllRanges(); return t }})()")
+
+
+@case
+def a_character_that_turns_text_around_has_a_mark(open):
+    lines = [f"if (a {chr(c)}> b) return{chr(c)}; 12" for c in TURNS]
+    p = open("\n".join(lines) + "\nplain\n", "a.c", page=File)
+    same("the marks", p.js(MARKS), [f"{c:x}" for c in TURNS for _ in "12"])
+    for text in lines:
+        same(f"the order of {text!a}", reads(p, text), "if (a > b) return; 12")
+    same("what is copied", copied(p, "document.querySelector('pre.agv i')"), lines[0])
+    p.key("/")
+    p.type("return\u202e;")
+    p.tab.wait_for_timeout(200)
+    p.settle()
+    same("what is found", p.text(".agv-count"), ["1 of 1"])
+    # The script has the same ones, and no others.
+    same("those of the script", p.js("(() => { const all = []; for (let c = 0; c < 0x110000; c++) if (/\\p{Bidi_Control}/u.test(String.fromCodePoint(c))) all.push(c); return all })()"), TURNS)
+
+
+@case
+def marks_have_their_place_in_a_long_line(open):
+    text = "x" * 20 + "\u202e" * 3 + "y" * 5000 + "needle"
+    p = open(text + "\n", "a.txt", page=File)
+    cell, left, wide = p.js("(() => { const { cell, left, walk } = V.lines(), t = V.read().all; return [cell, left, walk(t, 1, t.indexOf('needle'), () => false)] })()")
+    # Each mark is as wide as the eight letters it shows.
+    seen = p.js("(() => { const n = document.querySelector('pre.agv i').lastChild, r = new Range(); r.setStart(n, n.length - 6); r.setEnd(n, n.length - 5); return r.getBoundingClientRect() })()")
+    assert abs(wide - (5000 + 20 + 24) * cell) < 2 and (not seen["width"] or abs(seen["left"] - left - wide) < 4), (cell, left, wide, seen)
+
+
+@case
+def marks_stay_in_columns(open):
+    p = open('a,b\n"x\u202ey",z\n', "a.csv", page=File)
+    same("in the columns", (p.js(MARKS), p.text("pre.agv > i")[0]), (["202e"], "a           b"))
+    p.key("e")
+    same("as written", (p.js(MARKS), copied(p, "document.querySelectorAll('pre.agv i')[1]")), (["202e"], '"x\u202ey",z'))
+
+
+@case
+def marks_stay_in_a_record_laid_out(open):
+    p = open('{"a":"x\u2067y","b":1}\n', "a.jsonl", page=File)
+    p.key("e")
+    same("a record laid out", (p.js(MARKS), copied(p, "document.querySelector('pre.agv i')")), (["2067"], '{\n  "a": "x\u2067y",\n  "b": 1\n}'))
+
+
+@case
+def marks_in_a_review_of_a_diff(open):
+    text = patch(("a.c", 9, [5])).replace("a.c 5 new", "a.c \u202e5 new")
+    p = open(text, "/p.diff", kind="diff", path="git diff")
+    same("in a diff", (p.js(MARKS), reads(p, "a.c \u202e5 new")), (["202e"], "a.c 5 new"))
+    p.click("bdi[data-u]")
+    p.type("why?")
+    p.key("Meta+Enter")
+    same("a note on that line", places(p), [("a.c", "new", 5, 5, "why?")])
+
+
+@case
+def marks_in_a_review_of_markdown(open):
+    p = open("# A\u202eB\n\none \u202etwo\n\n```c\nint \u2066x;\n```\n", "/plan.md", cards=[{"kind": "remark", "text": "see \u202ethis", "lines": "3"}])
+    same("in markdown and a card", sorted(p.js(MARKS)), ["202e", "202e", "202e", "2066"])
+    same("the order", reads(p, "one \u202etwo"), "one two")
+    same("a heading in the strip", p.text(".agv-parts .agv-name"), ["A\\u{202e}B"])
+
+
+STRIP = """(() => { const b = e => e.getBoundingClientRect(), name = b(V.partName.parentElement), own = b(V.partName.lastChild)
+  return { whole: own.left >= name.left - 1 && own.right <= name.right + 1, words: [...V.bar.querySelectorAll('.agv-word')].some(e => e.offsetWidth), left: b(V.bWrap.label).width > 0, out: Math.round(b(R.submit).right) <= innerWidth - 8 } })()"""
+
+
+@case
+def the_strip_keeps_the_name_of_the_file(open):
+    p = diff(open, ("README.md", 60, [5, 20, 40]), ("src/some/deep/folder/with/a_name_of_a_file.c", 9, [4]), ("x/" + "long" * 20 + ".c", 9, [4]))
+    seen = {}
+    for width in (1400, 820, 700, 560, 1400):
+        p.tab.set_viewport_size({"width": width, "height": 600})
+        p.settle()
+        seen[width] = p.js(STRIP)
+        assert seen[width]["whole"] and seen[width]["out"], (width, seen[width])
+    same("the words when there is room", (seen[1400]["words"], seen[1400]["left"]), (True, True))
+    same("and not when there is none", seen[560]["words"], False)
+    p.tab.set_viewport_size({"width": 820, "height": 600})
+    p.settle()
+    p.key("J")
+    same("a file in a folder", {k: v for k, v in p.js(STRIP).items() if k in ("whole", "out")}, {"whole": True, "out": True})
+    same("the tooltip", p.js("V.bParts.title"), "src/some/deep/folder/with/a_name_of_a_file.c\nFiles (f)")
+    # A longer name than agterm gives room to is cut, and pushes nothing out of the strip.
+    p.key("J")
+    got = p.js(STRIP)
+    same("a very long name", (got["whole"], got["words"], got["out"]), (False, False, True))
+    # The question of a key leaves the strip as it is.
+    p.key("K", "K")
+    was = p.js("V.bar.className")
+    p.key("Shift+Q")
+    same("a question", (p.js("V.bar.className"), len(p.text(".agv-asked"))), (was + " agv-asks", 1))
+    p.key("J")
+    same("and after it", (p.js(STRIP)["whole"], p.js(STRIP)["out"]), (True, True))
+
+
 @case
 def a_diff_leaves_out_what_did_not_change(open):
     p = diff(open, ("a.c", 40, [10]))
