@@ -70,20 +70,21 @@ size_t agb_event(uint8_t *out, size_t cap) {
 
 /// Between the first and the last line of `agb_rest`. For the UI thread alone.
 static bool g_rests;
-/// Whether the main run loop is in the run of `agb_rest`, and in none inside of it, as of a menu. `agb_text` stops no other.
+/// Whether the run of `agb_rest` waits. Not before, when a stop would be forgotten, nor while it serves something, which may be a loop
+/// of its own, as of a menu, that `agb_text` is not to stop.
 static bool g_resting;
 static pthread_mutex_t g_rest_mu = PTHREAD_MUTEX_INITIALIZER;
 
-/// Follows the runs of a rest. The mark is set from inside the run: a stop that comes before it began is forgotten.
 static void watch_runs(void) {
     static int depth;
-    CFOptionFlags both = kCFRunLoopEntry | kCFRunLoopExit;
-    CFRunLoopObserverRef watch = CFRunLoopObserverCreateWithHandler(NULL, both, true, 0, ^(CFRunLoopObserverRef o, CFRunLoopActivity now) {
+    CFOptionFlags all = kCFRunLoopEntry | kCFRunLoopBeforeWaiting | kCFRunLoopAfterWaiting | kCFRunLoopExit;
+    CFRunLoopObserverRef watch = CFRunLoopObserverCreateWithHandler(NULL, all, true, LONG_MAX, ^(CFRunLoopObserverRef o, CFRunLoopActivity now) {
         (void)o;
         if (!g_rests) return;
-        depth += now == kCFRunLoopEntry ? 1 : -1;
+        if (now == kCFRunLoopEntry) depth++;
+        if (now == kCFRunLoopExit) depth--;
         pthread_mutex_lock(&g_rest_mu);
-        g_resting = depth == 1;
+        g_resting = now == kCFRunLoopBeforeWaiting && depth == 1;
         pthread_mutex_unlock(&g_rest_mu);
     });
     CFRunLoopAddObserver(CFRunLoopGetMain(), watch, kCFRunLoopCommonModes);
@@ -103,7 +104,7 @@ uint64_t agb_rest(uint64_t ms) {
     return ended == kCFRunLoopRunTimedOut ? 1 : ended == kCFRunLoopRunStopped ? 2 : 0;
 }
 
-/// Ends `agb_rest` for output of a shell, from any thread. 0 while the app does not rest: then an event has to wake it.
+/// Ends `agb_rest` for output of a shell, from any thread. 0 while that does not wait: then an event has to wake the app.
 uint64_t agb_text(void) {
     pthread_mutex_lock(&g_rest_mu);
     bool rested = g_resting;

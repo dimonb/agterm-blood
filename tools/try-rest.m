@@ -12,7 +12,7 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 }
 
 static _Atomic bool g_due, g_over;
-static _Atomic long g_said, g_served;
+static _Atomic long g_said, g_served, g_inner;
 
 static void say(void) {
     unsigned seed = 7;
@@ -30,19 +30,22 @@ static void say(void) {
 static void disturb(unsigned seed) {
     while (!g_over) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            // Now and then a loop inside of the loop, as a menu has.
-            if (++g_served % 50 == 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0002, true);
+            // Now and then a loop inside of the loop, as a menu has, which takes output too and is not to be stopped by it.
+            if (++g_served % 20) return;
+            g_due = false;
+            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, false) == kCFRunLoopRunStopped) g_inner++;
         });
         usleep((useconds_t)(rand_r(&seed) % 2000));
     }
 }
 
-/// Without `others` nothing but the output ends a rest, so a lost wake is a rest that lasts to its end.
+/// Without `others` nothing but the output ends a rest, so a lost wake is a rest that lasts to its end. The others would cover it up,
+/// and are there for what they may not lose themselves.
 static bool try_for(double seconds, bool others) {
     dispatch_group_t all = dispatch_group_create();
     dispatch_queue_t queue = dispatch_get_global_queue(0, 0);
     g_over = g_due = false;
-    g_said = 0;
+    g_said = g_inner = 0;
     dispatch_group_async(all, queue, ^{ say(); });
     for (unsigned k = 0; others && k < 2; k++) dispatch_group_async(all, queue, ^{ disturb(k); });
     long ended[3] = {0}, taken = 0, hidden = 0;
@@ -57,9 +60,10 @@ static bool try_for(double seconds, bool others) {
     g_over = true;
     dispatch_group_wait(all, DISPATCH_TIME_FOREVER);
     while (agb_rest(0) != 1) {}
-    printf("%s: %ld wakes, %ld rests ended by output alone, %ld by something else; lost %ld, hidden %ld\n", others ? "with others" : "output alone",
-           (long)g_said, ended[2], ended[0], ended[1], hidden);
-    return taken > 0 && ended[2] > 0 && ended[1] == 0 && hidden == 0;
+    printf("%s: %ld wakes, %ld rests ended by output alone, %ld by something else; ", others ? "with others" : "output alone", (long)g_said, ended[2], ended[0]);
+    if (others) printf("%ld hid something else, %ld inner loops stopped\n", hidden, (long)g_inner);
+    else printf("%ld wakes lost\n", ended[1]);
+    return taken > 1000 && ended[2] > taken / 4 && ended[1] == 0 && hidden == 0 && g_inner == 0;
 }
 
 int main(void) {
