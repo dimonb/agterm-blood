@@ -180,7 +180,8 @@ of a question is a field with a caret, a selection, undo and the clipboard; one 
 question takes no answer for half a second after it comes into sight, and none from the keyboard for half a second after
 it gets the keys other than by a click on it: the key may have been meant for the shell. What is typed goes into its
 field at once. `ask.result`, `ask.cancel`, `pick.result` and `pick.cancel` with a `window` know only what was open in
-that one.
+that one, and the last 32 answers of each kind are kept. An answer that comes after the `timeout` is none: the question or
+picker is cancelled, as in agterm.
 
 `version` reads `installed` from the bundle each time, so after an update it tells the build that a restart would bring.
 A binary from `make build` has no bundle and tells only its version.
