@@ -57,8 +57,8 @@ priv fn ff_ask(mut app: BtApp, wi: u64, c: LiClick, host: str, daemon: str, now_
     if li_masked(c.text) || c.text.len() > LI_MAX_LINK { return "Not opened: the path is too long or has characters that do not show" }
     let on: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), c.pane) { .Some(pi) => app.wins[wi].model.panes[pi].running && app.wins[wi].model.panes[pi].far_end is .None, .None => false }
     if !on { return ff_says("notAttached", host) }
-    // An `open` line shows nothing over the session.
-    let ruled: bool = ff_ruled(app.keymap, c)
+    // An `open` line shows nothing over the session. As in `li_run`, a program over the session gets none.
+    let ruled: bool = ff_ruled(app.keymap, c) && li_under_pane(app.wins[wi].model.tree, c.pane) is .Some(_)
     if !ruled && (c.hud || !lk_free(app, wi, c.pane)) { return ff_says("hidden", host) }
     for f in app.agent.fetches { if f.click.win == c.win && f.click.pane == c.pane && f.click.text == c.text && f.click.line == c.line && now_ns < f.since_ns + FF_GONE_NS { return "" } }
     let folder: str = "${fp_folder(app.agent.state_dir)}/${bt_fresh_id()}"
@@ -96,10 +96,10 @@ priv fn ff_show(mut app: BtApp, wi: u64, f: FfClick, folder: str, root: std.json
     // It goes into titles and the tree, and is never opened here.
     if li_plain(path) != .Some(path.clone()) || file != pg_file_name(path) || !bu_safe(file) { return ff_says("", f.host) }
     let c: view LiClick = f.click
-    let .Some(kind) = li_kind(path) else { return ff_says("notAPage", f.host) }
     // The other Mac chooses neither the command nor what it is told: the name and the line are the click's. What is left of a
     // log that was cut is for a page.
     if ca_str(r, "cut") != .Some("1") && op_for(app.keymap, file) is .Some(at) && ff_named(f, file) is .Some(clicked) { return ff_run(mut app, wi, f, at, folder, file, clicked) }
+    let .Some(kind) = li_kind(path) else { return ff_says("notAPage", f.host) }
     if !lk_free(app, wi, c.pane) { return ff_says("hidden", f.host) }
     let page: PgPage = li_page(kind, LiPlace { path, line: li_number(ca_str(r, "line") ?? "") ?? 0u64 })
     // Links between its files and the end of a growing log would need more of them.
@@ -121,11 +121,12 @@ priv fn ff_named(f: FfClick, file: str) -> Option<u64> {
 
 /// Runs the `open` line `at` on the copy, which goes to a folder that outlives this run of the app: what the line started
 /// may still read it. Nothing else goes there: the other Mac may have sent more, and a program looks at what is beside a file.
+/// A copy that no page shows is marked as downloaded first, and without the mark nothing runs.
 priv fn ff_run(mut app: BtApp, wi: u64, f: FfClick, at: u64, folder: str, file: str, line: u64) -> str needs { BtHost } {
     let root: str = "${app.agent.state_dir}/far-open"
     let to: str = "${root}/${bt_fresh_id()}"
     let size: u64 = try { std.sys.Fs.stat("${folder}/${file}")?.len } catch { std.sys.IoError { .. } => std.u64.MAX }
-    let kept: bool = size <= ff_most(file) && bu_folder(to)
+    let kept: bool = size <= ff_most(file) && (li_kind(file) is .Some(_) || ff_quarantine("${folder}/${file}")) && bu_folder(to)
     if kept {
         try { dr_sweep(root, std.sys.Clock.wall(), FF_KEEP_NS)? } catch { e => dm_report_io("old copies of opened files were not removed", e) }
         kept = try { std.sys.Fs.rename("${folder}/${file}", "${to}/${file}")?; true } catch { std.sys.IoError { .. } => false }
@@ -135,9 +136,12 @@ priv fn ff_run(mut app: BtApp, wi: u64, f: FfClick, at: u64, folder: str, file: 
     ""
 }
 
-/// The size up to which a file goes out whole.
+/// Marks a copy as downloaded. Only macOS knows such a mark.
+priv fn ff_quarantine(path: str) -> bool needs { NvSys } { std.os.target_os() != 1u8 || NvSys.file_quarantine(nv(path).view_of()) != 0u64 }
+
+/// The size up to which a file goes out whole: that of its page, or agterm's 64 MB for one that no page shows.
 priv fn ff_most(path: str) -> u64 {
-    let .Some(kind) = li_kind(path) else { return 0u64 }
+    let .Some(kind) = li_kind(path) else { return LI_MAX_MEDIA }
     li_form(PgPage { log: false, ..li_page(kind, LiPlace { path: path.clone(), line: 0u64 }) }).1
 }
 
@@ -164,10 +168,8 @@ priv fn ff_command(app: BtApp, daemon: str, args: std.json.DocNode) -> CaRes nee
     for place in places {
         match ff_look(place.path) {
             LI_MISSING => {}
-            LI_FILE => {
-                if li_kind(place.path) is .None { fail .Why("notAPage") }
-                return .Result(ca_texts([("path", place.path.clone()), ("line", "${place.line}")]))
-            }
+            // `ff_read` judges its kind: only `__file` knows whether an `open` line may get it.
+            LI_FILE => return .Result(ca_texts([("path", place.path.clone()), ("line", "${place.line}")])),
             LI_AWAY => fail .Why("notOpened"),
             _ => fail .Why("notAPage"),
         }
@@ -191,16 +193,23 @@ priv fn ff_look(path: str) -> u64 needs { NvSys, std.sys.Fs } {
     try { match cio_stat_follow(path)?.kind { .File => LI_FILE, .Dir => LI_FOLDER, _ => LI_OTHER } } catch { std.sys.IoError { .. } => LI_MISSING }
 }
 
-/// The file at `path` as it is sent: whole, or the end of a log. `.Err` names the reason.
+/// The file at `path` as it is sent: whole, or the end of a log. One that no page shows goes out only whole. `.Err` names the
+/// reason.
 priv fn ff_read(path: str, line: u64, whole: bool) -> Result<Vec<u8>, str> needs { NvSys, std.sys.Fs } {
-    let .Some(kind) = li_kind(path) else { return .Err("notAPage") }
-    let page: PgPage = li_page(kind, LiPlace { path: path.clone(), line })
-    let (form, cap): (u64, u64) = if whole { (NV_FORM_ANY, ff_most(path)) } else { li_form(page) }
+    let (form, cap, lines): (u64, u64, u64) = (NV_FORM_ANY, ff_most(path), 0u64)
+    if !whole {
+        let .Some(kind) = li_kind(path) else { return .Err("notAPage") }
+        let page: PgPage = li_page(kind, LiPlace { path: path.clone(), line })
+        let (looks, most): (u64, u64) = li_form(page)
+        form = looks
+        cap = most
+        lines = page.tail
+    }
     if std.os.target_os() != 1u8 {
         let left: u64 = cap
         return match if form == NV_FORM_LOG { ff_tail(path, cap) } else { fp_take(path, mut left) } { .Some(data) => .Ok(move data), .None => .Err("notAPage") }
     }
-    let code: u64 = NvSys.path_open(nv(path).view_of(), form, cap, page.tail)
+    let code: u64 = NvSys.path_open(nv(path).view_of(), form, cap, lines)
     match li_code(code) {
         LI_FILE => .Ok(nv_taken(code >> 8u64)),
         LI_MISSING => .Err("notFound"),
