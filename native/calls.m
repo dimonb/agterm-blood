@@ -81,10 +81,16 @@ NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why) {
     NSArray *names = body[@"names"];
     if (![token isKindOfClass:NSString.class] || !token.length || token.length > kMostToken || ![names isKindOfClass:NSArray.class]) return nil;
     for (id name in names) if (![name isKindOfClass:NSString.class]) return nil;
+    // An event cannot carry half of a pair of surrogates.
+    if (![NSJSONSerialization isValidJSONObject:@[ token, names ]]) return nil;
     *why = [NSString stringWithFormat:@"expose: a page offers at most %llu methods, with names of at most %llu bytes", (uint64_t)NV_MOST_METHODS, (uint64_t)NV_MOST_NAME];
     if (names.count > NV_MOST_METHODS) return nil;
     for (NSString *name in names) if (name.length > NV_MOST_NAME) return nil;
     return @{ @"under" : token, @"names" : names };
+}
+
+NSString *agb_whole(NSString *text) {
+    return [text stringByReplacingOccurrencesOfString:@"\\p{Cs}" withString:@"\uFFFD" options:NSRegularExpressionSearch range:NSMakeRange(0, text.length)];
 }
 
 /// What pages answered, by the number of the call, until the app takes it.
@@ -102,6 +108,8 @@ static NSData *one_line(NSString *json) {
     for (NSUInteger i = 0; i < text.length; i++) {
         uint8_t c = p[i];
         if (quoted) {
+            // None is right there in UTF-8. With zeros in the first bytes the text was read as UTF-16, where one is a part of a letter.
+            if (c < ' ') return nil;
             if (c == '\\') i++;
             else if (c == '"') quoted = NO;
             continue;
@@ -145,7 +153,7 @@ static void answered(uint64_t ident, uint64_t n, id said) {
     if (![@[ @"no_method", @"busy", @"too_large" ] containsObject:code ?: @""]) code = @"failed";
     if (![error isKindOfClass:NSString.class]) error = @"";
     if (error.length > kMostError) error = [error substringToIndex:[error rangeOfComposedCharacterSequenceAtIndex:kMostError].location];
-    ended(ident, n, code, error, nil);
+    ended(ident, n, code, agb_whole(error), nil);
 }
 
 /// Tests only: answers with `json` as a value of a page goes to its caller, 0 when it does not.
@@ -156,12 +164,13 @@ uint64_t agb_value_test(const uint8_t *json, size_t len) {
 
 /// Calls what a page offers as `method` under `token`, with `params`, a JSON object, for a caller who waits `wait` milliseconds. 0
 /// without such a page, else the event `called` comes once, unless the page is closed by then. As in agterm the page may take the
-/// call for a press of the user, which is why only pages of this Mac have any.
+/// call for a press of the user, which is why only pages of this Mac have any, and why it gets no question about a link by that.
 uint64_t agb_page_call(uint64_t ident, uint64_t n, const uint8_t *token, size_t token_len, const uint8_t *method, size_t method_len,
                        const uint8_t *params, size_t params_len, uint64_t wait) {
     AGB_POOL;
     WKWebView *web = agb_page_web(ident);
     if (!web) return 0;
+    agb_page_lend(ident);
     NSDictionary *args = @{ @"token" : str(token, token_len), @"method" : str(method, method_len), @"params" : str(params, params_len), @"wait" : @(wait) };
     [web callAsyncJavaScript:@"return await window.__agtermInvoke(token,method,params,wait)" arguments:args inFrame:nil
               inContentWorld:WKContentWorld.pageWorld completionHandler:^(id said, NSError *e) { answered(ident, n, said); }];

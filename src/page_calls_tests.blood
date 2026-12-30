@@ -58,6 +58,7 @@ test "a request for a page is read whole, and all that it may not have is named"
             ("${to},\"args\":{${m}},\"window\":null", "window is not accepted"), ("${to},\"args\":{${m}},\"z\":1,\"op\":2", "op is not accepted"), (to.clone(), "args must be a JSON object"),
             ("${to},\"args\":null", "args must be a JSON object"), ("${to},\"args\":[1]", "args must be a JSON object"), ("${to},\"args\":{${m},\"window\":null}", "window is not accepted"),
             ("${to},\"args\":{}", "a method string is required"), ("${to},\"args\":{\"method\":7}", "a method string is required"), ("\"args\":{${m}}", "target must be a full page UUID"),
+            ("\"target\":7,\"args\":{${m}}", "target must be a full page UUID"), ("\"target\":null,\"args\":{${m}}", "target must be a full page UUID"),
             ("\"target\":\"active\",\"args\":{${m}}", "target must be a full page UUID"), ("\"target\":\"550e8400\",\"args\":{${m}}", "target must be a full page UUID"),
             ("${to},\"args\":{${m},\"params\":[1]}", "params must be a JSON object"), ("${to},\"args\":{${m},\"params\":\"{}\"}", "params must be a JSON object"), ("${to},\"args\":{${m},\"params\":0}", "params must be a JSON object"),
         ] { assert "${more}: ${ts_run(mut app, "{\"cmd\":\"session.overlay.call\",${more}}", mux)}" == "${more}: ${pgc_no("invalid_args", "session.overlay.call: ${why}")}" }
@@ -214,7 +215,13 @@ test "a page that closes, loads or leaves its document ends its calls and offers
             assert pgc_call(mut app, PGC_PAGE, 5u64, 0u64) == "" && pgc_call(mut app, PGC_OTHER, 6u64, 0u64) == ""
             match how {
                 "document" => pgc_event(mut app, "{\"kind\":\"document\",\"page\":1}", mux),
-                "reload" => { let _ = pg_reload(mut app, pgc_at(0u64)) }
+                "reload" => {
+                    // The old document is there until the new one comes.
+                    let _ = pg_reload(mut app, pgc_at(0u64))
+                    pc_tick(mut app, 1u64)
+                    assert pgc_told(mut app).is_empty() && app.agent.calls.waits.len() == 2u64
+                    pgc_event(mut app, "{\"kind\":\"document\",\"page\":1}", mux)
+                }
                 _ => { let _ = app.wins[0u64].model.tree.sessions[0u64].covers.try_remove(0u64); pc_tick(mut app, 1u64) }
             }
             assert pgc_told(mut app) == [(5u64, pgc_no("gone", PGC_GONE))]
@@ -301,12 +308,54 @@ test "a value of a page is let through only as JSON on one line that every reade
         for text in ["1", "-0", "1.50", "12345678901234567890", "1e+05", "null", "false", "\"\"", "\"a\\\"[,]\\\\\"", "\"é\u{9b}\u{2028}\"", "[]", "{\"a\":[1,{\"b\":\",]\"}]}", "{\"a\":1,\"a\":2}", deep.clone()] {
             assert nv_text(NvSys.value_test(nv(text).view_of())) == text
         }
-        // A second line would end the reply.
+        // A second line would end the reply. The last two below are read as UTF-16, where the line break is a part of a letter.
         assert nv_text(NvSys.value_test(nv("{\"a\":\r\n[1,\t2]}\n").view_of())) == "{\"a\":  [1, 2]} "
-        for text in ["", " ", "[1,]", "[1, ]", "{\"a\":1,}", "[1,,2]", "[\u{feff}1]", "1 2", "1}\n{\"ok\":true}", "NaN", "Infinity", "undefined", "01", "'a'", "\"a", "\"a\nb\"", "\"\\ud800\"", "{a:1}", "[1]//", "1\0", "[${deep}]"] {
+        for text in ["", " ", "[1,]", "[1, ]", "{\"a\":1,}", "[1,,2]", "[\u{feff}1]", "1 2", "1}\n{\"ok\":true}", "NaN", "Infinity", "undefined", "01", "'a'", "\"a", "\"a\nb\"", "\"\\ud800\"", "{a:1}", "[1]//", "1\0", "[${deep}]", "\"\0\na\"\0", "\"\0\u{1b}a\"\0"] {
             assert "${text}: ${NvSys.value_test(nv(text).view_of())}" == "${text}: 0"
         }
         // What it lets through the command line can read inside a reply.
         assert (try std.json.Value.parse("{\"ok\":true,\"result\":{\"value\":${deep}}}")) is .Ok(_)
+    }
+}
+
+test "a call counts until the server has written its answer" {
+    provide { TsReal, DmHostPostSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Poll.Live } {
+            cst_serve { ctl, path =>
+                let mux: BtMux = BtMux.None
+                let .Some(app) = pgc_app() else { assert false; return }
+                let ask: str = pgc_ask(PGC_PAGE, "notes.add")
+                // No page is there to call, so one that is let through hears that it is gone.
+                for (held, says) in [(127u64, pgc_no("gone", PGC_GONE)), (1u64, pgc_no("busy", "128 page calls are already waiting"))] {
+                    for i in 0u64..held { bt_ctl_hold(ctl, 1_000_000u64 + held + i) }
+                    let c: CstClient = cst_open(path)
+                    cst_say(c, "${ask}\n")
+                    assert cst_waiting(ctl, 1u64)
+                    bt_serve_control(mut app, ctl, mux, 0u64)
+                    assert cst_hears(mut c) == "${says}\n"
+                    cst_bye(move c)
+                }
+                ts_end(move app)
+                bt_mux_release(move mux)
+            }?
+        }
+    }
+}
+
+test "the app wakes for a caller whose time is over, and tells them" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let pace: BtPace = BtPace {}
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let end: u64 = 1u64 + 30_000_000_000u64
+        assert pgc_call(mut app, PGC_PAGE, 5u64, 1u64) == ""
+        for (now_ns, left) in [(1u64, 1u64), (end - 1u64, 1u64), (end, 0u64)] {
+            app.news = now_ns == 1u64
+            // No page view is in a test, so the page itself stays by its number.
+            let _ = pct_settle(mut app, mut pace, mux, now_ns)
+            assert app.agent.calls.waits.len() == left
+        }
     }
 }

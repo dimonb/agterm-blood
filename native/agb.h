@@ -255,6 +255,8 @@ uint64_t agb_drops_host(NSView *view);
 BOOL agb_calls_taken(uint64_t flags);
 /// The object, as a script, with what such a page has in `window.agterm` beside `request`.
 NSString *agb_calls_script(uint64_t flags);
+/// `text` with a mark in place of each half of a pair of surrogates: an event that has one is lost.
+NSString *agb_whole(NSString *text);
 /// What a page says it offers, as the event for the app. nil when it is refused, and `why`.
 NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why);
 
@@ -262,6 +264,8 @@ NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why);
 WKWebView *agb_page_web(uint64_t ident);
 /// Tells the app something about a page. NO when the page is closed.
 BOOL agb_page_tell(uint64_t ident, NSString *kind, NSDictionary *more);
+/// A script calls the page now, which lends it a press of the user: for a moment a link needs one of their own.
+void agb_page_lend(uint64_t ident);
 WKWebView *agb_page_over(NSWindow *w, NSPoint at);
 /// Runs a script in a page's main frame and waits up to 5 seconds for what it returns. nil when it failed, or when it was `late`,
 /// which may be NULL.

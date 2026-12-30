@@ -25,7 +25,9 @@ const remove = await agterm.expose('t', {
   said: () => said, title({v}) { document.title = v; return true }, leave() { setTimeout(() => location.reload(), 0); return new Promise(() => {}) },
   gone: () => remove(), again: () => agterm.expose('t', {echo: () => 'other'}), more: ({n}) => agterm.expose('m' + n, Object.fromEntries(Array.from({length: n}, (_, i) => ['a' + i, () => i]))).then(() => n),
   call: ({to}) => agterm.request('session.overlay.call', {target: to, args: {method: 't.echo'}}).then(r => r, e => String(e.message ?? e)),
-  spoil() { JSON.stringify = () => '1}\\n{"ok":true'; return {a: 1} },
+  spoil({text}) { JSON.stringify = () => text; return {a: 1} },
+  half() { throw new Error('a'.repeat(999) + '\\u{1f600} more') }, broken() { throw 'x\\ud800y' },
+  mark({v}) { window.marked = v; return true }, marked: () => window.marked, go({to}) { setTimeout(() => location.href = to, 0); return true },
 })
 await note('twice', () => agterm.expose('t', {echo() {}}))
 await note('name', () => agterm.expose('a b', {c() {}}))
@@ -37,6 +39,12 @@ await note('post twice', () => post({token: 'x', names: ['t.echo']}))
 await note('post name', () => post({token: 'x', names: ['a\\u202e.b']}))
 await note('post shape', () => post({token: 7, names: 'a.b'}))
 await note('post long', () => post({token: 'x', names: ['a.' + 'b'.repeat(400)]}))
+await note('frame', () => new Promise((_, refused) => {
+  addEventListener('message', e => refused(e.data))
+  const frame = document.createElement('iframe')
+  frame.srcdoc = `<script>(async () => webkit.messageHandlers.agtermCalls.postMessage({token: 'f', names: ['f.a']}))().then(() => 'let in', e => String(e.message ?? e)).then(t => parent.postMessage(t, '*'))<\\/script>`
+  document.body.append(frame)
+}))
 await note('frozen', async () => { 'use strict'; agterm.expose = 1 })
 document.title = 'Ready'
 </script>"""
@@ -74,6 +82,9 @@ class App:
     def pages(self):
         return {p["id"]: p for w in self.ask("tree", "--json")["tree"]["workspaces"] for s in w["sessions"] for p in s.get("htmlOverlays", [])}
 
+    def session(self, page):
+        return next(s["id"] for w in self.ask("tree", "--json")["tree"]["workspaces"] for s in w["sessions"] if any(p["id"] == page for p in s.get("htmlOverlays", [])))
+
     def open(self, name, *flags):
         page = self.ask("session", "overlay", "open", "--page", "--html", f"{self.home}/{name}", *flags, "--json")["pageID"]
         self.until(name, lambda: self.pages()[page]["state"] == "loaded")
@@ -106,10 +117,12 @@ def try_all(app):
         app.until("its methods", lambda: app.pages()[p].get("title") == "Ready")
     call = lambda method, **params: app.call(page, "t." + method, **params)
 
-    # This takes 30 seconds, so the rest is tried meanwhile.
-    slow, start = [], time.monotonic()
-    waits = threading.Thread(target=lambda: slow.append((app.call(other, "t.held"), time.monotonic() - start)), daemon=True)
-    waits.start()
+    # An app at rest answers as fast as the page does.
+    time.sleep(2)
+    start = time.monotonic()
+    for i in range(10):
+        same("echo", call("echo", v=i), {"v": i})
+    assert time.monotonic() - start < 3, f"10 calls took {time.monotonic() - start} s"
 
     names = app.pages()[page]["methods"]
     assert names == sorted(names) and "t.echo" in names and all(n.startswith("t.") for n in names), names
@@ -120,6 +133,7 @@ def try_all(app):
     for method, params, want in [
         ("nothing", {}, None), ("later", {"v": False}, False), ("self", {}, "function"), ("odd", {}, {"b": [None]}),
         ("bad", {}, ("failed", "no such note")), ("line", {}, ("failed", "a\nb\x9b2J")), ("hard", {}, ("failed", "the handler failed")), ("long", {}, ("failed", "e" * 1000)),
+        ("half", {}, ("failed", "a" * 999 + "\ufffd")), ("broken", {}, ("failed", "x\ufffdy")),
         ("fn", {}, ("failed", "the answer holds a value that is not JSON")), ("big", {}, ("failed", "the answer holds a value that is not JSON")),
         ("nan", {}, ("failed", "the answer holds a value that is not JSON")), ("date", {}, ("failed", "the answer holds a value that is not JSON")),
         ("loop", {}, ("failed", "the answer refers to itself")), ("size", {"n": 1048576}, ("too_large", "the answer is larger than 1048576 bytes")),
@@ -139,11 +153,15 @@ def try_all(app):
     same("what a page is told", (said["twice"], said["post twice"], said["post name"], said["post shape"]),
          ("expose: t.echo is already registered", "expose: a method is already registered", "invalid registration", "invalid registration"))
     assert "at most" in said["post long"], said
+    same("what a frame is told", said["frame"], "requests from frames are refused")
+    assert not any(n.startswith("f.") for n in app.pages()[page]["methods"])
     for to in (page, other):
         assert "not available to a page" in json.dumps(call("call", to=to)), "a page called a page"
     same("more than there is room for", call("more", n=257)[0], "failed")
 
     plain, code = app.open("plain.html", "--js"), app.open("plain.html")
+    panel = app.ask("sidebar", "panel", "open", "--html", f"{app.home}/b.html", "--js", "--json")["pageID"]
+    same("a page of the sidebar", app.call(panel, "t.echo"), ("no_service", "no page with that id takes calls"))
     same("no methods", app.call(plain, "t.echo"), ("no_method", "the page has no method t.echo"))
     for p in (code, NO_PAGE):
         same("no page", app.call(p, "t.echo"), ("no_service", "no page with that id takes calls"))
@@ -165,20 +183,50 @@ def try_all(app):
     asked = time.monotonic()
     app.pages()
     assert time.monotonic() - asked < 5, "the app does not answer while calls wait"
-    app.run("session", "overlay", "reload", "--target", next(s["id"] for w in app.ask("tree", "--json")["tree"]["workspaces"] for s in w["sessions"] if any(p["id"] == page for p in s.get("htmlOverlays", []))))
+    app.run("session", "overlay", "reload", "--target", app.session(page))
     for t in threads:
         t.join(40)
     same("the calls of a page that loads again", held, [("gone", "the page closed or loaded another document")] * 64)
     app.until("its methods again", lambda: call("echo", v=2) == {"v": 2})
+
+    # The other page is full until all 64 have waited for 30 seconds, so the rest is tried meanwhile.
+    slow = []
+
+    def wait():
+        start = time.monotonic()
+        slow.append((app.call(other, "t.held"), time.monotonic() - start))
+
+    waits = [threading.Thread(target=wait, daemon=True) for _ in range(64)]
+    for t in waits:
+        t.start()
+
+    call("mark", v=7)
+    call("go", to="plain.html")
+    app.until("the next document", lambda: app.pages()[page].get("title") == "Plain")
+    same("the next document", call("echo"), ("no_method", "the page has no method t.echo"))
+    app.ask("session", "overlay", "navigate", "back", "--target", app.session(page), "--json")
+    app.until("the methods of the one before", lambda: call("echo", v=4) == {"v": 4})
+    same("it was not loaded again", call("marked"), 7)
     same("a page that leaves", call("leave"), ("gone", "the page closed or loaded another document"))
     app.until("its methods again", lambda: call("echo", v=3) == {"v": 3})
     # The scripts of the page can undo what this app's script stands on.
-    spoiled = call("spoil")
-    assert isinstance(spoiled, tuple) and spoiled[0] == "failed", spoiled
+    for text in ('1}\n{"ok":true', '"a\nb"', '"\0\na"\0', '"\0\x1ba"\0', "[1,]", 'NaN'):  # the third and fourth can be read as UTF-16
+        same(f"no JSON {text!r}", call("spoil", text=text), ("failed", "t.spoil answered a value that is not JSON"))
 
-    waits.join(60)
-    same("a call without an answer", slow[0][0], ("timeout", "no answer in time; the handler may still have done its work"))
-    assert 29 < slow[0][1] < 45, f"it waited {slow[0][1]} s"
+    ends = []
+    last = threading.Thread(target=lambda: ends.append(call("held")), daemon=True)
+    session = app.session(page)
+    last.start()
+    time.sleep(1)
+    app.ask("session", "close", "--target", session, "--json")
+    last.join(20)
+    same("a call of a page that closes", ends, [("gone", "the page closed or loaded another document")])
+    same("a closed page", call("echo"), ("no_service", "no page with that id takes calls"))
+
+    for t in waits:
+        t.join(60)
+    same("calls without an answer", {answer for answer, _ in slow}, {("timeout", "no answer in time; the handler may still have done its work")})
+    assert len(slow) == 64 and all(29 < s < 45 for _, s in slow), slow
     same("the page after it", app.call(other, "t.echo", v=1), {"v": 1})
     app.call(other, "t.gone")
     same("what it took back", app.call(other, "t.echo"), ("no_method", "the page has no method t.echo"))
