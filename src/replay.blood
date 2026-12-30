@@ -20,11 +20,14 @@ priv struct RpFront {
     priv cwd: str,
     /// Some arguments may be missing (see `agb_args_in`), so it cannot run again.
     priv cut: bool = false,
+    /// The variables it runs again with, as `NAME=value`.
+    priv env: Vec<str> = Vec.new<str>(),
 }
 
-priv fn rp_front(shell: u64) -> Option<RpFront> needs { NvSys } {
+/// The program in front of the shell's terminal, with those of its variables that `kept` names.
+priv fn rp_front(shell: u64, kept: [str]) -> Option<RpFront> needs { NvSys } {
     if shell == 0u64 { return .None }
-    let said: str = nv_text(NvSys.front(shell))
+    let said: str = nv_text(NvSys.front(shell, rp_names(kept).view_of()))
     if said.is_empty() { return .None }
     let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(said)
     let doc: std.json.Doc = match move parsed { .Ok(d) => move d, .Err(_) => return .None }
@@ -32,7 +35,14 @@ priv fn rp_front(shell: u64) -> Option<RpFront> needs { NvSys } {
     let argv: Vec<str> = ca_strings(root, "argv")
     if argv.is_empty() { return .None }
     if argv[0u64].starts_with("-") { argv[0u64] = argv[0u64][1u64..argv[0u64].len()].clone() }
-    .Some(RpFront { pid: ca_u64(root, "pid") ?? 0u64, start: ca_u64(root, "start") ?? 0u64, argv, cwd: ca_str(root, "cwd") ?? "", cut: ca_bool(root, "cut") })
+    .Some(RpFront { pid: ca_u64(root, "pid") ?? 0u64, start: ca_u64(root, "start") ?? 0u64, argv, cwd: ca_str(root, "cwd") ?? "", cut: ca_bool(root, "cut"), env: ca_strings(root, "env") })
+}
+
+/// Names as native code takes them, each ended by a NUL.
+priv fn rp_names(names: [str]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for n in names { out.push_str(n); out.push_byte(0u8) }
+    move out
 }
 
 priv fn rp_base(path: str) -> str {
@@ -70,6 +80,42 @@ priv fn rp_line(argv: [str]) -> str {
     std.text.Builder.finish(move out)
 }
 
+/// Such a line of `env` for others to read: each variable in front of the program has a `…` for its value. Those of
+/// `rp_replayable` are always quoted.
+priv fn rp_masked(line: str) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    out.push_str("env")
+    let at: u64 = 3u64
+    while at + 1u64 < line.len() && line.byte(at) == 32u8 && line.byte(at + 1u64) == 39u8 {
+        let (end, name, quoted): (u64, u64, bool) = (at + 1u64, 0u64, false)
+        while end < line.len() && (quoted || line.byte(end) != 32u8) {
+            let c: u8 = line.byte(end)
+            if c == 39u8 { quoted = !quoted } else if c == 92u8 && !quoted { end += 1u64 } else if c == 61u8 && name == 0u64 { name = end }
+            end += 1u64
+        }
+        if name == 0u64 { break }
+        out.push_str(line[at..name])
+        out.push_str("=…'")
+        at = std.num.min(end, line.len())
+    }
+    out.push_str(line[at..line.len()])
+    std.text.Builder.finish(move out)
+}
+
+/// Arguments for others to read. The copy of a pane is a shell with a line of `rp_replayable` until that has become the
+/// program, and before that it is `env`: the values of variables stay out of `tree` and of replies.
+priv fn rp_shown(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let env: bool = !argv.is_empty() && rp_base(argv[0u64]) == "env"
+    for i in 0..argv.len() {
+        if i > 0u64 && argv[i].starts_with("env '") { out.push(rp_masked(argv[i])); continue }
+        // Up to the first word without a `=`, which is the program.
+        env = env && (i == 0u64 || argv[i].contains("="))
+        out.push(if env && i > 0u64 { "${argv[i][0u64..argv[i].find("=") ?? 0u64]}=…" } else { argv[i].clone() })
+    }
+    out
+}
+
 /// The line that runs `f` again, or why there is none.
 priv fn rp_replayable(f: RpFront, denied: [str]) -> Result<str, str> {
     let name: str = rp_base(f.argv[0u64])
@@ -77,7 +123,16 @@ priv fn rp_replayable(f: RpFront, denied: [str]) -> Result<str, str> {
     if f.cut || f.argv[0u64].is_empty() { return .Err("the foreground program's arguments cannot be read whole") }
     for d in denied { if d == name { return .Err("${name} is on the restore denylist") } }
     for a in f.argv { if ak_controls(a, false) || a.contains("\u{FFFD}") { return .Err("the foreground program's arguments cannot be replayed") } }
-    let line: str = rp_line(f.argv.view_of())
+    // Never without a variable it had: that would be another account, and nobody would know.
+    for e in f.env { if ak_controls(e, false) || e.contains("\u{FFFD}") { return .Err("the foreground program's environment cannot be replayed") } }
+    // `env` would take a program with such a name for one more variable.
+    if !f.env.is_empty() && f.argv[0u64].contains("=") { return .Err("the foreground program's environment cannot be replayed") }
+    let words: Vec<str> = Vec.new<str>()
+    // `rp_masked` knows this form.
+    if !f.env.is_empty() { words.push("env") }
+    for e in f.env { words.push(e.clone()) }
+    for a in f.argv { words.push(a.clone()) }
+    let line: str = rp_line(words.view_of())
     if line.len() > RP_MAX_LINE { return .Err("the foreground program's command line is too long to replay (max ${RP_MAX_LINE} bytes)") }
     if f.cwd.is_empty() { return .Err("the foreground program's working directory is unavailable") }
     .Ok(line)
@@ -86,18 +141,42 @@ priv fn rp_replayable(f: RpFront, denied: [str]) -> Result<str, str> {
 /// How this run treats shells: `live` keeps them, `rerun` starts their programs again, `none` neither.
 priv fn rp_active(agent: BtAgent) -> str { if agent.restore_launch == "live" && agent.holder.is_empty() { "none" } else { agent.restore_launch.clone() } }
 
-/// Reads the mode this run started in, and the programs never started again. Also drops the line files of
-/// the run before.
+/// The names in `file` of the config directory, one a line, `usual` without the file or when it cannot be read.
+priv fn rp_list(agent: BtAgent, file: str, usual: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.Log } {
+    let out: Vec<str> = Vec.new<str>()
+    let path: str = "${cd_dir(agent)}/${file}"
+    let said: Option<str> = if cio_path_exists(path) { dm_read_text(path, "cannot read a list for programs that are started again") } else { .None }
+    let .Some(text) = said else {
+        for n in usual { out.push(n.clone()) }
+        return out
+    }
+    for raw in text.split("\n") { if !raw.trim().is_empty() && !raw.trim().starts_with("#") { out.push(raw.trim().clone()) } }
+    out
+}
+
+/// Whether a program can have a variable of this name, and a shell line can set it.
+priv fn rp_is_variable(name: str) -> bool {
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let letter: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+        if !letter && !(i > 0u64 && c >= 48u8 && c <= 57u8) { return false }
+    }
+    !name.is_empty()
+}
+
+/// Reads the mode this run started in, the programs never started again and the variables the others get back. Also drops
+/// the line files of the run before.
 priv fn rp_init(mut agent: BtAgent) needs { std.sys.Env, std.sys.Fs, std.Log } {
     let old: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(agent.state_dir)? } catch { _ => Vec.new<std.sys.DirEntry>() }
     for e in old { if e.name.starts_with("run-") && e.name.ends_with(".sh") { dm_unlink("${agent.state_dir}/${e.name}") } }
     agent.restore_launch = agent.restore_mode.clone()
-    agent.denied = ["tmux", "screen", "zellij"]
-    let path: str = "${cd_dir(agent)}/restore-denylist.conf"
-    if !cio_path_exists(path) { return }
-    let .Some(text) = dm_read_text(path, "cannot read the list of programs never started again") else { return }
-    agent.denied = Vec.new<str>()
-    for raw in text.split("\n") { if !raw.trim().is_empty() && !raw.trim().starts_with("#") { agent.denied.push(raw.trim().clone()) } }
+    agent.denied = rp_list(agent, "restore-denylist.conf", ["tmux", "screen", "zellij"])
+    // Without a file only names of directories: the values are written to the saved state as they are.
+    agent.kept_env = rp_list(agent, "restore-envlist.conf", ["CLAUDE_CONFIG_DIR", "CODEX_HOME"])
+    let all: u64 = agent.kept_env.len()
+    let _ = agent.kept_env.retain(|n| rp_is_variable(n))
+    // Not which: somebody who wrote `NAME=value` there has a value in the line.
+    if agent.kept_env.len() < all { std.Log.log(.Warn, "agterm", "restore-envlist.conf has a line that is no name of a variable", []) }
 }
 
 /// What `tree` says of the program in front of a pane: its arguments, or the name of the shell when a shell is. Neither when
@@ -122,7 +201,7 @@ priv fn rp_told(move argv: Vec<str>, login: str) -> (Vec<str>, str) {
     if argv[0u64].starts_with("-") { argv[0u64] = argv[0u64][1u64..argv[0u64].len()].clone() }
     let name: str = rp_base(argv[0u64])
     if rp_idle(argv.view_of()) || (!login.is_empty() && name == login && !argv[1u64..argv.len()].any(|a| !a.starts_with("-"))) { return (Vec.new<str>(), name) }
-    (move argv, "")
+    (rp_shown(argv.view_of()), "")
 }
 
 /// The shell of a pane, also of one not shown yet since the app started. 0 when it has none.
@@ -146,7 +225,7 @@ priv fn rp_capture(mut app: BtApp) -> u64 needs { NvSys, std.sys.Unix, std.sys.N
                 if !app.wins[wi].model.tree.sessions[si].panes[k].far.is_empty() { continue }
                 let shell: u64 = rp_shell(app, wi, app.wins[wi].model.tree.sessions[si].panes[k].pane)
                 if shell == 0u64 { continue }
-                let (line, cwd): (str, str) = match rp_front(shell) {
+                let (line, cwd): (str, str) = match rp_front(shell, app.agent.kept_env.view_of()) {
                     .Some(f) => match rp_replayable(f, app.agent.denied.view_of()) { .Ok(l) => (l.clone(), f.cwd.clone()), .Err(_) => ("", "") },
                     .None => ("", ""),
                 }
@@ -231,7 +310,7 @@ priv fn rp_replay(mut app: BtApp, wi: u64, pane: PaneId, mux_id: u64, fresh: boo
     if !gone.is_empty() || line.is_empty() || ak_controls(line, false) { return }
     if line.len() > RP_MAX_TYPED {
         let path: str = "${app.agent.state_dir}/run-${mux_id}.sh"
-        let kept: bool = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${line}\n"))?; true } catch {
+        let kept: bool = try { dm_write_own(path, "${line}\n")?; true } catch {
             err => { dm_report_io("a pane's command is not started again", err); false }
         }
         if !kept { return }
@@ -377,9 +456,10 @@ priv fn rp_restart(
     if app.wins[wi].model.panes[pi].holder == 0u64 { fail .Why("session.restart needs Live sessions mode; this pane has no live shell to replace") }
     let old: u64 = rp_shell(app, wi, pane)
     if old == 0u64 { fail .Why("the pane's shell is not running") }
-    let front: Option<RpFront> = rp_front(old)
+    let front: Option<RpFront> = rp_front(old, app.agent.kept_env.view_of())
     let cwd: str = app.wins[wi].model.tree.sessions[si].panes[k].cwd.clone()
     let line: str = match given { .Some(c) => c.clone(), .None => "" }
+    let told: Vec<str> = match front { .Some(f) => rp_shown(f.argv.view_of()), .None => Vec.new<str>() }
     if given is .None {
         let why: str = "the pane's foreground program cannot be read"
         if front is .Some(f) {
@@ -429,14 +509,14 @@ priv fn rp_restart(
     if new == 0u64 { fail .Why("the old shell ended (pid ${old}) and the new one has not started yet") }
     .Result(ca_object(|mut w| {
         w.field_str("id", app.wins[wi].model.tree.sessions[si].id)
-        w.field_str("text", "restarted ${side} pane: shell ${old} -> ${new}${if given is .None { "; replay requested: ${line}" } else { "" }}")
+        w.field_str("text", "restarted ${side} pane: shell ${old} -> ${new}${if given is .None { "; replay requested: ${rp_line(told.view_of())}" } else { "" }}")
         w.field_str("pane", side)
         w.key("restart")
         w.begin_object()
         w.field_str("paneID", pane_id)
         w.field_u64("oldPid", old)
         w.field_u64("newPid", new)
-        if given is .None { if front is .Some(f) { ca_write_strings(mut w, "replayedArgv", f.argv.view_of()) } }
+        if given is .None { ca_write_strings(mut w, "replayedArgv", told.view_of()) }
         w.end_object()
     }))
 }

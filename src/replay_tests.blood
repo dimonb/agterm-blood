@@ -63,3 +63,135 @@ test "a restore mode and a pinned command that cannot be saved are not in force 
         }
     }
 }
+
+test "a program runs again with the variables that are kept for it" {
+    let f: RpFront = rpt_front(["claude", "-r"])
+    f.env = ["CLAUDE_CONFIG_DIR=/Users/me/.claude work", "CODEX_HOME="]
+    assert rp_replayable(f, []) == .Ok("env 'CLAUDE_CONFIG_DIR=/Users/me/.claude work' 'CODEX_HOME=' claude -r")
+    assert rp_replayable(f, ["claude"]) == .Err("claude is on the restore denylist")
+    // Nothing in a value ends its quotes, or is more than a letter there.
+    f.env = ["CODEX_HOME=/a'; rm -rf ~; $$(id) `id` \\ \"!* &|<>#"]
+    assert rp_replayable(f, []) == .Ok("env 'CODEX_HOME=/a'\\''; rm -rf ~; $$(id) `id` '\\\\' \"!* &|<>#' claude -r")
+    // Another account than it had is worse than none, and nobody is told the value.
+    for bad in ["CODEX_HOME=/a\nb", "CODEX_HOME=/a\rb", "CODEX_HOME=/a\u{1b}b", "CODEX_HOME=/\u{FFFD}"] {
+        f.env = [bad.clone()]
+        assert rp_replayable(f, []) == .Err("the foreground program's environment cannot be replayed")
+    }
+    f.env = ["CODEX_HOME=${"x".repeat(RP_MAX_LINE)}"]
+    assert rp_replayable(f, []) == .Err("the foreground program's command line is too long to replay (max ${RP_MAX_LINE} bytes)")
+    f.env = ["CODEX_HOME=/a"]
+    f.argv = ["./a=b/run"]
+    assert rp_replayable(f, []) is .Err(_)
+    f.env = Vec.new<str>()
+    assert rp_replayable(f, []) == .Ok("'./a=b/run'")
+}
+
+test "restore-envlist.conf names the variables, and stands beside the list of programs" {
+    provide { TsMem } {
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.agent.state_dir = "/s"
+        app.agent.config_dir = "/s/config"
+        std.sys.Fs.make_dir_all("/s/config")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env == ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] && app.agent.denied == ["tmux", "screen", "zellij"]
+        std.sys.write_text("/s/config/restore-envlist.conf", "# mine\n\n  KUBECONFIG \n")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env == ["KUBECONFIG"] && app.agent.denied == ["tmux", "screen", "zellij"]
+        // Only names that a shell line can set.
+        std.sys.write_text("/s/config/restore-envlist.conf", "A B\n-S\nTOKEN=x\n1A\n\u{fc}\nA_1\n")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env == ["A_1"]
+        std.sys.write_text("/s/config/restore-envlist.conf", "# none\n")?
+        rp_init(mut app.agent)
+        assert app.agent.kept_env.is_empty()
+    }
+}
+
+test "arguments for others to read have no values of variables" {
+    let f: RpFront = rpt_front(["/a b/claude", "-r", "x=1"])
+    f.env = ["CODEX_HOME=/a'; b=c \\ d", "EMPTY=", "CLAUDE_CONFIG_DIR=/me"]
+    let .Ok(line) = rp_replayable(f, []) else { assert false; return }
+    let bare: str = "env 'CODEX_HOME=…' 'EMPTY=…' 'CLAUDE_CONFIG_DIR=…' '/a b/claude' -r 'x=1'"
+    // As the copy of a pane is until its shell has become the program, and with fish for as long as that runs.
+    assert rp_told(["/opt/bin/fish", "-c", line], "fish").0 == ["/opt/bin/fish", "-c", bare]
+    assert rp_shown(["env", "CODEX_HOME=/a b", "EMPTY=", "claude", "x=1"]) == ["env", "CODEX_HOME=…", "EMPTY=…", "claude", "x=1"]
+    // Others stay as they are, whatever they end with.
+    for same in ["env", "env '", "env 'a", "env 'a' 'b=c'", "env -i 'b=c' d", "environment 'b=c'", "env 'a'\\"] { assert rp_shown(["sh", same.clone()]) == ["sh", same.clone()] }
+    assert rp_shown(["sh", "-c", "env 'a=b"]) == ["sh", "-c", "env 'a=…'"] && rp_shown(["sh", "-c", "env 'a=b'\\"]) == ["sh", "-c", "env 'a=…'"]
+    assert rp_shown(["make", "A=b"]) == ["make", "A=b"] && rp_shown([]).is_empty()
+}
+
+/// A program of this Mac's that is none of the system's, whose variables macOS does not tell: a copy of `sleep`.
+priv fn rpt_program(dir: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let at: str = "${dir}/agb-sleep"
+    let copy: std.sys.Command = std.sys.command("/bin/cp")
+    copy.args = ["/bin/sleep", at.clone()]
+    let _ = std.sys.Process.run_status(copy)?
+    let sign: std.sys.Command = std.sys.command("/usr/bin/codesign")
+    sign.args = ["--force", "--sign", "-", at.clone()]
+    let _ = std.sys.Process.run_status(sign)?
+    at
+}
+
+test "a restart of the app, session.restart and the copy of a companion give a program its account back" {
+    if !(std.os.target() is .MacOs) { std.r#test.skip("only macOS tells the variables of a program") }
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let program: str = rpt_program(dir)?
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        app.is_demo = false
+        app.home = dir.clone()
+        app.agent.state_dir = dir.clone()
+        app.agent.restore_mode = "rerun"
+        app.agent.restore_launch = "rerun"
+        app.agent.kept_env = ["CODEX_HOME"]
+        // A holder, its shell and the program in front of that, on a terminal of their own.
+        let inner: str = "set -m; cd '${dir}'; CODEX_HOME=\"/x  it's\" TOKEN=hidden '${program}' 60; :"
+        let held: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", "/bin/sh -c \"$$0\"; :", inner], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        defer { let _ = pty.Pty.kill_and_close(move held) }
+        let holder: u64 = pty.Pty.process_id(held).raw().to_u64()
+        assert ts_until(5_000u64) { rp_front(NvSys.child(holder), []) is .Some(f) && f.argv[0u64] == program }
+        let shell: u64 = NvSys.child(holder)
+        let .Some(f) = rp_front(shell, app.agent.kept_env.view_of()) else { assert false; return }
+        assert f.env == ["CODEX_HOME=/x  it's"]
+        let line: str = "env 'CODEX_HOME=/x  it'\\''s' ${program} 60"
+        let pi: u64 = ts_pane(app, "a", 0u64)
+        let pane: PaneId = app.wins[0u64].model.panes[pi].id
+        app.wins[0u64].model.panes[pi].running = true
+        app.wins[0u64].model.panes[pi].mux_id = 77u64
+        app.wins[0u64].model.panes[pi].shell = shell
+        app.wins[0u64].model.panes[pi].holder = holder
+        let seen: u64 = 0u64
+
+        // What the app notes, saves for this user alone, and types into the shell of the next run.
+        assert ts_do(mut app, "restore.capture", "", "", mux).contains("\"count\":1")
+        let saved: str = std.sys.Fs.read_text("${dir}/${AG_STATE_NAME}")?
+        assert saved.contains("CODEX_HOME=/x  it") && !saved.contains("hidden")
+        assert std.sys.Fs.stat("${dir}/${AG_STATE_NAME}")?.mode & 0o777u16 == 0o600u16
+        let node: SsFile = std.json.decode<SsFile>(saved)?
+        assert node.windows[0u64].sessions[0u64].nodes[0u64].again == TrAgain { ran: line.clone(), ran_cwd: dir.clone() }
+        rp_replay(mut app, 0u64, pane, 77u64, true, mux)
+        assert ts_sent(mux, mut seen) == "77:${line}\r"
+        // A long line goes through a file, and that is no one else's either.
+        app.agent.run_next = "env 'CODEX_HOME=${"x".repeat(RP_MAX_TYPED)}' true"
+        rp_replay(mut app, 0u64, pane, 77u64, true, mux)
+        assert ts_sent(mux, mut seen) == "77:. ${dir}/run-77.sh\r" && std.sys.Fs.stat("${dir}/run-77.sh")?.mode & 0o777u16 == 0o600u16
+
+        let copied: str = ts_do(mut app, "session.companion.duplicate", "a", "", mux)
+        assert copied.contains("\"ok\":true") && !copied.contains("/x  it")
+        assert app.wins[0u64].model.tree.sessions[1u64].panes[0u64].again.made == line
+        let copy: u64 = app.wins[0u64].model.panes[ts_pane(app, app.wins[0u64].model.tree.sessions[1u64].id, 0u64)].shell
+        assert ts_until(5_000u64) { rp_front(copy, ["CODEX_HOME", "TOKEN"]) is .Some(f) && f.argv == [program.clone(), "60"] && f.env == ["CODEX_HOME=/x  it's"] }
+
+        let told: str = ts_do(mut app, "tree", "", "", mux)
+        assert told.contains("agb-sleep") && !told.contains("/x  it") && !told.contains("hidden")
+        let restarted: str = ts_do(mut app, "session.restart", "a", "\"pane\":\"left\"", mux)
+        assert restarted.contains("; replay requested: ${program} 60\"") && restarted.contains("\"replayedArgv\":[\"${program}\",\"60\"]") && !restarted.contains("CODEX_HOME")
+        assert ts_sent(mux, mut seen).ends_with(":${line}\r")
+    }
+}
