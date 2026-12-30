@@ -1,6 +1,18 @@
 /// A text field of one line as every place of the app needs it: what is typed and pasted, the clipboard, the mouse. It is
-/// `ui.TextField` with a limit and the window's clipboard. What an edit means to the place is the caller's to do.
+/// `ui.TextField` with a rule of what it takes and the window's clipboard. What an edit means to the place is the caller's to
+/// do. The field of a question with several lines is one too, and only its rows are in `lines.blood`.
 namespace bterm
+
+/// What a field takes. Each place says it beside the use of its field.
+@derive(Copy)
+priv struct TfRule {
+    /// The most bytes.
+    priv most: u64,
+    /// Of a text that does not fit nothing is taken, nor of one with control characters. Else what fits is.
+    priv whole: bool = false,
+    /// Several lines, held as `ln_pack` has them.
+    priv many: bool = false,
+}
 
 /// What became of an event or a text.
 @derive(Copy, Eq, Show)
@@ -17,53 +29,84 @@ priv fn tf_did(did: ui.FieldAction) -> TfDid { if did is .Changed { .Edited } el
 /// The most of `text` that fits into `most` bytes, without half a character at its end.
 priv fn tf_cut(text: str, most: u64) -> str { text[0u64..text.floor_char_boundary(std.num.min(text.len(), most))].clone() }
 
-/// Puts typed or pasted text in the place of the selection, as far as the field then has no more than `most` bytes. Of
-/// pasted lines the line ends around them go, and those between them become spaces.
-priv fn tf_put(mut f: ui.TextField, most: u64, text: str, now_ns: u64, pasted: bool = false) -> TfDid {
+/// Whether a text has what a field with a `whole` rule refuses. Line ends make one of a single line put spaces there instead.
+priv fn tf_forbidden(rule: TfRule, text: str) -> bool { ak_controls(if rule.many { std.text.replace(text, "\t", " ") } else { text }, true) }
+
+/// What is selected, as others see it.
+priv fn tf_selected(f: ui.TextField, rule: TfRule) -> str { if rule.many { ln_text(f.selected()) } else { f.selected() } }
+
+/// Whether the field has too much once `text` is in the place of the selection.
+priv fn tf_full(f: ui.TextField, rule: TfRule, text: str) -> bool {
+    let had: u64 = if rule.many { ln_text(f.value).len() } else { f.value.len() }
+    had - tf_selected(f, rule).len() + text.len() > rule.most
+}
+
+/// Whether the field leaves a text alone, where others would take a part of it.
+priv fn tf_refuses(f: ui.TextField, rule: TfRule, text: str) -> bool { rule.whole && (tf_forbidden(rule, text) || tf_full(f, rule, text)) }
+
+/// Puts typed or pasted text in the place of the selection, as far as the rule of the field lets it. Of lines pasted into a
+/// field of one the line ends around them go, and those between them become spaces.
+priv fn tf_put(mut f: ui.TextField, rule: TfRule, text: str, now_ns: u64, pasted: bool = false) -> TfDid {
     let (from, to): (u64, u64) = (0u64, text.len())
-    if pasted {
+    if pasted && !rule.many {
         while from < to && (text.byte(from) == '\n' || text.byte(from) == '\r') { from += 1u64 }
         while to > from && (text.byte(to - 1u64) == '\n' || text.byte(to - 1u64) == '\r') { to -= 1u64 }
     }
-    let room: u64 = most.saturating_sub(f.value.len() - f.selected().len())
-    let line: str = tf_cut(ui.field_single_line(text[from..to]), room)
+    let line: str = text[from..to].clone()
+    if rule.whole {
+        line = std.text.replace(std.text.replace(line, "\r\n", "\n"), "\r", "\n")
+        if tf_refuses(f, rule, line) { return .Kept }
+        if rule.many { line = ln_pack(line) }
+    } else { line = tf_cut(ui.field_single_line(line), rule.most.saturating_sub(f.value.len() - f.selected().len())) }
     if line.is_empty() { return .Kept }
     tf_did(if pasted { f.paste(line) } else { f.commit(line, now_ns) })
 }
 
 /// Copies what is selected. `false` when nothing is.
-priv fn tf_copy(f: ui.TextField, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    let text: str = f.selected()
+priv fn tf_copy(f: ui.TextField, rule: TfRule, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let text: str = tf_selected(f, rule)
     !text.is_empty() && sh.clipboard_write(text)
 }
 
-priv fn tf_paste(mut f: ui.TextField, most: u64, mut sh: ui.Window, now_ns: u64) -> TfDid needs { ui.WindowHost } {
-    match sh.clipboard_read() { .Some(clip) => tf_put(mut f, most, clip, now_ns, true), .None => .Kept }
+priv fn tf_paste(mut f: ui.TextField, rule: TfRule, mut sh: ui.Window, now_ns: u64) -> TfDid needs { ui.WindowHost } {
+    match sh.clipboard_read() { .Some(clip) => tf_put(mut f, rule, clip, now_ns, true), .None => .Kept }
 }
 
 /// A key for the caret, the selection, erasing, undo or the clipboard.
-priv fn tf_key(mut f: ui.TextField, most: u64, mut sh: ui.Window, ev: ui.engine.HostEvent, now_ns: u64) -> TfDid needs { ui.WindowHost } {
+priv fn tf_key(mut f: ui.TextField, rule: TfRule, mut sh: ui.Window, ev: ui.engine.HostEvent, now_ns: u64) -> TfDid needs { ui.WindowHost } {
     let mods: ui.Mods = ui.engine.mac_mods(ev.mods)
     // The library knows no limit. As the system has it, Option and the space bar are a space that breaks no line.
-    if ev.a == ui.engine.HOST_KEY_SPACE { return if mods.cmd || mods.ctrl { .Pass } else { tf_put(mut f, most, if mods.opt { "\u{a0}" } else { " " }, now_ns) } }
-    match f.key(ui.engine.HostEvent { t_ns: now_ns, ..ev }) {
+    if ev.a == ui.engine.HOST_KEY_SPACE { return if mods.cmd || mods.ctrl { .Pass } else { tf_put(mut f, rule, if mods.opt { "\u{a0}" } else { " " }, now_ns) } }
+    tf_do(mut f, rule, mut sh, f.key(ui.engine.HostEvent { t_ns: now_ns, ..ev }), now_ns)
+}
+
+/// What is left to do for a key that the library had: the clipboard is the window's.
+priv fn tf_do(mut f: ui.TextField, rule: TfRule, mut sh: ui.Window, did: ui.FieldAction, now_ns: u64) -> TfDid needs { ui.WindowHost } {
+    match did {
         .Changed => .Edited,
         .Handled => .Kept,
-        .Copy => { let _ = tf_copy(f, mut sh); .Kept }
-        .Cut => if tf_copy(f, mut sh) { tf_did(f.cut()) } else { .Kept },
-        .Paste => tf_paste(mut f, most, mut sh, now_ns),
+        .Copy => { let _ = tf_copy(f, rule, mut sh); .Kept }
+        .Cut => if tf_copy(f, rule, mut sh) { tf_did(f.cut()) } else { .Kept },
+        .Paste => tf_paste(mut f, rule, mut sh, now_ns),
         .Pass => .Pass,
     }
 }
 
-/// Measures the text as it is now, in letters of `size` points, with the fonts of the window `host`.
-priv fn tf_fit(mut f: ui.TextField, host: u64, size: f32) needs { ui.WindowHost } {
-    f.layout(host, ui.FieldFont { size, face: ui.FACE_REGULAR }, 1_000_000.0)
+/// Measures the text as it is now, with the fonts of the window `host`. The scene scrolls a long line itself, so the glyphs
+/// are measured on an endless one.
+priv fn tf_fit(mut f: ui.TextField, host: u64, font: ui.FieldFont) needs { ui.WindowHost } { f.layout(host, font, 1_000_000.0) }
+
+/// Where the line of the field `id` begins and what of it is in sight. Only the field that has the keys is scrolled to its
+/// caret.
+priv fn tf_rect(win: BtWin, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(r) = win.scene.rect_of(id) else { return .None }
+    .Some(ui.Rect { x: r.x - (if win.scene.focused() == id { win.field_scroll } else { 0.0 }), ..r })
 }
 
-/// Places the caret, or selects by dragging and double clicks, in a field drawn at `at` in letters of `size` points and
-/// scrolled by `scroll`. `false` for an event that is not the field's.
-priv fn tf_mouse(mut f: ui.TextField, host: u64, at: ui.Rect, size: f32, scroll: f32, ev: ui.engine.HostEvent, now_ns: u64) -> bool needs { ui.WindowHost } {
-    tf_fit(mut f, host, size)
-    f.pointer_event(ui.Rect { x: at.x - scroll, ..at }, ui.engine.HostEvent { t_ns: now_ns, ..ev })
+/// Places the caret, or selects by dragging and double clicks, in a field of one line that is at `tf_rect`. `false` for an
+/// event that is not the field's.
+priv fn tf_mouse(mut f: ui.TextField, host: u64, at: ui.Rect, font: ui.FieldFont, ev: ui.engine.HostEvent, now_ns: u64) -> bool needs { ui.WindowHost } {
+    // Letters may have come since the last frame.
+    tf_fit(mut f, host, font)
+    f.pointer_event(at, ui.engine.HostEvent { t_ns: now_ns, ..ev })
 }
