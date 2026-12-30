@@ -8,6 +8,7 @@
 /// macOS shows no banner of the app in front unless the center's delegate asks for it. That delegate belongs to
 /// Blood's desktop library, which has no such answer, so it gets one here, before the library installs it.
 void agb_banners(void) {
+    AGB_POOL;
     Class c = NSClassFromString(@"BloodDesktopNotifDelegate");
     if (!c) return;
     SEL sel = @selector(userNotificationCenter:willPresentNotification:withCompletionHandler:);
@@ -57,6 +58,7 @@ static void note_ask(UNUserNotificationCenter *center) {
 /// What macOS says about this app's notifications, one of `NV_NOTES_*`. The answer is asked
 /// for each time and waited for up to `wait_ms`; without a wait it is the last one.
 uint64_t agb_notes_allowed(uint64_t wait_ms) {
+    AGB_POOL;
     UNUserNotificationCenter *center = note_center();
     if (!center) return 0;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -70,6 +72,7 @@ uint64_t agb_notes_allowed(uint64_t wait_ms) {
 
 /// Posts a notification with a system sound, or with none. Returns 0 outside an app bundle.
 uint64_t agb_note(const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len, const uint8_t *name, size_t name_len, const uint8_t *sound, size_t sound_len) {
+    AGB_POOL;
     UNUserNotificationCenter *center = note_center();
     if (!center) return 0;
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
@@ -88,10 +91,14 @@ uint64_t agb_note(const uint8_t *title, size_t title_len, const uint8_t *body, s
 }
 
 /// Takes back a notification that still waits for the user's answer.
-void agb_note_drop(const uint8_t *name, size_t name_len) { [g_waiting removeObjectForKey:str(name, name_len)]; }
+void agb_note_drop(const uint8_t *name, size_t name_len) {
+    AGB_POOL;
+    [g_waiting removeObjectForKey:str(name, name_len)];
+}
 
 /// The number on the Dock icon. It outlives the process, so with `quitting` the call waits until macOS has it.
 void agb_badge(uint64_t count, uint64_t quitting) {
+    AGB_POOL;
     UNUserNotificationCenter *center = note_center();
     if (!center) return;
     g_badge = count;
@@ -102,10 +109,14 @@ void agb_badge(uint64_t count, uint64_t quitting) {
 }
 
 /// Bounces the Dock icon once, or with `on` until the app is in front. In front it does nothing.
-void agb_bounce(uint64_t on) { [NSApp requestUserAttention:on ? NSCriticalRequest : NSInformationalRequest]; }
+void agb_bounce(uint64_t on) {
+    AGB_POOL;
+    [NSApp requestUserAttention:on ? NSCriticalRequest : NSInformationalRequest];
+}
 
 /// Opens this app's page in System Settings ▸ Notifications.
 void agb_notes_settings(void) {
+    AGB_POOL;
     NSString *at = [@"x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=" stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @""];
     NSURL *url = [NSURL URLWithString:at];
     if (url) [NSWorkspace.sharedWorkspace openURL:url];
@@ -113,6 +124,7 @@ void agb_notes_settings(void) {
 
 /// Playing the first sound of a process can take most of a second, so it never happens on the UI thread.
 uint64_t agb_sound(const uint8_t *name, size_t name_len, uint64_t play) {
+    AGB_POOL;
     static dispatch_queue_t queue;
     static NSString *last;
     static NSTimeInterval last_at;
