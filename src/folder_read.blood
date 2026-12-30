@@ -1,0 +1,536 @@
+/// Reads one folder for a Files page: its list through git, or by the folders that are open outside git, and the files in it.
+/// After agterm's `FileTreeReader`. Every call here waits for a disk or for git, so all of it runs on the thread of
+/// `src/folder_hub.blood` and never on the main one, and nothing of the app is in reach.
+///
+/// Neither the folder nor what git says of it is trusted. A repository's own config can name programs that git would run while
+/// it lists or compares: `fg_git` and `fg_filters` switch all of them off, and the user's own filters with them. What stays open is the time between the two calls that
+/// name them and compare: somebody who writes into the config then, or puts another repository in the folder's place, has theirs
+/// run. Git has no option for that. And no path leaves `native/folder.c`, which opens nothing outside the folder.
+namespace bterm
+
+priv bundle FgHost = { FgSys, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+
+/// How many entries are read from disk itself: a folder outside git, and ignored files.
+priv const FG_MOST: u64 = 20_000u64
+
+/// How many files of a repository a page shows.
+priv const FG_GIT_MOST: u64 = 100_000u64
+
+/// How long git may take over one answer, and how long that may be.
+priv const FG_GIT_NS: u64 = 5_000_000_000u64
+priv const FG_GIT_BYTES: u64 = 67_108_864u64
+
+priv const FG_UNREAD: str = "the folder cannot be read"
+priv const FG_WIDE: str = "the folder must not be / or the home directory"
+priv const FG_DEEP: str = "more folders than can be shown"
+priv const FG_DOUBT: str = "files with a git filter (git-lfs) may be marked M without a change"
+priv const FG_SLOW: str = "git did not answer in time"
+
+/// What a root is, looked up once for a page and again when it is reloaded.
+priv struct FgPlace {
+    priv git: bool,
+    /// Why a folder is read without git.
+    priv note: str = "",
+}
+
+priv struct FgAsk {
+    /// Where the folder really is.
+    priv root: str,
+    priv open: Vec<str> = Vec.new<str>(),
+    priv ignored: bool = false,
+    priv place: Option<FgPlace> = .None,
+    /// Of the listing that the page has, 0 for none.
+    priv known: u64 = 0u64,
+}
+
+priv struct FgListing {
+    /// `.None` when all is as it was.
+    priv nodes: Option<FtNodes>,
+    /// Changes whenever the listing does.
+    priv sum: u64,
+    priv place: FgPlace,
+    /// What the marks compare with: the remote's main branch by its name, or `HEAD`; "" for nothing.
+    priv base: str = "",
+    priv note: str = "",
+}
+
+priv struct FgSaid { priv code: u64, priv out: Vec<u8>, priv err: str }
+
+// ---- Git
+
+/// Runs git in a folder. No text of the folder's is an option here, and none is read by a shell. `.Err` when there is no answer
+/// in time, or a longer one than any list of files that a page could show.
+///
+/// Nothing that the folder's own config names is run: no watcher of files, no hook that is a file, no pager, no program for
+/// comparing (these are said with `diff`), and nothing is fetched where a clone has only a part. Hooks and filters that the config
+/// names are switched off one by one, by `fg_filters`. Git writes nothing but its index, and that only as each `git diff` does:
+/// when files were touched and are what they were.
+priv fn fg_git(root: str, set: [str], args: [str]) -> Result<FgSaid, str> needs { FgHost } {
+    let cmd: std.sys.Command = std.sys.command(fg_program())
+    for a in ["-C", root.clone(), "--no-optional-locks", "--no-pager"] { cmd.args.push(a.clone()) }
+    for s in ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat", "submodule.recurse=false", "diff.orderFile=/dev/null", "log.showSignature=false"] {
+        cmd.args.push("-c")
+        cmd.args.push(s.clone())
+    }
+    for s in set { cmd.args.push("-c"); cmd.args.push(s.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(fg_env(std.sys.Env.vars().view_of()))
+    let until: u64 = std.sys.Clock.now() + FG_GIT_NS
+    try {
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        let (room, last): (std.bytes.Bytes, FrRead) = (std.bytes.Bytes.new(), .More)
+        while last == .More && room.len() <= FG_GIT_BYTES { last = fr_read(mut child, mut room, until) }
+        let now: u64 = std.sys.Clock.now()
+        let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = if last == .End { try child.wait_within(until.saturating_sub(now)) } else { .Ok(.None) }
+        let .Ok(.Some(exit)) = ended else {
+            child.abort()
+            return .Err(if last == .More { "git said more than can be shown" } else { FG_SLOW.clone() })
+        }
+        let code: u64 = match exit { .Code { code } => code.to_u64(), _ => 255u64 }
+        .Ok(FgSaid { code, err: child.close()?.stderr.clone(), out: room.view_of().to_vec() })
+    } catch { std.sys.IoError { .. } => .Err("git could not be run") }
+}
+
+/// The environment for git: the app's own without git's variables, which would lead it to another repository or to a program,
+/// and with plain English for `fg_place`.
+priv fn fg_env(all: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for (name, value) in all {
+        if name.is_empty() || name.starts_with("GIT_") || name == "LC_ALL" || name == "LANGUAGE" { continue }
+        out.push("${name}=${value}")
+    }
+    // Nothing is fetched: a git too old for the first of the two obeys the second, to which no config can add.
+    for own in ["LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0"] { out.push(own.clone()) }
+    out
+}
+
+priv fn fg_mac() -> bool { ui.terminal.HostPlatform.current() is .MacOs }
+
+priv fn fg_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if fg_mac() { "/usr/bin/git" } else { std.sys.which("git", .BinaryOnly) ?? "" }
+}
+
+/// Whether there is a git to ask. A Mac without the developer tools has one that opens a dialog to install them.
+priv fn fg_has_git() -> bool needs { FgHost } {
+    if !fg_mac() { return !fg_program().is_empty() }
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/xcode-select")
+    cmd.args.push("-p")
+    cmd.timeout_ns = FG_GIT_NS
+    try { std.sys.Process.run(cmd)?.status is .Code { code } && code == 0u8 } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+}
+
+/// Why git refused, by the first line of what it wrote.
+priv fn fg_why(said: FgSaid) -> str {
+    for line in said.err.split("\n") { if !line.trim().is_empty() { return line.trim().replace("fatal: ", "git: ") } }
+    "git failed"
+}
+
+priv fn fg_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes).clone() }
+
+/// The texts that each end with a NUL.
+priv fn fg_fields(bytes: [u8]) -> Vec<str> {
+    let (out, at): (Vec<str>, u64) = (Vec.new<str>(), 0u64)
+    while at < bytes.len {
+        let end: u64 = std.bytes.find_byte(bytes, at, bytes.len, 0u8)
+        if end > at { out.push(fg_text(bytes[at..end])) }
+        at = end + 1u64
+    }
+    out
+}
+
+/// The settings that switch off every program that a config names for a comparison: each filter that cleans files, and each hook,
+/// which git runs from 2.54 on. Those of the user's own config are among them, git-lfs too: git starts a filter in the folder of the
+/// repository, where it can read settings and load code that the repository brings. `.None` when one cannot be switched off, and
+/// then nothing is compared.
+priv fn fg_filters(root: str) -> Option<Vec<str>> needs { FgHost } {
+    let .Ok(said) = fg_git(root, [], ["config", "-z", "--name-only", "--get-regexp", "^(filter|hook)\\."]) else { return .None }
+    // 1 says that nothing matched.
+    if said.code != 0u64 && !(said.code == 1u64 && said.out.is_empty()) { return .None }
+    fg_off(fg_fields(said.out.view_of()).view_of())
+}
+
+/// How many names are switched off one by one. More of them fit in no command line.
+priv const FG_OFF_MOST: u64 = 1000u64
+
+priv fn fg_off(keys: [str]) -> Option<Vec<str>> {
+    let (names, out): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
+    for key in keys {
+        let (hook, first, last): (bool, u64, u64) = (key.starts_with("hook."), key.find(".") ?? 0u64, key.rfind(".") ?? 0u64)
+        // A key without a name, as `hook.command`, is a hook with an empty one in git 2.54. A filter needs a name.
+        if !hook && first == last { continue }
+        let name: str = if hook { "hook." } else { "filter." }
+        if first < last { name.push(key[first + 1u64..last]) }
+        if names.any(|n| n == name) { continue }
+        // `-c` takes what is before the first sign for the key, and other bytes than text have been replaced by now.
+        if name.contains("=") || name.contains("\n") || name.contains("\u{fffd}") || names.len() == FG_OFF_MOST { return .None }
+        if hook { out.push("${name}.enabled=false") } else { for set in ["clean=", "smudge=", "process=", "required=false"] { out.push("${name}.${set}") } }
+        names.push(name)
+    }
+    .Some(out)
+}
+
+// ---- A folder
+
+/// Why `folder` cannot be opened, "" when it can.
+priv fn fg_refusal(folder: str) -> str needs { FgSys, std.sys.Env } {
+    let (kind, real): (u64, str) = fg_real(folder)
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? ""
+    if real == "/" || (!real.is_empty() && !home.is_empty() && real == fg_real(home).1) { return FG_WIDE.clone() }
+    match kind { NV_IN_FOLDER => "", NV_IN_UNREAD => "unreadable folder: ${folder}", _ => "no such folder: ${folder}" }
+}
+
+/// What a path is and where it really is, "" for nowhere.
+priv fn fg_real(path: str) -> (u64, str) needs { FgSys } {
+    let (out, size): (Vec<u8>, u64) = (Vec.filled<u8>(4096u64, 0u8), 0u64)
+    let kind: u64 = FgSys.real(nv(path).view_of(), mut out.view_of_mut(), mut size)
+    (kind, if kind == NV_IN_NOTHING { "" } else { fg_text(out.view_of()[0u64..size]) })
+}
+
+priv fn fg_place(root: str) -> Result<FgPlace, str> needs { FgHost } {
+    match fg_checkout(root) {
+        .Ok(top) => .Ok(FgPlace { git: top is .Some(_) }),
+        .Err(why) => if why == FG_NO_GIT { .Ok(FgPlace { git: false, note: why.clone() }) } else { .Err(why.clone()) },
+    }
+}
+
+priv const FG_NO_GIT: str = "git is not installed"
+
+/// The path of `folder` from the top of its checkout, with a slash at its end, "" at the top. `.None` outside git.
+priv fn fg_checkout(folder: str) -> Result<Option<str>, str> needs { FgHost } {
+    if !fg_has_git() { return .Err(FG_NO_GIT.clone()) }
+    let said: FgSaid = match fg_git(folder, [], ["rev-parse", "--is-inside-work-tree", "--show-prefix"]) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    if said.code != 0u64 {
+        // Any other refusal is shown: read without git, a repository would show the files that it ignores.
+        return if said.err.contains("not a git repository") { .Ok(.None) } else { .Err(fg_why(said)) }
+    }
+    let text: str = fg_text(said.out.view_of())
+    if !text.starts_with("true\n") { return .Err("${folder} is git's own folder, not a checkout") }
+    let prefix: str = text[5u64..].clone()
+    .Ok(.Some(if prefix.ends_with("\n") { prefix[0u64..prefix.len() - 1u64].clone() } else { prefix }))
+}
+
+/// Reads the folder of a page.
+priv fn fg_list(ask: FgAsk) -> Result<FgListing, str> needs { FgHost } {
+    // Git would say so in words of its own, or go where a link leads that stands in the folder's place by now.
+    let (kind, real): (u64, str) = fg_real(ask.root)
+    if kind != NV_IN_FOLDER || real != ask.root { return .Err(FG_UNREAD.clone()) }
+    let place: FgPlace = match ask.place { .Some(p) => p.clone(), .None => match fg_place(ask.root) { .Ok(p) => p, .Err(why) => return .Err(why) } }
+    let made: Result<(Vec<FtEntry>, str, Vec<str>), str> = if place.git { fg_listed(ask) } else { fg_plain(ask, place.note) }
+    match move made {
+        .Err(why) => .Err(why),
+        .Ok((entries, base, notes)) => {
+            let sum: u64 = fg_sum(entries.view_of(), "${base}\n${std.text.join(notes, ", ")}")
+            let nodes: Option<FtNodes> = if sum == ask.known { .None } else { .Some(ft_nodes(move entries)) }
+            .Ok(FgListing { nodes, sum, place, base, note: std.text.join(notes, ", ") })
+        }
+    }
+}
+
+priv fn fg_sum(entries: [FtEntry], more: str) -> u64 {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    for e in entries {
+        h.update(std.bytes.of_str(e.path).view_of())
+        h.update([0u8, if e.kind == .File { 1u8 } else if e.kind == .Folder { 2u8 } else { 3u8 }, if e.ignored { 1u8 } else { 0u8 }, if e.mark == .None { 0u8 } else { ft_letter(e.mark).byte(0u64) }])
+    }
+    h.update(std.bytes.of_str(more).view_of())
+    let (all, out): ([u8; 32], u64) = (h.finish(), 0u64)
+    for i in 0u64..8u64 { out = out << 8u32 | all[i].to_u64() }
+    // 0 stands for no listing.
+    out | 1u64
+}
+
+/// The folder as it is on disk, as deep as folders are open: to look into the others could have macOS ask the user about each
+/// folder that it guards.
+priv fn fg_plain(ask: FgAsk, note: str) -> Result<(Vec<FtEntry>, str, Vec<str>), str> needs { FgHost } {
+    let notes: Vec<str> = Vec.new<str>()
+    if !note.is_empty() { notes.push(note.clone()) }
+    let out: Vec<FtEntry> = Vec.new<FtEntry>()
+    match fg_walk(ask, "", false, FG_MOST, mut out) {
+        .None => return .Err(FG_UNREAD.clone()),
+        .Some(cut) => if cut { notes.push("only the first ${FG_MOST} entries are shown") },
+    }
+    .Ok((move out, "", move notes))
+}
+
+/// Adds what is in the folder `top` and in those below it that are open, until `out` has `most` entries. Says whether there were
+/// more; `.None` when `top` cannot be read. A link is a file, whatever it leads to, so a ring of them ends here.
+priv fn fg_walk(ask: FgAsk, top: str, ignored: bool, most: u64, mut out: Vec<FtEntry>) -> Option<bool> needs { FgSys } {
+    let open: Set<str> = Set.new<str>()
+    for f in ask.open { let _ = open.insert(f.clone()) }
+    let (queue, at): (Vec<str>, u64) = ([top.clone()], 0u64)
+    while at < queue.len() {
+        let folder: str = queue[at].clone()
+        at += 1u64
+        let room: u64 = most.saturating_sub(out.len())
+        let .Some((names, cut)) = fg_names(ask.root, folder, room) else {
+            if at == 1u64 { return .None }
+            continue
+        }
+        for (name, is_folder) in names {
+            let path: str = if folder.is_empty() { name.clone() } else { "${folder}/${name}" }
+            if is_folder && open.contains(path) { queue.push(path.clone()) }
+            out.push(FtEntry { path, kind: if is_folder { .Folder } else { .File }, ignored })
+        }
+        if cut { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// The names in one folder in order, each with whether it is a folder, and whether there are more than `most`.
+priv fn fg_names(root: str, folder: str, most: u64) -> Option<(Vec<(str, bool)>, bool)> needs { FgSys } {
+    let (room, size, cut): (Vec<u8>, u64, u64) = (Vec.filled<u8>(65_536u64, 0u8), 0u64, 0u64)
+    // It can grow while it is read again.
+    for _ in 0u64..4u64 {
+        if FgSys.list(nv(root).view_of(), nv(folder).view_of(), most, mut room.view_of_mut(), mut size, mut cut) != NV_IN_FOLDER { return .None }
+        if size <= room.len() { break }
+        room = Vec.filled<u8>(size * 2u64, 0u8)
+    }
+    if size > room.len() { return .None }
+    let out: Vec<(str, bool)> = Vec.new<(str, bool)>()
+    for f in fg_fields(room.view_of()[0u64..size]) { out.push((f[1u64..].clone(), f.starts_with("d"))) }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    .Some((move out, cut != 0u64))
+}
+
+// ---- A repository
+
+priv struct FgField { priv path: str, priv stage: str, priv repo: bool }
+
+/// One entry of git's list of files: `mode hash stage<tab>path` for one that it tracks, a submodule having the mode 160000 and a
+/// file in conflict one entry for each stage above 0; else the path alone, with a slash at its end for a repository of its own.
+priv fn fg_field(text: str) -> FgField {
+    let tab: u64 = text.find("\t") ?? 0u64
+    let head: Vec<str> = Vec.new<str>()
+    let words: str = text[0u64..tab].clone()
+    for part in words.split(" ") { head.push(part.clone()) }
+    if head.len() == 3u64 && head[0u64].len() == 6u64 && head[1u64].len() >= 40u64 {
+        return FgField { path: text[tab + 1u64..].clone(), stage: head[2u64].clone(), repo: head[0u64] == "160000" }
+    }
+    if text.ends_with("/") { FgField { path: text[0u64..text.len() - 1u64].clone(), stage: "", repo: true } } else { FgField { path: text.clone(), stage: "", repo: false } }
+}
+
+/// What differs from the commit that the marks are for, by path. `None` in the map stands for one that was looked up already.
+priv fn fg_changes(bytes: [u8], mut out: std.SecureMap<str, FtMark>) {
+    let (fields, i): (Vec<str>, u64) = (fg_fields(bytes), 0u64)
+    while i + 1u64 < fields.len() {
+        let (code, path): (str, str) = (fields[i].clone(), fields[i + 1u64].clone())
+        i += 2u64
+        let mark: FtMark = match code[0u64..1u64].clone() { "R" => .Renamed, "C" | "A" => .Added, "D" => .Deleted, "U" => .Conflict, _ => .Modified }
+        if code.starts_with("R") || code.starts_with("C") {
+            if i >= fields.len() { return }
+            path = fields[i].clone()
+            i += 1u64
+        }
+        // A file in conflict comes a second time, for its contents.
+        if mark == .Modified && out.contains(path) { continue }
+        out.insert(path, mark)
+    }
+}
+
+/// The commit that the marks compare with: where the branch left the remote's main branch, by that one's name, else the last
+/// commit. "" twice for a repository without commits, `.None` when git does not say. Asked for each time, since a fetch can add,
+/// move or remove the remote's branch.
+priv fn fg_head(root: str) -> Option<(str, str)> needs { FgHost } {
+    let main: str = "refs/remotes/origin/HEAD"
+    let .Ok(both) = fg_git(root, [], ["rev-parse", "HEAD...${main}", "--symbolic-full-name", "HEAD", main]) else { return .None }
+    let lines: Vec<str> = fg_lines(both)
+    if both.code == 0u64 && lines.len() > 3u64 {
+        for l in lines { if l.starts_with("^") && fg_hash(l[1u64..]) { return .Some((l[1u64..].clone(), lines[lines.len() - 1u64].replace("refs/remotes/origin/", ""))) } }
+        return if fg_hash(lines[0u64]) { .Some((lines[0u64].clone(), "HEAD")) } else { .None }
+    }
+    let .Ok(own) = fg_git(root, [], ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]) else { return .None }
+    let last: Vec<str> = fg_lines(own)
+    if own.code == 0u64 && last.len() == 2u64 && fg_hash(last[0u64]) { return .Some((last[0u64].clone(), "HEAD")) }
+    let .Ok(unborn) = fg_git(root, [], ["symbolic-ref", "HEAD"]) else { return .None }
+    if unborn.code == 0u64 { .Some(("", "")) } else { .None }
+}
+
+priv fn fg_lines(said: FgSaid) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for l in fg_text(said.out.view_of()).split("\n") { if !l.is_empty() { out.push(l.clone()) } }
+    out
+}
+
+/// Whether a text is a commit and can be no option.
+priv fn fg_hash(text: str) -> bool {
+    if text.len() < 40u64 { return false }
+    for b in std.bytes.of_str(text) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// What differs from `commit` in this folder; "" is a repository without one, where nothing does. A file renamed into the folder
+/// from outside is an added one. Nobody asks a submodule whether its own files changed: that would be a second git, in there.
+priv fn fg_compare(root: str, commit: str, mut out: std.SecureMap<str, FtMark>, mut notes: Vec<str>) -> bool needs { FgHost } {
+    if commit.is_empty() { return true }
+    let .Some(off) = fg_filters(root) else { return false }
+    if !fg_differ(root, commit, off.view_of(), mut out) { return false }
+    if off.any(|s| s.starts_with("filter.")) && fg_in_doubt(root, out) { notes.push(FG_DOUBT.clone()) }
+    true
+}
+
+/// Whether a file with a filter is among the modified ones. Without the filter git sees a difference as soon as the file was
+/// touched. If git does not say, one could be.
+priv fn fg_in_doubt(root: str, changes: std.SecureMap<str, FtMark>) -> bool needs { FgHost } {
+    if changes.keys().is_empty() { return false }
+    let .Ok(said) = fg_git(root, [], ["ls-files", "-z", "--", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"]) else { return true }
+    said.code != 0u64 || fg_fields(said.out.view_of()).any(|f| changes.get_cloned(f) == .Some(FtMark.Modified))
+}
+
+priv fn fg_differ(root: str, commit: str, set: [str], mut out: std.SecureMap<str, FtMark>) -> bool needs { FgHost } {
+    // Renames need contents that a partial clone may lack.
+    for renames in ["-M", "--no-renames"] {
+        let said: Result<FgSaid, str> = fg_git(root, set, ["diff", "--name-status", "-z", renames.clone(), "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty", "--relative", commit.clone(), "--", "."])
+        let .Ok(s) = said else { return false }
+        if s.code == 0u64 { fg_changes(s.out.view_of(), mut out); return true }
+    }
+    false
+}
+
+/// The entries of a repository, what they compare with, and what is to be said of them.
+priv fn fg_listed(ask: FgAsk) -> Result<(Vec<FtEntry>, str, Vec<str>), str> needs { FgHost } {
+    let said: FgSaid = match fg_git(ask.root, [], ["ls-files", "-z", "--stage", "--cached", "--others", "--deleted", "--exclude-standard"]) {
+        .Ok(s) => s,
+        .Err(why) => return .Err(if why == FG_SLOW { "git did not list the files in time" } else { why }),
+    }
+    if said.code != 0u64 { return .Err(fg_why(said)) }
+    // Of an ignored folder that is opened by its name git lists nothing.
+    if said.out.is_empty() && fg_git(ask.root, [], ["check-ignore", "-q", "."]) is .Ok(s) && s.code == 0u64 { return fg_plain(ask, "") }
+    let maps: Result<(std.SecureMap<str, FtMark>, std.SecureMap<str, bool>), std.sys.IoError> = try { (std.SecureMap.new<str, FtMark>()?, std.SecureMap.new<str, bool>()?) }
+    let .Ok((changes, seen)) = move maps else { return .Err("git failed") }
+    let head: Option<(str, str)> = fg_head(ask.root)
+    let (commit, base): (str, str) = match head { .Some(h) => h.clone(), .None => ("", "") }
+    let notes: Vec<str> = Vec.new<str>()
+    let compared: bool = head is .Some(_) && fg_compare(ask.root, commit, mut changes, mut notes)
+    let fields: Vec<FgField> = Vec.new<FgField>()
+    // A tracked file that is not on disk is named a second time: `seen` has true for it.
+    for text in fg_fields(said.out.view_of()) {
+        let f: FgField = fg_field(text)
+        if seen.contains(f.path) { if f.stage == "0" { seen.insert(f.path.clone(), true) }; continue }
+        seen.insert(f.path.clone(), false)
+        fields.push(move f)
+    }
+    let out: Vec<FtEntry> = Vec.new<FtEntry>()
+    let more: bool = false
+    for f in fields {
+        let change: Option<FtMark> = changes.remove(f.path)
+        // Neither in the commit nor on disk.
+        if change is .None && seen.get_cloned(f.path) == .Some(true) { continue }
+        if out.len() == FG_GIT_MOST { more = true; continue }
+        let mark: FtMark = if f.stage == "0" { if head is .Some(_) && commit.is_empty() { FtMark.Added } else { change ?? .None } }
+            // Out of the index and still on disk, a file counts as deleted for git.
+            else if f.stage.is_empty() { if !compared { FtMark.None } else if change is .None { FtMark.Untracked } else { FtMark.Modified } }
+            else { FtMark.Conflict }
+        out.push(FtEntry { path: f.path.clone(), kind: if f.repo { .Repo } else { .File }, mark })
+    }
+    // The map keeps no order.
+    let rest: Vec<str> = changes.keys()
+    rest.sort()
+    for path in rest {
+        let mark: FtMark = changes.get_cloned(path) ?? .Modified
+        // Git tracks it no longer, but it can be there still, and ignored.
+        if mark == .Deleted && fg_on_disk(ask.root, path) { mark = .Modified }
+        seen.insert(path.clone(), false)
+        if out.len() == FG_GIT_MOST { more = true; continue }
+        out.push(FtEntry { path: path.clone(), mark })
+    }
+    if more { notes.push("only the first ${FG_GIT_MOST} files are shown") }
+    if !compared { notes.push("git could not compare, changes are not marked") }
+    if ask.ignored {
+        let found: Vec<FtEntry> = Vec.new<FtEntry>()
+        match fg_ignored(ask, mut found) {
+            .None => notes.push("ignored files could not be listed"),
+            .Some(cut) => if cut { notes.push("only the first ${FG_MOST} ignored entries are shown") },
+        }
+        for e in found { if e.kind == .Folder || !seen.contains(e.path) { out.push(e.clone()) } }
+    }
+    .Ok((move out, if compared { base } else { "" }, move notes))
+}
+
+/// Whether there is a file or a link at `path`.
+priv fn fg_on_disk(root: str, path: str) -> bool needs { FgSys } {
+    let mark: u64 = 0u64
+    let kind: u64 = FgSys.look(nv(root).view_of(), [], nv(path).view_of(), 0u64, mut mark)
+    kind == NV_IN_FILE || kind == NV_IN_LINK
+}
+
+/// What git ignores, and whether there is more. Git names a folder that is ignored as a whole once, and what is in it is read
+/// from disk once it is open. `.None` when git does not say.
+priv fn fg_ignored(ask: FgAsk, mut out: Vec<FtEntry>) -> Option<bool> needs { FgHost } {
+    let .Ok(said) = fg_git(ask.root, [], ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) else { return .None }
+    if said.code != 0u64 { return .None }
+    let cut: bool = false
+    for field in fg_fields(said.out.view_of()) {
+        if field == "./" { continue }
+        if out.len() >= FG_MOST { return .Some(true) }
+        let folder: bool = field.ends_with("/")
+        let path: str = if folder { field[0u64..field.len() - 1u64].clone() } else { field.clone() }
+        out.push(FtEntry { path: path.clone(), kind: if folder { .Folder } else { .File }, ignored: true })
+        if folder && ask.open.contains(path) && fg_walk(ask, path, true, FG_MOST, mut out) == .Some(true) { cut = true }
+    }
+    .Some(cut)
+}
+
+// ---- Where a page opens
+
+/// The folder that a page opens: where it really is, the one in it to show open, "" for none, and the path that it was named by,
+/// "" when that is not known.
+priv struct FgSpot { priv root: str, priv inside: str = "", priv named: str = "" }
+
+/// Where a page for a pane opens: the checkout that `folder`, the shell's, is in, or `folder` itself outside git. A program that
+/// works in another worktree of the repository wins, since an agent that moved to one leaves its shell behind. `programs` are the
+/// folders of those that run, each before the ones it started.
+priv fn fg_start(folder: str, programs: [str]) -> Result<FgSpot, str> needs { FgHost } {
+    let spot: FgSpot = match fg_checkout(folder) {
+        .Err(why) => if why == FG_NO_GIT { FgSpot { root: folder.clone(), named: folder.clone() } } else { return .Err(why) },
+        .Ok(.None) => FgSpot { root: folder.clone(), named: folder.clone() },
+        .Ok(.Some(prefix)) => {
+            let path: str = if prefix.is_empty() { "" } else { prefix[0u64..prefix.len() - 1u64].clone() }
+            let (top, named): (str, str) = (fg_real(folder).1, if path.is_empty() { folder.clone() } else if folder.ends_with("/${path}") { folder[0u64..folder.len() - path.len() - 1u64].clone() } else { "" })
+            // By their number, since git can write a letter with an accent in another way than the disk.
+            if !path.is_empty() { for _ in path.split("/") { top = ft_parent(top) } }
+            // The config of a repository can say that its files are in another folder. That one is not what the user is in.
+            if top.is_empty() || !fg_is_top(top) { return .Err("git did not list the checkout of ${folder}") }
+            // A link into the checkout can end in the same names, and what is before them is then another folder.
+            if !named.is_empty() && fg_real(named).1 != top { named = "" }
+            match fg_moved(top, programs) { .Some((root, inside)) => FgSpot { root, inside }, .None => FgSpot { root: top, inside: path, named } }
+        }
+    }
+    let why: str = fg_refusal(spot.root)
+    if why.is_empty() { .Ok(FgSpot { root: fg_real(spot.root).1, ..spot }) } else { .Err(why) }
+}
+
+priv fn fg_is_top(folder: str) -> bool needs { FgSys } { fg_real("${folder}/.git").0 != NV_IN_NOTHING }
+
+/// Another worktree of the checkout `top` that a program is in, with the folder in it.
+priv fn fg_moved(top: str, programs: [str]) -> Option<(str, str)> needs { FgHost } {
+    if programs.is_empty() { return .None }
+    let .Ok(said) = fg_git(top, [], ["worktree", "list", "--porcelain"]) else { return .None }
+    if said.code != 0u64 { return .None }
+    let others: Vec<str> = Vec.new<str>()
+    for path in fg_worktrees(fg_text(said.out.view_of())) { let real: str = fg_real(path).1; if !real.is_empty() && real != "/" && real != top { others.push(real) } }
+    for p in programs {
+        let (at, best): (str, str) = (fg_real(p).1, "")
+        for tree in others { if (at == tree || ft_in(at, tree)) && tree.len() > best.len() { best = tree.clone() } }
+        if best.is_empty() { continue }
+        // A repository of its own between the two, a submodule included, is not in the list.
+        let folder: str = at.clone()
+        while folder != best && !fg_is_top(folder) { folder = ft_parent(folder) }
+        if folder == best && fg_is_top(best) { return .Some((best.clone(), if at == best { "" } else { at[best.len() + 1u64..].clone() })) }
+    }
+    .None
+}
+
+/// The checkouts besides the main one, which comes first, that are there.
+priv fn fg_worktrees(text: str) -> Vec<str> {
+    let (out, main): (Vec<str>, bool) = (Vec.new<str>(), true)
+    for record in text.split("\n\n") {
+        let (path, there): (str, bool) = ("", !main)
+        main = false
+        for line in record.split("\n") {
+            if line.starts_with("worktree ") { path = line[9u64..].clone() }
+            if line == "bare" || line == "prunable" || line.starts_with("prunable ") { there = false }
+        }
+        if there && !path.is_empty() { out.push(path) }
+    }
+    out
+}

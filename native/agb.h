@@ -21,6 +21,7 @@ enum : uint64_t {
     NV_ACCEPT = 4096,
     NV_DROPS = 8192,
     NV_REVIEW = 16384,
+    NV_FILES = 32768,
 };
 
 /// What `agb_page_load` loads.
@@ -87,6 +88,19 @@ enum {
     LI_FALSE = 7,
     LI_OUTSIDE = 8,
     LI_CLIPPED = 128,
+};
+
+/// What is at a path in the folder of a Files page, or why it is not read, see `folder.c`.
+enum {
+    NV_IN_NOTHING = 0,
+    NV_IN_FILE = 1,
+    NV_IN_FOLDER = 2,
+    NV_IN_LINK = 3,
+    NV_IN_OTHER = 4,
+    NV_IN_OUTSIDE = 5,
+    NV_IN_UNREAD = 6,
+    NV_IN_LARGE = 7,
+    NV_IN_ROOM = 8,
 };
 
 /// What `agb_host_kind` says of a host.

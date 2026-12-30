@@ -1,0 +1,96 @@
+/// The reader's thread of the Files pages, and what it makes of a file.
+namespace bterm
+
+priv const FHT_S: u64 = 1_000_000_000u64
+
+/// A thread that stands still for more than a second whenever it looks at the clock, as it does before it reads.
+priv layer FhtSlow: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { dm_sleep_backoff_ms(1_500u64); std.sys.Clock.now() }
+    ..
+}
+
+priv fn fht_ask(page: u64, turn: u64, move what: FhWhat) -> FhAsk { FhAsk { page, turn, host: 0u64, what: move what } }
+
+/// What the thread answers next.
+priv fn fht_next(hub: view FhHub) -> str {
+    match std.sync.Channel.recv_timeout(hub.answers, 20u64 * FHT_S) {
+        .Ok(a) => "${a.page}.${a.turn} ${match a.got { .Place(_) => "place", .List(_) => "list", .File(_) => "file", .Inside(_) => "inside" }}",
+        .Err(_) => "nothing",
+    }
+}
+
+test "the thread does the last of several questions for a page, and all that open one, and ends when it is told" {
+    provide { FgtHost, DmHostPostSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = fgt_dir("echo a > a")?
+        let hub: FhHub = fh_new(true)
+        defer fh_release(move hub)
+        let desk: FhDesk = FhDesk { on: true }
+        for turn in [1u64, 2u64, 3u64] {
+            desk.asks.push(fht_ask(1u64, turn, .List(FgAsk { root: dir.clone() })))
+            desk.asks.push(fht_ask(1u64, turn + 10u64, .File { root: dir.clone(), named: "", path: "a", known: 0u64 }))
+        }
+        desk.asks.push(fht_ask(2u64, 4u64, .List(FgAsk { root: dir.clone() })))
+        for page in [3u64, 4u64] { desk.asks.push(fht_ask(page, 0u64, .Check(dir.clone()))) }
+        // All of it waits before the thread is there.
+        fh_send(mut desk, hub)
+        assert desk.asks.is_empty()
+        scope {
+            let reads = fork { provide { std.sys.Env.Snapshot } { fh_main(hub) } }
+            for want in ["1.3 list", "1.13 file", "2.4 list", "3.0 place", "4.0 place"] { assert fht_next(hub) == want }
+            // It waits for more.
+            fh_send(mut FhDesk { on: true, asks: [fht_ask(5u64, 1u64, .List(FgAsk { root: dir.clone() }))] }, hub)
+            assert fht_next(hub) == "5.1 list"
+            assert fh_end(hub)
+            std.tasks.Task.join_ok(move reads)
+        }
+        assert ts_gone(dir)
+    }
+}
+
+test "the end of the app does not wait for a thread that a dead disk holds" {
+    provide { FgtHost, DmHostPostSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let hub: FhHub = fh_new(true)
+        defer fh_release(move hub)
+        scope {
+            let reads = fork { provide { std.sys.Env.Snapshot, FhtSlow } { fh_main(hub) } }
+            fh_send(mut FhDesk { on: true, asks: [fht_ask(1u64, 0u64, .Check("/tmp")), fht_ask(2u64, 0u64, .Check("/tmp"))] }, hub)
+            // Then it is at the second one.
+            assert fht_next(hub) == "1.0 place"
+            dm_sleep_backoff_ms(200u64)
+            assert !fh_end(hub)
+            std.tasks.Task.join_ok(move reads)
+        }
+        let none: FhHub = fh_new(false)
+        assert fh_end(none)
+        fh_release(move none)
+    }
+}
+
+test "a file shows as what it is, and one that is not what its name says does not" {
+    provide { FgtHost } {
+        // The smallest of each kind that its first bytes tell.
+        let dir: str = fgt_dir(r#"mkdir in; cd in
+            printf '\211PNG\r\n\032\n....' > p.png; printf 'GIF89a..' > g.gif; printf 'RIFF....WEBPVP8 ' > w.webp; printf '\377\330\377\340..' > j.jpg; printf '%%PDF-1.4' > d.pdf
+            echo no > text.png; printf 'GIF89a..' > g.pdf; printf 'a\000b' > zero.txt; printf '\377\376x' > bad.txt; echo '<b>&' > t.html; : > empty
+            printf '\211PNG\r\n\032\n.SECRET' > ../secret.png; ln -s ../secret.png out.png
+            echo '![one](p.png) ![two](out.png) ![three](../secret.png) ![four](text.png)' > a.md"#)?
+        let root: str = "${dir}/in"
+        for (path, kind, says) in [
+            ("p.png", PgKind.Image, "data"), ("g.gif", .Image, "data"), ("w.webp", .Image, "data"), ("j.jpg", .Image, "data"), ("d.pdf", .Pdf, "data"),
+            ("text.png", .Image, "Not what its name says"), ("g.pdf", .Pdf, "Not what its name says"), ("zero.txt", .Text, "Not a text file"), ("bad.txt", .Text, "Not a text file"),
+            ("t.html", .Text, "html"), ("empty", .Text, "html"), ("a.md", .Markdown, "html"), ("out.png", .Image, "Outside the folder, not shown"), ("none", .Text, FH_UNREAD),
+        ] {
+            let doc: FhDoc = fh_file(root, "", path, 0u64)
+            let said: str = if !doc.why.is_empty() { doc.why.clone() } else if !doc.data.is_empty() { "data" } else if !doc.html.is_empty() { "html" } else { "nothing" }
+            assert "${path} ${doc.kind} ${said}" == "${path} ${kind} ${says}"
+            assert doc.mark == 0u64 || fh_file(root, "", path, doc.mark).same
+        }
+        assert fh_file(root, "", "t.html", 0u64).html.contains("&lt;b&gt;&amp;")
+        let page: str = fh_file(root, "", "a.md", 0u64).html
+        assert page.split("data:image/").len() == 2u64 && !page.contains(std.enc.base64_str(std.bytes.of_str("SECRET"), .Standard)) && page.contains("two") && page.contains("three")
+        // One that is too long.
+        fgt_run(root, "dd if=/dev/zero of=long.txt bs=1048576 count=0 seek=5 2> /dev/null")
+        assert fh_file(root, "", "long.txt", 0u64).why == "Too large to show"
+        assert ts_gone(dir)
+    }
+}
