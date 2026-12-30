@@ -7,7 +7,7 @@ BLOOD ?= blood
 # would ask for everything again; a certificate keeps the grants. Override with `make app SIGN_ID=...`.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning | awk '/Developer ID Application|Apple Development/ {print $$2; exit}')
 
-.PHONY: check test test-deep test-guard test-asan test-ubsan test-seeds test-tsan test-rest test-pages pages-tools lint build linux app replace icon sign run clean
+.PHONY: check test test-deep test-guard test-asan test-ubsan test-seeds test-tsan test-pages pages-tools lint build linux app replace icon sign run clean
 
 # ctl/ is a package of its own: agbloodctl, the command line. A store that BLOOD_DB names, as in CI, belongs to one
 # package: with it Blood would go back to the root package there and check that twice.
@@ -25,11 +25,6 @@ test-asan: ; "$(BLOOD)" test --asan && $(CTL) test --asan
 test-ubsan: ; "$(BLOOD)" test --ubsan
 # Not in test-deep: it reports races inside `ui_metal_render_frame`, a block handed over to Metal.
 test-tsan: ; "$(BLOOD)" test --tsan
-# The wait of the main loop in native/events.m, on a Mac: no test of Blood runs on the main thread.
-test-rest:
-	mkdir -p build
-	clang -std=c23 -fobjc-arc -O2 -Wall -Inative tools/try-rest.m native/events.m -framework AppKit -framework Network -o build/try-rest
-	build/try-rest
 
 # The scripts of the pages for reviews and files, in a headless WebKit. That and its Python packages stay in build/pages, where
 # `pages-tools` puts them (from pypi.org and Playwright's servers, 500 MB on the disk); no other target needs or fetches them.

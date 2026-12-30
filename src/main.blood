@@ -12,8 +12,6 @@ priv const dm_EXIT_REAP_POLL_NS: u64 = 20_000_000u64
 priv shareable extern service DmHostPostSys {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
     fn wake() -> u64 = "agb_wake"
-    /// Ends `NvSys.rest` for output, without an event. 0 while that does not wait.
-    fn text() -> u64 = "agb_text"
 }
 
 priv fn dm_elapsed_ns(start_ns: u64, end_ns: u64) -> u64 {
@@ -359,7 +357,6 @@ priv fn bt_apply_mux_events(
                         app.kitty_limits,
                         mut actions,
                     )
-                    bl_wrote(mut app.wins[wi].model.panes[pi].state, now_ns)
                     mt_heard(mut app.wins[wi].model.panes[pi], up)
                     ap_hear(mut app.wins[wi].model.panes[pi], bytes.view_of())
                     let is_active_tab: bool = match ly_find_pane(app.wins[wi].model.ws, pane_id) {
@@ -567,19 +564,19 @@ priv fn bt_compute_due_ms(app: BtApp, calm: bool, now_ns: u64) -> (u64, bool) {
 }
 
 /// Waits for something to do. A blinking cursor, the mark of a HUD and a frame held back for its time are drawn here: they change nothing
-/// that a whole turn of the loop looks at. `last` is what the last wait returned.
+/// that a whole turn of the loop looks at. `rested`: the last wait returned `Calm`.
 priv fn bt_wait_turn(
-    mut app: BtApp, mux: view BtMux, last: BtTurn, mut polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)>,
+    mut app: BtApp, mux: view BtMux, rested: bool, mut polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)>,
 ) -> BtTurn needs { BtPaneHost, std.sys.Poll } {
     let start_ns: u64 = std.sys.Clock.now()
-    let (due_ms, calm): (u64, bool) = bt_compute_due_ms(app, last == .Calm, start_ns)
+    let (due_ms, calm): (u64, bool) = bt_compute_due_ms(app, rested, start_ns)
     let due_ns: u64 = start_ns.saturating_add(due_ms * 1_000_000u64)
     // Neither changes before an event, which ends the wait; a blink is not to go over all the sessions.
     let seen: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
     for w in app.wins { seen.push(bt_seen_panes(w.model)) }
     let far_ns: u64 = bt_far_due_ns(app, seen.view_of(), start_ns)
     // Nothing was left in AppKit's queue: a rest will do, unless something ends it.
-    let none: bool = last != .Busy && !app.is_headless
+    let none: bool = rested && !app.is_headless
     loop {
         let now_ns: u64 = std.sys.Clock.now()
         // First, so that no step is left out while events keep ending the wait.
@@ -592,9 +589,6 @@ priv fn bt_wait_turn(
         if rests {
             ended = NvSys.rest(wait_ms) == 0u64
             wait_ms = 0u64
-            // Output that came with an event is taken before the poll: in a drag of the window's edge that one does not return, and the
-            // reader wakes nobody again before this is taken.
-            if ended { app.held = lv_take_events(mut app, mux) }
         }
         // With no time to rest, events are read all the same: a timer that is late every time would shut them out.
         if !rests || ended { bt_poll_all_windows(mut app, mux, wait_ms, mut polled) }
@@ -632,18 +626,6 @@ priv fn bt_poll_all_windows(
     wait_ms: u64,
     mut out: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)>,
 ) needs { NvSys, ui.WindowHost, pty.PtySys, std.sys.Poll, std.os.Libc, std.Log } {
-    bt_poll_windows(mut app, mux, wait_ms, mut out) { NvSys.taken_more() != 0u64 }
-}
-
-/// `more` tells whether AppKit gave out an event since the first window was read.
-@inline
-priv fn bt_poll_windows(
-    mut app: BtApp,
-    mux: view BtMux,
-    wait_ms: u64,
-    mut out: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)>,
-    more: () -> bool,
-) needs { NvSys, ui.WindowHost, pty.PtySys, std.sys.Poll, std.os.Libc, std.Log } {
     let first_id: u64 = match bt_find_win_idx(app.wins.view_of(), app.focused_win_id) {
         .Some(_) => app.focused_win_id,
         .None => if app.wins.len() > 0u64 { app.wins[0u64].model.win_id } else { return },
@@ -658,8 +640,8 @@ priv fn bt_poll_windows(
             if id == first_id { NvSys.taken_mark() }
         }
         // A poll takes the events of all windows from AppKit. One for a window that was already read lies where a rest does
-        // not see it, so it is read now, whatever was read before it: after text the next wait is a rest too.
-        if !more() { return }
+        // not see it, so it is read now. Once there is something, the next wait is a poll, and that one sees it.
+        if out.len() > 0u64 || NvSys.taken_more() == 0u64 { return }
         wait = 0u64
     }
 }
@@ -859,7 +841,7 @@ priv fn bt_run_app_inner(
         if pace.turn == .Busy { bt_tell_quiet(mut app, mux) }
         fh_send(mut app.agent.folders, reader)
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
-        if app.serving { NvSys.nap(std.num.min(bt_links_due_ms(app, now_ns) ?? bt_SERVE_NAP_MS, bt_SERVE_NAP_MS)) } else { pace.turn = bt_wait_turn(mut app, mux, pace.turn, mut polled) }
+        if app.serving { NvSys.nap(std.num.min(bt_links_due_ms(app, now_ns) ?? bt_SERVE_NAP_MS, bt_SERVE_NAP_MS)) } else { pace.turn = bt_wait_turn(mut app, mux, pace.turn == .Calm, mut polled) }
         let ev_now_ns: u64 = std.sys.Clock.now()
         for pair in move polled {
             let (wid, evs) = move pair
