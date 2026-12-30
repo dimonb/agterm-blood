@@ -1,0 +1,182 @@
+/// How the split of a session attached from another Mac lies: it follows the host, and what is done to it here goes there.
+namespace bterm
+
+priv fn rm_stacked(tab: LyTab) -> bool { ly_first_split(tab) == .Some(.Vertical) }
+
+/// Whether the split the host is about to make was asked for here.
+priv fn rm_asked(mut app: BtApp, host: str, session: str, asked: bool) { rm_edit(mut app, host, .Some(session.clone()), |mut far| { far.asked = asked }) }
+
+/// Adds the host's new split to a row with one pane. It takes the lead with `lead` and the focus with `focus` only.
+priv fn rm_grow(mut m: BtWinModel, si: u64, daemon: str, stacked: bool, lead: bool, focus: bool) -> bool needs { std.sys.Random } {
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return false }
+    if ly_pane_count(m.ws.tabs[ti]) != 1u64 { return false }
+    let before: u64 = m.ws.active
+    m.ws.active = ti
+    let added: Option<PaneId> = ly_split(mut m.ws, if stacked { .Vertical } else { .Horizontal })
+    m.ws.active = before
+    let .Some(pane) = added else { return false }
+    m.tree.sessions[si].split_hidden = false
+    if !focus { m.ws.tabs[ti].focused = ly_tab_panes(m.ws.tabs[ti])[0u64] }
+    m.tree.sessions[si].panes.push(TrPane { pane, id: bt_fresh_id(), cwd: "", far: daemon.clone(), retry: RhRetry { lead }, font: fz_first(m.tree.sessions[si]) })
+    tr_touch(mut m.tree)
+    true
+}
+
+/// `session.reconnect`, and `session.split` for a pane the host has to make.
+priv fn rm_session(
+    mut app: BtApp, at: CaAt, split: Option<str>, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } fails { CaNo } {
+    let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { fail .Why("session has no stream to its origin to reconnect") }
+    if split is .Some(axis) {
+        // Asking again brings back a split that was closed here only.
+        let known: Vec<str> = Vec.new<str>()
+        for p in app.wins[at.wi].model.tree.sessions[at.i].panes { if !p.far.is_empty() { known.push(p.far.clone()) } }
+        let paged_ns: u64 = app.wins[at.wi].model.follow.paged_ns
+        rm_know(mut app.wins[at.wi].model.tree.sessions[at.i], |mut f| {
+            f.known = known.clone()
+            f.asked = true
+            f.split_ns = paged_ns
+        })
+        let (host, session) = (far.host.clone(), far.session.clone())
+        let win_id: u64 = app.wins[at.wi].model.win_id
+        let job: RmJob = rm_job(mut app.agent, .Split, win_id, host, session)
+        job.mark = mk_new(app, at.wi, "Show Split", app.wins[at.wi].model.tree.sessions[at.i].id, "")
+        let sent: Result<CaRes, CaNo> = try rm_send(mut app.agent, move job, mn_request("session.split", session, [("mode", "on"), ("axis", axis.clone()), ("focus", "keep")]))
+        if sent is .Err(_) { rm_asked(mut app, host, session, false) }
+        return sent?
+    }
+    rh_try_now(mut app, far.host, mux, now_ns)
+    .Id(app.wins[at.wi].model.tree.sessions[at.i].id.clone())
+}
+
+/// Puts the two terminals of a split in each other's place. The divider stays where it is, the focus goes with its terminal,
+/// and of a split put away the terminal on screen stays there.
+priv fn ec_swap(mut m: BtWinModel, si: u64) -> bool {
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return false }
+    let root: u64 = m.ws.tabs[ti].root
+    let turned: Option<LyNode> = match m.ws.tabs[ti].nodes[root] {
+        .Split { id, dir, ratio, first, second } => .Some(LyNode.Split { id, dir, ratio, first: second, second: first }),
+        .Leaf { .. } => .None,
+    }
+    let .Some(node) = turned else { return false }
+    m.ws.tabs[ti].nodes[root] = node
+    if m.tree.sessions[si].split_hidden { m.tree.sessions[si].stays = m.ws.tabs[ti].zoomed }
+    m.tree.sessions[si].panes.reverse()
+    true
+}
+
+/// Hides or shows a split. What is hidden is the second pane, and the focus goes where the caller wants it.
+priv fn ec_put_away(mut m: BtWinModel, si: u64, ti: u64, hide: bool, focus_second: bool) {
+    let panes: Vec<PaneId> = ly_tab_panes(m.ws.tabs[ti])
+    if panes.len() < 2u64 { return }
+    m.tree.sessions[si].split_hidden = hide
+    m.tree.sessions[si].stays = .None
+    m.ws.tabs[ti].zoomed = if hide { .Some(panes[0u64]) } else { .None }
+    if hide { m.ws.tabs[ti].focused = panes[0u64] } else if focus_second { m.ws.tabs[ti].focused = panes[1u64] }
+    tr_touch(mut m.tree)
+}
+
+/// Arranges a row's split as the host has it: which pane comes first, the direction, and whether it shows. Only when the
+/// row has the very panes the host lists. The divider and the focus stay this Mac's.
+priv fn ec_arrange(mut m: BtWinModel, si: u64, listed: [str], stacked: bool, hidden: bool) -> bool {
+    let .Some(ti) = tr_tab_index(m.ws, m.tree.sessions[si].tab) else { return false }
+    let have: Vec<str> = Vec.new<str>()
+    for p in ly_tab_panes(m.ws.tabs[ti]) { have.push(tr_pane_far(m.tree.sessions[si], p)) }
+    if have.len() != 2u64 || listed.len() != 2u64 || listed[0u64] == listed[1u64] { return false }
+    for name in listed { if !have.contains(name) { return false } }
+    let away: bool = tr_split_hidden(m.tree.sessions[si], m.ws.tabs[ti])
+    let changed: bool = false
+    if have[0u64] != listed[0u64] && ec_swap(mut m, si) { changed = true }
+    if ly_turn(mut m.ws.tabs[ti], if stacked { .Vertical } else { .Horizontal }) { changed = true }
+    if away != hidden { ec_put_away(mut m, si, ti, hidden, false); changed = true }
+    if changed { tr_touch(mut m.tree) }
+    changed
+}
+
+/// The holders an entry lists, first pane first. A session has two panes at most, whatever it says.
+priv fn ec_listed(e: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(panes) = e.get("panes") else { return out }
+    for k in 0..std.num.min(panes.len(), 2u64) { if panes.at(k) is .Some(p) && !rm_daemon(p, "daemon").is_empty() { out.push(rm_daemon(p, "daemon")) } }
+    out
+}
+
+/// Closes the panes of rows from `host` that it has no more, while it has the row's other one: the end of a last pane
+/// ends the row by itself.
+priv fn ec_close_gone(
+    mut app: BtApp, host: str, list: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    let gone: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
+    for at in rm_rows(app, host, .None) {
+        let s: view TrSession = app.wins[at.0].model.tree.sessions[at.1]
+        if s.panes.len() < 2u64 { continue }
+        let .Some(e) = rm_entry(list, match s.far { .Some(f) => f.session.clone(), .None => "" }) else { continue }
+        let listed: Vec<str> = ec_listed(e)
+        let lost: Vec<str> = Vec.new<str>()
+        for p in s.panes { if !p.far.is_empty() && !listed.contains(p.far) { lost.push(p.far.clone()) } }
+        if lost.is_empty() || !s.panes.any(|p| listed.contains(p.far)) { continue }
+        for p in s.panes { if lost.contains(p.far) { gone.push((app.wins[at.0].model.win_id, p.pane)) } }
+        // A listing can be late. Should the host still have the pane, the next one brings it back.
+        rm_know(mut app.wins[at.0].model.tree.sessions[at.1], |mut far| { far.known.retain(|k| !lost.contains(k)) })
+    }
+    for g in gone { bt_close_pane_force(mut app, g.0, g.1, mux, now_ns) }
+}
+
+/// The word about a row's split is on its way to the host, whose reports are older until it is there.
+priv fn ec_split_told(agent: BtAgent, far: TrFar) -> bool {
+    rm_under_way(agent, far, |k| k is .Sided { .. })
+}
+
+/// What the host is told of a row's split: `off` when it is hidden here, else its axis.
+priv fn ec_split_state(m: BtWinModel, si: u64) -> str {
+    let s: view TrSession = m.tree.sessions[si]
+    if s.split_hidden { return "off" }
+    let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return "vertical" }
+    if rm_stacked(m.ws.tabs[ti]) { "horizontal" } else { "vertical" }
+}
+
+priv fn ec_split_line(session: str, state: str) -> str {
+    let args: Vec<(str, str)> = [("mode", if state == "off" { "off" } else { "on" }), ("focus", "keep")]
+    if state != "off" { args.push(("axis", state.clone())) }
+    mn_request("session.split", session, args.view_of())
+}
+
+/// The user hid, showed or turned a row's split here, and the host follows. One word at a time, so that they arrive in order.
+/// Without a link the split goes back to what the host has at its next report.
+priv fn ec_tell_split(mut app: BtApp, wi: u64, si: u64) needs { std.sys.Env, std.sys.Process } {
+    let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { return }
+    let id: str = app.wins[wi].model.tree.sessions[si].id.clone()
+    if ec_split_told(app.agent, far) {
+        // Of several rows of the session the one changed last counts, and the others follow the host again.
+        ec_split_lost(mut app, far.host, far.session)
+        for k in 0..app.agent.remote.jobs.len() {
+            let j: RmJob = app.agent.remote.jobs[k].clone()
+            if j.host == far.host && j.session == far.session && j.kind is .Sided { state, .. } {
+                app.agent.remote.jobs[k].win_id = app.wins[wi].model.win_id
+                app.agent.remote.jobs[k].kind = .Sided { state: state.clone(), row: id.clone() }
+            }
+        }
+        return
+    }
+    if far.conn.link != .Connected { ec_split_lost(mut app, far.host, far.session); return }
+    // The ssh agent is not to be asked again, so the row keeps what the user did.
+    if rh_quiet(app, far.host) { return }
+    let state: str = ec_split_state(app.wins[wi].model, si)
+    let win_id: u64 = app.wins[wi].model.win_id
+    let job: RmJob = rm_job(mut app.agent, .Sided { state: state.clone(), row: id }, win_id, far.host, far.session)
+    job.conn = 0u64
+    if (try rm_send(mut app.agent, move job, ec_split_line(far.session, state))) is .Err(_) { ec_split_lost(mut app, far.host, far.session) }
+}
+
+/// A split of a row came back to the screen by itself, as when the user goes to its hidden pane.
+priv fn ec_shown(mut app: BtApp, wi: u64, si: u64) { if app.wins[wi].model.tree.sessions[si].far is .Some(_) { rh_ask(mut app, wi, si, "split", "") } }
+
+/// The host has the word that the split of `row` is `state`. What the user did meanwhile goes after it.
+priv fn ec_split_heard(mut app: BtApp, win_id: u64, row: str, state: str) needs { std.sys.Env, std.sys.Process } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(si) = tr_find_session(app.wins[wi].model.tree, row) else { return }
+    if app.wins[wi].model.tree.sessions[si].panes.len() > 1u64 && ec_split_state(app.wins[wi].model, si) != state { ec_tell_split(mut app, wi, si) }
+}
+
+/// The word about a split did not get there, so the next report arranges it as the host has it.
+priv fn ec_split_lost(mut app: BtApp, host: str, session: str) { rm_edit(mut app, host, .Some(session.clone()), |mut far| { far.layout = "" }) }

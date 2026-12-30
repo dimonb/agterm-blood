@@ -1,0 +1,184 @@
+/// Every call of ssh to another Mac: its words, how long it may take, what its complaints mean, and lines read from it.
+namespace bterm
+
+/// How long a login may wait for an answer, as for Touch ID. The same as sshd gives it.
+priv const FR_LOGIN_NS: u64 = 120_000_000_000u64
+
+/// How long an ssh that carries files may take: as long as any login, and a second for each megabyte.
+priv fn fr_time_ns(bytes: u64) -> u64 { FR_LOGIN_NS + (bytes / BU_MEGABYTE) * 1_000_000_000u64 }
+
+/// How long one request may take: the login, and then the app there. And how much longer the app here waits for a helper, which
+/// may have to stop its ssh first and to say so.
+priv const FR_FETCH_NS: u64 = FR_LOGIN_NS + 30_000_000_000u64
+
+priv const FR_SPARE_NS: u64 = 60_000_000_000u64
+
+/// Why nothing came of a helper, for all of them: `mk_unsent` tells by the first that the other Mac never got a request.
+priv const FR_NO_SSH: str = "cannot start ssh"
+
+priv const FR_LATE: str = "no answer"
+
+/// Why no helper can start for `host`, "" when one can.
+priv fn fr_why_not(agent: BtAgent, host: str) -> str {
+    if !fr_host_ok(host) { "invalid host: ${host}" } else if agent.jobs.exe.is_empty() { "remote sessions are not available" } else { "" }
+}
+
+/// Starts the helper `word` for `host`. It gets the socket of this app and `id`, by which it reports, and then `more`. Returns
+/// why it could not.
+priv fn fr_helper(agent: BtAgent, host: str, word: str, id: u64, more: [str]) -> str needs { std.sys.Env, std.sys.Process } {
+    let why: str = fr_why_not(agent, host)
+    if !why.is_empty() { return why }
+    let words: Vec<str> = [agent.jobs.exe.clone(), word.clone(), ct_socket_path(agent.state_dir), "${id}"]
+    for m in more { words.push(m.clone()) }
+    if kp_detach([], words.view_of(), "") { "" } else { FR_NO_SSH.clone() }
+}
+
+/// `s` as one word of a shell command.
+priv fn fr_quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+/// An ssh destination that can't be read as an option or split into words.
+priv fn fr_host_ok(host: str) -> bool {
+    if host.is_empty() || host.starts_with("-") { return false }
+    for i in 0..host.len() { if host.byte(i) <= 0x20u8 || host.byte(i) == 0x7Fu8 { return false } }
+    true
+}
+
+/// The command that runs this program on `host` with `words`. `AGTERM_BLOOD_SSH` replaces `ssh`. It never asks anything, also
+/// in a pane, as in agterm: the cover of a pane that connects again would hide the question (see `LeRole.Awaited`). The
+/// options do not reach the ssh that a jump host in `~/.ssh/config` needs, which would ask in the pane's terminal. So that
+/// one has to ask with the program in the app's own `SSH_ASKPASS`, and fails without one. Only its word that a security key
+/// waits for a touch still goes to the terminal.
+priv fn fr_ssh(host: str, terminal: bool, words: [str]) -> str needs { std.sys.Env } {
+    // The app was agterm-blood.app once, and a host may still have that one.
+    let far: str = "PATH=\"$$HOME/.local/bin:$$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/AgtermBlood.app/Contents/MacOS:$$HOME/Applications/AgtermBlood.app/Contents/MacOS:/Applications/agterm-blood.app/Contents/MacOS:$$HOME/Applications/agterm-blood.app/Contents/MacOS\" exec agterm-blood"
+    for w in words { far.push(" ${fr_quote(w)}") }
+    // This goes to the user's own shell, which may be fish, so nothing is left for it to fill in.
+    let asks: str = fr_quote("SSH_ASKPASS=${std.sys.Env.var_non_empty("SSH_ASKPASS") ?? "false"}")
+    let (env, how): (str, str) = if terminal { ("env ${asks} SSH_ASKPASS_REQUIRE=force ", "-t") } else { ("", "-T") }
+    "exec ${env}${fr_ssh_words(how, "-o ConnectTimeout=10", host)} ${fr_quote(far)}"
+}
+
+/// The start of every ssh command here, up to its host. `more` is what this one needs besides.
+priv fn fr_ssh_words(how: str, more: str, host: str) -> str needs { std.sys.Env } {
+    let ssh: str = std.sys.Env.var_non_empty("AGTERM_BLOOD_SSH") ?? "ssh"
+    "${fr_quote(ssh)} ${how} -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 ${more} -- ${fr_quote(host)}"
+}
+
+priv fn fr_state_dir() -> str needs { std.sys.Env } { ct_state_dir(std.sys.Env.var("HOME") ?? "") }
+
+/// Where the next line of a connection's buffer begins, and how far its end was looked for already: a long line comes in many
+/// pieces.
+@derive(Copy)
+priv struct FrAt { priv from: u64 = 0u64, priv seen: u64 = 0u64 }
+
+/// The next whole line of `rx`, as its two ends without the line break.
+priv fn fr_line_at(rx: [u8], mut at: FrAt) -> Option<(u64, u64)> {
+    let (from, end): (u64, u64) = (at.from, std.bytes.find_byte(rx, at.seen, rx.len(), 0x0Au8))
+    at.seen = end
+    if end == rx.len() { return .None }
+    at = FrAt { from: end + 1u64, seen: end + 1u64 }
+    .Some((from, end))
+}
+
+/// Takes the next whole line out of `rx`. Without one, only the start of a line is left there.
+priv fn fr_line(mut rx: std.bytes.Bytes, mut at: FrAt) -> Option<str> {
+    if fr_line_at(rx.view_of(), mut at) is .Some((from, end)) { return .Some(std.text.from_utf8_lossy(rx.view_of()[from..end])) }
+    if at.from > 0u64 {
+        let rem: u64 = rx.len() - at.from
+        rx.copy_within(0u64, at.from, rem)
+        rx.truncate(rem)
+        at = FrAt { seen: rem }
+    }
+    .None
+}
+
+priv fn fr_print(text: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    all.push_str(text)
+    fr_write(1i32, all.view_of())
+}
+
+priv fn fr_write(fd: i32, data: [u8]) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let at: u64 = 0u64
+    while at < data.len() {
+        let sent: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, data[at..data.len()])
+        match sent {
+            .Ok(n) => { if n <= 0i64 { return false } else { at += n.to_u64() } }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code != std.os.EAGAIN { return false }
+                dm_sleep_backoff_ms(2u64)
+            }
+        }
+    }
+    true
+}
+
+/// `grouped`: the command has helpers, which end with it.
+priv fn fr_shell(command: str, grouped: bool = false) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: grouped, reset_sigpipe: true, detached: false,
+    })?
+}
+
+priv const FR_REFUSED: str = "the SSH agent refused to sign the login"
+
+/// How long and how much of what ssh complained is read.
+priv const FR_COMPLAINT_NS: u64 = 2_000_000_000u64
+
+priv const FR_COMPLAINT: u64 = 65_536u64
+
+/// ssh's own complaint, its last line. For a login that failed because the ssh agent would not sign it: that.
+priv fn fr_reason(stderr: str) -> str {
+    if fr_refused(stderr) { return FR_REFUSED.clone() }
+    let last: str = ""
+    for l in stderr.split("\n") {
+        let line: str = ch_sanitize_title(l)
+        if !line.is_empty() { last = line }
+    }
+    if last.is_empty() { "the connection closed" } else { ch_truncate_utf8(last, 200u64) }
+}
+
+/// Whether the agent refused, as after a declined Touch ID prompt, and no other key got in.
+priv fn fr_refused(stderr: str) -> bool { stderr.contains("agent refused operation") && stderr.contains("Permission denied (") }
+
+/// What a wait for the output of an ssh came to.
+@derive(Copy, Eq, Show)
+priv enum FrRead {
+    More,
+    /// It closed its output.
+    End,
+    Late,
+}
+
+/// Puts what an ssh writes next at the end of `room`, and waits for that until `until`.
+priv fn fr_read(mut child: std.sys.IoChild, mut room: std.bytes.Bytes, until: u64) -> FrRead needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= until { return .Late }
+    let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut room, until - now)
+    match n { .Ok(count) => if count == 0u64 { .End } else { .More }, .Err(_) => .Late }
+}
+
+/// Runs an ssh command whose answer is one line of JSON. `.Err` says why there is none: also after `most_ns`, or when it writes
+/// more than `most` bytes.
+priv fn fr_answer(command: str, most_ns: u64, most: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    try {
+        let child: std.sys.IoChild = fr_shell(command)?
+        let (room, until): (std.bytes.Bytes, u64) = (std.bytes.Bytes.new(), std.sys.Clock.now() + most_ns)
+        let last: FrRead = .More
+        while last == .More && room.len() <= most { last = fr_read(mut child, mut room, until) }
+        if last != .End { child.abort(); return .Err(FR_LATE.clone()) }
+        let line: str = std.text.from_utf8_lossy(room.view_of()).trim().clone()
+        let stderr: str = bu_stderr(move child)
+        if line.starts_with("{") { .Ok(line) } else { .Err(fr_reason(stderr)) }
+    } catch { std.sys.IoError { .. } => .Err(FR_NO_SSH.clone()) }
+}
+
+/// agterm's schedule: how long to wait after so many failures in a row. The limit is 30 seconds, and five minutes after
+/// the eighth, so that a Mac out of reach for the night is not asked all the time, and never given up either.
+priv fn fr_delay_ms(failures: u64) -> u64 {
+    let most: u64 = if failures > 8u64 { 300u64 } else { 30u64 }
+    std.num.min(1u64 << std.num.min(failures.saturating_sub(1u64), 30u64), most) * 1_000u64
+}
