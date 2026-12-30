@@ -3,7 +3,7 @@
 
 The page is the one that the app makes, and the app answers it: the test in src/page_try_tests.blood runs the real one without windows
 and is at the other end of a socket. What the user does is real input of the browser. The web view of the app itself is not in this:
-tools/try-calls.py starts that. Every wait has a limit, and a run in which a case or the app was left out fails.
+tools/try-calls.py starts that. Every case has a limit, and a run in which a case or the app was left out fails.
 """
 import contextlib
 import json
