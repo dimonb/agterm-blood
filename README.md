@@ -606,19 +606,20 @@ again, `none` does neither.
 
 Claude Code comes back to the conversation it had, not to the command it was started with: `claude`, `claude -r` with a pick
 from the list and `claude --resume ID "text"` all run again as `claude --resume` with the id of the conversation that was
-open, also after `/clear` or `/resume`, in the folder of that conversation, or in the one the program is in when an option
-such as `--add-dir ..` is named from there. Other options stay. What chose the conversation goes
-(`-r`, `-c`, `--session-id`, `--fork-session`, `--from-pr`, `--teleport`, `-w`), and so does a first message, also one of `--prefill`: nothing is sent.
-Claude Code goes back by itself to the worktree a conversation is in. `session.restart` does the same, and the copy of a
-companion gets a conversation of its own that starts as this one (`--fork-session`), since two programs in one conversation
-lose each other's messages.
-The app finds the conversation in `sessions/PID.json` in the folder of the account, as Claude Code 2.1.358 writes it. That file is no
-documented interface: when it is missing or looks different, the line runs again as it was started. So it does as long
-as nothing was said in the conversation, though a first message that was sent before a `/clear` is left out; with `claude -p`,
-`claude mcp` and other commands; with an option this app does not know and a word behind it, which may be its value or a message;
-when all arguments are empty, as a program leaves them that writes a title over them; and when `CLAUDE_CONFIG_DIR` is set but missing in your `restore-envlist.conf`. A line pinned with `session.restore` and
-`restore-denylist.conf` win. The copy of a companion with such a line runs the same line, and with an id in it both are in one
-conversation; Claude Code says so itself.
+open, also after `/clear` or `/resume`, in the folder of that conversation. When the line names something from the folder the
+program is in, such as `--add-dir ..`, it stays in that one. Other options stay. What chose the conversation goes (`-r`, `-c`,
+`--session-id`, `--fork-session`, `--from-pr`, `--teleport`, `-w`), and so does a first message, also one of `--prefill`:
+nothing is sent. Claude Code goes back by itself to the worktree a conversation is in. `session.restart` does the same, and the
+copy of a companion gets a conversation of its own that starts as this one (`--fork-session`), since two programs in one
+conversation lose each other's messages.
+The app finds the conversation in `sessions/PID.json` in the folder of the account, as Claude Code 2.1.358 writes it. That
+file is no documented interface: when it is missing or looks different, the line runs again as it was started. So it does as
+long as nothing was said in the conversation, though a first message that was sent before a `/clear` is left out; with
+`claude -p`, `claude mcp` and other commands; with an option this app does not know and a word behind it, which may be its
+value or a message; when all arguments are empty, as a program leaves them that writes a title over them; and when
+`CLAUDE_CONFIG_DIR` is set but missing in your `restore-envlist.conf`. In these cases the copy of a companion runs the line as
+it was started too, and with an id in it both are in one conversation. A line pinned with `session.restore` and
+`restore-denylist.conf` win.
 
 ## Sessions on other Macs
 
