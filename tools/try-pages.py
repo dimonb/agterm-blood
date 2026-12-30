@@ -673,6 +673,15 @@ def marks_stay_in_columns(open):
 
 
 @case
+def names_in_a_diff_page_are_spelled_out(open):
+    p = open("diff --git a/a.c b/a.c\n+1\ndiff --git a/a\ufe0f.c b/a\ufe0f.c\n+2\n", "a.diff", page=File)
+    same("by the name that shows", p.js("V.go('a\\\\u{fe0f}.c')")["text"], "2 of 2: a\ufe0f.c")
+    p.js("V.post()")
+    p.settle()
+    same("the strip", p.js("V.partName.textContent"), "a\\u{fe0f}.c")
+
+
+@case
 def find_in_columns_under_a_blank_line(open):
     p = open("\nname,why\nab,x\nab,y\n", "a.csv", page=File)
     p.key("/")
