@@ -58,14 +58,17 @@ class Page:
     """A page of the app in a tab. `late` holds back what the app answers."""
 
     def __init__(self, app, browser, name, text, cmd, args, **more):
-        self.app, self.said, self.switched, self.waiting, self.held = app, [], 0, [], False
+        self.app, self.said, self.switched, self.waiting, self.held, self.anew = app, [], 0, [], False, []
         got = app.ask(file=name, text=text, cmd=json.dumps({"cmd": cmd, "target": SESSION, "args": args}), **more)
         self.answer = json.loads(got["said"])
         assert self.answer["ok"] and len(got["pages"]) == 1, f"{cmd}: {got['said']}, {len(got['pages'])} pages"
-        page = got["pages"][0]
+        self.browser = browser
+        self.show(got["pages"][0])
+
+    def show(self, page):
         self.id = page["page"]
         assert page["script"] and page["html"], "the app made no page"
-        self.tab = browser.new_page(viewport={"width": 824, "height": 600})
+        self.tab = self.browser.new_page(viewport={"width": 824, "height": 600})
         self.tab.set_default_timeout(10_000)
         self.errors = []
         self.tab.on("pageerror", lambda e: self.errors.append(str(e)))
@@ -92,7 +95,9 @@ class Page:
                 if "review" in m:
                     self.said.append(m["review"])
                 self.switched += "diff" in m
-                self.waiting += self.app.ask(event="view", of={"kind": "view", "page": self.id, **m})["sent"]
+                got = self.app.ask(event="view", of={"kind": "view", "page": self.id, **m})
+                self.waiting += got["sent"]
+                self.anew += got["pages"]
             run = [] if self.held else self.waiting
             if run:
                 self.waiting = []
@@ -171,6 +176,21 @@ class Review(Page):
         answer = json.loads(got["said"])
         assert answer["ok"], f"{cmd}: {answer}"
         return answer["result"]
+
+    def move(self, to):
+        """Shows the review over the session `to`, where it gets a page of its own."""
+        got = self.app.ask(cmd=json.dumps({"cmd": "review.move", "target": to, "args": {"review": {"id": self.review}}}))
+        assert json.loads(got["said"])["ok"], got
+        self.anew = got["pages"]
+        self.goes()
+
+    def goes(self):
+        """The review went to another session, and the user goes on in its page there."""
+        assert len(self.anew) == 1, "the review has no new page"
+        self.tab.close()
+        self.show(self.anew.pop())
+        self.waiting = []
+        self.start()
 
     def note(self, line, text):
         self.ask("review.note", anchor={"lines": {"first": line, "last": line}}, text=text)
@@ -317,6 +337,34 @@ def a_late_answer(open):
     same("the open note", p.editor(), ["farabcd", True])
     same("the cursor in it", p.js("document.activeElement.selectionStart"), 6)
     same("the page's notes", p.text(".agv-mine"), ["first", "from a script", ""])
+
+
+@case
+def a_note_being_typed_moves_with_its_review(open):
+    p = open(LINES)
+    later = "button[title^='Answer later']"
+    p.click(line(3))
+    p.type("half")
+    same("Later at home", p.js(f"document.querySelector({json.dumps(later)}).hidden"), True)
+    p.move("b")
+    same("the note over the other session", p.editor(), ["half", True])
+    p.type(" and more")
+    p.move("a")
+    same("the note back home", p.editor(), ["half and more", True])
+    p.type("!")
+    p.move("b")
+    # The key is text while a note is open, and the button takes the review home with that.
+    p.type("L")
+    p.tab.mouse.click(*p.spot(later))
+    p.goes()
+    same("the note after Later", (p.editor(), p.notes()), (["half and more!L", True], {3: "half and more!L"}))
+    same("Later at home", p.js(f"document.querySelector({json.dumps(later)}).hidden"), True)
+    assert "later" in p.ask("review.show")["review"]
+    p.key("Meta+Enter")
+    p.move("b")
+    p.key("L")
+    p.goes()
+    same("the notes", (p.editor(), p.notes()), (None, {3: "half and more!L"}))
 
 
 @case

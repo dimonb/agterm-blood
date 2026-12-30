@@ -1,0 +1,285 @@
+/// Tests of a review over another session than its own: what goes with it, what ends the visit, and putting it aside for later.
+namespace bterm
+
+/// An app with a review of `/log.txt` over the session `a`, in which the user has begun a note on line 2.
+priv fn vst_app(args: str, mux: view BtMux) -> Option<(BtApp, str)> needs { BtHost, std.Log } {
+    // Nothing of an app before it.
+    let _ = try std.sys.Fs.remove_tree("/state")
+    let .Some(app) = rwt_app(["a", "b", "c"]) else { return .None }
+    app.cfg.confirm_close = false
+    let id: str = rwt_open(mut app, "/log.txt", "a", args, mux)
+    rwt_does(mut app, id, "write", ",\"first\":2,\"last\":2", mux)
+    rwt_does(mut app, id, "typed", ",\"id\":1,\"text\":\"half\"", mux)
+    .Some((move app, id))
+}
+
+priv fn vst_move(mut app: BtApp, id: str, target: str, mux: view BtMux) -> str needs { BtHost } {
+    let line: str = ca_line(ca_run(mut app, "{\"cmd\":\"review.move\",\"target\":\"${target}\",\"args\":{\"review\":{\"id\":\"${id}\"}}}", mux, 0u64))
+    rwt_loaded(mut app, id, mux)
+    line
+}
+
+/// The session that shows the review and how, and the text of the open note: `b 95% half`.
+priv fn vst_seen(app: BtApp, id: str) -> str {
+    let .Some(n) = rv_find(app.agent.reviews, id) else { return rwt_state(app, id) }
+    let text: str = match app.agent.reviews.open[n].desk.editor { .Some(ed) => ed.text.clone(), .None => "-" }
+    match rw_shown(app, id) {
+        .Some(.Cover { wi, i, k }) => {
+            let s: view TrSession = app.wins[wi].model.tree.sessions[i]
+            "${s.id} ${s.covers[k].percent}%${if s.covers[k].hidden { " hidden" } else { "" }} ${text}"
+        }
+        _ => "waiting ${text}",
+    }
+}
+
+priv fn vst_blocked(app: BtApp) -> str { std.text.join(app.wins[0u64].model.tree.sessions.filter(|s| !s.reviews.is_empty()).map(|s| s.id.clone()), " ") }
+
+test "a review goes over another session with the note being typed, and comes back with it" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some((app, id)) = vst_app("", mux) else { assert false; return }
+        defer ts_end(move app)
+        assert vst_seen(app, id) == "a 0% half" && !app.agent.reviews.open[0u64].desk.told.contains("\"away\":true")
+        let moved: str = vst_move(mut app, id, "b", mux)
+        assert moved.contains("\"ok\":true") && moved.contains("\"shownOver\":\"b\"") && moved.contains("\"text\":\"half\"") && !moved.contains("\"later\"")
+        // It is still the review of its own session.
+        assert vst_seen(app, id) == "b 95% half" && vst_blocked(app) == "a" && app.agent.reviews.open[0u64].place.session == "a"
+        // The new page opens with the note as it was left.
+        assert app.agent.reviews.open[0u64].desk.told.contains("\"away\":true") && app.agent.reviews.open[0u64].desk.told.contains("\"editing\":{\"id\":1,\"text\":\"half\"")
+        assert ts_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"notes\":1,\"shownOver\":\"b\"}]")
+        rwt_does(mut app, id, "typed", ",\"id\":1,\"text\":\"half done\"", mux)
+        // Where it is already there is nothing to do.
+        assert vst_move(mut app, id, "b", mux).contains("\"shownOver\":\"b\"") && vst_seen(app, id) == "b 95% half done"
+        let back: str = vst_move(mut app, id, "a", mux)
+        assert back.contains("\"ok\":true") && !back.contains("shownOver") && back.contains("\"text\":\"half done\"") && vst_seen(app, id) == "a 0% half done"
+        assert !app.agent.reviews.open[0u64].desk.told.contains("\"away\":true")
+        // It ends from there as from its own session, and tells of that one.
+        assert vst_move(mut app, id, "b", mux).contains("\"ok\":true")
+        assert rwt_ask(mut app, "review.submit", id, "", mux).contains("\"text\":\"half done\"") && rwt_state(app, id) == "submitted by control" && vst_blocked(app) == ""
+        assert app.agent.events.any(|e| e.kind == "review.ended" && e.session == "a") && app.wins[0u64].model.tree.sessions.all(|s| s.covers.is_empty())
+    }
+}
+
+test "a review keeps the size it was given over another session, and what is changed there stays there" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for (args, there) in [(",\"sizePercent\":40", "b 40% half"), (",\"pane\":\"left\"", "b 95% half")] {
+            let .Some((app, id)) = vst_app(args, mux) else { assert false; return }
+            defer ts_end(move app)
+            let home: str = vst_seen(app, id)
+            assert vst_move(mut app, id, "b", mux).contains("\"ok\":true") && vst_seen(app, id) == there
+            assert ts_do(mut app, "session.overlay.resize", "b", "\"sizePercent\":70", mux).contains("\"ok\":true")
+            assert ts_do(mut app, "session.overlay.hide", "b", "", mux).contains("\"ok\":true")
+            assert ts_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"hidden\":true,\"shownOver\":\"b\"") && vst_seen(app, id) == "b 70% hidden half"
+            // To name the session it is over again brings it into sight.
+            assert vst_move(mut app, id, "b", mux).contains("\"ok\":true") && vst_seen(app, id) == "b 70% half"
+            assert vst_move(mut app, id, "a", mux).contains("\"ok\":true") && vst_seen(app, id) == home
+        }
+    }
+}
+
+test "a review is moved only where it can show, and says why not" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some((app, id)) = vst_app("", mux) else { assert false; return }
+        defer ts_end(move app)
+        let _ = ts_window(mut app, "far", ["d"])
+        let pane: PaneId = app.wins[0u64].model.tree.sessions[ts_session(app, "c")].panes[0u64].pane
+        pr_put(mut app.wins[0u64].model.tree, ts_session(app, "c"), pane, "p", vwt_page(.Html, "/a.html", ""))
+        assert vst_move(mut app, id, "c", mux).contains("\"error\":\"review.move: a page companion shows only its own page\"")
+        app.wins[0u64].model.tree.sessions[ts_session(app, "c")].covers.clear()
+        assert vst_move(mut app, id, "d", mux).contains("\"error\":\"review.move: the session is not in the window of the review\"")
+        assert vst_move(mut app, id, "nowhere", mux).contains("no such session")
+        assert rwt_ask(mut app, "review.move", id, "", mux).contains("\"error\":\"review.move requires a session\"")
+        let other: str = rwt_open(mut app, "/plan.md", "b", "", mux)
+        assert vst_move(mut app, id, "b", mux).contains("\"error\":\"review.move: overlay already open\"")
+        assert vst_move(mut app, id, "c", mux).contains("\"ok\":true")
+        assert vst_move(mut app, other, "c", mux).contains("\"error\":\"review.move: overlay already open\"")
+        // From there it goes only home.
+        assert vst_move(mut app, id, "b", mux).contains("\"error\":\"review.move: the review is over another session: move it back to its own one first\"") && vst_seen(app, id) == "c 95% half"
+        assert rwt_ask(mut app, "review.cancel", id, "", mux).contains("\"ok\":true")
+        for cmd in ["review.move", "review.later"] {
+            assert ca_line(ca_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"c\",\"args\":{\"review\":{\"id\":\"${id}\"}}}", mux, 0u64)).contains("${cmd}: the review was already cancelled")
+            assert ca_line(ca_run(mut app, "{\"cmd\":\"${cmd}\",\"target\":\"c\",\"args\":{\"review\":{\"id\":\"x\"}}}", mux, 0u64)).contains("${cmd}: no such review: x")
+        }
+    }
+}
+
+test "whatever takes the other session or its overlay away, the review is home and open with the last letter typed" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for way in ["overlay", "close", "undoable", "exit", "row", "own", "window"] {
+            let .Some((app, id)) = vst_app("", mux) else { assert false; return }
+            // A demo app opens a window of its own terminals again, which the check of `ts_end` does not know.
+            defer bt_consume_app(move app)
+            app.serving = ui.host_capabilities().is_empty()
+            let _ = ts_window(mut app, "far", ["d"])
+            assert vst_move(mut app, id, "b", mux).contains("\"ok\":true")
+            pg_place(mut app)
+            // The app has not heard of it yet.
+            app.agent.page_said = "{\"id\":1,\"text\":\"half, and ${way}\"}"
+            {
+                let said: str = match way {
+                    "overlay" => ts_do(mut app, "session.overlay.close", "b", "", mux),
+                    "close" => { app.cfg.close_undo = false; ts_do(mut app, "session.close", "b", "", mux) }
+                    "undoable" => ts_do(mut app, "session.close", "b", "\"undoable\":true", mux),
+                    "own" => ts_do(mut app, "session.close", "a", "\"undoable\":true", mux),
+                    "window" => ts_do(mut app, "window.close", "win", "", mux),
+                    // As when its shell ends.
+                    "exit" => { let tab: TabId = app.wins[0u64].model.tree.sessions[ts_session(app, "b")].tab; bt_close_tab_force(mut app, 1u64, tab, mux, 0u64); "\"ok\":true" }
+                    // The program of a cover ends it like this.
+                    _ => {
+                        let .Some(.Cover { wi, i, k }) = rw_shown(app, id) else { assert false; return }
+                        let pane: PaneId = app.wins[wi].model.tree.sessions[i].covers[k].pane
+                        bt_close_pane_force(mut app, 1u64, pane, mux, 0u64)
+                        "\"ok\":true"
+                    }
+                }
+                assert said.contains("\"ok\":true")
+                // The view closes at the end of the turn, or before that while a window is dragged.
+                if way == "exit" { pg_place(mut app) }
+                rwt_turn(mut app, mux, 0u64)
+                pg_place(mut app)
+            }
+            app.agent.page_said = ""
+            let away: bool = way == "own" || way == "window"
+            assert app.agent.reviews.open[0u64].visit is .None && vst_seen(app, id) == "${if away { "waiting" } else { "a 0%" }} half, and ${way}"
+            if way == "own" { assert ts_do(mut app, "session.undo", "a", "", mux).contains("\"ok\":true") }
+            if way == "window" {
+                assert ts_do(mut app, "window.select", "win", "", mux).contains("\"ok\":true")
+                for w in 0..app.wins.len() { app.wins[w].claimed = true }
+            }
+            rwt_turn(mut app, mux, 9u64 * RWT_S)
+            assert vst_seen(app, id) == "a 0% half, and ${way}" && app.agent.reviews.open[0u64].draft.notes[0u64].text == "half, and ${way}"
+            assert app.agent.reviews.open[0u64].later_ms == 0u64 && !app.agent.events.any(|e| e.kind == "review.ended" || e.kind == "review.later")
+        }
+    }
+}
+
+test "a review that cannot come home at once waits there, and one whose own session is gone ends over the other" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some((app, id)) = vst_app("", mux) else { assert false; return }
+        defer ts_end(move app)
+        assert vst_move(mut app, id, "b", mux).contains("\"ok\":true")
+        let other: str = rwt_open(mut app, "/plan.md", "a", "", mux)
+        assert rwt_state(app, other) == "open" && ts_do(mut app, "session.overlay.close", "b", "", mux).contains("\"ok\":true")
+        assert vst_seen(app, id) == "waiting half" && app.wins[0u64].model.tree.sessions[ts_session(app, "b")].covers.is_empty()
+        assert rwt_ask(mut app, "review.cancel", other, "", mux).contains("\"ok\":true")
+        rwt_turn(mut app, mux, 0u64)
+        assert vst_seen(app, id) == "a 0% half" && vst_move(mut app, id, "b", mux).contains("\"ok\":true")
+        app.cfg.close_undo = false
+        assert ts_do(mut app, "session.close", "a", "", mux).contains("\"ok\":true")
+        rwt_turn(mut app, mux, 0u64)
+        assert rwt_state(app, id) == "cancelled by control" && app.wins[0u64].model.tree.sessions[ts_session(app, "b")].covers.is_empty()
+    }
+}
+
+test "text that is not saved keeps a review where it is" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some((app, id)) = vst_app("", mux) else { assert false; return }
+        defer ts_end(move app)
+        provide { SstStuckFs } {
+            assert vst_move(mut app, id, "b", mux).contains("review.move: not moved, the review could not be saved: ") && vst_seen(app, id) == "a 0% half"
+            assert rwt_ask(mut app, "review.later", id, "", mux).contains("review.later: the review could not be saved: ") && app.agent.reviews.open[0u64].later_ms == 0u64
+        }
+        assert vst_move(mut app, id, "b", mux).contains("\"ok\":true")
+        rwt_does(mut app, id, "typed", ",\"id\":1,\"text\":\"half more\"", mux)
+        provide { SstStuckFs } {
+            assert vst_move(mut app, id, "a", mux).contains("review.move: not moved, ") && rwt_ask(mut app, "review.later", id, "", mux).contains("review.later: not put aside, ")
+            assert ts_do(mut app, "session.overlay.close", "b", "", mux).contains("\"error\":\"not closed, the review could not be saved: ")
+            // The user reads why.
+            rwt_does(mut app, id, "later", "", mux)
+            assert app.agent.reviews.open[0u64].desk.refusal.starts_with("not put aside, ")
+        }
+        assert vst_seen(app, id) == "b 95% half more" && app.agent.reviews.open[0u64].later_ms == 0u64
+        // A page that does not answer may have more.
+        app.agent.bare_pages = false
+        assert ts_do(mut app, "session.overlay.close", "b", "", mux).contains("not closed, the text being typed is not saved: ") && vst_seen(app, id) == "b 95% half more"
+        app.agent.bare_pages = true
+        assert ts_do(mut app, "session.overlay.close", "b", "", mux).contains("\"ok\":true") && vst_seen(app, id) == "a 0% half more"
+    }
+}
+
+test "Later takes a review home, marked, and a move over a session takes the mark away" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some((app, id)) = vst_app("", mux) else { assert false; return }
+        defer ts_end(move app)
+        // Its own session has no such button.
+        rwt_does(mut app, id, "later", "", mux)
+        assert app.agent.reviews.open[0u64].later_ms == 0u64 && vst_move(mut app, id, "b", mux).contains("\"ok\":true")
+        assert ts_do(mut app, "session.select", "b", "", mux).contains("\"ok\":true")
+        rwt_front(mut app, id)
+        rwt_turn(mut app, mux, RWT_S)
+        // The key was for the terminal under it.
+        rwt_does(mut app, id, "later", ",\"asks\":true", mux, RWT_S + FR_SETTLE_NS - 1u64)
+        assert vst_seen(app, id) == "b 95% half"
+        rwt_does(mut app, id, "later", ",\"asks\":true,\"id\":1,\"text\":\"half way\"", mux, RWT_S + FR_SETTLE_NS)
+        assert vst_seen(app, id) == "a 0% half way" && app.agent.reviews.open[0u64].later_ms > 0u64 && app.agent.reviews.open[0u64].draft.notes[0u64].text == "half way"
+        assert app.agent.events.filter(|e| e.kind == "review.later").len() == 1u64 && app.agent.events.any(|e| e.kind == "review.later" && e.session == "a" && e.payload.contains("\"title\":\"log.txt\""))
+        assert ts_run(mut app, "{\"cmd\":\"tree\"}", mux).contains("\"notes\":1,\"later\":") && rwt_ask(mut app, "review.show", id, "", mux).contains("\"later\":")
+        // A command marks one at home as well.
+        assert vst_move(mut app, id, "b", mux).contains("\"shownOver\"") && app.agent.reviews.open[0u64].later_ms == 0u64
+        assert vst_move(mut app, id, "a", mux).contains("\"ok\":true") && app.agent.reviews.open[0u64].later_ms == 0u64
+        assert rwt_ask(mut app, "review.later", id, "", mux).contains("\"later\":") && vst_seen(app, id) == "a 0% half way"
+    }
+}
+
+test "the user ends a review over another session as over its own" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for (what, end) in [("cancel", "cancelled by user"), ("submit", "submitted by user"), ("close", "cancelled by user")] {
+            let .Some((app, id)) = vst_app("", mux) else { assert false; return }
+            defer ts_end(move app)
+            assert vst_move(mut app, id, "b", mux).contains("\"ok\":true") && ts_do(mut app, "session.select", "b", "", mux).contains("\"ok\":true")
+            rwt_front(mut app, id)
+            rwt_turn(mut app, mux, RWT_S)
+            for _ in 0u64..2u64 {
+                assert rwt_state(app, id) == "open"
+                if what == "close" { cl_close(mut app, 1u64, mux, 2u64 * RWT_S) } else { rwt_does(mut app, id, what, ",\"asks\":true", mux, 2u64 * RWT_S) }
+            }
+            assert rwt_state(app, id) == end && vst_blocked(app) == "" && app.wins[0u64].model.tree.sessions.all(|s| s.covers.is_empty())
+        }
+    }
+}
+
+test "a restart has a review at home with its mark, and one saved by the build before has none" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let id: str = ""
+        {
+            let .Some((app, opened)) = vst_app("", mux) else { assert false; return }
+            defer ts_end(move app)
+            id = opened
+            assert rwt_ask(mut app, "review.later", id, "", mux).contains("\"ok\":true")
+            app.agent.reviews.open[0u64].later_ms = 1500u64
+            assert rw_unsaved(mut app, "", 0u64) == ""
+        }
+        let file: str = "/state/reviews/${id}/review.json"
+        let saved: str = std.sys.Fs.read_text(file)?
+        assert saved.contains(",\"laterMs\":1500")
+        for (text, later) in [(saved.clone(), 1500u64), (saved.replace(",\"laterMs\":1500", ""), 0u64)] {
+            std.sys.write_text(file, text)?
+            let .Some(app) = rwt_app(["a", "b"]) else { assert false; return }
+            defer ts_end(move app)
+            rw_hold(mut app, 0u64)
+            rwt_turn(mut app, mux, 0u64)
+            assert vst_seen(app, id) == "a 0% -" && app.agent.reviews.open[0u64].later_ms == later && app.agent.reviews.open[0u64].draft.notes[0u64].text == "half"
+            // While it is away nothing of that is saved.
+            assert vst_move(mut app, id, "b", mux).contains("\"ok\":true") && rw_unsaved(mut app, "", 0u64) == ""
+            let away: RvStore = rv_load("/state")
+            assert away.open[0u64].place == app.agent.reviews.open[0u64].place && away.open[0u64].place.session == "a" && away.open[0u64].visit is .None
+        }
+    }
+}
