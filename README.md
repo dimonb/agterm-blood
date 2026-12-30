@@ -1065,8 +1065,9 @@ A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a
 the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without any
 filter, git-lfs and others of your own config included: git starts a filter in the folder of the repository, whose settings and
 code it may load. So a file with a filter that was touched but not changed can show as `M`, and the page says so; its changes are
-those of the file as it lies on the disk. No setting of git's changes how a diff looks here, but for one that calls a file binary.
-The list ends after 20,000 entries, or 100,000 files in a git repository, and the page says so.
+those of the file as it lies on the disk. No setting for how git prints a diff changes one here; those for what counts as a change
+do, as for the marks: line endings (`core.autocrlf`), rights (`core.fileMode`) and a driver that calls a file binary. The list
+ends after 20,000 entries, or 100,000 files in a git repository, and the page says so.
 
 ## Reviews
 
