@@ -28,9 +28,10 @@ test-tsan: ; "$(BLOOD)" test --tsan
 
 # The scripts of the pages for reviews and files, in a headless WebKit. That and its Python packages stay in build/pages, where
 # `pages-tools` puts them (from pypi.org and Playwright's servers, 500 MB on the disk); no other target needs or fetches them.
+# The packages are checked by their hashes, the browser only by its version and the server's certificate.
 PAGES := $(CURDIR)/build/pages
 test-pages: ; @test -x "$(PAGES)/venv/bin/python" || { echo "test-pages needs a headless WebKit: make pages-tools"; exit 1; }
-	BLOOD="$(BLOOD)" PLAYWRIGHT_BROWSERS_PATH="$(PAGES)/browsers" "$(PAGES)/venv/bin/python" tools/try-pages.py $(CASES)
+	BLOOD="$(BLOOD)" PLAYWRIGHT_BROWSERS_PATH="$(PAGES)/browsers" "$(PAGES)/venv/bin/python" -I tools/try-pages.py $(CASES)
 pages-tools:
 	python3 -m venv "$(PAGES)/venv"
 	"$(PAGES)/venv/bin/pip" install --quiet --require-hashes --only-binary :all: -r tools/try-pages.txt

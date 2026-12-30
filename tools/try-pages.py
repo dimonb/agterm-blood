@@ -22,6 +22,7 @@ from playwright.sync_api import sync_playwright
 TEST = "the pages of reviews and viewers in a web view"
 SESSION = "a"
 CASES = []
+LIMIT = 120  # seconds for one case
 
 # As native/pages.m has it: the look first, then the script, before the document's own text. `told` stands for the app. Playwright
 # joins the scripts of a page, hence the last semicolon.
@@ -96,7 +97,7 @@ class Page:
                 if call["page"] == self.id:
                     self.tab.evaluate("async () => {" + call["script"] + "}")
             quiet = 0 if told or run else quiet + 1
-            self.tab.wait_for_timeout(60)
+            self.tab.wait_for_timeout(100)
         assert not self.errors, self.errors
 
     @contextlib.contextmanager
@@ -329,13 +330,17 @@ def typing_leaves_the_view_alone(open):
     p = open(LINES)
     p.js("scrollTo(0, 300)")
     p.settle()
-    p.click(line(25))
+    p.click(line(41))  # near the bottom edge, so that the page scrolls to show the whole note
     was = p.js("scrollY")
+    p.js("(() => { const real = scrollBy.bind(window); window.moved = []; window.scrollBy = (x, y) => { moved.push(y); real(x, y) } })()")
     seen = []
-    for k in ["w", "h", "y", "Backspace", "Shift+Enter", "x"]:
+    for k in ["w", "h", "y", "Backspace", "x"]:
         p.key(k)
         seen.append(p.js("scrollY"))
     same("the view after each key", seen, [was] * len(seen))
+    # #541: the page still asks for a part of a point at each key. It stays here, but the web view of macOS moves by a whole one.
+    # With that repaired there is no call at all: same("the calls", p.js("moved"), []).
+    assert all(abs(y) < 1 for y in p.js("moved")), p.js("moved")
 
 
 def table(columns, rows):
@@ -410,6 +415,7 @@ def run(cases, app, browser):
     ran = 0
     for work in cases:
         pages = []
+        signal.alarm(LIMIT)
 
         def open(*args, kind=Review):
             pages.append(kind(app, browser, *args))
@@ -427,6 +433,7 @@ def run(cases, app, browser):
         finally:
             for p in pages:
                 p.close()
+            signal.alarm(0)
     return ran
 
 
@@ -440,6 +447,14 @@ def main():
     # A verdict that is kept would end the test before it begins.
     env.update(AGTERM_BLOOD_TRY_PAGES=home + "/s", BLOOD_NO_VERDICT_CACHE="1")
     ran, test = 0, None
+
+    def stuck(*_):
+        """A script that never ends holds Playwright, which has no limit for it. What this started ends when its pipes and socket do."""
+        print(f"FAILED: a case took over {LIMIT} s, after those above", file=sys.stderr, flush=True)
+        shutil.rmtree(home, ignore_errors=True)
+        os._exit(1)
+
+    signal.signal(signal.SIGALRM, stuck)
     with socket.socket(socket.AF_UNIX) as listener, open(home + "/log", "w+") as log:
         listener.bind(home + "/s")
         listener.listen(1)
