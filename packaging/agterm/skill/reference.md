@@ -1405,7 +1405,7 @@ error keeps those names for compatibility.
   page shown on another Mac), `window.screenshot` for the same reason, `insert` and `insert.submit` (a page must not type into another field), every `review.*` command and `session.overlay.close` or `.submit` on a slot that
   holds a review (a page must not answer one),
   `action.run` (it acts on what is selected on the Mac),
-  `window.input` and `debug.appearance`, what the app's own helpers and other Macs report (`job.*`, `install.done`, `catalog.op`,
+  `window.input` and `debug.appearance`, what the app's own helpers and other Macs report (`job.*`, `install.done`, `project.done`, `catalog.op`,
   `remote.*` other than `remote.list` and `remote.menu`, and `zmx.tree` with a `viewer`), and any request from a frame. The error is `COMMAND is not available to a page`. Escape outside text you put in a page: it
   can run commands.
 - `session overlay open --url URL [--navigation | --chromeless [--file-drops]] [--js] [--persistent] [--browse] [--esc close|hide] [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
