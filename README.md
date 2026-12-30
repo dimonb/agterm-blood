@@ -1117,7 +1117,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
   `command` with arguments.
-- `agbloodctl` refuses `--op-id` and `--attach-pending`.
+- `agbloodctl` refuses `--op-id`, `--epoch`, `--expect-panes`, `--expect-scratch` and `--attach-pending`.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
 - With no window open and a hotkey for the quick terminal in the settings, that one starts its shell at once, at home, and

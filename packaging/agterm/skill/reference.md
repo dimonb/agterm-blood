@@ -1255,7 +1255,8 @@ error keeps those names for compatibility.
   background); it honors the Settings window translucency, captured when the overlay opens. `--wait` keeps the overlay open after the command exits (press a key
   to close). `--block` waits for the command to exit and makes agtermctl exit with the command's status
   (cannot combine with `--wait`); the program renders normally — capture its OUTPUT via the program's
-  own output file, not the control channel. Returns the overlay's session id. `--target` defaults to
+  own output file, not the control channel. Returns the overlay's session id in `result.id`, and in `result.overlayID` the id of this
+  opening, for `session overlay result --overlay`. `--target` defaults to
   `active`, so an automated caller should pass `--target "$AGTERM_SESSION_ID"` — otherwise a (usually
   blocking, full-pane) overlay lands on whatever session is currently active, not the calling one.
   `--pane left|right` scopes the overlay to ONE split pane rather than the whole session: it covers
@@ -1384,8 +1385,8 @@ error keeps those names for compatibility.
   `zmx.present`, `zmx.reset`, `catalog.subscribe`, `session.overlay.job.run`, `session.overlay.page.serve`,
   `session.companion.page.attach`, `sidebar.panel.attach`, `session.overlay.page` (it would read a page this Mac renders with its logins for a
   page shown on another Mac), `window.screenshot` for the same reason, `insert` and `insert.submit` (a page must not type into another field),
-  `window.input` and `debug.appearance`, what the app's own helpers and other Macs report (`job.*`, `install.done`, `remote.*`, `catalog.op`,
-  and `zmx.tree` with a `viewer`), and any request from a frame. The error is `COMMAND is not available to a page`. Escape outside text you put in a page: it
+  `window.input` and `debug.appearance`, what the app's own helpers and other Macs report (`job.*`, `install.done`, `catalog.op`,
+  `remote.*` other than `remote.list` and `remote.menu`, and `zmx.tree` with a `viewer`), and any request from a frame. The error is `COMMAND is not available to a page`. Escape outside text you put in a page: it
   can run commands.
 - `session overlay open --url URL [--navigation | --chromeless [--file-drops]] [--js] [--persistent] [--browse] [--esc close|hide] [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
   — show a web page by URL in the overlay slot, typically a dev server you are running
