@@ -18,6 +18,8 @@ priv struct LiClick {
     priv how: LiHow = .Plain,
     /// The terminal read it out of plain text. A program can put any text before a link that it makes itself.
     priv read: bool = false,
+    /// The address it stands for in the project of the pane's folder, "" when it is none of `src/project.blood`.
+    priv page: str = "",
 }
 
 /// Where in a window a link was clicked: the text of a pane, or a HUD over a pane, which stands for its session.
@@ -60,7 +62,17 @@ priv fn li_code(code: u64) -> u64 { code & 127u64 }
 
 /// The cell of a pane where the pointer rests, `x` and `y` from the pane's top left in points, and whether the hint there is from `li_hint`.
 @derive(Copy)
-priv struct LiPointed { priv win: u64, priv pane: PaneId, priv row: u64, priv col: u64, priv x: f32, priv y: f32, priv ours: bool = false }
+priv struct LiPointed {
+    priv win: u64,
+    priv pane: PaneId,
+    priv row: u64,
+    priv col: u64,
+    priv x: f32,
+    priv y: f32,
+    priv ours: bool = false,
+    /// With ⌘ held it is on a number of a project, whose hint comes or changes with the next answer, see `li_again`.
+    priv waits: bool = false,
+}
 
 /// The largest files that a click opens as a page, agterm's limits: text, markdown and HTML, and pictures and PDFs.
 priv const LI_MAX_TEXT: u64 = 4_194_304u64
@@ -218,6 +230,7 @@ priv fn li_places(path: str, line: u64) -> Vec<LiPlace> {
 /// Where a link leads. The disk is not asked.
 priv fn li_route(c: LiClick, home: str, own: str) -> LiRoute {
     if c.text.is_empty() || c.text.len() > LI_MAX_LINK { return .Nothing }
+    if !c.page.is_empty() { return .Web(c.page.clone()) }
     if li_session(c.text) is .Some(id) { return .Session(id) }
     if li_path(c, home, own) is .Some(path) {
         // A guard that refuses the path itself refuses all its shorter forms too.
@@ -466,8 +479,9 @@ priv fn li_hidden(row: vt.RowSnapshot, col: u64) -> bool {
     false
 }
 
-/// The link at a cell of a pane. The terminal finds addresses and `path:line` by itself; this also takes a path without a line
-/// and a link to a session. Concealed text is no part of one, so that nobody follows what they cannot see.
+/// The link at a cell of a pane. The terminal finds addresses and `path:line` by itself; this also takes a path without a line,
+/// a link to a session, and where none of these is, the number of an issue, which `li_numbered` gives an address. Concealed text
+/// is no part of one, so that nobody follows what they cannot see.
 priv fn li_at(s: ui.terminal.PaneState, row: u64, col: u64) -> Option<LiFound> {
     if row >= s.snap.rows.len() || col >= s.snap.size.cols || li_hidden(s.snap.rows[row], col) { return .None }
     for l in s.snap.rows[row].links {
@@ -494,7 +508,9 @@ priv fn li_at(s: ui.terminal.PaneState, row: u64, col: u64) -> Option<LiFound> {
     let (lo, hi): (u64, u64) = (at, at)
     while lo > 0u64 && !li_hidden(s.snap.rows[rows[lo - 1u64]], starts[lo - 1u64]) { lo -= 1u64 }
     while hi < rows.len() && !li_hidden(s.snap.rows[rows[hi]], starts[hi]) { hi += 1u64 }
-    let .Some((a, z, text, number)) = li_in(line[lo..hi].clone(), at - lo) else { return .None }
+    let seen: str = line[lo..hi].clone()
+    let link: Option<(u64, u64, str, u64)> = match li_in(seen, at - lo) { .Some(l) => .Some(l), .None => pj_link(seen, at - lo) }
+    let .Some((a, z, text, number)) = link else { return .None }
     let (from, to): (u64, u64) = (col, col + 1u64)
     for b in lo + a..lo + z { if rows[b] == row { from = std.num.min(from, starts[b]); to = std.num.max(to, ends[b]) } }
     .Some(LiFound { row, from, to, text, line: number, read: true })
@@ -608,6 +624,7 @@ priv fn li_pressed(app: BtApp, wi: u64, pi: u64, input: ui.terminal.PaneInput) -
 priv fn li_click(mut app: BtApp, wi: u64, from: LiFrom, text: str, line: u64, mods: vt.KeyMods, read: bool = false) -> bool {
     let (pane, hud): (PaneId, bool) = match from { .Pane(p) => (p, false), .Hud(p) => (p, true) }
     let c: LiClick = LiClick { win: app.wins[wi].model.win_id, pane, hud, text: text.clone(), line, read }
+    if !hud { c.page = li_numbered(app, wi, pane, text, read) ?? "" }
     let captured: bool = false
     if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) && !hud {
         captured = !(app.wins[wi].model.panes[pi].state.term.modes().mouse_tracking is vt.MouseTracking.None)
@@ -647,6 +664,12 @@ priv fn li_hint(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64, x: f32, y:
     let .Some(found) = li_at(s, row, col) else { return }
     let c: LiClick = LiClick { win: 0u64, pane: app.wins[wi].model.panes[pi].id, text: found.text.clone(), line: found.line, cwd: li_cwd(app, wi, pi) }
     let far: Option<(str, str)> = rm_pane(app.wins[wi].model.tree, c.pane)
+    let waits: bool = far is .None && found.read && pj_is(found.text)
+    if waits {
+        pj_want(mut app.agent, c.cwd)
+        c.page = li_numbered(app, wi, c.pane, found.text, true) ?? ""
+        app.agent.pointed = .Some(LiPointed { win: app.wins[wi].model.win_id, pane: c.pane, row, col, x, y, waits })
+    }
     let shown: str = match li_route(c, app.home, app.local_host) {
         .Nothing => return,
         .Session(id) => {
@@ -654,13 +677,30 @@ priv fn li_hint(mut app: BtApp, wi: u64, pi: u64, row: u64, col: u64, x: f32, y:
             if rows.len() == 1u64 { "Session: ${sb_session_label(app.wins[rows[0u64].0].model, app.wins[rows[0u64].0].model.tree.sessions[rows[0u64].1])}" } else { found.text.clone() }
         }
         .Files(places) if far is .None && places.len() > 0u64 => places[0u64].path.clone(),
+        .Web(url) => url.clone(),
         _ => found.text.clone(),
     }
     app.wins[wi].model.panes[pi].state.hover = .Some(ui.terminal.HoverLink {
         row: found.row, start_col: found.from, end_col: found.to, target: .File { path: shown, line: .None, col: .None },
     })
     app.wins[wi].model.panes[pi].state.dirty = true
-    app.agent.pointed = .Some(LiPointed { win: app.wins[wi].model.win_id, pane: c.pane, row, col, x, y, ours: true })
+    app.agent.pointed = .Some(LiPointed { win: app.wins[wi].model.win_id, pane: c.pane, row, col, x, y, ours: true, waits })
+}
+
+/// The address of a number in the text of a pane, once the project of its folder is known. In a session of another Mac the folder
+/// is there, and nobody here knows its project.
+priv fn li_numbered(app: BtApp, wi: u64, pane: PaneId, text: str, read: bool) -> Option<str> {
+    if !read || !pj_is(text) || rm_pane(app.wins[wi].model.tree, pane) is .Some(_) { return .None }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return .None }
+    pj_of(app, li_cwd(app, wi, pi), text)
+}
+
+/// Shows the hint anew where the pointer rests on a number with ⌘ held, now that more is known of a project.
+priv fn li_again(mut app: BtApp) {
+    let .Some(p) = app.agent.pointed.clone() else { return }
+    if !p.waits { return }
+    li_unhint(mut app)
+    li_keys(mut app, p.win, true)
 }
 
 /// ⌘ went down or up while the pointer rests on a cell of a pane: the hint comes and goes with it. What the terminal shows by
@@ -679,8 +719,8 @@ priv fn li_keys(mut app: BtApp, win_id: u64, held: bool) {
 /// Takes the app's own hint away, wherever it is.
 priv fn li_unhint(mut app: BtApp) {
     let .Some(p) = app.agent.pointed.clone() else { return }
+    app.agent.pointed = .Some(LiPointed { ours: false, waits: false, ..p })
     if !p.ours { return }
-    app.agent.pointed = .Some(LiPointed { ours: false, ..p })
     let .Some((wi, pi)) = bt_pane_at(app, p.win, p.pane) else { return }
     app.wins[wi].model.panes[pi].state.hover = .None
     app.wins[wi].model.panes[pi].state.dirty = true
