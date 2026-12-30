@@ -615,6 +615,156 @@ def a_name_that_turns_text_around_is_spelled_out(open):
     same("opened as it is shown", p.js("V.go('x\\\\u{202e}y.c')")["text"], "2 of 2: x\u202ey.c")
 
 
+TURNS = [0x61C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)]
+ORDER = """text => { const e = [...document.querySelectorAll('pre.agv i, p')].find(e => e.offsetHeight && e.textContent === text), w = document.createTreeWalker(e, 4), at = []
+  while (w.nextNode()) for (let k = 0; k < w.currentNode.length; k++) { const r = new Range(); r.setStart(w.currentNode, k); r.setEnd(w.currentNode, k + 1); if (r.getBoundingClientRect().width) at.push([r.getBoundingClientRect().left, w.currentNode.data[k]]) }
+  return at.sort((a, b) => a[0] - b[0]).map(x => x[1]).join('') }"""
+MARKS = "[...document.querySelectorAll('bdi[data-u]')].map(e => e.dataset.u)"
+
+
+def reads(p, text):
+    """The line in the order in which it is seen, without the marks."""
+    return p.tab.evaluate(ORDER, text)
+
+
+def copied(p, at):
+    return p.js(f"(() => {{ const s = getSelection(); s.selectAllChildren({at}); const t = s.toString(); s.removeAllRanges(); return t }})()")
+
+
+@case
+def a_character_that_turns_text_around_has_a_mark(open):
+    lines = [f"if (a {chr(c)}> b) return{chr(c)}; 12" for c in TURNS]
+    p = open("\n".join(lines) + "\nplain\n", "a.c", page=File)
+    same("the marks", p.js(MARKS), [f"{c:x}" for c in TURNS for _ in "12"])
+    for text in lines:
+        same(f"the order of {text!a}", reads(p, text), "if (a > b) return; 12")
+    same("what is copied", copied(p, "document.querySelector('pre.agv i')"), lines[0])
+    p.key("/")
+    p.type("return\u202e;")
+    p.tab.wait_for_timeout(200)
+    p.settle()
+    same("what is found", p.text(".agv-count"), ["1 of 1"])
+    # The script has the same ones, and no others.
+    same("those of the script", p.js("(() => { const all = []; for (let c = 0; c < 0x110000; c++) if (/\\p{Bidi_Control}/u.test(String.fromCodePoint(c))) all.push(c); return all })()"), TURNS)
+
+
+@case
+def marks_have_their_place_in_a_long_line(open):
+    text = "x" * 20 + "\u202e" * 3 + "y" * 5000 + "needle"
+    p = open(text + "\n", "a.txt", page=File)
+    cell, left, wide = p.js("(() => { const { cell, left, walk } = V.lines(), t = V.read().all; return [cell, left, walk(t, 1, t.indexOf('needle'), () => false)] })()")
+    # Each mark is as wide as the eight letters it shows.
+    seen = p.js("(() => { const r = new Range(); r.setStart(document.querySelector('pre.agv i').lastChild, 0); r.setEnd(r.startContainer, 1); return r.getBoundingClientRect() })()")
+    assert seen["width"] and abs(seen["left"] - left - (20 + 24) * cell) < 1 and abs(wide - (5000 + 20 + 24) * cell) < 2, (cell, left, wide, seen)
+
+
+@case
+def a_mark_at_the_start_of_the_page(open):
+    p = open("\u202eabc\n", "a.txt", page=File)
+    same("where the lines start", p.js("Math.round(V.lines().left - V.rect(document.querySelector('pre.agv i')).left)"), 64)
+
+
+@case
+def marks_stay_in_columns(open):
+    p = open('a,b\n"x\u202ey",z\n', "a.csv", page=File)
+    same("in the columns", (p.js(MARKS), p.text("pre.agv > i")[0]), (["202e"], "a           b"))
+    same("which stay lined up", p.js("document.querySelectorAll('pre.agv i')[1].textContent"), "x\u202ey  z")
+    p.key("e")
+    same("as written", (p.js(MARKS), copied(p, "document.querySelectorAll('pre.agv i')[1]")), (["202e"], '"x\u202ey",z'))
+
+
+@case
+def names_in_a_diff_page_are_spelled_out(open):
+    p = open("diff --git a/a.c b/a.c\n+1\ndiff --git a/a\ufe0f.c b/a\ufe0f.c\n+2\n", "a.diff", page=File)
+    same("by the name that shows", p.js("V.go('a\\\\u{fe0f}.c')")["text"], "2 of 2: a\ufe0f.c")
+    p.js("V.post()")
+    p.settle()
+    same("the strip", p.js("V.partName.textContent"), "a\\u{fe0f}.c")
+
+
+@case
+def find_in_columns_under_a_blank_line(open):
+    p = open("\nname,why\nab,x\nab,y\n", "a.csv", page=File)
+    p.key("/")
+    p.type("ab")
+    p.tab.wait_for_timeout(200)
+    p.settle()
+    same("the count", (p.text(".agv-count"), p.js("CSS.highlights.get('agv')?.size")), (["1 of 2"], 2))
+
+
+@case
+def marks_stay_in_a_record_laid_out(open):
+    p = open('{"a":"x\u2067y","b":1}\n', "a.jsonl", page=File)
+    p.key("e")
+    same("a record laid out", (p.js(MARKS), copied(p, "document.querySelector('pre.agv i')")), (["2067"], '{\n  "a": "x\u2067y",\n  "b": 1\n}'))
+
+
+@case
+def marks_in_a_review_of_a_diff(open):
+    text = patch(("a.c", 9, [5])).replace("a.c 5 new", "a.c \u202e5 new")
+    p = open(text, "/p.diff", kind="diff", path="git diff")
+    same("in a diff", (p.js(MARKS), reads(p, "a.c \u202e5 new")), (["202e"], "a.c 5 new"))
+    p.click("bdi[data-u]")
+    p.type("why?")
+    p.key("Meta+Enter")
+    same("a note on that line", places(p), [("a.c", "new", 5, 5, "why?")])
+    # A program can write a note too, which the user then sends as their own.
+    p.ask("review.note", anchor={"path": "a.c", "side": "new", "lines": {"first": 7, "last": 7}}, text="no \u202eyes")
+    same("the text of a note", (p.js("[...document.querySelectorAll('.agv-mine bdi')].map(e => e.dataset.u)"), p.js("[...document.querySelectorAll('.agv-mine')].map(e => e.textContent)")), (["202e"], ["why?", "no \u202eyes"]))
+
+
+@case
+def marks_in_a_review_of_markdown(open):
+    p = open("# A\u202eB\n\none \u202etwo\n\n```c\nint \u2066x;\n```\n", "/plan.md", cards=[{"kind": "remark", "text": "see \u202ethis", "lines": "3"}])
+    same("in markdown and a card", sorted(p.js(MARKS)), ["202e", "202e", "202e", "2066"])
+    same("the order", reads(p, "one \u202etwo"), "one two")
+    same("a heading in the strip", p.text(".agv-parts .agv-name"), ["A\\u{202e}B"])
+
+
+STRIP = """(() => { const b = e => e.getBoundingClientRect(), name = b(V.partName.parentElement), own = b(V.partName.lastChild)
+  return { whole: own.left >= name.left - 1 && own.right <= name.right + 1, words: [...V.bar.querySelectorAll('.agv-word')].some(e => e.offsetWidth), left: b(V.bWrap.label).width > 0, out: Math.round(b(R.submit).right) <= innerWidth - 8 } })()"""
+
+
+@case
+def the_strip_keeps_the_name_of_the_file(open):
+    p = diff(open, ("README.md", 60, [5, 20, 40]), ("src/some/deep/folder/with/a_name_of_a_file.c", 9, [4]), ("x/" + "long" * 20 + ".c", 9, [4]))
+    seen = {}
+    for width in (1400, 820, 700, 560, 1400):
+        p.tab.set_viewport_size({"width": width, "height": 600})
+        p.settle()
+        seen[width] = p.js(STRIP)
+        assert seen[width]["whole"] and seen[width]["out"], (width, seen[width])
+    same("the words when there is room", (seen[1400]["words"], seen[1400]["left"]), (True, True))
+    same("and not when there is none", (seen[560]["words"], seen[560]["left"]), (False, False))
+    # What shows from width to width: all words, none at the right, none at the left with a short place among the changes, and no place.
+    steps = []
+    for width in (1400, *range(900, 540, -10)):
+        p.tab.set_viewport_size({"width": width, "height": 600})
+        p.settle()
+        got, count = p.js(STRIP), p.js("V.count.offsetWidth && getComputedStyle(V.count, '::after').content")
+        assert got["whole"] and got["out"], (width, got)
+        steps.append([(True, True, "none"), (False, True, "none"), (False, False, '"1/5"'), (False, False, 0)].index((got["words"], got["left"], count)))
+    assert steps == sorted(steps) and {0, 1, 2} <= set(steps), steps
+    p.tab.set_viewport_size({"width": 820, "height": 600})
+    p.settle()
+    same("the place in a tooltip", p.js("V.bNext.title"), "Next change (])\nchange 1 of 5")
+    same("the tooltip of a file without a folder", p.js("V.bParts.title"), "README.md\nFiles (f)")
+    p.key("J")
+    same("a file in a folder", {k: v for k, v in p.js(STRIP).items() if k in ("whole", "out")}, {"whole": True, "out": True})
+    same("the tooltip", p.js("V.bParts.title"), "src/some/deep/folder/with/a_name_of_a_file.c\nFiles (f)")
+    # A longer name than agterm gives room to is cut, and pushes nothing out of the strip.
+    p.key("J")
+    got = p.js(STRIP)
+    same("a very long name", (got["whole"], got["words"], got["out"]), (False, False, True))
+    # The question of a key leaves the strip as it is.
+    p.key("K", "K")
+    was = p.js("V.bar.className")
+    p.key("Shift+Q")
+    same("a question", (p.js("V.bar.className"), len(p.text(".agv-asked"))), (was + " agv-asks", 1))
+    p.key("J")
+    same("and after it", (p.js(STRIP)["whole"], p.js(STRIP)["out"]), (True, True))
+
+
 @case
 def a_diff_leaves_out_what_did_not_change(open):
     p = diff(open, ("a.c", 40, [10]))
@@ -907,8 +1057,18 @@ def headings_of_a_page_over_a_backdrop(open):
 
 
 @case
+def marks_beside_a_drawn_page(open):
+    p = drawn(open, "<h1>A\u202eB</h1>\n<p id=one>one \u202etwo</p>", cards=[{"kind": "remark", "text": "see \u202ethis", "lines": "3"}])
+    p.ask("review.note", anchor={"lines": {"first": 3, "last": 3}}, text="no \u202eyes")
+    same("in the card and the note", p.js("[...document.querySelectorAll('bdi[data-u]')].map(e => e.parentElement.closest('.agv-mine,.agv-text').className.split(' ')[0]).sort()"), ["agv-mine", "agv-text"])
+    same("the page is as a browser has it", inside(p, "[f.querySelectorAll('bdi').length, f.querySelector('#one').textContent]"), [0, "one \u202etwo"])
+    p.click("button.agv-parts")
+    same("the strip and the list", (p.js("V.partName.textContent"), p.text(".agv-row")), ("A\\u{202e}B", ["1\nA\\u{202e}B"]))
+
+
+@case
 def keys_go_through_a_page(open):
-    p = drawn(open, "<h1 id=h>Head</h1>\n<p id=one>one</p>\n<div><p id=two>two</p></div>\n<p id=no style='display:none'>no</p>\n<h2 id=far style='margin-top:1500px'>Far</h2>\n<p id=last>last</p>",
+    p = drawn(open, "<h1 id=h data-n=Another>Head</h1>\n<p id=one>one</p>\n<div><p id=two>two</p></div>\n<p id=no style='display:none'>no</p>\n<h2 id=far style='margin-top:1500px'>Far</h2>\n<p id=last>last</p>",
               cards=[{"kind": "question", "text": "Which?", "lines": "3", "options": [{"label": "One"}, {"label": "Two"}]}, {"kind": "remark", "text": "On all of it", "lines": None}, {"kind": "remark", "text": "Nobody sees it", "lines": "5"}])
     same("a card shows a line until it is in use", p.text(card("A1"))[0].count("\n"), 0)
     p.click(card("A1"))
@@ -924,6 +1084,7 @@ def keys_go_through_a_page(open):
     same("back to the first heading", (inside(p, NOW), inside(p, "f.defaultView.scrollY < 30")), (["h"], True))
     p.click("button.agv-parts")
     same("the headings", p.text(".agv-row"), ["1\nHead", "2\nFar"])
+    same("the strip", (p.js("V.partName.textContent"), p.js("V.bParts.title")), ("Head", "Head\nHeadings (f)"))
     p.key("Escape")
     p.click(card("A1", 1))
     same("the pick", p.replies(), {"A1": (["Two"], "")})
