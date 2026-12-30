@@ -165,24 +165,9 @@ test "a close can be undone when it says so, when it is one of several sessions,
     }
 }
 
-/// Waits for the next caller at a holder that tells it to end, and gives the word that goes along: 1 when another holder
-/// takes its place.
-priv fn rot_told(old: std.os.Fd) -> Option<u8> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let since: u64 = std.sys.Clock.now()
-    while dm_elapsed_ns(since, std.sys.Clock.now()) < 2_000_000_000u64 {
-        let .Some(w) = mtt_accept(old) else { dm_sleep_backoff_ms(1u64); continue }
-        while !w.gone { if !hd_recv(mut w) && !w.gone { dm_sleep_backoff_ms(1u64) } }
-        let told: Option<u8> = if hd_frame(w.rx.view_of(), 0u64) is .Some(f) && f.kind == HD_KILL && f.end > f.start { .Some(w.rx.view_of()[f.start]) } else { .None }
-        let HdWire { fd, .. } = move w
-        std.os.close_quiet(move fd)
-        return told
-    }
-    .None
-}
-
 /// A holder that takes a while to end once it is told to, and removes its socket last.
 priv fn rot_ends(old: std.os.Fd, path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log } {
-    assert rot_told(old) is .Some(_)
+    assert ts_ended(old, 2_000u64) is .Some(_)
     dm_sleep_backoff_ms(200u64)
     dm_unlink(path)
 }
@@ -195,7 +180,7 @@ test "a session reopened after a final close starts a new shell once the old one
     provide { TsReal } { provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = ts_short_dir()?
         defer { let _ = ts_gone(dir) }
-        let old: std.os.Fd = mtt_holder(dir)?
+        let old: std.os.Fd = ts_holder(dir)?
         let mux: BtMux = BtMux.None
         defer bt_mux_release(move mux)
         let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
@@ -214,8 +199,8 @@ test "a session reopened after a final close starts a new shell once the old one
             assert said.contains(if undoable { "\"ok\":true" } else { "the closed session's shell did not end" }) && fo_kind(path) is .Some(_)
             assert (tr_find_session(app.wins[0u64].model.tree, "b") is .Some(_)) == undoable && app.agent.recent.is_empty() == undoable
         }
-        assert rot_told(old) == .Some(1u8)
-        while mtt_accept(old) is .Some(w) { let HdWire { fd, .. } = move w; std.os.close_quiet(move fd) }
+        assert ts_ended(old, 2_000u64) == .Some(1u8)
+        while ts_caller(old) is .Some(w) { ts_drop(move w) }
         scope {
             let worker = fork { rot_ends(old, path) }
             assert ca_line(ca_run(mut app, open, mux, std.sys.Clock.now())).contains("\"ok\":true") && fo_kind(path) is .None
@@ -232,7 +217,7 @@ test "a holder that died without a word leaves only its socket behind" {
         defer { let _ = ts_gone(dir) }
         let name: str = "0123456789abcdef"
         assert zx_end(kp_socket(dir, name), false)
-        std.os.close_quiet(mtt_holder(dir)?)
+        std.os.close_quiet(ts_holder(dir)?)
         assert fo_kind(kp_socket(dir, name)) is .Some(_) && zx_end(kp_socket(dir, name), false) && fo_kind(kp_socket(dir, name)) is .None
         // Dead only after it was told.
         let path: str = kp_socket(dir, name)
@@ -462,17 +447,6 @@ test "a session of a deleted workspace that is open in another window stays ther
     }
 }
 
-/// Whether the holder was told to end, by whoever called it.
-priv fn rot_ended(old: std.os.Fd) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let .Some(w) = mtt_accept(old) else { return false }
-    let since: u64 = std.sys.Clock.now()
-    while !w.gone && dm_elapsed_ns(since, std.sys.Clock.now()) < 2_000_000_000u64 { if !hd_recv(mut w) && !w.gone { dm_sleep_backoff_ms(1u64) } }
-    let told: bool = hd_frame(w.rx.view_of(), 0u64) is .Some(f) && f.kind == HD_KILL
-    let HdWire { fd, .. } = move w
-    std.os.close_quiet(move fd)
-    told
-}
-
 test "a final close of the last session ends its shell though the app quits with it, and other ways to quit leave it" {
     provide { TsReal } {
         for (how, scratch, ends, beside) in [
@@ -481,7 +455,7 @@ test "a final close of the last session ends its shell though the app quits with
         ] {
             let dir: str = ts_short_dir()?
             defer { let _ = ts_gone(dir) }
-            let old: std.os.Fd = mtt_holder(dir)?
+            let old: std.os.Fd = ts_holder(dir)?
             let mux: BtMux = BtMux.None
             defer bt_mux_release(move mux)
             let .Some(app) = ctt_app(["a"]) else { assert false; return }
@@ -510,7 +484,7 @@ test "a final close of the last session ends its shell though the app quits with
             }
             assert app.wins.is_empty() == (how != "quit")
             rc_leave(mut app, std.sys.Clock.now())
-            let told: bool = rot_ended(old)
+            let told: bool = ts_ended(old, 0u64) is .Some(_)
             std.os.close_quiet(move old)
             assert told == ends
             let left: SsFile = std.json.decode<SsFile>(std.sys.Fs.read_text("${dir}/${AG_STATE_NAME}")?)?
@@ -566,7 +540,7 @@ test "no undo outlives the app: quitting ends the shells of a session closed jus
         for (whose, both, ends) in [("pane", false, true), ("scratch", false, true), ("other", false, false), ("pane", true, false)] {
             let dir: str = ts_short_dir()?
             defer { let _ = ts_gone(dir) }
-            let old: std.os.Fd = mtt_holder(dir)?
+            let old: std.os.Fd = ts_holder(dir)?
             let mux: BtMux = BtMux.None
             defer bt_mux_release(move mux)
             let .Some(app) = ctt_app(["a", "b"]) else { assert false; return }
@@ -584,7 +558,7 @@ test "no undo outlives the app: quitting ends the shells of a session closed jus
             assert ca_line(ca_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":true}}", mux, std.sys.Clock.now())).contains("\"ok\":true")
             assert app.wins.is_empty() == both
             rc_leave(mut app, std.sys.Clock.now())
-            let told: bool = rot_ended(old)
+            let told: bool = ts_ended(old, 0u64) is .Some(_)
             std.os.close_quiet(move old)
             assert told == ends
             // What the next start opens is not among the closed as well.
@@ -736,7 +710,7 @@ test "in a remote window only a close that the host keeps for a while can be tak
         assert rc_undoable(app, 0u64, 0u64) == .Some("bare")
 
         let .Some(host) = ctt_app(["a"]) else { assert false; return }
-        defer ts_end(move host)
+        defer bt_consume_app(move host)
         host.agent.state_dir = "/state"
         let _ = tr_add_workspace(mut host.wins[0u64].model.tree, "bare", "Bare", false)
         assert ts_run(mut host, mn_close_request("workspace.delete", ["bare"], "win"), mux).contains("\"ok\":true") && tr_find_workspace(host.wins[0u64].model.tree, "bare") is .None
