@@ -12,8 +12,8 @@ namespace bterm
 @derive(Copy, Eq, Show)
 priv enum SvStep { Waits, Asked, Written }
 
-/// A copy that is here. `win` is 0 when its dialog is on no window, `text` what was clicked, `file` its name in `folder`.
-priv struct SvCopy { priv job: u64, priv win: u64, priv host: str, priv text: str, priv folder: str, priv file: str, priv to: str = "", priv step: SvStep = .Waits }
+/// A copy that is here. `text` is what was clicked, `file` its name in `folder`, and `loose` says that its dialog is on no window.
+priv struct SvCopy { priv job: u64, priv win: u64, priv host: str, priv text: str, priv folder: str, priv file: str, priv to: str = "", priv step: SvStep = .Waits, priv loose: bool = false }
 
 /// How much of a clicked path a dialog shows, and a message in a corner of the window.
 priv const SV_SHOWN: u64 = 300u64
@@ -59,9 +59,11 @@ priv fn sv_click(mut app: BtApp, wi: u64, c: LiClick, host: str, daemon: str, no
 /// The helper has the file in `folder`, or knows why not.
 priv fn sv_done(mut app: BtApp, f: FfClick, folder: str, root: std.json.DocNode, why: str, heard: bool, now_ns: u64) needs { BtHost } {
     let text: str = sv_copying(f.click, f.host)
-    // Another copy of the same file, asked for in the other pane, still has the panel.
-    if !app.agent.fetches.any(|o| o.click.how == .Reveal && sv_copying(o.click, o.host) == text) {
-        for wi in 0..app.wins.len() { for si in 0..app.wins[wi].model.tree.sessions.len() { hu_free(mut app.wins[wi].model, si, text) } }
+    for wi in 0..app.wins.len() {
+        // Another copy of the same file, asked for in another pane of the session, still has the panel.
+        let kept: Vec<u64> = Vec.new<u64>()
+        for o in app.agent.fetches { if o.click.how == .Reveal && o.click.win == app.wins[wi].model.win_id && sv_copying(o.click, o.host) == text && li_under_pane(app.wins[wi].model.tree, o.click.pane) is .Some(si) { kept.push(si) } }
+        for si in 0..app.wins[wi].model.tree.sessions.len() { if !kept.contains(si) { hu_free(mut app.wins[wi].model, si, text) } }
     }
     let here: bool = match bt_find_win_idx(app.wins.view_of(), f.click.win) { .Some(wi) => rm_pane(app.wins[wi].model.tree, f.click.pane) == .Some((f.host.clone(), f.daemon.clone())), .None => false }
     let said: str = if !here { "the session was closed here before the file came" } else if !why.is_empty() { if heard { sv_says(why, f.host) } else { why.clone() } } else { sv_take(mut app, f, folder, root) }
@@ -85,13 +87,13 @@ priv fn sv_tick(mut app: BtApp, now_ns: u64) needs { BtHost } {
         let s: SvCopy = app.agent.saves[i].clone()
         let gone: bool = bt_find_win_idx(app.wins.view_of(), s.win) is .None
         // Its dialog went with the window.
-        if s.step == .Asked && s.win != 0u64 && gone { sv_drop(mut app, i); sv_failed(mut app, s.win, s.host, s.text, "its window was closed", now_ns); continue }
+        if s.step == .Asked && !s.loose && gone { sv_drop(mut app, i); sv_failed(mut app, s.win, s.host, s.text, "its window was closed", now_ns); continue }
         i += 1u64
-        if s.step != .Waits || app.agent.saves.any(|o| o.step == .Asked && o.win == s.win) || (!gone && NvSys.sheet(s.win) == 1u64) { continue }
+        if s.step != .Waits || app.agent.saves.any(|o| o.step == .Asked && (o.win == s.win || (o.loose && gone))) || (!gone && NvSys.sheet(s.win) == 1u64) { continue }
         app.agent.saves[i - 1u64].step = .Asked
         // A hidden instance shows none, see `window.input`.
         if app.agent.hidden || app.is_headless { continue }
-        if NvSys.save_ask(s.win, s.job, nv(s.file).view_of(), nv(sv_source(s.text, s.host, SV_SHOWN)).view_of()) == 0u64 { app.agent.saves[i - 1u64].win = 0u64 }
+        if NvSys.save_ask(s.win, s.job, nv(s.file).view_of(), nv(sv_source(s.text, s.host, SV_SHOWN)).view_of()) == 0u64 { app.agent.saves[i - 1u64].loose = true }
     }
 }
 
@@ -132,19 +134,32 @@ priv fn sv_drop(mut app: BtApp, i: u64) needs { std.sys.Fs, std.Log } {
     if app.agent.saves.try_remove(i) is .Some(s) { fp_remove(s.folder) }
 }
 
+/// How well a message in the window is seen: 0 when the window is not on screen, 1 when something lies over it, 2 when nothing does.
+priv fn sv_seen(mut app: BtApp, wi: u64) -> u64 needs { NvSys } {
+    let win: u64 = app.wins[wi].model.win_id
+    if !app.wins[wi].visible || !(app.agent.hidden || app.is_headless || NvSys.window_shown(win) == 1u64) { return 0u64 }
+    bt_look_away(mut app.wins[wi])
+    if app.wins[wi].away || fr_modal(app.wins[wi].model) || NvSys.sheet(win) == 1u64 { 1u64 } else { 2u64 }
+}
+
 /// Tells that a file was not saved where the user sees it: in the window, in a dialog of macOS when something lies over that or
-/// it is behind others, and as a notification when it is not on screen at all.
+/// it is behind others, and as a notification when it is not on screen at all. Without notifications another window tells it.
 priv fn sv_failed(mut app: BtApp, win: u64, host: str, text: str, why: str, now_ns: u64) needs { BtHost } {
-    if bt_find_win_idx(app.wins.view_of(), win) is .Some(wi) {
-        bt_look_away(mut app.wins[wi])
-        let w: view BtWin = app.wins[wi]
-        let shown: bool = app.agent.hidden || app.is_headless || NvSys.window_shown(win) == 1u64
-        if shown && w.visible && !w.away && !fr_modal(w.model) && NvSys.sheet(win) == 0u64 { bt_set_toast(mut app, win, "Not saved: ${sv_source(text, host, SV_SHORT)}: ${why}", now_ns); return }
-        if shown && w.visible { is_show(mut app, win, IsDialog { title: SV_TITLE.clone(), text: "${sv_source(text, host, SV_SHOWN)}: ${why}", warning: true }); return }
-    }
+    let at: u64 = win
+    let seen: u64 = match bt_find_win_idx(app.wins.view_of(), win) { .Some(wi) => sv_seen(mut app, wi), .None => 0u64 }
     let body: str = "${sv_source(text, host, SV_SHOWN)}: ${why}"
-    if !app.cfg.notification_banners { bt_set_toast(mut app, win, "Not saved: ${body}", now_ns); return }
-    if simple_notification(SV_TITLE, body) is .Post(ready) { dm_run_notif(.Post(DmReadyNotif { title: ready.title.clone(), body: ready.body.clone(), identifier: .Some("save-failure:${host}:${text}") }), "") }
+    if seen == 0u64 {
+        if app.cfg.notification_banners && NvSys.notes_allowed(BN_WAIT_MS) != NV_NOTES_REFUSED {
+            if simple_notification(SV_TITLE, body) is .Post(ready) { dm_run_notif(.Post(DmReadyNotif { title: ready.title.clone(), body: ready.body.clone(), identifier: .Some("save-failure:${host}:${text}") }), "") }
+            return
+        }
+        for wi in 0..app.wins.len() {
+            let here: u64 = sv_seen(mut app, wi)
+            if here > seen { seen = here; at = app.wins[wi].model.win_id }
+        }
+    }
+    if seen == 1u64 { is_show(mut app, at, IsDialog { title: SV_TITLE.clone(), text: body, warning: true }) }
+    else { bt_set_toast(mut app, at, "Not saved: ${sv_source(text, host, SV_SHORT)}: ${why}", now_ns) }
 }
 
 priv const SV_TITLE: str = "The file was not saved"

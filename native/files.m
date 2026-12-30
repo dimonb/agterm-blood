@@ -484,8 +484,12 @@ static uint64_t save_bytes(const char *from, const char *to) {
     struct stat st;
     int in = open(from, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (in < 0) return NV_SAVE_UNWRITTEN;
-    int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) ? open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666) : -1;
+    int out = -1;
     uint64_t said = NV_SAVE_UNWRITTEN;
+    if (fstat(in, &st) == 0 && S_ISREG(st.st_mode)) {
+        out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (out < 0) said = save_failed(errno);
+    }
     if (out >= 0) {
         said = fcopyfile(in, out, NULL, COPYFILE_DATA) == 0 ? NV_SAVE_DONE : save_failed(errno);
         // A disk of another machine may say only now that it has no room.
