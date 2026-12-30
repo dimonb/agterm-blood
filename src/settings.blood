@@ -76,19 +76,6 @@ priv fn dm_try_bind_bold_italic(mut sh: ui.Window, reg: u8) -> u8 needs { ui.Win
 
 priv const bt_FACE_REG_CUSTOM: u8 = ui.FACE_USER + 3u8
 
-priv const bt_SCROLLBACK_PRESETS: [u64; 10] = [
-    0u64,
-    1_000u64,
-    5_000u64,
-    10_000u64,
-    25_000u64,
-    50_000u64,
-    100_000u64,
-    250_000u64,
-    500_000u64,
-    1_000_000u64,
-]
-
 priv fn bt_srgb_is_dark(c: ui.terminal.Srgb) -> bool {
     let luma: u32 = c.r.to_u32() * 299u32 + c.g.to_u32() * 587u32 + c.b.to_u32() * 114u32
     luma < 128_000u32
@@ -104,18 +91,6 @@ priv fn bt_round_2(v: f32) -> f32 {
     }
     let scaled: u64 = (v.to_f64() * 100.0 + 0.5).to_u64()
     (scaled.to_f64() / 100.0).to_f32()
-}
-
-priv fn bt_fmt_f32_toml(v: f32) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
-    cfg_push_f32(mut out, v)
-    out.into_str_lossy()
-}
-
-priv fn bt_fmt_u64_toml(v: u64) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
-    out.push_u64(v)
-    out.into_str_lossy()
 }
 
 priv fn bt_empty_config_store(path: str) -> BtConfigStore {
@@ -604,18 +579,12 @@ priv fn bt_apply_config_all(
     }
 }
 
-priv fn bt_persist_field(
-    mut app: BtApp,
-    win_id: u64,
-    key_path: str,
-    raw_value: str,
-    as_string: bool,
-    now_ns: u64,
-) needs { std.sys.Fs, std.Log } {
-    if app.cfg_store.path.is_empty() {
-        return
-    }
-    match cio_save_field(mut app.cfg_store, key_path, raw_value, as_string) {
+/// Saves what differs between `was` and the settings as they are now, and `picked`, "" for none, in any case, in one write.
+priv fn bt_save_settings(mut app: BtApp, win_id: u64, was: BtConfig, picked: str, now_ns: u64) needs { std.sys.Fs, std.Log } {
+    if app.cfg_store.path.is_empty() { return }
+    let lines: Vec<(str, str)> = cfg_changed(was, app.cfg, picked)
+    if lines.is_empty() { return }
+    match cio_save(mut app.cfg_store, lines.view_of()) {
         .Ok(()) => {}
         .Err(msg) => {
             std.Log.log(.Warn, "bterm", "failed to save config", [.Str("error", msg)])
@@ -625,29 +594,14 @@ priv fn bt_persist_field(
     bt_sync_config_meta(mut app)
 }
 
-priv fn bt_step_scrollback(cur: u64, dir: i32) -> u64 {
-    let n: u64 = bt_SCROLLBACK_PRESETS.len()
-    if dir > 0i32 {
-        let i: u64 = 0u64
-        while i < n {
-            if bt_SCROLLBACK_PRESETS[i] > cur {
-                return bt_SCROLLBACK_PRESETS[i]
-            }
-            i += 1u64
-        }
-        bt_SCROLLBACK_PRESETS[n - 1u64]
-    } else if dir < 0i32 {
-        let i: u64 = n
-        while i > 0u64 {
-            i -= 1u64
-            if bt_SCROLLBACK_PRESETS[i] < cur {
-                return bt_SCROLLBACK_PRESETS[i]
-            }
-        }
-        bt_SCROLLBACK_PRESETS[0u64]
-    } else {
-        cur
-    }
+/// Makes `next`, a copy with a change of the user's, the settings: what differs is saved in one write and is in force
+/// everywhere. `picked` is the one the user chose from a list, "" for none. The file gets it also when it was in force before, as
+/// that may have come from `ghostty.conf`.
+priv fn bt_keep_settings(mut app: BtApp, win_id: u64, move next: BtConfig, picked: str, mux: view BtMux, now_ns: u64) needs { BtPaneHost, std.sys.Fs } {
+    let was: BtConfig = app.cfg.clone()
+    app.cfg = move next
+    bt_save_settings(mut app, win_id, was, picked, now_ns)
+    bt_settings_changed(mut app, was, false, mux, now_ns)
 }
 
 /// The size all terminals have. Those with one of their own lose it, as in agterm.
@@ -662,10 +616,7 @@ priv fn bt_set_font_size(
     if clamped == app.cfg.font_size {
         return
     }
-    let was: BtConfig = app.cfg.clone()
-    app.cfg.font_size = clamped
-    bt_persist_field(mut app, win_id, "font_size", bt_fmt_f32_toml(clamped), false, now_ns)
-    bt_settings_changed(mut app, was, false, mux, now_ns)
+    bt_keep_settings(mut app, win_id, BtConfig { font_size: clamped, ..app.cfg.clone() }, "", mux, now_ns)
 }
 
 /// Shows everywhere that the settings are others now than `was`, and does what a change of some of them takes. Terminals with
@@ -770,18 +721,23 @@ priv fn bt_reload_config(
     }
 }
 
-/// Saves a setting the user changed in the app and shows it everywhere. `remeasure` for one that changes the cell size.
-priv fn bt_keep_setting(
-    mut app: BtApp, win_id: u64, key: str, value: str, as_string: bool, remeasure: bool, mux: view BtMux, now_ns: u64,
-) needs { BtHost } {
-    bt_persist_field(mut app, win_id, key, value, as_string, now_ns)
-    bt_apply_config_all(mut app, mux, now_ns, remeasure)
-}
+/// The buttons of the setting `key`: one that makes it the next of its values, and one of the two that make it larger or smaller.
+priv fn bt_flip(key: str) -> BtMsg { .Flip(cfg_place(key)) }
+priv fn bt_step(key: str, dir: i32) -> BtMsg { .Step { at: cfg_place(key), dir } }
 
-/// `value` moved by `dir` steps within its limits; `.None` when that changes nothing.
-priv fn bt_step_f32(value: f32, dir: i32, step: f32, least: f32, most: f32) -> Option<f32> {
-    let next: f32 = bt_round_2(ch_clamp_f32(value + dir.to_f32() * step, least, most))
-    if next != value { .Some(next) } else { .None }
+/// Carries out such a button.
+priv fn bt_turn(mut app: BtApp, win_id: u64, at: u64, move pass: CfgPass, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let names: Vec<(str, str)> = cfg_names()
+    if at >= names.len() { return }
+    let (w, next): (CfgWalk, BtConfig) = (CfgWalk { pass, key: names[at].0.clone() }, app.cfg.clone())
+    cfg_walk(mut w, mut next)
+    if !w.took { return }
+    bt_keep_settings(mut app, win_id, move next, w.key, mux, now_ns)
+    match w.key {
+        "use_ghostty_config" => bt_reload_config(mut app, win_id, mux, now_ns, true),
+        "sidebar_active_window_only" => { let _ = bh_front(mut app, win_id, mux, now_ns) }
+        _ => {}
+    }
 }
 
 /// Carries out a control of the settings window that changes one setting.
@@ -797,115 +753,28 @@ priv fn bt_change_setting(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtM
         .PickFontPreset(idx) => if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
             let rows: Vec<str> = th_font_rows(app.wins[wi].model)
             if idx < rows.len() {
-                app.cfg.font_family = rows[idx].clone()
-                bt_keep_setting(mut app, win_id, "font_family", rows[idx], true, true, mux, now_ns)
+                bt_keep_settings(mut app, win_id, BtConfig { font_family: rows[idx].clone(), ..app.cfg.clone() }, "font_family", mux, now_ns)
             }
         },
         .PickHotkeyPreset(idx) => if idx < BT_HOTKEY_PRESETS.len() {
-            app.cfg.quick_terminal_hotkey = BT_HOTKEY_PRESETS[idx].clone()
-            bt_keep_setting(mut app, win_id, "quick_terminal_hotkey", BT_HOTKEY_PRESETS[idx], true, false, mux, now_ns)
+            let next: BtConfig = BtConfig { quick_terminal_hotkey: BT_HOTKEY_PRESETS[idx].clone(), ..app.cfg.clone() }
+            bt_keep_settings(mut app, win_id, move next, "quick_terminal_hotkey", mux, now_ns)
             bt_sync_hotkey(mut app, mux, now_ns)
         },
-        .StepFontSize(dir) => bt_set_font_size(mut app, win_id, app.cfg.font_size + dir.to_f32(), mux, now_ns),
-        .StepLineHeight(dir) => if bt_step_f32(app.cfg.line_height, dir, 0.05, CFG_MIN_LINE_HEIGHT.to_f32(), CFG_MAX_LINE_HEIGHT.to_f32()) is .Some(next) {
-            app.cfg.line_height = next
-            bt_keep_setting(mut app, win_id, "line_height", bt_fmt_f32_toml(next), false, true, mux, now_ns)
-        },
-        .StepCellWidth(dir) => if bt_step_f32(app.cfg.cell_width, dir, 0.05, 0.7, 1.8) is .Some(next) {
-            app.cfg.cell_width = next
-            bt_keep_setting(mut app, win_id, "cell_width", bt_fmt_f32_toml(next), false, true, mux, now_ns)
-        },
-        .StepPadX(dir) => if bt_step_f32(app.cfg.padding_x, dir, 2.0, 0.0, 64.0) is .Some(next) {
-            app.cfg.padding_x = next
-            bt_keep_setting(mut app, win_id, "padding_x", bt_fmt_f32_toml(next), false, true, mux, now_ns)
-        },
-        .StepPadY(dir) => if bt_step_f32(app.cfg.padding_y, dir, 2.0, 0.0, 64.0) is .Some(next) {
-            app.cfg.padding_y = next
-            bt_keep_setting(mut app, win_id, "padding_y", bt_fmt_f32_toml(next), false, true, mux, now_ns)
-        },
-        .StepOpacity(dir) => if bt_step_f32(app.cfg.background_opacity, dir, 0.05, 0.1, 1.0) is .Some(next) {
-            app.cfg.background_opacity = next
-            bt_keep_setting(mut app, win_id, "background_opacity", bt_fmt_f32_toml(next), false, false, mux, now_ns)
-        },
-        .StepUnfocusedOpacity(dir) => if bt_step_f32(app.cfg.unfocused_split_opacity, dir, 0.05, 0.1, 1.0) is .Some(next) {
-            app.cfg.unfocused_split_opacity = next
-            bt_keep_setting(mut app, win_id, "unfocused_split_opacity", bt_fmt_f32_toml(next), false, false, mux, now_ns)
-        },
-        .StepScrollback(dir) => {
-            let next: u64 = bt_step_scrollback(app.cfg.scrollback_lines, dir)
-            if next != app.cfg.scrollback_lines {
-                app.cfg.scrollback_lines = next
-                bt_keep_setting(mut app, win_id, "scrollback_lines", bt_fmt_u64_toml(next), false, false, mux, now_ns)
-            }
-        }
-        .CycleOptionAsAlt => {
-            app.cfg.option_as_alt = match app.cfg.option_as_alt {
-                .None => vt.OptionAsAlt.Left,
-                .Left => vt.OptionAsAlt.Right,
-                .Right => vt.OptionAsAlt.Both,
-                .Both => vt.OptionAsAlt.None,
-            }
-            bt_keep_setting(mut app, win_id, "option_as_alt", cfg_option_as_alt_str(app.cfg.option_as_alt), true, false, mux, now_ns)
-        }
-        .CycleClipboardWrite => {
-            app.cfg.clipboard_write = match app.cfg.clipboard_write {
-                .Allow => BtClipboardPolicy.Deny,
-                .Deny => BtClipboardPolicy.Ask,
-                .Ask => BtClipboardPolicy.Allow,
-            }
-            app.clip_writes = .None
-            bt_keep_setting(mut app, win_id, "clipboard_write", cfg_clipboard_policy_str(app.cfg.clipboard_write), true, false, mux, now_ns)
-        }
-        .ToggleGlass => {
-            app.cfg.glass = !app.cfg.glass
-            bt_keep_setting(mut app, win_id, "glass", "${app.cfg.glass}", false, false, mux, now_ns)
-        }
-        .CycleToolbar => {
-            app.cfg.toolbar = tb_next(app.cfg.toolbar)
-            bt_keep_setting(mut app, win_id, "toolbar", cfg_toolbar_str(app.cfg.toolbar), true, false, mux, now_ns)
-        }
-        .ToggleCursorBlink => {
-            app.cfg.cursor_blink = !app.cfg.cursor_blink
-            bt_keep_setting(mut app, win_id, "cursor_blink", "${app.cfg.cursor_blink}", false, false, mux, now_ns)
-        }
-        .ToggleShellIntegration => {
-            app.cfg.shell_integration = !app.cfg.shell_integration
-            bt_keep_setting(mut app, win_id, "shell_integration", "${app.cfg.shell_integration}", false, false, mux, now_ns)
-        }
-        .ToggleCopyOnSelect => {
-            app.cfg.copy_on_select = !app.cfg.copy_on_select
-            bt_keep_setting(mut app, win_id, "copy_on_select", "${app.cfg.copy_on_select}", false, false, mux, now_ns)
-        }
+        .Flip(at) => bt_turn(mut app, win_id, at, .Flip, mux, now_ns),
+        .Step { at, dir } => bt_turn(mut app, win_id, at, .Step(dir), mux, now_ns),
         // Kept with the windows and not in the config file, as `browser links` is.
         .CycleLinks => {
             app.agent.look.links = lk_links(app.agent.look.links).2
             lk_share(mut app)
             bt_save_state(mut app, now_ns, true)
         }
-        .ToggleRightClickPaste => {
-            app.cfg.right_click_paste = !app.cfg.right_click_paste
-            bt_keep_setting(mut app, win_id, "right_click_paste", "${app.cfg.right_click_paste}", false, false, mux, now_ns)
-        }
-        .ToggleBellVisual => {
-            app.cfg.bell_visual = !app.cfg.bell_visual
-            bt_keep_setting(mut app, win_id, "bell_visual", "${app.cfg.bell_visual}", false, false, mux, now_ns)
-        }
-        .ToggleBellHaptic => {
-            app.cfg.bell_haptic = !app.cfg.bell_haptic
-            bt_keep_setting(mut app, win_id, "bell_haptic", "${app.cfg.bell_haptic}", false, false, mux, now_ns)
-        }
-        .ToggleConfirmClose | .CycleNewDir | .ChooseNewDir | .ToggleNewAfter | .CycleRestore | .ToggleConfirmQuit | .ToggleCloseUndo | .ToggleGhosttyConfig
-        | .StepScrollSpeed(_) | .ToggleClickFolds | .CycleFlaggedLayout | .CycleSessionInfo | .ToggleSidebarActive
-        | .StepQuickSize(_) => bh_change(mut app, win_id, msg, mux, now_ns),
-        .PickLayout(_) | .CycleLayoutMode => ik_change(mut app, win_id, msg, mux, now_ns),
+        .ChooseNewDir | .CycleRestore | .CycleFlaggedLayout => bh_change(mut app, win_id, msg, mux, now_ns),
+        .PickLayout(_) => ik_change(mut app, win_id, msg, mux, now_ns),
         .ChooseConfigDir => cd_ask(mut app, win_id),
         .DefaultConfigDir => cd_choose(mut app, win_id, "", mux, now_ns),
-        .ToggleElement(i) => {
-            el_change(mut app, win_id, i, now_ns)
-            bt_apply_config_all(mut app, mux, now_ns, false)
-        }
-        .CycleCursorShape | .StepBlur(_) | .ToggleIgnoreReduced | .StepSidebarTint(_) | .StepSidebarFont(_) | .StepInterfaceFont(_)
-        | .ToggleDensity | .CycleWorkspaceWeight => ap_change(mut app, win_id, msg, mux, now_ns),
+        .ToggleElement(i) => el_change(mut app, win_id, i, mux, now_ns),
+        .ToggleDensity | .CycleWorkspaceWeight => ap_change(mut app, win_id, msg, mux, now_ns),
         _ => st_change(mut app, win_id, msg, mux, now_ns),
     }
 }
