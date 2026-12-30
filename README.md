@@ -1023,21 +1023,22 @@ session stops them, with a message; `session.split` acts under either. A double 
 
 `open *.md,Makefile [--error-hud …] <shell line>` runs a command of your own when you ⌘-click a file, in place of the
 page that the app would show or, for a kind that no page shows, of Finder, as with
-`open *.xlsx,*.docx /usr/bin/open "$AGT_PATH"`. It takes regular files only, so never a folder or an app. A selector is an extension, in any case, or a
-whole file name, which goes first; one that a later line repeats moves to that line. The line runs as written with
-`/bin/sh -c` in the home folder, with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the
-variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for a path or a `file://` link in the plain
-text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an overlay or the quick
-terminal, ⌘⇧ and ⌘⌥ do what they do without the line. So does a symbolic link to a file whose own name none of the
-line's selectors takes: `notes.md` that leads to `run.command` runs no `*.md` line.
+`open *.xlsx,*.docx /usr/bin/open "$AGT_PATH"`. It takes regular files only, so never a folder or an app. A selector is
+an extension, in any case, or a whole file name, which goes first; one that a later line repeats moves to that line. The
+line runs as written with `/bin/sh -c` in the home folder, with the file in `$AGT_PATH`, the line that `path:line` names
+in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for a path or a
+`file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a
+HUD, an overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. So does a symbolic link on this Mac
+to a file whose own name none of the line's selectors takes: `notes.md` that leads to `run.command` runs no `*.md` line.
 
 A file on another Mac is copied here whole, whatever is in it, and the line gets the copy, with that Mac in
-`$AGT_SESSION_HOST`. A change to the copy stays here, and copies over an hour old are removed at the next such click and
-when the app starts or quits, so save what you want to keep somewhere else. The copy may be as large as the page of such
-a file, or 64 MB when no page shows its kind. A larger one is not copied: of a log you get the page with its end, of any
-other file a message. A copy that no page shows is marked as downloaded, so macOS may ask before it opens it or runs
-anything in it; one that cannot be marked is given to no line. Each run is the event `opener.run`, also for hooks, with
-the `host` of such a copy, and `keymap list` has the lines.
+`$AGT_SESSION_HOST`. The copy of a symbolic link is the file it leads to, under the name you clicked. A change to the
+copy stays here, and copies over an hour old are removed at the next such click and when the app starts or quits, so
+save what you want to keep somewhere else. The copy may be as large as the page of such a file, or 64 MB when no page
+shows its kind. A larger one is not copied: of a log you get the page with its end, of any other file a message. A copy
+that no page shows is marked as downloaded, so macOS may ask before it opens it or runs anything in it; one that cannot
+be marked is given to no line. Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and
+`keymap list` has the lines.
 
 Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
 `com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other
