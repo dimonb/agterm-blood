@@ -94,22 +94,14 @@ priv struct RmHost {
     priv host: str,
     /// Names the watcher whose reports count; an older one is refused and ends itself.
     priv watch: u64,
-    priv state: TrLink,
-    priv error: str,
+    priv conn: TrConn = TrConn {},
     /// The last report of the watcher came from the host.
     priv heard: bool = false,
-    /// The ssh agent refused a request, so nothing goes there that the user did not ask for. See `rh_quiet`.
-    priv quiet: bool = false,
-    /// Since when its watcher tries to connect again. When the Mac woke meanwhile and this try fails too, the schedule
-    /// starts over.
-    priv trying: Option<u64> = .None,
-    priv woken: bool = false,
+    priv trying: RhTry = .No,
     /// When its watcher last said anything, see `rh_silent`.
     priv said_ns: Option<u64> = .None,
     /// Another number each time the host answers after it did not, 0 before the first.
     priv link: u64 = 0u64,
-    /// Failures in a row.
-    priv fails: u64 = 0u64,
     /// The run of its app, by its last listing.
     priv run: str = "",
     /// Its questions that this Mac is to show, see `work_here.blood`.
@@ -129,12 +121,41 @@ priv struct RmHost {
     priv holds: bool = false,
 }
 
+/// The host's place among those with a link.
+priv fn rm_host(agent: BtAgent, host: str) -> Option<u64> { agent.remote.hosts.find_index(|h| h.host == host) }
+
+/// The rows attached from `host`, or only those of one session there, as window and place. "" stands for any host. An id can
+/// come from the host and be empty: that is no session, not all of them.
+priv fn rm_rows(app: BtApp, host: str, session: Option<str>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            if app.wins[wi].model.tree.sessions[si].far is .Some(f) && (host.is_empty() || f.host == host) && (session is .None || session == .Some(f.session.clone())) { out.push((wi, si)) }
+        }
+    }
+    out
+}
+
+/// Changes what a row knows of its host. A row of this Mac knows of none.
+priv fn rm_know(mut s: TrSession, edit: (mut TrFar) -> ()) {
+    let .Some(far) = std.mem.replace(mut s.far, .None) else { return }
+    edit(mut far)
+    s.far = .Some(move far)
+}
+
+/// The same for all rows that `rm_rows` finds.
+priv fn rm_edit(mut app: BtApp, host: str, session: Option<str>, edit: (mut TrFar) -> ()) {
+    for at in rm_rows(app, host, session) { rm_know(mut app.wins[at.0].model.tree.sessions[at.1], edit) }
+}
+
 priv struct RmState {
     priv next: u64,
     priv jobs: Vec<RmJob>,
     priv hosts: Vec<RmHost>,
     /// Answers for connections whose request finished later.
     priv replies: Vec<(u64, str)>,
+    /// Who asked for a remote window that is there but has no link yet: the connection, the window, and how long it waits.
+    priv opens: Vec<(u64, str, u64)> = Vec.new<(u64, str, u64)>(),
     /// Names of what was detached, for the menu.
     priv names: Vec<(str, str)> = Vec.new<(str, str)>(),
     priv endings: Vec<RmEnding> = Vec.new<RmEnding>(),
@@ -704,26 +725,24 @@ priv fn rm_report(
     if ok && !ca_bool(root, "ok") { why = dm_sanitize_line_bounded(ca_str(root, "error") ?? "the host refused", 500u64, true) }
     if !done {
         let word: str = ca_str(args, "state") ?? ""
-        let k: Option<u64> = .None
-        for i in 0..app.agent.remote.hosts.len() { if app.agent.remote.hosts[i].watch == id { k = .Some(i) } }
-        let .Some(h) = k else { return .Fail(RM_UNWATCHED) }
+        let .Some(h) = app.agent.remote.hosts.find_index(|x| x.watch == id) else { return .Fail(RM_UNWATCHED) }
         app.agent.remote.hosts[h].said_ns = .Some(now_ns)
         if word == "waiting" { return .Done }
-        if word == "trying" { app.agent.remote.hosts[h].trying = .Some(now_ns); return .Done }
+        if word == "trying" { app.agent.remote.hosts[h].trying = if app.agent.remote.hosts[h].trying is .Again(_) { .Again(now_ns) } else { .Since(now_ns) }; return .Done }
         let host: str = app.agent.remote.hosts[h].host.clone()
-        app.agent.remote.hosts[h].state = if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }
-        app.agent.remote.hosts[h].error = why.clone()
+        app.agent.remote.hosts[h].conn = TrConn {
+            link: if why.is_empty() { .Connected } else if word == "paused" { .Paused } else { .Failed }, why: why.clone(),
+            fails: if ok { 0u64 } else { app.agent.remote.hosts[h].conn.fails + 1u64 }, quiet: app.agent.remote.hosts[h].conn.quiet,
+        }
         let first: bool = ok && !app.agent.remote.hosts[h].heard
         if first {
             app.agent.remote.hosts[h].link = app.agent.remote.next
             app.agent.remote.next += 1u64
         }
         app.agent.remote.hosts[h].heard = ok
-        app.agent.remote.hosts[h].fails = if ok { 0u64 } else { app.agent.remote.hosts[h].fails + 1u64 }
         if ok && root.get("result") is .Some(r) && r.get("remote") is .Some(e) && ca_str(e, "run") is .Some(run) { app.agent.remote.hosts[h].run = run }
-        app.agent.remote.hosts[h].trying = .None
-        let anew: bool = app.agent.remote.hosts[h].woken && word == "failed"
-        app.agent.remote.hosts[h].woken = false
+        let anew: bool = app.agent.remote.hosts[h].trying is .Again(_) && word == "failed"
+        app.agent.remote.hosts[h].trying = .No
         if !ok { rh_reset_refused(mut app, host) }
         wo_lists(mut app, host, root, why.is_empty())
         rm_mirror(mut app, host, root, why.is_empty(), mux, now_ns)
@@ -736,6 +755,7 @@ priv fn rm_report(
         if ok { mk_ask_all(mut app, host, first, now_ns) }
         // Our own ssh came through, so panes that lost theirs can have it back, whatever the app there says.
         if ok { rm_revive(mut app, host, false, mux, now_ns) }
+        rh_share(mut app)
         if anew { rh_forget_host(mut app.agent, host) }
         return .Done
     }
@@ -750,11 +770,10 @@ priv fn rm_report(
         rh_reset_refused(mut app, job.host)
         rh_forget_host(mut app.agent, job.host)
     }
-    for h in 0..app.agent.remote.hosts.len() {
-        if app.agent.remote.hosts[h].host != job.host { continue }
+    if rm_host(app.agent, job.host) is .Some(h) {
         // Another pane's refused login can have held a pane back just as well.
         if ok { rh_release(mut app, job.host) }
-        if ok && app.agent.remote.hosts[h].quiet { rh_rearm(mut app, job.host) } else if !ok && why == FR_REFUSED { app.agent.remote.hosts[h].quiet = true }
+        if ok && app.agent.remote.hosts[h].conn.quiet { rh_rearm(mut app, job.host) } else if !ok && why == FR_REFUSED { app.agent.remote.hosts[h].conn.quiet = true }
     }
     match job.kind {
         .Told => {
@@ -876,8 +895,13 @@ priv fn rm_finish(
             // That Mac chose the moment.
             let typing: bool = wv_typing(mut app, job.paged_ns, now_ns)
             let said: CaRes = mi_open(mut app, job, remote, mux, now_ns)
-            if typing && said is .Id(id) { wv_came(mut app, id, now_ns) }
-            said
+            let id: str = match said { .Id(id) => id.clone(), _ => return move said }
+            if typing { wv_came(mut app, id, now_ns) }
+            // One that was here before learns from it, too, that the host has it. The next report may be ten seconds away.
+            if app.wins.find_index(|w| w.model.uuid == id) is .Some(wi) { mi_sync(mut app, wi, .Some(remote), mux, now_ns) }
+            if job.conn == 0u64 { return .Id(id) }
+            app.agent.remote.opens.push((job.conn, move id, now_ns + MI_OPEN_NS))
+            .Later
         }
         .Shown => {
             rm_mirror(mut app, job.host, root, true, mux, now_ns)
@@ -886,12 +910,7 @@ priv fn rm_finish(
             if job.select && bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_session(app.wins[wi].model.tree, job.session) is .Some(si) {
                 let place: str = app.wins[wi].model.tree.sessions[si].workspace.clone()
                 if job.adds { tr_join_focus(mut app.wins[wi].model.tree, place) }
-                if wv_takes(mut app, job.win_id, job.paged_ns, now_ns) {
-                    sn_open(mut app.wins[wi].model.tree, si)
-                    let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
-                    bt_show_tab(mut app, job.win_id, tab, mux, now_ns)
-                    bt_realize_active(mut app, job.win_id, mux, now_ns)
-                }
+                rm_show(mut app, job, si, mux, now_ns)
             }
             // A new workspace, see `mi_forward`.
             if job.select && bt_find_win_idx(app.wins.view_of(), job.win_id) is .Some(wi) && tr_find_workspace(app.wins[wi].model.tree, job.session) is .Some(_) {
@@ -928,7 +947,7 @@ priv fn rm_finish(
 
 /// Whether the windows, workspaces, sessions and closed ones that a listing names have ids of the form this app gives them.
 /// Rows take them over, and commands get them, so a listing with any other is refused as a whole. The names of holders
-/// have `rm_name_ok`, and pages `fp_of`.
+/// have `kp_is_name`, and pages `fp_of`.
 priv fn rm_ids_ok(root: std.json.DocNode) -> bool {
     let .Some(result) = root.get("result") else { return true }
     let .Some(remote) = result.get("remote") else { return true }
@@ -978,10 +997,10 @@ priv fn rm_attach(
     let up: str = ""
     if ca_str(entry, "parent") is .Some(p) {
         let hits: u64 = 0u64
-        for s in app.wins[wi].model.tree.sessions {
+        for at in rm_rows(app, job.host, .Some(p.clone())) {
             // One moved under another session here takes no companions.
-            if s.parent.is_empty() && s.far is .Some(f) && f.host == job.host && f.session == p {
-                up = s.id.clone()
+            if at.0 == wi && app.wins[wi].model.tree.sessions[at.1].parent.is_empty() {
+                up = app.wins[wi].model.tree.sessions[at.1].id.clone()
                 hits += 1u64
             }
         }
@@ -1018,14 +1037,7 @@ priv fn rm_attach(
         }
     }
     members.end_array()
-    if job.select && wv_takes(mut app, job.win_id, job.paged_ns, now_ns) {
-        if tr_find_session(app.wins[wi].model.tree, id) is .Some(si) {
-            sn_open(mut app.wins[wi].model.tree, si)
-            let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
-            bt_show_tab(mut app, job.win_id, tab, mux, now_ns)
-            bt_realize_active(mut app, job.win_id, mux, now_ns)
-        }
-    }
+    if job.select && tr_find_session(app.wins[wi].model.tree, id) is .Some(si) { rm_show(mut app, job, si, mux, now_ns) }
     if !job.cmd.is_empty() { return og_made(app.wins[wi].model.tree, job, id) }
     if !job.group { return .Id(id) }
     let group: str = "{\"id\":\"${id}\",\"remoteGroup\":{\"membershipKnown\":true,\"companions\":${std.json.Writer.finish(move members)}}}"
@@ -1034,16 +1046,38 @@ priv fn rm_attach(
     .FailWith("kept ${rm_line(entry, "name")} (${id}) and ${count - missing.len()} companion(s); not attached: ${std.text.join(missing, ", ")}", group)
 }
 
+/// Goes to the row that a request brought, unless the user went on in a page since they asked for it.
+priv fn rm_show(mut app: BtApp, job: RmJob, si: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    if !wv_takes(mut app, job.win_id, job.paged_ns, now_ns) { return }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), job.win_id) else { return }
+    sn_open(mut app.wins[wi].model.tree, si)
+    let tab: TabId = app.wins[wi].model.tree.sessions[si].tab
+    bt_show_tab(mut app, job.win_id, tab, mux, now_ns)
+    bt_realize_active(mut app, job.win_id, mux, now_ns)
+}
+
+/// Closes the tabs of rows, each named with its window, and drops the rows with them. Nothing ends on a host. Returns those
+/// that were still there.
+priv fn rm_close_tabs(mut app: BtApp, tabs: [(u64, TabId)], mux: view BtMux, now_ns: u64) -> Vec<(u64, TabId)> needs { BtPaneHost, NvSys, std.sys.Clock } {
+    let out: Vec<(u64, TabId)> = Vec.new<(u64, TabId)>()
+    for t in tabs {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), t.0) else { continue }
+        let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, t.1) else { continue }
+        bt_close_tab_only(mut app, t.0, ti, mux, now_ns)
+        // After each: a window that lost its last tab is gone, and the events of its rows with it.
+        if bt_find_win_idx(app.wins.view_of(), t.0) is .Some(left) { bt_drop_closed(mut app, left) }
+        out.push(t)
+    }
+    out
+}
+
 /// Adds a row for a listed session. Its panes connect when it is first shown.
 priv fn rm_open(mut app: BtApp, wi: u64, host: str, entry: std.json.DocNode, id: str, parent: str, workspace: str) -> Result<str, str> needs { std.sys.Random } {
     if app.wins[wi].model.ws.tabs.len() >= LY_MAX_TABS { return .Err("too many sessions") }
     let row: SsSession = match rm_row(host, entry, id, parent, workspace) { .Ok(r) => r.clone(), .Err(e) => return .Err(e.clone()) }
     let _ = ss_put_back(row, mut app.wins[wi].model.tree, mut app.wins[wi].model.ws)
     // The listing it is made from is its first report, and a wait that is there already makes no sound.
-    if ca_str(entry, "status") != .Some("blocked") && (tr_find_session(app.wins[wi].model.tree, id) is .Some(si)) && (app.wins[wi].model.tree.sessions[si].far.clone() is .Some(far)) {
-        far.heard = true
-        app.wins[wi].model.tree.sessions[si].far = .Some(move far)
-    }
+    if ca_str(entry, "status") != .Some("blocked") && (tr_find_session(app.wins[wi].model.tree, id) is .Some(si)) { rm_know(mut app.wins[wi].model.tree.sessions[si], |mut far| { far.heard = true }) }
     if ca_str(entry, "parent") is .Some(up) { ec_handled(mut app, host, up, ca_str(entry, "id") ?? "") }
     rm_begin(mut app.wins[wi].model.tree, id, entry)
     tr_touch(mut app.wins[wi].model.tree)
@@ -1054,7 +1088,7 @@ priv fn rm_row(host: str, entry: std.json.DocNode, id: str, parent: str, workspa
     let nodes: Vec<SsNode> = Vec.new<SsNode>()
     if entry.get("panes") is .Some(panes) {
         for i in 0..panes.len() {
-            if panes.at(i) is .Some(p) && ca_str(p, "daemon") is .Some(name) && nodes.len() < 2u64 && rm_name_ok(name) {
+            if panes.at(i) is .Some(p) && ca_str(p, "daemon") is .Some(name) && nodes.len() < 2u64 && kp_is_name(name) {
                 nodes.push(SsNode { pane: bt_fresh_id(), cwd: "", vertical: false, ratio: 0.5f64, first: 0u64, second: 0u64, far: name })
             }
         }
@@ -1087,29 +1121,19 @@ priv fn rm_cwd(cwd: str) -> str {
     if !cwd.starts_with("/") || cwd.len() > 4096u64 || ak_controls(cwd, false) { "" } else { cwd.clone() }
 }
 
-/// A holder's name goes into a command line on the host and comes from outside.
-priv fn rm_name_ok(name: str) -> bool {
-    if name.len() != 16u64 { return false }
-    for i in 0..name.len() {
-        let b: u8 = name.byte(i)
-        if !((b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8)) { return false }
-    }
-    true
-}
-
 /// Whether the user hears of a status the host reports: a wait that began while the row had its reports, not one that
 /// was there before. `now` is what the row showed; `anew` when the status ended and came back unseen.
 priv fn rm_rings(far: TrFar, status: TrStatus, now: TrStatus, anew: bool) -> bool {
-    far.heard && far.link == .Connected && status is .Blocked && (anew || (!(far.said is .Blocked) && !(now is .Blocked)))
+    far.heard && far.conn.link == .Connected && status is .Blocked && (anew || (!(far.said is .Blocked) && !(now is .Blocked)))
 }
 
 /// Takes the listing a row was made from as the first report about it, as far as notifications go: later ones count.
 priv fn rm_begin(mut t: TrTree, id: str, e: std.json.DocNode) {
     let .Some(si) = tr_find_session(t, id) else { return }
-    let .Some(far) = t.sessions[si].far.clone() else { return }
-    let _ = ta_report(mut far, e, [])
-    far.unseen = ca_u64(e, "unseen") ?? 0u64
-    t.sessions[si].far = .Some(move far)
+    rm_know(mut t.sessions[si], |mut far| {
+        let _ = ta_report(mut far, e, [])
+        far.unseen = ca_u64(e, "unseen") ?? 0u64
+    })
 }
 
 /// Copies what `host` says about its sessions onto the rows attached from it. When it can't be reached,
@@ -1124,11 +1148,9 @@ priv fn rm_mirror(
     let remote: Option<std.json.DocNode> = if result is .Some(r) { r.get("remote") } else { .None }
     let list: Option<std.json.DocNode> = if remote is .Some(r) && up { r.get("sessions") } else { .None }
     let held: Vec<str> = if remote is .Some(r) && up { ca_strings(r, "held") } else { Vec.new<str>() }
-    let why: str = ""
-    for h in app.agent.remote.hosts { if h.host == host { why = h.error.clone() } }
     let mirrors: Vec<u64> = Vec.new<u64>()
     for w in app.wins { if w.model.tree.mirror is .Some(m) && m.host == host { mirrors.push(w.model.win_id) } }
-    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, why, mux, now_ns) } }
+    for id in mirrors { if bt_find_win_idx(app.wins.view_of(), id) is .Some(wi) { mi_sync(mut app, wi, if up { remote } else { .None }, mux, now_ns) } }
     if list is .Some(l) {
         ec_follow(mut app, host, l)
         ec_close_gone(mut app, host, l, mux, now_ns)
@@ -1287,16 +1309,7 @@ priv fn rm_mirror(
 }
 
 /// Whether the split the host is about to make was asked for here.
-priv fn rm_asked(mut app: BtApp, host: str, session: str, asked: bool) {
-    for wi in 0..app.wins.len() {
-        for si in 0..app.wins[wi].model.tree.sessions.len() {
-            let .Some(far) = app.wins[wi].model.tree.sessions[si].far.clone() else { continue }
-            if far.host != host || far.session != session || far.asked == asked { continue }
-            far.asked = asked
-            app.wins[wi].model.tree.sessions[si].far = .Some(move far)
-        }
-    }
-}
+priv fn rm_asked(mut app: BtApp, host: str, session: str, asked: bool) { rm_edit(mut app, host, .Some(session.clone()), |mut far| { far.asked = asked }) }
 
 /// Adds the host's new split to a row with one pane. It takes the lead with `lead` and the focus with `focus` only.
 priv fn rm_grow(mut m: BtWinModel, si: u64, daemon: str, stacked: bool, lead: bool, focus: bool) -> bool needs { std.sys.Random } {
@@ -1388,12 +1401,15 @@ priv fn rm_session(
     let .Some(far) = app.wins[at.wi].model.tree.sessions[at.i].far.clone() else { return .Fail("session has no stream to its origin to reconnect") }
     if split is .Some(axis) {
         // Asking again brings back a split that was closed here only.
-        far.known.clear()
-        for p in app.wins[at.wi].model.tree.sessions[at.i].panes { if !p.far.is_empty() { far.known.push(p.far.clone()) } }
-        far.asked = true
-        far.split_ns = app.wins[at.wi].model.follow.paged_ns
+        let known: Vec<str> = Vec.new<str>()
+        for p in app.wins[at.wi].model.tree.sessions[at.i].panes { if !p.far.is_empty() { known.push(p.far.clone()) } }
+        let paged_ns: u64 = app.wins[at.wi].model.follow.paged_ns
+        rm_know(mut app.wins[at.wi].model.tree.sessions[at.i], |mut f| {
+            f.known = known.clone()
+            f.asked = true
+            f.split_ns = paged_ns
+        })
         let (host, session) = (far.host.clone(), far.session.clone())
-        app.wins[at.wi].model.tree.sessions[at.i].far = .Some(move far)
         let win_id: u64 = app.wins[at.wi].model.win_id
         let job: RmJob = rm_job(mut app.agent, .Split, win_id, host, session)
         job.mark = mk_new(app, at.wi, "Show Split", app.wins[at.wi].model.tree.sessions[at.i].id, "")
@@ -1477,17 +1493,16 @@ priv fn rm_tick(
     }
     rh_silence(mut app, mux, now_ns)
     for host in used {
-        let has: bool = false
-        for h in app.agent.remote.hosts { if h.host == host { has = true } }
-        if has || !fr_host_ok(host) { continue }
+        if (rm_host(app.agent, host) is .Some(_)) || !fr_host_ok(host) { continue }
         // A watcher of the last run can be asleep still, and must not be taken for one of this.
         app.agent.remote.next = std.num.max(app.agent.remote.next, bt_wall_ms())
         let id: u64 = app.agent.remote.next
         app.agent.remote.next += 1u64
-        app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, state: .Connecting, error: "", said_ns: .Some(now_ns) })
+        app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, said_ns: .Some(now_ns) })
         let words: Vec<str> = [app.agent.jobs.exe.clone(), "__watch", ct_socket_path(app.agent.state_dir), "${id}", fr_ssh(host, false, ["__follow"])]
         // Without a watcher it counts as silent after a while, and gets another.
         if !kp_detach([], words.view_of(), "") { rh_lost(mut app, id, "cannot start ssh", mux, now_ns) }
     }
     rh_share(mut app)
+    mi_settle(mut app, now_ns)
 }

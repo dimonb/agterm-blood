@@ -51,19 +51,43 @@ priv fn fr_ssh(host: str, terminal: bool, words: [str]) -> str needs { std.sys.E
 
 priv fn fr_state_dir() -> str needs { std.sys.Env } { ct_state_dir(std.sys.Env.var("HOME") ?? "") }
 
+/// Where the next line of a connection's buffer begins, and how far its end was looked for already: a long line comes in many
+/// pieces.
+@derive(Copy)
+priv struct FrAt { priv from: u64 = 0u64, priv seen: u64 = 0u64 }
+
+/// The next whole line of `rx`, as its two ends without the line break.
+priv fn fr_line_at(rx: [u8], mut at: FrAt) -> Option<(u64, u64)> {
+    let (from, end): (u64, u64) = (at.from, std.bytes.find_byte(rx, at.seen, rx.len(), 0x0Au8))
+    at.seen = end
+    if end == rx.len() { return .None }
+    at = FrAt { from: end + 1u64, seen: end + 1u64 }
+    .Some((from, end))
+}
+
+/// Takes the next whole line out of `rx`. Without one, only the start of a line is left there.
+priv fn fr_line(mut rx: std.bytes.Bytes, mut at: FrAt) -> Option<str> {
+    if fr_line_at(rx.view_of(), mut at) is .Some((from, end)) { return .Some(std.text.from_utf8_lossy(rx.view_of()[from..end])) }
+    if at.from > 0u64 {
+        let rem: u64 = rx.len() - at.from
+        rx.copy_within(0u64, at.from, rem)
+        rx.truncate(rem)
+        at = FrAt { seen: rem }
+    }
+    .None
+}
+
 /// Sends one request to the app at `path` and waits for its answer.
 priv fn fr_ask(path: str, line: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     let .Some(fd) = kp_connect(path) else { return .None }
     let wire: HdWire = hd_wire(move fd)
     wire.tx.push_str("${line}\n")
     let since: u64 = std.sys.Clock.now()
-    let out: Option<str> = .None
+    let (out, at): (Option<str>, FrAt) = (.None, FrAt {})
     while out is .None && !wire.gone && dm_elapsed_ns(since, std.sys.Clock.now()) < FR_REPLY_NS {
         hd_flush(mut wire)
         if !hd_recv(mut wire) && !wire.gone { dm_sleep_backoff_ms(2u64) }
-        let end: Option<u64> = .None
-        for i in 0..wire.rx.len() { if end is .None && wire.rx.view_of()[i] == 0x0Au8 { end = .Some(i) } }
-        if end is .Some(n) { out = .Some(std.text.from_utf8_lossy(wire.rx.view_of()[0u64..n])) }
+        out = fr_line(mut wire.rx, mut at)
     }
     let HdWire { fd: open, .. } = move wire
     std.os.close_quiet(move open)
@@ -124,18 +148,8 @@ priv const FR_PULSE_MS: i32 = 5_000i32
 
 /// Takes the whole lines out of what came from the other Mac. The last one that says something is the state there; `{}` is
 /// only a sign of life.
-priv fn fr_said(mut rx: std.bytes.Bytes, mut says: str) {
-    let from: u64 = 0u64
-    for i in 0..rx.len() {
-        if rx.view_of()[i] != 0x0Au8 { continue }
-        let line: str = std.text.from_utf8_lossy(rx.view_of()[from..i]).trim().clone()
-        from = i + 1u64
-        if line.starts_with("{\"") { says = line }
-    }
-    if from == 0u64 { return }
-    let rem: u64 = rx.len() - from
-    rx.copy_within(0u64, from, rem)
-    rx.truncate(rem)
+priv fn fr_said(mut rx: std.bytes.Bytes, mut at: FrAt, mut says: str) {
+    while fr_line(mut rx, mut at) is .Some(line) { if line.trim().starts_with("{\"") { says = line.trim().clone() } }
 }
 
 /// `__follow`: a `zmx.tree` answer per line, and the way for what the other Mac says of itself, a line of JSON each time. It
@@ -146,7 +160,7 @@ priv fn fr_follow_main() -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys
     let last: str = ""
     let told: u64 = 0u64
     let says: str = ""
-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (rx, at): (std.bytes.Bytes, FrAt) = (std.bytes.Bytes.new(), FrAt {})
     let heard: u64 = std.sys.Clock.now()
     let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
     let open: bool = true
@@ -170,7 +184,7 @@ priv fn fr_follow_main() -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys
             .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { open = false } }
         }
         heard = std.sys.Clock.now()
-        fr_said(mut rx, mut says)
+        fr_said(mut rx, mut at, mut says)
         if rx.len() > FR_MAX_SAYS { open = false }
     }
     let _ = fr_ask(path, "{\"cmd\":\"zmx.tree\",\"args\":{\"viewer\":\"${viewer}\",\"gone\":true}}")
@@ -195,7 +209,7 @@ priv fn fr_feed_main(words: [str]) -> u8 needs { NvSys, std.sys.Unix, std.sys.Ne
         let wire: HdWire = hd_wire(move fd)
         let ask: str = if first { mn_request("remote.feed", "", [("id", words[1u64].clone()), ("first", "1")]) } else { mn_request("remote.feed", "", [("id", words[1u64].clone())]) }
         wire.tx.push_str("${ask}\n")
-        let answer: Option<str> = .None
+        let (answer, at): (Option<str>, FrAt) = (.None, FrAt {})
         let read: bool = true
         let told: u64 = std.sys.Clock.now()
         while read && answer is .None && !wire.gone {
@@ -208,7 +222,7 @@ priv fn fr_feed_main(words: [str]) -> u8 needs { NvSys, std.sys.Unix, std.sys.Ne
                 told = now
                 if !fr_print("{}\n") { read = false }
             }
-            for i in 0..wire.rx.len() { if answer is .None && wire.rx.view_of()[i] == 0x0Au8 { answer = .Some(std.text.from_utf8_lossy(wire.rx.view_of()[0u64..i])) } }
+            answer = fr_line(mut wire.rx, mut at)
         }
         let HdWire { fd: open, .. } = move wire
         std.os.close_quiet(move open)
@@ -373,8 +387,8 @@ priv fn fr_frame(mut a: FrAttach, kind: u8, data: [u8], now_ns: u64) -> std.byte
 /// ended, 3 when there is none by that name, and 4 when the holder let it go and the shell may live, or another takes its
 /// place.
 priv fn fr_attach_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    if words.len() < 3u64 || words[0u64].len() != 16u64 || words[0u64].contains("/") { return 2u8 }
-    let path: str = "${kp_dir(fr_state_dir())}/${words[0u64]}"
+    if words.len() < 3u64 || !kp_is_name(words[0u64]) { return 2u8 }
+    let path: str = kp_socket(fr_state_dir(), words[0u64])
     let .Some(fd) = kp_connect(path) else { return RM_EXIT_GONE.to_u8() }
     let wire: HdWire = hd_wire(move fd)
     let holder: KpHolder = kp_holder(wire.raw)
@@ -564,7 +578,7 @@ priv fn fr_watch(socket: str, id: str, command: str) -> u8 needs { std.sys.Proce
         let refused: bool = false
         try {
             let child: std.sys.IoChild = fr_shell(command, true)?
-            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            let (got, at): (std.bytes.Bytes, FrAt) = (std.bytes.Bytes.new(), FrAt {})
             let open: bool = true
             let said: bool = false
             let silent: u64 = 0u64
@@ -581,11 +595,7 @@ priv fn fr_watch(socket: str, id: str, command: str) -> u8 needs { std.sys.Proce
                         silent = fr_patience(said)
                     }
                 }
-                let from: u64 = 0u64
-                for i in 0..got.len() {
-                    if got.view_of()[i] != 0x0Au8 { continue }
-                    let line: str = std.text.from_utf8_lossy(got.view_of()[from..i])
-                    from = i + 1u64
+                while fr_line(mut got, mut at) is .Some(line) {
                     if !line.starts_with("{") || !wanted || refuses { continue }
                     said = true
                     // What the app was too busy to take, the next line says again.
@@ -596,11 +606,6 @@ priv fn fr_watch(socket: str, id: str, command: str) -> u8 needs { std.sys.Proce
                         .Silent => {}
                     }
                     until = std.sys.Clock.now() + fr_patience(said)
-                }
-                if from > 0u64 {
-                    let rem: u64 = got.len() - from
-                    got.copy_within(0u64, from, rem)
-                    got.truncate(rem)
                 }
             }
             let err: std.bytes.Bytes = std.bytes.Bytes.new()
