@@ -128,10 +128,12 @@ test "nothing that a repository names runs while it is read" {
         assert said.ends_with("(HEAD)")
         assert fg_start("${dir}/r", ["${dir}/r/mod"]) is .Ok(spot) && spot.root == "${dir}/r"
         assert fgt_ran(dir) == ""
-        // The same repository does run them when it is asked as it asks for. What is not in this list git would not run for a list of
-        // changed files in any case.
+        // The same repository does run them when it is asked as it asks for. Of the others git would run none for a list of changed
+        // files in any case, but for `named`, which a git before 2.54 does not know.
         fgt_run("${dir}/r", "sleep 1; touch p; for f in p mod; do git -c core.fsmonitor=false -c filter.evil.clean=cat -c filter.evil.process= -c filter.evil.required=false diff --name-status HEAD -- $$f > /dev/null 2>&1 || true; done; for f in o n a; do git diff --name-status HEAD -- $$f > /dev/null 2>&1 || true; done; git diff HEAD -- a > /dev/null 2>&1 || true; git cat-file -p HEAD:lost > /dev/null 2>&1 || true")
         let all: str = fgt_ran(dir)
+        fgt_run(dir, r#"v=$(git --version | sed 's/[^0-9]*\([0-9]*\)\.\([0-9]*\).*/\1 \2/'); set -- $v; if [ "$1" -gt 2 ] || [ "$2" -ge 54 ]; then echo > knows; fi"#)
+        if fg_real("${dir}/knows").0 != NV_IN_NOTHING { assert all.contains("named") }
         for name in ["fsmonitor", "hook", "process", "subclean", "inner", "nameless", "ssh"] { assert "${name} in ${all}: ${all.contains(name)}" == "${name} in ${all}: true" }
         // One that cannot be named in an option leaves the files without marks.
         fgt_run("${dir}/r", r#"cp .git/config ../kept; printf '[filter "\377"]\n\tclean = %s/clean\n' "$1" >> .git/config"#)
@@ -167,7 +169,7 @@ test "what a repository's config names is switched off by its name, and the user
         // A hook of the user is none for a list of files either.
         ("local hook.x.command local hook.x.event global hook.y.z.command", "hook.x hook.y.z"),
         ("local hook..command", "hook."), ("local hook.command", "hook."),
-        ("local hook.a=b.command", "no"), ("local filter.a=b.clean", "no"), ("local", "no"), ("", ""),
+        ("local hook.a=b.command", "no"), (std.text.repeat("local hook.x.command ", 2_000u64).trim().clone(), "hook.x"), ("local filter.a=b.clean", "no"), ("local", "no"), ("", ""),
     ] {
         let split: Vec<str> = if fields.is_empty() { [] } else { fields.split(" ") }
         let said: str = match fg_off(split.view_of()) {
@@ -181,17 +183,40 @@ test "what a repository's config names is switched off by its name, and the user
         }
         assert "${fields}: ${said}" == "${fields}: ${want}"
     }
+    let many: Vec<str> = Vec.new<str>()
+    for i in 0..FG_OFF_MOST { many.push("local"); many.push("filter.${i}.clean") }
+    assert fg_off(many.view_of()) is .Some(_)
+    many.push("local")
+    many.push("filter.x.clean")
+    assert fg_off(many.view_of()) is .None
 }
 
 test "the user's git-lfs keeps its copies in a folder of the app's own, which goes again" {
     provide { FgtHost } {
-        let dir: str = fgt_dir(r#"mkdir home evil tmp r; printf '#!/bin/sh\ngit config lfs.storage >> %s/seen\ncat\n' "$1" > lfs; chmod +x lfs; printf '[filter "lfs"]\n\tclean = %s/lfs\n' "$1" > home/.gitconfig
+        // A stand-in that greets git and says that it can do nothing, so git does without. It is a `process`, for it has to take the
+        // place of one that the whole system may have, and git takes no `clean` beside that.
+        let dir: str = fgt_dir(r#"mkdir home evil tmp r; printf '#!/bin/sh\ngit config lfs.storage >> %s/seen\nprintf "0016git-filter-server\\n000eversion=2\\n00000000"\ncat > /dev/null\n' "$1" > lfs; chmod +x lfs; printf '[filter "lfs"]\n\tprocess = %s/lfs\n\trequired = false\n' "$1" > home/.gitconfig
             cd r; git init -q; echo 'f filter=lfs' > .gitattributes; echo a > f; git add .; git commit -qm x; git config lfs.storage "$1/evil"; sleep 1; echo b > f"#)?
         let env: Vec<(str, str)> = [("PATH", std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"), ("HOME", "${dir}/home"), ("TMPDIR", "${dir}/tmp")]
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env.view_of())?) } { assert fgt_list("${dir}/r") == ".gitattributes f=M (HEAD)" }
         let seen: str = std.sys.Fs.read_text("${dir}/seen")?
         for line in seen.trim().split("\n") { assert line.starts_with("${dir}/tmp/agterm-blood-") }
         assert std.sys.Fs.list("${dir}/tmp")?.is_empty()
+        // Without a place there it goes to /tmp.
+        std.sys.Fs.remove("${dir}/seen")?
+        env[2u64] = ("TMPDIR", "${dir}/none")
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env.view_of())?) } { assert fgt_list("${dir}/r") == ".gitattributes f=M (HEAD)" }
+        assert std.sys.Fs.read_text("${dir}/seen")?.starts_with("/tmp/agterm-blood-")
+        // It takes a line end in a value for the end of the setting, and the next line for another one that could name a program.
+        // One in the user's own config is the user's.
+        for (file, runs) in [("home/.gitconfig", true), ("r/.git/config", false)] {
+            fgt_run(dir, "rm -f seen; printf '[foo]\\n\\tbar = \"x\\\\nlfs.extension.e.clean=evil\"\\n' >> ${file}")
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env.view_of())?) } {
+                assert fgt_list("${dir}/r") == ".gitattributes f=M (HEAD)"
+                assert "${file} ${fg_filters("${dir}/r") is .Some(off) && off.lfs}" == "${file} ${runs}"
+            }
+            assert (fg_real("${dir}/seen").0 != NV_IN_NOTHING) == runs
+        }
         assert ts_gone(dir)
     }
 }
@@ -259,7 +284,9 @@ test "a link that is written by the name the folder was opened by stays in it" {
         // The name opens nothing by itself.
         assert FgSys.look(nv("${dir}/name/in").view_of(), nv("${dir}/name/in").view_of(), nv("a/f").view_of(), 1u64, mut mark) == NV_IN_NOTHING
         assert fh_file(root, "${dir}/name/in", "good", 0u64).html.contains("yes") && fh_file(root, "", "good", 0u64).why == "Outside the folder, not shown"
-        // Of a checkout it is the name of the top.
+        // Of a checkout it is the name of the top, unless a link into it only ends in the same names.
+        fgt_run(dir, "mkdir -p mono/docs proj; (cd mono; git init -q); ln -s ../mono/docs proj/docs")
+        assert fg_start("${dir}/proj/docs", []) is .Ok(spot) && spot.root == "${dir}/mono" && spot.inside == "docs" && spot.named == ""
         fgt_run("${dir}/real", "git init -q")
         assert fg_start("${dir}/name/in/a", []) is .Ok(spot) && spot.root == "${dir}/real" && spot.inside == "in/a" && spot.named == "${dir}/name"
         assert ts_gone(dir)

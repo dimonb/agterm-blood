@@ -150,13 +150,32 @@ priv fn fg_filters(root: str) -> Option<FgOff> needs { FgHost } {
     if said.code != 0u64 { return .None }
     // A name with other bytes in it would come out as another one, and the program stay on.
     if fg_strict(said.out.view_of()) is .None { return .None }
-    fg_off(fg_fields(said.out.view_of()).view_of())
+    let .Some(off) = fg_off(fg_fields(said.out.view_of()).view_of()) else { return .None }
+    if !off.lfs { return .Some(off) }
+    // Git-lfs reads the config by lines, so to it a line end in any value begins another setting, which can name a program.
+    let .Ok(lines) = fg_git(root, [], ["config", "--show-scope", "-z", "--name-only", "--get-regexp", ".", "\n"]) else { return .None }
+    if lines.code != 0u64 && !(lines.code == 1u64 && lines.out.is_empty()) { return .None }
+    let fields: Vec<str> = fg_fields(lines.out.view_of())
+    if fields.len() % 2u64 != 0u64 { return .None }
+    for i in 0..fields.len() / 2u64 { if !fg_own(fields[i * 2u64]) { fg_no_filter(mut off, "filter.lfs"); break } }
+    .Some(off)
 }
+
+/// Whether a setting of this scope is the user's, the system's or the app's, and not the repository's.
+priv fn fg_own(scope: str) -> bool { scope == "system" || scope == "global" || scope == "command" }
+
+/// How many names are switched off one by one. More of them fit in no command line.
+priv const FG_OFF_MOST: u64 = 1000u64
 
 priv struct FgOff {
     priv set: Vec<str> = Vec.new<str>(),
     /// The user's git-lfs stays on.
     priv lfs: bool = false,
+}
+
+priv fn fg_no_filter(mut off: FgOff, what: str) {
+    if what == "filter.lfs" { off.lfs = false }
+    for set in ["clean=", "smudge=", "process=", "required=false"] { off.set.push("${what}.${set}") }
 }
 
 /// What switches off the keys in `fields`, where each comes after its scope.
@@ -165,7 +184,7 @@ priv fn fg_off(fields: [str]) -> Option<FgOff> {
     let (off, theirs): (Vec<str>, bool) = (Vec.new<str>(), false)
     for i in 0..fields.len() / 2u64 {
         let (scope, key): (str, str) = (fields[i * 2u64].clone(), fields[i * 2u64 + 1u64].clone())
-        let own: bool = scope == "system" || scope == "global" || scope == "command"
+        let own: bool = fg_own(scope)
         let (first, last): (u64, u64) = (key.find(".") ?? 0u64, key.rfind(".") ?? 0u64)
         // A key without a name, as `hook.command`, is a hook with an empty one in git 2.54. A filter needs a name.
         let name: str = if first < last { key[first + 1u64..last].clone() } else { "" }
@@ -173,12 +192,13 @@ priv fn fg_off(fields: [str]) -> Option<FgOff> {
             else if !key.starts_with("filter.") { "filter.lfs" } else if first == last { continue } else { "filter.${name}" }
         // `-c` takes what is before the first sign for the name.
         if name.contains("=") || name.contains("\n") { return .None }
-        if !off.any(|o| o == what) { off.push(what) }
+        if off.any(|o| o == what) { continue }
+        if off.len() == FG_OFF_MOST { return .None }
+        off.push(what)
     }
-    let out: FgOff = FgOff { lfs: theirs && !off.any(|o| o == "filter.lfs") }
+    let out: FgOff = FgOff { lfs: theirs }
     for what in off {
-        if what.starts_with("hook.") { out.set.push("${what}.enabled=false"); continue }
-        for set in ["clean=", "smudge=", "process=", "required=false"] { out.set.push("${what}.${set}") }
+        if what.starts_with("hook.") { out.set.push("${what}.enabled=false") } else { fg_no_filter(mut out, what) }
     }
     .Some(out)
 }
@@ -379,12 +399,17 @@ priv fn fg_compare(root: str, commit: str, mut out: std.SecureMap<str, FtMark>) 
     let .Some(off) = fg_filters(root) else { return false }
     if !off.lfs { return fg_differ(root, commit, off.set.view_of(), mut out) }
     // Git-lfs keeps a copy of each file that it cleans, in a folder that the repository can name. It gets one that goes again.
-    let own: str = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/agterm-blood-${bt_fresh_id()}"
-    try { std.sys.Fs.create_dir_mode(own, 0o700u32)? } catch { std.sys.IoError { .. } => return false }
+    let name: str = "agterm-blood-${bt_fresh_id()}"
+    let made: Option<str> = for at in [std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "/tmp"] { if fg_made("${at}/${name}") { break .Some("${at}/${name}") } } else { .None }
+    let .Some(own) = made else { return false }
     off.set.push("lfs.storage=${own}")
     let done: bool = fg_differ(root, commit, off.set.view_of(), mut out)
     try { std.sys.Fs.remove_tree(own)? } catch { why => dm_report_io("what git-lfs left was not removed", why) }
     done
+}
+
+priv fn fg_made(folder: str) -> bool needs { std.sys.Fs, std.Log } {
+    try { std.sys.Fs.create_dir_mode(folder, 0o700u32)?; true } catch { why => { dm_report_io("no folder for what git-lfs keeps", why); false } }
 }
 
 priv fn fg_differ(root: str, commit: str, set: [str], mut out: std.SecureMap<str, FtMark>) -> bool needs { FgHost } {
@@ -500,6 +525,8 @@ priv fn fg_start(folder: str, programs: [str]) -> Result<FgSpot, str> needs { Fg
             if !path.is_empty() { for _ in path.split("/") { top = ft_parent(top) } }
             // The config of a repository can say that its files are in another folder. That one is not what the user is in.
             if top.is_empty() || !fg_is_top(top) { return .Err("git did not list the checkout of ${folder}") }
+            // A link into the checkout can end in the same names, and what is before them is then another folder.
+            if !named.is_empty() && fg_real(named).1 != top { named = "" }
             match fg_moved(top, programs) { .Some((root, inside)) => FgSpot { root, inside }, .None => FgSpot { root: top, inside: path, named } }
         }
     }
