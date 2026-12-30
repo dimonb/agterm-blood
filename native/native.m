@@ -2052,7 +2052,7 @@ uint64_t agb_window_reframe(uint64_t win, const uint8_t *frame, size_t frame_len
     if (!w || frame_len == 0) return 0;
     [w setFrameFromString:str(frame, frame_len)];
     int64_t at[8];
-    return agb_window_state(win, at, 8) && agb_window_move(win, at[0], at[1], -1) == 1;
+    return agb_window_state(win, at, 8) && agb_window_move(win, at[0], at[1], -1) == NV_MOVE_DONE;
 }
 
 /// What System Settings has for a double click on a title bar. The key is missing until the user changes it, and the
