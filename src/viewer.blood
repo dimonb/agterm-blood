@@ -3,10 +3,12 @@
 /// stays off.
 namespace bterm
 
-/// How many lines of a log show at first: change with `kLogLines` in native.m.
+/// How many lines of a log show at first.
 priv const VW_TAIL: u64 = 5000u64
 /// How much of a log's end is read.
 priv const VW_LOG_BYTES: u64 = 2_097_152u64
+/// How long a page may take over the new end of a log before it gets the next one all the same.
+priv const VW_FILL_NS: u64 = 5_000_000_000u64
 priv const VW_PICTURES: u64 = 256u64
 priv const VW_PICTURE_BYTES: u64 = 33_554_432u64
 
@@ -31,6 +33,8 @@ priv struct VwState {
     priv unreadable: bool = false,
     /// All that shows of the log is the end of one line, longer than what is read of it.
     priv clipped: bool = false,
+    /// When the page was sent the end of its log, 0 once it has said how it is since.
+    priv filled_ns: u64 = 0u64,
     /// Of a markdown page: the numbers of the open sections, once it told, and how far down it is scrolled.
     priv folds: Option<str> = .None,
     priv y: f64 = 0.0f64,
@@ -285,11 +289,13 @@ priv fn vw_quote(s: str) -> str {
     std.json.Writer.finish(move w)
 }
 
-/// Runs one call of the page's script, and takes in the state it leaves. Returns its text or its refusal.
+/// Runs one call of the page's script and waits for nothing. The state it leaves comes as the event `view`.
+priv fn vw_send(p: PgPage, call: str) needs { NvSys } { NvSys.page_send(p.view, nv("${call};V.post()").view_of()) }
+
+/// Runs one call of the page's script and waits for what it says: its text or its refusal. Takes in the state it leaves.
 priv fn vw_run(mut app: BtApp, at: PgAt, call: str) -> Result<str, str> needs { NvSys } {
     let .Some(p) = pg_get(app, at) else { return .Err("no overlay") }
-    let script: str = std.text.concat(VW_SCRIPT, "const r=${call};V.tell();return Object.assign(V.state(),r)")
-    let text: str = nv_text(NvSys.page_run(p.view, nv(script).view_of()))
+    let text: str = nv_text(NvSys.page_run(p.view, nv("const r=${call};V.tell();return Object.assign(V.state(),r)").view_of()))
     let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
     let .Ok(doc) = move parsed else { return .Err("the page could not be read") }
     if ca_str(doc.root(), "error") is .Some(why) { return .Err(why) }
@@ -305,7 +311,7 @@ priv struct VwRead { priv text: str = "", priv look: VwState, priv refused: str 
 priv fn vw_read(p: PgPage) -> VwRead needs { NvSys } {
     // The mark comes first: what is written after it is read again.
     let mark: u64 = vw_mark(p)
-    let code: u64 = if p.clicked { NvSys.path_open(nv(p.source).view_of(), 3u64, VW_LOG_BYTES) } else { NvSys.file_tail(nv(p.source).view_of(), VW_LOG_BYTES, p.tail) }
+    let code: u64 = if p.clicked { NvSys.path_open(nv(p.source).view_of(), NV_FORM_LOG, VW_LOG_BYTES, p.tail) } else { NvSys.file_tail(nv(p.source).view_of(), VW_LOG_BYTES, p.tail) }
     let is: u64 = li_code(code)
     let look: VwState = VwState { mark, waiting: is != LI_FILE && is != LI_FALSE, unreadable: is == LI_FALSE, clipped: code & LI_CLIPPED != 0u64, ..p.look.clone() }
     VwRead { text: nv_text(code >> 8u64), look, refused: if is == LI_BARRED || is == LI_AWAY { li_refused(code, p) } else { "" } }
@@ -344,8 +350,8 @@ priv fn vw_find(app: BtApp, wi: u64) -> bool needs { NvSys } {
     let .Some(p) = app.wins[wi].model.tree.sessions[i].covers[k].page else { return false }
     let blocked: bool = ak_shown(app.wins[wi].model) is .Some(_) || app.wins[wi].model.dash is .Some(_)
     if blocked || !vw_has_find(p) { return true }
-    NvSys.page_send(p.view, nv(std.text.concat(VW_SCRIPT, "V.flip();V.tell()")).view_of())
-    let _ = NvSys.page_do(p.view, 5u64)
+    vw_send(p, "V.flip()")
+    let _ = NvSys.page_do(p.view, NV_DO_KEYS)
     true
 }
 
@@ -358,19 +364,19 @@ priv fn vw_note(mut app: BtApp, at: PgAt, e: std.json.DocNode) {
         following: ca_bool(e, "following"), wrap: ca_bool(e, "wrap"), expand: ca_bool(e, "expand"), lines: ca_u64(e, "lines") ?? 0u64,
         changes: ca_u64(e, "changes") ?? 0u64, change: ca_u64(e, "change") ?? 0u64,
         parts: ca_u64(e, "parts") ?? 0u64, part: ca_u64(e, "part") ?? 0u64, path: ca_str(e, "path") ?? "",
-        folds: if p.kind == .Markdown { ca_str(e, "folds") } else { .None }, y: ca_f64(e, "y") ?? 0.0f64, ..old
+        folds: if p.kind == .Markdown { ca_str(e, "folds") } else { .None }, y: ca_f64(e, "y") ?? 0.0f64, filled_ns: 0u64, ..old
     }, ..p })
 }
 
 /// A page that finished loading gets its viewer back as it was before a reload. `still`: a log of another Mac, which does not grow.
-priv fn vw_start(mut app: BtApp, at: PgAt) needs { NvSys } {
+priv fn vw_start(app: BtApp, at: PgAt) needs { NvSys } {
     let .Some(p) = pg_get(app, at) else { return }
     if !pg_viewed(p.kind) || p.note { return }
     let form: str = if p.kind == .Markdown { "" } else { match vw_form(p) { .Plain => "plain", .Diff => "diff", .Jsonl => "jsonl", .Csv => "csv", .Tsv => "tsv" } }
     let expand: bool = !p.log && p.look.expand
     // Loaded again it is as it was left. A document that is new here starts where a link or a step led to.
     let stop: TlStop = if p.look.folds is .Some(_) { TlStop { path: "", y: .Some(p.look.y), folds: p.look.folds.clone() } } else { tl_stop(p) ?? TlStop { path: "" } }
-    let _ = vw_run(mut app, at, "V.start({form:'${form}',log:${p.log},still:${fp_filed(p)},follow:${p.look.following},wrap:${p.look.wrap},expand:${expand},query:${vw_quote(p.look.query)},note:${vw_quote(vw_amiss(p.look))},links:${tl_links(p)},at:${tl_place(stop)}})")
+    vw_send(p, "V.start({form:'${form}',log:${p.log},still:${fp_filed(p)},follow:${p.look.following},wrap:${p.look.wrap},expand:${expand},query:${vw_quote(p.look.query)},note:${vw_quote(vw_amiss(p.look))},links:${tl_links(p)},at:${tl_place(stop)}})")
 }
 
 /// Whether a log could be read.
@@ -381,23 +387,25 @@ priv fn vw_keep(mut app: BtApp, at: PgAt, p: PgPage, now: VwState) needs { NvSys
     let look: VwState = VwState { clipped: p.look.clipped, ..now.clone() }
     let say: str = vw_quote(vw_amiss(look))
     pg_set(mut app, at, PgPage { look, ..p.clone() })
-    let _ = vw_run(mut app, at, "V.say(${say})")
+    vw_send(p, "V.say(${say})")
 }
 
 /// Reads a followed log again when its file has changed.
-priv fn vw_poll(mut app: BtApp) needs { NvSys } {
+priv fn vw_poll(mut app: BtApp, now_ns: u64) needs { NvSys } {
     for n in 0..app.agent.page_live.len() {
         let .Some(at) = pg_find(app, app.agent.page_live[n].0) else { continue }
         let .Some(p) = pg_get(app, at) else { continue }
         // The copy of a log of another Mac does not grow.
         if !p.log || !p.look.following || p.state != .Loaded || fp_filed(p) { continue }
+        // One at a time: a log can grow faster than the page draws it.
+        if p.look.filled_ns != 0u64 && dm_elapsed_ns(p.look.filled_ns, now_ns) < VW_FILL_NS { continue }
         if vw_mark(p) == p.look.mark { continue }
         let read: VwRead = vw_read(p)
         if !vw_good(read.look) { vw_keep(mut app, at, p, read.look); continue }
         let html: str = vw_quote(vw_lines(read.text, p.tail, 0u64, vw_log_form(p), p.source))
         let say: str = vw_quote(vw_amiss(read.look))
-        pg_set(mut app, at, PgPage { look: read.look.clone(), ..p })
-        let _ = vw_run(mut app, at, "V.fill(${html},${say})")
+        pg_set(mut app, at, PgPage { look: VwState { filled_ns: std.num.max(now_ns, 1u64), ..read.look.clone() }, ..p.clone() })
+        vw_send(p, "V.fill(${html},${say})")
     }
 }
 

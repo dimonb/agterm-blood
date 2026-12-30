@@ -1,6 +1,8 @@
 // What the program needs from any Unix: signals, the wait of a windowless run, the terminal of `__attach`. And the part of
-// proc.m that needs no Mac, so that it is tested everywhere.
+// proc.m and native.m that needs no Mac, so that it is tested everywhere.
 
+#include "agb.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -195,4 +197,43 @@ uint64_t agb_args_in(const uint8_t *raw, size_t size, uint64_t *out, size_t n) {
     out[0] = (uint64_t)(from - (const char *)raw);
     out[1] = !known && doubtful && argc > 1;
     return out[1] ? first : (uint64_t)(p - from);
+}
+
+static bool ends(const char *host, size_t len, const char *with) {
+    size_t n = strlen(with);
+    return len >= n && !memcmp(host + len - n, with, n);
+}
+
+static uint64_t kind_v4(uint32_t a) {
+    uint64_t kind = a >> 24 == 127 || a >> 24 == 10 || a >> 20 == 0xac1 || a >> 16 == 0xc0a8 || a >> 16 == 0xa9fe ? NV_HOST_NEAR : 0;
+    return kind | (a >> 24 == 127 || a == 0 ? NV_HOST_LOOPBACK : 0);
+}
+
+static uint64_t kind_v6(const struct in6_addr *a) {
+    const uint8_t *b = a->s6_addr;
+    bool near = IN6_IS_ADDR_LOOPBACK(a) || IN6_IS_ADDR_LINKLOCAL(a) || (b[0] & 0xfe) == 0xfc;
+    bool mapped = IN6_IS_ADDR_V4MAPPED(a) && (b[12] == 127 || !(b[12] | b[13] | b[14] | b[15]));
+    return (near ? NV_HOST_NEAR : 0) | (IN6_IS_ADDR_LOOPBACK(a) || IN6_IS_ADDR_UNSPECIFIED(a) || mapped ? NV_HOST_LOOPBACK : 0);
+}
+
+/// Where a host is, as bits of `NV_HOST_*`: on this Mac or its network, so that plain http to it stays there, and on the loopback
+/// of whoever opens it. For where WebKit goes: `pg_near` and `fp_loopback` say the same of an address before it is loaded, and a
+/// test holds the two together. The host comes in small letters, an IPv6 address with its brackets or without.
+uint64_t agb_host_kind(const uint8_t *text, size_t len) {
+    const char *host = (const char *)text;
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') { host++; len -= 2; }
+    if (!len) return 0;
+    char bare[INET6_ADDRSTRLEN + 1];
+    if (len < sizeof bare && !memchr(host, 0, len)) {
+        struct in_addr four;
+        struct in6_addr six;
+        memcpy(bare, host, len);
+        bare[len] = 0;
+        if (inet_pton(AF_INET, bare, &four) == 1) return kind_v4(ntohl(four.s_addr));
+        if (inet_pton(AF_INET6, bare, &six) == 1) return kind_v6(&six);
+    }
+    uint64_t kind = !memchr(host, '.', len) || ends(host, len, ".local") || ends(host, len, ".localhost") ? NV_HOST_NEAR : 0;
+    size_t name = len - (host[len - 1] == '.');
+    if ((name == 9 && !memcmp(host, "localhost", 9)) || ends(host, name, ".localhost")) kind |= NV_HOST_LOOPBACK;
+    return kind;
 }

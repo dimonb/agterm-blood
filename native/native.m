@@ -2,6 +2,7 @@
 // placement. Everything runs on the UI thread. What happens later comes back
 // through one event queue, read by `agb_event`. A call that answers with bytes at once leaves them by `agb_answer`.
 #include <sys/stat.h>
+#include "agb.h"
 #import <QuartzCore/QuartzCore.h>
 #import <AppKit/AppKit.h>
 #import <dlfcn.h>
@@ -10,7 +11,6 @@
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
-#include <arpa/inet.h>
 #include <stdatomic.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -19,8 +19,6 @@
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
-/// Change it with `OV_STRIP_PT` in sizes.blood.
-static const CGFloat kStripHeight = 28;
 static NSMutableArray<NSData *> *g_events;
 static NSMapTable<NSNumber *, NSWindow *> *g_windows;
 static NSMutableDictionary<NSNumber *, id> *g_pages;
@@ -255,11 +253,6 @@ uint64_t agb_layout_focus(void) {
 }
 
 // MARK: - pages
-
-typedef NS_OPTIONS(uint64_t, AgbFlags) {
-    AgbScript = 1, AgbNavigation = 2, AgbChromeless = 4, AgbBrowse = 8, AgbPersistent = 16, AgbBridge = 32,
-    AgbRow = 64, AgbPanel = 128, AgbViewer = 256, AgbEsc = 512, AgbFar = 1024, AgbAway = 2048, AgbAccept = 4096, AgbDropsOn = 8192,
-};
 
 void agb_insert_track(WKUserContentController *ucc);
 
@@ -583,7 +576,7 @@ static const size_t kHole = 6;
 @property uint64_t ident, host, wake;
 /// The number the app gave to the last load it asked for.
 @property uint64_t load;
-@property AgbFlags flags;
+@property uint64_t flags;
 @property(strong) AgbBox *box;
 @property(strong) NSView *strip;
 @property(strong) NSTextField *label, *source;
@@ -593,7 +586,6 @@ static const size_t kHole = 6;
 // The address of the document on screen. `web.URL` is that of a load still to come, and a page can start one that
 // never does. Within the site shown it is taken at once, since a document can change its own address too.
 @property(strong) NSURL *shown;
-@property(copy) NSString *session, *window;
 /// Whether the document on screen is one that the app itself loaded. Of a page of another Mac only that one can ask its Mac.
 @property BOOL given;
 /// Whether that document is the page's own, not a text that the app put in its place.
@@ -645,8 +637,10 @@ static BOOL same_site(NSURL *a, NSURL *b) {
            (a.port ?: @0).intValue == (b.port ?: @0).intValue;
 }
 
-/// The most that a page of another Mac may ask at once: `AY_MAX_LINE`.
-static const NSUInteger kMostAsked = 65536;
+static uint64_t host_kind(NSURL *url) {
+    NSData *host = [url.host.lowercaseString dataUsingEncoding:NSUTF8StringEncoding];
+    return agb_host_kind(host.bytes, host.length);
+}
 
 @implementation AgbPage
 /// Tells the app how the load `number` ended: with `why` it failed.
@@ -661,7 +655,7 @@ static const NSUInteger kMostAsked = 65536;
     self.refused = YES;
 }
 /// Where the page is. One that may go to other sites counts as there once their document shows.
-- (NSURL *)at { return (self.flags & AgbBrowse) ? (self.shown ?: self.home) : self.web.URL; }
+- (NSURL *)at { return (self.flags & NV_BROWSE) ? (self.shown ?: self.home) : self.web.URL; }
 - (void)report {
     NSString *title = self.web.title ?: @"", *at = [self at].absoluteString ?: @"";
     emit(self, @"state", @{ @"title" : title, @"url" : at, @"loading" : @(self.web.isLoading),
@@ -711,10 +705,10 @@ static const NSUInteger kMostAsked = 65536;
     return YES;
 }
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
-    if (self.flags & AgbAccept) [self endFiles:@"document changed"];
+    if (self.flags & NV_ACCEPT) [self endFiles:@"document changed"];
     self.given = n && objc_getAssociatedObject(n, kGiven) != nil;
     self.own = !(n && objc_getAssociatedObject(n, kNote));
-    if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
+    if ((self.flags & NV_AWAY) && (self.flags & NV_BRIDGE)) emit(self, @"left", nil);
     self.shown = w.URL;
     [self report];
 }
@@ -729,42 +723,20 @@ static const NSUInteger kMostAsked = 65536;
     }
     if (![scheme isEqual:@"http"] && ![scheme isEqual:@"https"]) return NO;
     if (!self.home || self.home.isFileURL) return NO;
-    if (self.flags & AgbBrowse) return YES;
+    if (self.flags & NV_BROWSE) return YES;
     return same_site(url, self.home);
 }
 
-/// Whether a page goes on over plain http to a site that is not on this Mac or its network: `pg_exposed`, for where a
-/// redirect, a script or a link leads: change both together. The transport security of the bundle lets addresses by
-/// number through.
-- (BOOL)exposed:(NSURL *)url {
-    if (![url.scheme.lowercaseString isEqual:@"http"]) return NO;
-    NSString *host = url.host.lowercaseString ?: @"";
-    struct in_addr four;
-    struct in6_addr six;
-    if (inet_pton(AF_INET, host.UTF8String, &four) == 1) {
-        uint32_t a = ntohl(four.s_addr);
-        return !(a >> 24 == 127 || a >> 24 == 10 || a >> 20 == 0xac1 || a >> 16 == 0xc0a8 || a >> 16 == 0xa9fe);
-    }
-    if (inet_pton(AF_INET6, [host stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]].UTF8String, &six) == 1)
-        return !(IN6_IS_ADDR_LOOPBACK(&six) || IN6_IS_ADDR_LINKLOCAL(&six) || (six.s6_addr[0] & 0xfe) == 0xfc);
-    return !host.length || ([host containsString:@"."] && ![host hasSuffix:@".local"] && ![host hasSuffix:@".localhost"]);
-}
+/// Whether a page goes on over plain http to a site that is not on this Mac or its network, for where a redirect, a script or
+/// a link leads. The transport security of the bundle lets addresses by number through.
+- (BOOL)exposed:(NSURL *)url { return [url.scheme.lowercaseString isEqual:@"http"] && !(host_kind(url) & NV_HOST_NEAR); }
 
-/// Whether a page of another Mac leads to this one's loopback: `fp_loopback`, for where a redirect, a script, a link or a
-/// frame goes: change both together.
+/// Whether a page of another Mac leads to this one's loopback, for where a redirect, a script, a link or a frame goes.
 - (BOOL)astray:(NSURL *)url {
-    if (!(self.flags & AgbAway) || url.isFileURL) return NO;
+    if (!(self.flags & NV_AWAY) || url.isFileURL) return NO;
     // The port that ssh forwards for this page: the app loads no other address of the loopback.
     if (self.home && !self.home.isFileURL && same_site(url, self.home)) return NO;
-    NSString *host = [url.host.lowercaseString ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
-    struct in_addr four;
-    struct in6_addr six;
-    if (inet_pton(AF_INET, host.UTF8String, &four) == 1) return ntohl(four.s_addr) >> 24 == 127 || four.s_addr == 0;
-    if (inet_pton(AF_INET6, host.UTF8String, &six) == 1)
-        return IN6_IS_ADDR_LOOPBACK(&six) || IN6_IS_ADDR_UNSPECIFIED(&six) ||
-               (IN6_IS_ADDR_V4MAPPED(&six) && (six.s6_addr[12] == 127 || !(six.s6_addr[12] | six.s6_addr[13] | six.s6_addr[14] | six.s6_addr[15])));
-    if ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
-    return [host isEqual:@"localhost"] || [host hasSuffix:@".localhost"];
+    return (host_kind(url) & NV_HOST_LOOPBACK) != 0;
 }
 
 /// Asks whether to open the link in the browser, and returns whether it does. The question takes the keyboard, and a
@@ -793,7 +765,7 @@ static const NSUInteger kMostAsked = 65536;
 
 - (void)webView:(WKWebView *)w decidePolicyForNavigationAction:(WKNavigationAction *)a
     preferences:(WKWebpagePreferences *)p decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))done {
-    p.allowsContentJavaScript = (self.flags & AgbScript) != 0;
+    p.allowsContentJavaScript = (self.flags & NV_SCRIPT) != 0;
     BOOL frame = a.targetFrame && !a.targetFrame.isMainFrame;
     // A frame may show what an image could: any web page, but only files inside the grant.
     BOOL ok = a.targetFrame && ([self allows:a.request.URL] || (frame && !a.request.URL.isFileURL));
@@ -839,7 +811,7 @@ static const NSUInteger kMostAsked = 65536;
     [self endFiles:@"page closed"];
     self.shown = nil;
     self.given = self.own = NO;
-    if ((self.flags & AgbAway) && (self.flags & AgbBridge)) emit(self, @"left", nil);
+    if ((self.flags & NV_AWAY) && (self.flags & NV_BRIDGE)) emit(self, @"left", nil);
     [self report];
     [self end:@(self.load) why:@"the page's process ended"];
 }
@@ -865,54 +837,40 @@ static const NSUInteger kMostAsked = 65536;
     if (!m.frameInfo.isMainFrame || ![m.body isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:m.body]) {
         return reply(nil, @"invalid request");
     }
-    if (self.flags & AgbViewer) {
+    if (self.flags & NV_VIEWER) {
         emit(self, @"view", m.body);
         return reply(@YES, nil);
     }
-    if (self.flags & AgbAway) {
+    if (self.flags & NV_AWAY) {
         // It is for that Mac, which puts in what is missing. Nothing of it runs here.
         if (!self.given) return reply(nil, @"this document cannot ask the other Mac");
         NSData *line = [NSJSONSerialization dataWithJSONObject:m.body options:0 error:nil];
-        if (line.length > kMostAsked) return reply(nil, @"the request is too large");
+        if (line.length > NV_MOST_ASKED) return reply(nil, @"the request is too large");
         uint64_t rid = g_next_reply++;
         g_replies[@(rid)] = reply;
         emit(self, @"asks", @{ @"reply" : @(rid), @"line" : [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding] });
         return;
     }
-    NSMutableDictionary *req = [m.body mutableCopy];
+    NSDictionary *req = m.body;
     // `AY_BARRED` and `ay_run` say the same for a page that another Mac shows: change both together.
     NSString *cmd = [req[@"cmd"] isKindOfClass:NSString.class] ? req[@"cmd"] : @"";
     if ([@[ @"session.overlay.page", @"window.input", @"insert", @"insert.submit", @"job.done", @"install.done" ] containsObject:cmd]) {
         return reply(nil, [cmd stringByAppendingString:@" is not available to a page"]);
     }
-    NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};
-    BOOL named = [req[@"target"] isKindOfClass:NSString.class];
-    // The page's own overlay is meant by a command that names neither a session nor a pane.
-    BOOL own = !named && !args[@"pane"];
-    if (!named) {
-        [req removeObjectForKey:@"target"];
-        if ([cmd hasPrefix:@"session."] && self.session.length) req[@"target"] = self.session;
-        if ([cmd hasPrefix:@"window."]) req[@"target"] = self.window;
-        if (!self.session.length && !args[@"window"] && ![cmd hasPrefix:@"window."]) {
-            NSMutableDictionary *here = [args mutableCopy];
-            here[@"window"] = self.window;
-            req[@"args"] = here;
-        }
-    }
     NSString *line = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
     uint64_t rid = g_next_reply++;
     g_replies[@(rid)] = reply;
-    emit(self, @"request", @{ @"reply" : @(rid), @"line" : line, @"own" : @(own) });
+    emit(self, @"request", @{ @"reply" : @(rid), @"line" : line });
 }
 
 - (void)closeTapped { emit(self, @"close", nil); }
 - (void)hideTapped { emit(self, @"hide", nil); }
 // The app keeps the history of a viewer's page itself.
-- (void)backTapped { if (self.flags & AgbViewer) emit(self, @"go", @{ @"to" : @"back" }); else [self.web goBack]; }
-- (void)forwardTapped { if (self.flags & AgbViewer) emit(self, @"go", @{ @"to" : @"forward" }); else [self.web goForward]; }
+- (void)backTapped { if (self.flags & NV_VIEWER) emit(self, @"go", @{ @"to" : @"back" }); else [self.web goBack]; }
+- (void)forwardTapped { if (self.flags & NV_VIEWER) emit(self, @"go", @{ @"to" : @"forward" }); else [self.web goForward]; }
 - (void)reloadTapped { emit(self, @"reload", nil); }
-- (void)browserTapped { if (!hidden_run()) agb_page_do(self.ident, 3); }
-- (void)finderTapped { if (!hidden_run()) agb_page_do(self.ident, 4); }
+- (void)browserTapped { if (!hidden_run()) agb_page_do(self.ident, NV_DO_BROWSER); }
+- (void)finderTapped { if (!hidden_run()) agb_page_do(self.ident, NV_DO_FINDER); }
 - (void)linkTapped {
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:[self outside].absoluteString ?: @"" forType:NSPasteboardTypeString];
@@ -1012,16 +970,20 @@ uint64_t agb_window_seen(uint64_t win) {
     return (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
 
+/// `file` is the one the page was opened with, none for a web address or one of another Mac. `script` is there in every
+/// document of a page with `NV_VIEWER`, before its own text, in the world where `agb_page_run` and `agb_page_send` call it.
 uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t ident, uint64_t flags,
                        const uint8_t *css, size_t css_len,
-                       const uint8_t *bg, size_t bg_len, const uint8_t *fg, size_t fg_len) {
+                       const uint8_t *bg, size_t bg_len, const uint8_t *fg, size_t fg_len,
+                       const uint8_t *file, size_t file_len, const uint8_t *script, size_t script_len) {
     NSWindow *window = [g_windows objectForKey:@(win)];
     if (!window) return 0;
     @autoreleasepool {
         AgbPage *p = [AgbPage new];
         p.ident = ident; p.host = host; p.wake = wake; p.flags = flags;
+        p.file = file_len ? [NSURL fileURLWithPath:str(file, file_len) isDirectory:NO] : nil;
         WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
-        cfg.websiteDataStore = (flags & AgbPersistent) ? saved_store() : WKWebsiteDataStore.nonPersistentDataStore;
+        cfg.websiteDataStore = (flags & NV_PERSISTENT) ? saved_store() : WKWebsiteDataStore.nonPersistentDataStore;
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
         // A file that names no encoding is UTF-8, as it is when shown without a folder grant.
         @try { [cfg.preferences setValue:@"UTF-8" forKey:@"defaultTextEncodingName"]; } @catch (NSException *e) { }
@@ -1032,16 +994,19 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         WKContentWorld *own = [WKContentWorld worldWithName:@"agterm"];
         [ucc addUserScript:[[WKUserScript alloc] initWithSource:style injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
         agb_insert_track(ucc);
-        if (flags & AgbViewer) [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
-        if (flags & AgbBridge) {
+        if (flags & NV_VIEWER) {
+            [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
+            [ucc addUserScript:[[WKUserScript alloc] initWithSource:str(script, script_len) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+        }
+        if (flags & NV_BRIDGE) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
             [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTagScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
-            if (flags & AgbScript) {
+            if (flags & NV_SCRIPT) {
                 [ucc addScriptMessageHandlerWithReply:p contentWorld:WKContentWorld.pageWorld name:@"agterm"];
                 [ucc addUserScript:[[WKUserScript alloc] initWithSource:kRequestScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
             }
         }
-        if ((flags & AgbAccept) && (flags & AgbScript)) {
+        if ((flags & NV_ACCEPT) && (flags & NV_SCRIPT)) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:WKContentWorld.pageWorld name:@"agtermFiles"];
             [ucc addUserScript:[[WKUserScript alloc] initWithSource:kFilesScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
         }
@@ -1056,10 +1021,10 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.web.host = host;
         __weak AgbPage *page = p;
         p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
-        p.web.quiet = (flags & AgbPanel) != 0;
-        p.web.leavesDrops = (flags & AgbDropsOn) != 0;
-        if ((flags & AgbAccept) && (flags & AgbScript)) p.web.onFiles = ^BOOL(NSPasteboard *board, BOOL drop, NSPoint at) { return [page takeFiles:board drop:drop at:at]; };
-        p.web.cancels = (flags & (AgbEsc | AgbViewer)) != 0;
+        p.web.quiet = (flags & NV_PANEL) != 0;
+        p.web.leavesDrops = (flags & NV_DROPS) != 0;
+        if ((flags & NV_ACCEPT) && (flags & NV_SCRIPT)) p.web.onFiles = ^BOOL(NSPasteboard *board, BOOL drop, NSPoint at) { return [page takeFiles:board drop:drop at:at]; };
+        p.web.cancels = (flags & (NV_ESC | NV_VIEWER)) != 0;
         p.web.onCancel = ^{
             AgbPage *open = page;
             // The answer comes after a while, and the keyboard may have moved on.
@@ -1071,26 +1036,26 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         // A page calls `focus()` whenever it likes, and WebKit would take the keyboard for it. A click and the app still give it.
         if ([p.web respondsToSelector:@selector(_setShouldSuppressFirstResponderChanges:)]) [p.web _setShouldSuppressFirstResponderChanges:YES];
         [p.box addSubview:p.web];
-        if (!(flags & AgbChromeless)) {
+        if (!(flags & NV_CHROMELESS)) {
             // The title gives way first.
             p.label = strip_label(ink, NSLineBreakByTruncatingTail, 1);
             p.source = strip_label([ink colorWithAlphaComponent:0.55], NSLineBreakByTruncatingMiddle, 2);
             NSView *rest = [NSView new];
             [rest setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
             NSMutableArray *views = [NSMutableArray new];
-            if (flags & AgbNavigation) {
+            if (flags & NV_NAVIGATION) {
                 [views addObject:strip_button(p, @"chevron.left", @"Back", @selector(backTapped))];
                 [views addObject:strip_button(p, @"chevron.right", @"Forward", @selector(forwardTapped))];
             }
-            if (flags & (AgbNavigation | AgbRow)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
+            if (flags & (NV_NAVIGATION | NV_ROW)) [views addObject:strip_button(p, @"arrow.clockwise", @"Reload", @selector(reloadTapped))];
             [views addObjectsFromArray:@[ p.label, p.source, rest ]];
             // Only a file's or a site's own page can do without the app, not one made here of markdown.
-            if ((flags & AgbNavigation) && !(flags & (AgbViewer | AgbFar))) {
+            if ((flags & NV_NAVIGATION) && !(flags & (NV_VIEWER | NV_FAR))) {
                 [views addObject:strip_button(p, @"safari", @"Open in Browser", @selector(browserTapped))];
-                [views addObject:(flags & AgbBridge) ? strip_button(p, @"arrow.up.forward.app", @"Show in Finder", @selector(finderTapped))
+                [views addObject:(flags & NV_BRIDGE) ? strip_button(p, @"arrow.up.forward.app", @"Show in Finder", @selector(finderTapped))
                                                      : strip_button(p, @"link", @"Copy Link", @selector(linkTapped))];
             }
-            if (!(flags & AgbRow)) [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
+            if (!(flags & NV_ROW)) [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
             [views addObject:strip_button(p, @"xmark", @"Close", @selector(closeTapped))];
             NSStackView *row = [NSStackView stackViewWithViews:views];
             row.translatesAutoresizingMaskIntoConstraints = YES;
@@ -1105,15 +1070,6 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         g_pages[@(ident)] = p;
     }
     return 1;
-}
-
-/// The session and window a page's commands act on when it names none, and the file it was opened with.
-void agb_page_home(uint64_t ident, const uint8_t *session, size_t session_len, const uint8_t *window, size_t window_len,
-                   const uint8_t *file, size_t file_len) {
-    AgbPage *p = g_pages[@(ident)];
-    p.session = str(session, session_len);
-    p.window = str(window, window_len);
-    p.file = file_len ? [NSURL fileURLWithPath:str(file, file_len) isDirectory:NO] : nil;
 }
 
 /// The page's strip: its title, where it comes from, dimmed, and that in full for the tooltip.
@@ -1202,7 +1158,7 @@ static void load_sealed(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
 /// goes, and this for what it fetches. Only the port that ssh forwards for it is open. A name of somebody's own that leads to
 /// the loopback is not seen here.
 static void load_fenced(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
-    if (!(p.flags & AgbAway)) { give_load(load(p.web), p.load); return; }
+    if (!(p.flags & NV_AWAY)) { give_load(load(p.web), p.load); return; }
     NSURL *home = p.home;
     p.home = nil;
     BOOL own = [p astray:home];
@@ -1222,9 +1178,7 @@ static void load_fenced(AgbPage *p, WKNavigation * (^load)(WKWebView *)) {
     }, load);
 }
 
-/// `kind`: 0 the text itself, 1 a file read from inside `grant`, 2 a web address, 3 a text that reaches no server,
-/// 4 the picture or PDF that `agb_path_open` read, which reaches none either, 5 a text of the app in
-/// the page's place. `number` comes back with `loaded` and `failed`.
+/// `kind` is one of `NV_LOAD_*`. `number` comes back with `loaded` and `failed`.
 uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *grant, size_t grant_len) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
@@ -1232,17 +1186,17 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     p.ended = NO;
     __weak AgbPage *page = p;
     NSString *text = str(source, source_len);
-    if (kind == 0) {
+    if (kind == NV_LOAD_TEXT) {
         load_fenced(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
-    } else if (kind == 5) {
+    } else if (kind == NV_LOAD_NOTE) {
         load_fenced(p, ^(WKWebView *web) {
             WKNavigation *n = [web loadHTMLString:text baseURL:nil];
             if (n) objc_setAssociatedObject(n, kNote, @YES, OBJC_ASSOCIATION_RETAIN);
             return n;
         });
-    } else if (kind == 3) {
+    } else if (kind == NV_LOAD_SEALED) {
         load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:text baseURL:nil]; });
-    } else if (kind == 4) {
+    } else if (kind == NV_LOAD_READ) {
         NSData *d = take_answer();
         NSString *kind = picture_kind(d);
         if (is_pdf(d)) {
@@ -1254,7 +1208,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
                                                         kind, [d base64EncodedStringWithOptions:0]];
             load_sealed(p, ^(WKWebView *web) { return [web loadHTMLString:html baseURL:nil]; });
         } else return 0;
-    } else if (kind == 1) {
+    } else if (kind == NV_LOAD_FILE) {
         p.home = [NSURL fileURLWithPath:text];
         p.grant = [NSURL fileURLWithPath:str(grant, grant_len) isDirectory:![str(grant, grant_len) isEqual:text]];
         load_fenced(p, ^(WKWebView *web) { return [web loadFileURL:page.home allowingReadAccessToURL:page.grant]; });
@@ -1266,22 +1220,21 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     return 1;
 }
 
-/// Points from the top left of the window's content. `focus`: 1 gives the page the keyboard, 2 takes it back.
-void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, uint64_t shown, uint64_t focus) {
+/// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one.
+void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, float strip, uint64_t shown, uint64_t focus) {
     AgbPage *p = g_pages[@(ident)];
     NSView *root = p.box.superview;
     if (!root) return;
     CGFloat top = root.isFlipped ? y : root.bounds.size.height - y - h;
     p.box.frame = NSMakeRect(x, top, w, h);
     p.box.layer.cornerRadius = radius;
-    CGFloat bar = p.strip ? kStripHeight : 0;
-    p.web.frame = NSMakeRect(0, 0, w, MAX(0, h - bar));
-    p.strip.frame = NSMakeRect(0, h - bar, w, bar);
+    p.web.frame = NSMakeRect(0, 0, w, MAX(0, h - strip));
+    p.strip.frame = NSMakeRect(0, h - strip, w, strip);
     BOOL had = [root.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)root.window.firstResponder isDescendantOf:p.box];
-    if ((!shown || focus == 2) && had) [root.window makeFirstResponder:p.web.shell];
+    if ((!shown || focus == NV_KEYS_TAKE) && had) [root.window makeFirstResponder:p.web.shell];
     p.box.hidden = !shown;
     p.web.placing = YES;
-    if (shown && focus == 1 && !had) [root.window makeFirstResponder:p.web];
+    if (shown && focus == NV_KEYS_GIVE && !had) [root.window makeFirstResponder:p.web];
     p.web.placing = NO;
 }
 
@@ -1322,27 +1275,27 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     return 1;
 }
 
-/// `op`: 1 back, 2 forward, 3 open in the browser, 4 show in Finder, 5 take the keyboard.
+/// `op` is one of `NV_DO_*`.
 uint64_t agb_page_do(uint64_t ident, uint64_t op) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     switch (op) {
-        case 1: return [p.web goBack] != nil;
-        case 2: return [p.web goForward] != nil;
-        case 3: {
+        case NV_DO_BACK: return [p.web goBack] != nil;
+        case NV_DO_FORWARD: return [p.web goForward] != nil;
+        case NV_DO_BROWSER: {
             // The browser itself, not what opens the file's type.
             NSURL *u = [p outside], *app = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:[NSURL URLWithString:@"https://example.com"]];
             if (!u || !app) return 0;
             [NSWorkspace.sharedWorkspace openURLs:@[ u ] withApplicationAtURL:app configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
             return 1;
         }
-        case 4: {
+        case NV_DO_FINDER: {
             NSURL *u = p.web.URL.isFileURL ? p.web.URL : p.file;
             if (!u.isFileURL) return 0;
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ u ]];
             return 1;
         }
-        case 5: return [p.web.window makeFirstResponder:p.web];
+        case NV_DO_KEYS: return [p.web.window makeFirstResponder:p.web];
     }
     return 0;
 }
@@ -1411,7 +1364,7 @@ static uint64_t g_clear;
 /// use; it starts only at 0.
 uint64_t agb_browser_clear(void) {
     uint64_t open = 0;
-    for (AgbPage *p in g_pages.objectEnumerator) open += (p.flags & AgbPersistent) != 0;
+    for (AgbPage *p in g_pages.objectEnumerator) open += (p.flags & NV_PERSISTENT) != 0;
     if (open) return open;
     g_clear = 1;
     [saved_store() removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast
@@ -1456,11 +1409,6 @@ void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
 }
 
 // MARK: - files that a program named
-
-/// What `path_look` finds, and why `path_open` does not read: change with `LI_*` in links.blood.
-enum { kNothing = 0, kFile = 1, kFolder = 2, kOther = 3, kBarred = 4, kAway = 5, kLarge = 6, kFalse = 7, kOutside = 8, kClipped = 128 };
-/// `VW_TAIL` in viewer.blood.
-static const uint64_t kLogLines = 5000;
 
 /// A program in a terminal names the paths below, so finding out about one must not mount a disk, wait for a server or
 /// fetch a file. Every step of a path is compared with the mounted disks before anything asks it, and links are followed
@@ -1611,7 +1559,7 @@ static BOOL rooted(NSString *path) { return path.length && [path characterAtInde
 
 /// What is at `path`, behind its links. `real` is where that is, with no link left in it. Under `OFFLINE` only.
 static int walk_to(NSString *path, const Mounts *m, NSString **real, struct stat *st, Halt *halt) {
-    if (!rooted(path) || path.length > PATH_MAX) return kNothing;
+    if (!rooted(path) || path.length > PATH_MAX) return LI_MISSING;
     NSMutableArray<NSString *> *rest = [names_in(path) mutableCopy];
     NSString *at = @"";
     int links = 0;
@@ -1627,39 +1575,39 @@ static int walk_to(NSString *path, const Mounts *m, NSString **real, struct stat
             known = NO;
             continue;
         }
-        if (!at.length && magic_root(name)) return kBarred;
+        if (!at.length && magic_root(name)) return LI_BARRED;
         NSString *next = [NSString stringWithFormat:@"%@/%@", at, name];
         const char *file = next.UTF8String;
-        if (!file || strlen(file) >= PATH_MAX) return kNothing;
-        if (!known && lstat(at.length ? at.UTF8String : "/", &here) != 0) return kNothing;
+        if (!file || strlen(file) >= PATH_MAX) return LI_MISSING;
+        if (!known && lstat(at.length ? at.UTF8String : "/", &here) != 0) return LI_MISSING;
         known = YES;
-        if (foreign_mount(m, &here, name)) return halted(halt, kBarred, next, rest);
-        if (lstat(file, st) != 0) return errno == EDEADLK ? halted(halt, kAway, next, rest) : kNothing;
-        if (!own_device(m, st->st_dev)) return halted(halt, kBarred, next, rest);
+        if (foreign_mount(m, &here, name)) return halted(halt, LI_BARRED, next, rest);
+        if (lstat(file, st) != 0) return errno == EDEADLK ? halted(halt, LI_AWAY, next, rest) : LI_MISSING;
+        if (!own_device(m, st->st_dev)) return halted(halt, LI_BARRED, next, rest);
         if (S_ISLNK(st->st_mode)) {
             char to[PATH_MAX];
             ssize_t n = readlink(file, to, sizeof to - 1);
-            if (n <= 0 || ++links > 32) return kNothing;
+            if (n <= 0 || ++links > 32) return LI_MISSING;
             to[n] = 0;
             NSString *target = [NSString stringWithUTF8String:to];
-            if (!target) return kNothing;
+            if (!target) return LI_MISSING;
             [rest addObjectsFromArray:names_in(target)];
             if (rooted(target)) { at = @""; known = NO; }
             continue;
         }
         // The system would refuse the next step, but `..` is taken here.
-        if (!S_ISDIR(st->st_mode) && rest.count) return kNothing;
+        if (!S_ISDIR(st->st_mode) && rest.count) return LI_MISSING;
         // Looking into a folder of iCloud that is not on this Mac yet would fetch its list.
-        if ((st->st_flags & SF_DATALESS) && rest.count) return halted(halt, kAway, next, rest);
+        if ((st->st_flags & SF_DATALESS) && rest.count) return halted(halt, LI_AWAY, next, rest);
         at = next;
         here = *st;
     }
     if (!at.length) at = @"/";
-    if (lstat(at.UTF8String, st) != 0) return kNothing;
+    if (lstat(at.UTF8String, st) != 0) return LI_MISSING;
     if (real) *real = at;
-    if (st->st_flags & SF_DATALESS) return halted(halt, kAway, at, @[]);
-    if (S_ISDIR(st->st_mode)) return kFolder;
-    return S_ISREG(st->st_mode) ? kFile : kOther;
+    if (st->st_flags & SF_DATALESS) return halted(halt, LI_AWAY, at, @[]);
+    if (S_ISDIR(st->st_mode)) return LI_FOLDER;
+    return S_ISREG(st->st_mode) ? LI_FILE : LI_OTHER;
 }
 
 static int walk(NSString *path, const Mounts *m, NSString **real, struct stat *st) { return walk_to(path, m, real, st, NULL); }
@@ -1690,7 +1638,7 @@ uint64_t agb_dir_told(uint64_t shell, const uint8_t *path, size_t path_len) {
         int is = walk_to(str(path, path_len), &m, NULL, &st, &halt);
         mounts_free(&m);
         agb_answer(nil);
-        if (is == kFolder) return 1;
+        if (is == LI_FOLDER) return 1;
         if (!halt.path) return 0;
         NSArray<NSString *> *dirs = agb_dirs_of(shell);
         NSString *in = nil;
@@ -1711,15 +1659,15 @@ static int open_own(NSString *path, uint64_t most, NSString *trusted, struct sta
     *why = walk(path, &m, &real, st);
     if (where) *where = real;
     int fd = -1;
-    if (*why == kFile) {
+    if (*why == LI_FILE) {
         // Between the look and now a link may have taken the place of a folder or of the file.
         fd = open(real.UTF8String, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY);
-        if (fd < 0) *why = errno == EDEADLK ? kAway : kOther;
-        else if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode)) *why = kOther;
-        else if (!own_device(&m, st->st_dev)) *why = kBarred;
-        else if (st->st_flags & SF_DATALESS) *why = kAway;
-        else if ((uint64_t)st->st_size > most) *why = kLarge;
-        if (fd >= 0 && *why != kFile) { close(fd); fd = -1; }
+        if (fd < 0) *why = errno == EDEADLK ? LI_AWAY : LI_OTHER;
+        else if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode)) *why = LI_OTHER;
+        else if (!own_device(&m, st->st_dev)) *why = LI_BARRED;
+        else if (st->st_flags & SF_DATALESS) *why = LI_AWAY;
+        else if ((uint64_t)st->st_size > most) *why = LI_LARGE;
+        if (fd >= 0 && *why != LI_FILE) { close(fd); fd = -1; }
     }
     mounts_free(&m);
     return fd;
@@ -1776,29 +1724,28 @@ static NSData *log_end(int fd, off_t size, uint64_t most, uint64_t lines, BOOL *
 }
 
 /// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it
-/// read, for `agb_take`; a picture or a PDF also for `agb_page_load`. `form`: 0 text, 1 a picture, 2 a PDF, 3 a log of any length,
-/// of which the last `most` bytes are read, 4 whatever is in the file. Returns 1 for a good one, else why not, and `kClipped`
-/// with it for a log that `log_end` calls so. The length of what was read is in the bits from the eighth on. A clicked log shows
-/// `kLogLines` lines.
-uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint64_t most) {
+/// read, for `agb_take`; a picture or a PDF also for `agb_page_load`. `form` is one of `NV_FORM_*`; of a log, which may have any
+/// length, the last `most` bytes are read, and the page shows `lines` lines. Returns `LI_FILE` for a good one, else why not, and
+/// `LI_CLIPPED` with it for a log that `log_end` calls so. The length of what was read is in the bits from the eighth on.
+uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint64_t most, uint64_t lines) {
     agb_answer(nil);
     @autoreleasepool {
         OFFLINE;
         struct stat st;
-        int why = kNothing;
-        int fd = open_own(str(path, path_len), form == 3 ? UINT64_MAX : most, nil, &st, &why, NULL);
+        int why = LI_MISSING;
+        int fd = open_own(str(path, path_len), form == NV_FORM_LOG ? UINT64_MAX : most, nil, &st, &why, NULL);
         if (fd < 0) return (uint64_t)why;
         BOOL clipped = NO;
-        NSData *d = form == 3 ? log_end(fd, st.st_size, most, kLogLines, &clipped) : read_from(fd, 0, (size_t)st.st_size);
+        NSData *d = form == NV_FORM_LOG ? log_end(fd, st.st_size, most, lines, &clipped) : read_from(fd, 0, (size_t)st.st_size);
         close(fd);
-        if (form != 3 && d.length != (size_t)st.st_size) return kOther;
+        if (form != NV_FORM_LOG && d.length != (size_t)st.st_size) return LI_OTHER;
         BOOL good = d != nil;
-        if (form == 0) good = good_text(d.bytes, d.length);
-        if (form == 1) good = picture_kind(d) != nil;
-        if (form == 2) good = is_pdf(d);
-        if (!good) return kFalse;
+        if (form == NV_FORM_TEXT) good = good_text(d.bytes, d.length);
+        if (form == NV_FORM_PICTURE) good = picture_kind(d) != nil;
+        if (form == NV_FORM_PDF) good = is_pdf(d);
+        if (!good) return LI_FALSE;
         agb_answer(d);
-        return kFile | (clipped ? kClipped : 0) | (uint64_t)d.length << 8;
+        return LI_FILE | (clipped ? LI_CLIPPED : 0) | (uint64_t)d.length << 8;
     }
 }
 
@@ -1815,7 +1762,7 @@ uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
         struct stat st;
         NSString *real = nil, *named = str(path, path_len);
         Mounts m = mounts_now(trusted_folder(named, clicked));
-        BOOL is = walk(named, &m, &real, &st) == kFile && lstat(named.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
+        BOOL is = walk(named, &m, &real, &st) == LI_FILE && lstat(named.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
         mounts_free(&m);
         return agb_answer(is ? [real dataUsingEncoding:NSUTF8StringEncoding] : nil);
     }
@@ -1835,26 +1782,26 @@ uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t
         Mounts m = mounts_now(trusted);
         int why = walk(first, &m, &from, &st);
         mounts_free(&m);
-        if (why != kFile) return (uint64_t)why;
+        if (why != LI_FILE) return (uint64_t)why;
         NSString *root = from.stringByDeletingLastPathComponent;
         // By what they are, as one folder can have two paths.
         struct stat in, whole;
-        if (stat(root.fileSystemRepresentation, &in) != 0) return kNothing;
+        if (stat(root.fileSystemRepresentation, &in) != 0) return LI_MISSING;
         for (NSString *wide in @[ @"/", NSHomeDirectory() ])
-            if (stat(wide.fileSystemRepresentation, &whole) == 0 && whole.st_dev == in.st_dev && whole.st_ino == in.st_ino) return kOutside;
+            if (stat(wide.fileSystemRepresentation, &whole) == 0 && whole.st_dev == in.st_dev && whole.st_ino == in.st_ino) return LI_OUTSIDE;
         int fd = open_own(str(path, path_len), most, trusted, &st, &why, &real);
         // Where a file is that was not opened is nobody's business.
         if (real && !([real hasPrefix:[root stringByAppendingString:@"/"]] && [@[ @"md", @"markdown" ] containsObject:real.pathExtension.lowercaseString])) {
             if (fd >= 0) close(fd);
-            return kOutside;
+            return LI_OUTSIDE;
         }
         if (fd < 0) return (uint64_t)why;
         NSData *d = read_from(fd, 0, (size_t)st.st_size);
         close(fd);
-        if (d.length != (size_t)st.st_size) return kOther;
-        if (!good_text(d.bytes, d.length)) return kFalse;
+        if (d.length != (size_t)st.st_size) return LI_OTHER;
+        if (!good_text(d.bytes, d.length)) return LI_FALSE;
         agb_answer(d);
-        return kFile | (uint64_t)d.length << 8;
+        return LI_FILE | (uint64_t)d.length << 8;
     }
 }
 
@@ -1867,7 +1814,7 @@ uint64_t agb_path_mark(const uint8_t *path, size_t path_len) {
     @autoreleasepool {
         OFFLINE;
         struct stat st;
-        int why = kNothing;
+        int why = LI_MISSING;
         int fd = open_own(str(path, path_len), UINT64_MAX, nil, &st, &why, NULL);
         if (fd < 0) return 0;
         close(fd);
@@ -1889,13 +1836,13 @@ uint64_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most, uint
         struct stat st;
         // One that is no file can keep the reader waiting.
         int fd = open(str(path, path_len).fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return kNothing;
+        if (fd < 0) return LI_MISSING;
         BOOL file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode), clipped = NO;
         NSData *d = file ? log_end(fd, st.st_size, most, lines, &clipped) : nil;
         close(fd);
-        if (!d) return file ? kFalse : kOther;
+        if (!d) return file ? LI_FALSE : LI_OTHER;
         agb_answer(d);
-        return kFile | (clipped ? kClipped : 0) | (uint64_t)d.length << 8;
+        return LI_FILE | (clipped ? LI_CLIPPED : 0) | (uint64_t)d.length << 8;
     }
 }
 
@@ -1911,11 +1858,11 @@ uint64_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *pa
         char real[PATH_MAX];
         NSString *trusted = !clicked && realpath(from.fileSystemRepresentation, real) ? str((const uint8_t *)real, strlen(real)) : nil;
         Mounts m = mounts_now(trusted);
-        BOOL inside = walk(from, &m, &dir, &st) == kFolder && walk(want, &m, &file, &st) == kFile &&
+        BOOL inside = walk(from, &m, &dir, &st) == LI_FOLDER && walk(want, &m, &file, &st) == LI_FILE &&
             [file hasPrefix:[dir isEqualToString:@"/"] ? dir : [dir stringByAppendingString:@"/"]];
         mounts_free(&m);
         if (!inside || ![@[ @"png", @"jpg", @"jpeg", @"gif", @"webp" ] containsObject:file.pathExtension.lowercaseString]) return 0;
-        int why = kNothing;
+        int why = LI_MISSING;
         int fd = open_own(file, most, trusted, &st, &why, NULL);
         if (fd < 0) return 0;
         NSData *d = read_from(fd, 0, (size_t)st.st_size);
@@ -2122,12 +2069,12 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return 0;
     switch (op) {
-        case 0: [w zoom:nil]; break;
-        case 1: [w toggleFullScreen:nil]; break;
-        case 2: [w miniaturize:nil]; break;
-        case 3: [w deminiaturize:nil]; break;
-        case 4: [w makeKeyAndOrderFront:nil]; break;
-        case 5: title_double(w); break;
+        case NV_WIN_ZOOM: [w zoom:nil]; break;
+        case NV_WIN_FULL: [w toggleFullScreen:nil]; break;
+        case NV_WIN_MINIMIZE: [w miniaturize:nil]; break;
+        case NV_WIN_RESTORE: [w deminiaturize:nil]; break;
+        case NV_WIN_RAISE: [w makeKeyAndOrderFront:nil]; break;
+        case NV_WIN_DOUBLE: title_double(w); break;
         default: return 0;
     }
     return 1;
@@ -2175,13 +2122,13 @@ static const CGFloat kBarStrip = 3;
     NSWindow *w = self.window;
     if (!w) return;
     BOOL full = (w.styleMask & NSWindowStyleMaskFullScreen) != 0;
-    if (!full && self.mode != 0 && w.toolbar) {
+    if (!full && self.mode != NV_BAR_NORMAL && w.toolbar) {
         self.toolbar = w.toolbar;
         [self put:nil];
-    } else if (!full && self.mode == 0 && !w.toolbar && self.toolbar) {
+    } else if (!full && self.mode == NV_BAR_NORMAL && !w.toolbar && self.toolbar) {
         [self put:self.toolbar];
     }
-    BOOL bare = self.mode == 2 && !full;
+    BOOL bare = self.mode == NV_BAR_HIDDEN && !full;
     for (NSNumber *b in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)])
         [w standardWindowButton:b.unsignedIntegerValue].hidden = bare;
     // Its material would lie over the terminal, where the app draws no bar.
@@ -2200,7 +2147,7 @@ static const CGFloat kBarStrip = 3;
 }
 @end
 
-/// `mode`: 0 the bar of a window with a toolbar, 1 the lower one without, 2 that one with no buttons. 0 no such window.
+/// `mode` is one of `NV_BAR_*`: that of a window with a toolbar, the lower one without, or that one with no buttons. 0 no such window.
 uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
     static const char key;
     NSWindow *w = [g_windows objectForKey:@(win)];
