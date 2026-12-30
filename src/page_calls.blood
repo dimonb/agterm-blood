@@ -1,0 +1,245 @@
+/// `session.overlay.call`: a script calls what an HTML page of a session offers with `agterm.expose`. The checks, codes and words
+/// are agterm's. What runs in the page is in `native/calls.m`; here is what each page offers, who waits, and for how long.
+///
+/// The page decides the names, the values and the errors, so all of them are text of a stranger: checked, bounded, and given to
+/// nobody but the caller and `tree`. No page can call, see `cm_page_refusal`, and no page of another Mac offers anything.
+namespace bterm
+
+/// How many callers may wait at once. Each counts until its answer is written, see `bt_ctl_hold`.
+priv const PC_MOST: u64 = 128u64
+/// How long a caller waits. The handler in the page goes on after that.
+priv const PC_WAIT_MS: u64 = 30_000u64
+/// The longest reply.
+priv const PC_MOST_REPLY: u64 = 1_048_576u64
+
+priv const PC_GONE: str = "the page closed or loaded another document"
+
+/// The methods that the document of a page registered with one `expose`. The token is for that registration alone: a call of a
+/// handler that another one replaced since then reaches none.
+priv struct PcOffer { priv view: u64, priv token: str, priv names: Vec<str> }
+
+/// A caller that waits, by the number of its call.
+priv struct PcWait { priv n: u64, priv conn: u64, priv view: u64, priv method: str, priv due_ns: u64 }
+
+priv struct PcState {
+    priv offers: Vec<PcOffer> = Vec.new<PcOffer>(),
+    priv waits: Vec<PcWait> = Vec.new<PcWait>(),
+    priv calls: u64 = 0u64,
+    /// The connections of all callers whose answer is not written yet, as the server of the socket counts them.
+    priv held: u64 = 0u64,
+}
+
+/// What a request calls.
+@derive(Eq, Show)
+priv struct PcCall { priv page: str, priv method: str, priv params: str }
+
+priv fn pc_bad(why: str) -> CaNo { .Coded("invalid_args", "session.overlay.call: ${why}") }
+
+/// The first key of `from` that is not in `known`, by the alphabet.
+priv fn pc_strange(from: std.json.DocNode, known: [str]) -> Option<str> {
+    let out: Option<str> = .None
+    let it: std.json.DocFields = from.fields()
+    while it.next(from) is .Some(f) {
+        let key: str = f.key_str()
+        if !bk_known(known, key) && (match out { .Some(first) => key < first, .None => true }) { out = .Some(key) }
+    }
+    out
+}
+
+/// Reads the whole request. Nothing in it is passed over: what the page is to get goes in `params`, where any key is its own affair.
+priv fn pc_read(root: std.json.DocNode) -> PcCall fails { CaNo } {
+    if pc_strange(root, ["cmd", "target", "args"]) is .Some(key) { fail pc_bad("${key} is not accepted") }
+    let .Some(args) = root.get("args") else { fail pc_bad("args must be a JSON object") }
+    if !args.is_object() { fail pc_bad("args must be a JSON object") }
+    if pc_strange(args, ["method", "params"]) is .Some(key) { fail pc_bad("${key} is not accepted") }
+    let .Some(method) = ca_str(args, "method") else { fail pc_bad("a method string is required") }
+    let page: str = std.text.ascii_lower_str(ca_str(root, "target") ?? "")
+    if !ms_is_uuid(page) { fail pc_bad("target must be a full page UUID") }
+    if !pc_is_method(method) { fail pc_bad("method must be group.method") }
+    let params: str = match args.get("params") {
+        .Some(p) if p.is_object() => p.encode(),
+        .Some(p) if !p.is_null() => fail pc_bad("params must be a JSON object"),
+        _ => "{}",
+    }
+    PcCall { page, method, params }
+}
+
+/// Whether it is `group.method`, both without a space, a colon or anything that does not show.
+priv fn pc_is_method(name: str) -> bool {
+    let parts: Vec<str> = Vec.new<str>()
+    for p in name.split(".") { parts.push(p.clone()) }
+    if parts.len() != 2u64 || parts[0u64].is_empty() || parts[1u64].is_empty() { return false }
+    for c in name.chars() { if c == ':' || pc_unseen(c) { return false } }
+    true
+}
+
+/// Unicode's spaces, controls and format characters: `White_Space`, `Cc` and `Cf`.
+priv const PC_UNSEEN: [(u32, u32); 24] = [
+    (0x0u32, 0x20u32), (0x7Fu32, 0xA0u32), (0xADu32, 0xADu32), (0x600u32, 0x605u32), (0x61Cu32, 0x61Cu32), (0x6DDu32, 0x6DDu32), (0x70Fu32, 0x70Fu32), (0x890u32, 0x891u32),
+    (0x8E2u32, 0x8E2u32), (0x1680u32, 0x1680u32), (0x180Eu32, 0x180Eu32), (0x2000u32, 0x200Fu32), (0x2028u32, 0x202Fu32), (0x205Fu32, 0x206Fu32), (0x3000u32, 0x3000u32), (0xFEFFu32, 0xFEFFu32),
+    (0xFFF9u32, 0xFFFBu32), (0x110BDu32, 0x110BDu32), (0x110CDu32, 0x110CDu32), (0x13430u32, 0x1343Fu32), (0x1BCA0u32, 0x1BCA3u32), (0x1D173u32, 0x1D17Au32), (0xE0001u32, 0xE0001u32), (0xE0020u32, 0xE007Fu32),
+]
+
+priv fn pc_unseen(c: u32) -> bool {
+    for (from, to) in PC_UNSEEN { if c >= from && c <= to { return true } }
+    false
+}
+
+/// Whether what the page at `at` offers can be called: a file of this Mac with its scripts on, over a session or as one.
+priv fn pc_takes(at: PgAt, p: PgPage) -> bool {
+    let bits: u64 = NV_SCRIPT | NV_BRIDGE
+    at is .Cover { .. } && p.kind == .Html && p.flags & bits == bits && p.flags & NV_PANEL == 0u64 && p.far is .None
+}
+
+/// The page over a session with this id.
+priv fn pc_page(app: BtApp, id: str) -> Option<PgPage> {
+    for at in pg_all(app) {
+        let .Cover { wi, i, k } = at else { continue }
+        if std.text.ascii_lower_str(app.wins[wi].model.tree.sessions[i].covers[k].id) != id { continue }
+        let .Some(p) = pg_get(app, at) else { continue }
+        return if pc_takes(at, p) { .Some(p) } else { .None }
+    }
+    .None
+}
+
+/// `session.overlay.call`. The answer comes when the page has one.
+priv fn pc_command(mut app: BtApp, root: std.json.DocNode, now_ns: u64) -> CaRes needs { NvSys } fails { CaNo } {
+    let call: PcCall = pc_read(root)?
+    let (view, token): (u64, str) = pc_ready(app, call)?
+    let n: u64 = pc_wait(mut app, view, call.method, now_ns)
+    if NvSys.page_call(view, n, nv(token).view_of(), nv(call.method).view_of(), nv(call.params).view_of(), PC_WAIT_MS) == 1u64 { return .Later }
+    app.agent.calls.waits.retain(|w| w.n != n)
+    fail .Coded("gone", PC_GONE)
+}
+
+/// The web view that `call` is for and the token of its method, or why it cannot be called now.
+priv fn pc_ready(app: BtApp, call: PcCall) -> (u64, str) fails { CaNo } {
+    if std.num.max(app.agent.calls.held, app.agent.calls.waits.len()) >= PC_MOST { fail .Coded("busy", "${PC_MOST} page calls are already waiting") }
+    let .Some(p) = pc_page(app, call.page) else {
+        let away: bool = app.agent.remote.away.any(|a| a.web.page is .Some(_) && std.text.ascii_lower_str(a.web.id) == call.page)
+        fail .Coded("no_service", if away { "the page is shown on another device" } else { "no page with that id takes calls" })
+    }
+    match p.state {
+        .Failed(why) => fail .Coded("failed", if why.is_empty() { "the page failed to load" } else { why.clone() }),
+        .Loading(_) => fail .Coded("not_ready", if p.view == 0u64 { "the page is waiting for its web view" } else { "the page is still loading" }),
+        .Loaded => {},
+    }
+    let token: Option<str> = .None
+    for o in app.agent.calls.offers { if o.view == p.view && o.names.contains(call.method) { token = .Some(o.token.clone()) } }
+    let .Some(found) = token else { fail .Coded("no_method", "the page has no method ${call.method}") }
+    let open: u64 = app.agent.calls.waits.filter(|w| w.view == p.view).len()
+    if open >= NV_MOST_CALLS { fail .Coded("busy", "the page has ${NV_MOST_CALLS} calls waiting") }
+    (p.view, found)
+}
+
+/// Whoever asks now waits for `method` of the page `view`. Returns the number of the call.
+priv fn pc_wait(mut app: BtApp, view: u64, method: str, now_ns: u64) -> u64 {
+    app.agent.calls.calls += 1u64
+    let n: u64 = app.agent.calls.calls
+    app.agent.calls.waits.push(PcWait { n, conn: app.agent.asking, view, method: method.clone(), due_ns: now_ns + PC_WAIT_MS * 1_000_000u64 })
+    n
+}
+
+/// What a page says that has to do with calls. `false` for anything else.
+priv fn pc_event(mut app: BtApp, kind: str, e: std.json.DocNode) -> bool needs { NvSys } {
+    let view: u64 = ca_u64(e, "page") ?? 0u64
+    match kind {
+        "offers" => {
+            let why: str = pc_offered(mut app, view, ca_str(e, "under") ?? "", ca_strings(e, "names"))
+            NvSys.reply(ca_u64(e, "reply") ?? 0u64, nv(ca_line(if why.is_empty() { .Done } else { .Fail(why) })).view_of())
+        }
+        "document" => pc_left(mut app, view),
+        "called" => {
+            let n: u64 = ca_u64(e, "call") ?? 0u64
+            // Taken also when nobody waits for it any more.
+            pc_came(mut app, n, ca_str(e, "code") ?? "", ca_str(e, "error") ?? "", nv_text(NvSys.page_called(n)))
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The document of `view` offers `names`, or takes back what it offered under `token` when there are none. Returns why not, for
+/// the page.
+priv fn pc_offered(mut app: BtApp, view: u64, token: str, names: Vec<str>) -> str {
+    let .Some(at) = pg_find(app, view) else { return "the page is closed" }
+    let .Some(p) = pg_get(app, at) else { return "the page is closed" }
+    if view == 0u64 || !pc_takes(at, p) || token.is_empty() { return "invalid registration" }
+    if names.is_empty() { app.agent.calls.offers.retain(|o| o.view != view || o.token != token); return "" }
+    // One that comes back with the document of before has its old token.
+    let count: u64 = names.len()
+    let taken: Set<str> = Set.new<str>()
+    for o in app.agent.calls.offers {
+        if o.view != view || o.token == token { continue }
+        count += o.names.len()
+        for name in o.names { let _ = taken.insert(name.clone()) }
+    }
+    for name in names {
+        if name.len() > NV_MOST_NAME || !pc_is_method(name) { return "invalid registration" }
+        if !taken.insert(name.clone()) { return "expose: a method is already registered" }
+    }
+    if count > NV_MOST_METHODS { return "expose: a page offers at most ${NV_MOST_METHODS} methods" }
+    app.agent.calls.offers.retain(|o| o.view != view || o.token != token)
+    app.agent.calls.offers.push(PcOffer { view, token: token.clone(), names: names.clone() })
+    ""
+}
+
+/// The page has another document: what the one before offered is gone, and no answer is to come.
+priv fn pc_left(mut app: BtApp, view: u64) {
+    app.agent.calls.offers.retain(|o| o.view != view)
+    pc_end(mut app, |w| w.view == view, .Coded("gone", PC_GONE))
+}
+
+/// The call `n` came to a value, which is JSON on one line, or to an error.
+priv fn pc_came(mut app: BtApp, n: u64, code: str, error: str, value: str) {
+    let .Some(k) = app.agent.calls.waits.find_index(|w| w.n == n) else { return }
+    let method: str = app.agent.calls.waits[k].method.clone()
+    let why: str = match code {
+        "gone" => PC_GONE.clone(),
+        "too_large" if error.is_empty() => "the answer is larger than ${NV_MOST_ANSWER} bytes",
+        "not_json" => "${method} answered a value that is not JSON",
+        _ if error.is_empty() => "the call failed",
+        _ => error.clone(),
+    }
+    let failed: str = if code == "not_json" || (code.is_empty() && value.is_empty()) { "failed" } else { code.clone() }
+    if !failed.is_empty() { pc_end(mut app, |w| w.n == n, .Coded(failed, why)); return }
+    // The native side checked it, and it can be long, so it is not read again here.
+    let line: str = "{\"ok\":true,\"result\":{\"value\":${value}}}"
+    let conn: u64 = app.agent.calls.waits[k].conn
+    if line.len() >= PC_MOST_REPLY { pc_end(mut app, |w| w.n == n, .Coded("too_large", "the reply is larger than ${PC_MOST_REPLY} bytes")); return }
+    let _ = app.agent.calls.waits.try_remove(k)
+    app.agent.remote.replies.push((conn, line))
+}
+
+/// Answers all who wait and whom `which` picks.
+priv fn pc_end(mut app: BtApp, which: |PcWait| -> bool, res: CaRes) {
+    for w in std.mem.replace(mut app.agent.calls.waits, Vec.new<PcWait>()) {
+        if which(w) { app.agent.remote.replies.push((w.conn, ca_line(res))) } else { app.agent.calls.waits.push(w.clone()) }
+    }
+}
+
+/// Ends the calls of pages that are gone and those that took too long.
+priv fn pc_tick(mut app: BtApp, now_ns: u64) {
+    if app.agent.calls.offers.is_empty() && app.agent.calls.waits.is_empty() { return }
+    let here: Set<u64> = Set.new<u64>()
+    for at in pg_all(app) { if pg_get(app, at) is .Some(p) && p.view != 0u64 { let _ = here.insert(p.view) } }
+    app.agent.calls.offers.retain(|o| here.contains(o.view))
+    pc_end(mut app, |w| !here.contains(w.view), .Coded("gone", PC_GONE))
+    pc_end(mut app, |w| now_ns >= w.due_ns, .Coded("timeout", "no answer in time; the handler may still have done its work"))
+}
+
+/// When the next caller has waited long enough.
+priv fn pc_due_ns(app: BtApp) -> Option<u64> {
+    let due: Option<u64> = .None
+    for w in app.agent.calls.waits { due = .Some(std.num.min(due ?? w.due_ns, w.due_ns)) }
+    due
+}
+
+/// What the page `p`, loaded by now, offers, for `tree`.
+priv fn pc_methods(offers: Vec<PcOffer>, p: PgPage) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if p.state != .Loaded || p.view == 0u64 { return out }
+    for o in offers { if o.view == p.view { for name in o.names { out.push(name.clone()) } } }
+    out.sort()
+    out
+}

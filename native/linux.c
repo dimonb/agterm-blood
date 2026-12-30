@@ -27,6 +27,9 @@ void agb_page_place(uint64_t a0, float a1, float a2, float a3, float a4, float a
 uint64_t agb_page_reload(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 void agb_page_close(uint64_t a0) { (void)a0; }
+uint64_t agb_page_call(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7, uint64_t a8) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; return 0; }
+uint64_t agb_page_called(uint64_t a0) { (void)a0; return 0; }
+uint64_t agb_value_test(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_read(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_run(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 void agb_page_send(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; }
