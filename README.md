@@ -1016,8 +1016,9 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 | ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
 | Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
 
-Once a note is written, a key that ends the review asks for a second press within 3 seconds, and so does Cancel. In its
-first half second a review takes no answer: the key may have been meant for the terminal under it. While a note is open, the
+Esc, `Q` and ⌘W ask for a second press within 3 seconds in every review. In agterm one press is enough while there is no note,
+and an Esc meant for the terminal could end the review. Once a note is written, Cancel and the keys that submit ask as well.
+In its first half second a review takes no answer: the key may have been meant for the terminal under it. While a note is open, the
 keys of a review only bring the keyboard back to it. The other keys are those of the [viewer](#pages), with `t` for the list
 of headings; records and tables are reviewed as the plain lines of their file, without `e`.
 
