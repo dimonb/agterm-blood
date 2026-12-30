@@ -1463,6 +1463,12 @@ def cells_are_read_and_lined_up_as_in_agterm(open):
 
 
 @case
+def a_column_is_at_most_80_wide(open):
+    p = open("n" * 80 + ",a\n" + "m" * 81 + ",b\nx,c\n", "/try.csv")
+    same("the rows", p.text("pre.agv > i"), ["n" * 80 + "  a", "m" * 81 + "  b", "x" + " " * 81 + "c"])
+
+
+@case
 def tabs_part_the_cells_of_a_tsv(open):
     p = open('a\tb\n1,5\t"x\ty"\n', "/try.tsv")
     same("the rows", p.js(ROWS + ".map(e => e.textContent)"), ["a    b", "1,5  x\ty"])
