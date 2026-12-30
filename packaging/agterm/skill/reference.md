@@ -3273,9 +3273,10 @@ would run an argument the process never had. A `!` anywhere in a command re-run 
 tcsh pane: those shells expand it as history even inside quotes.
 
 A captured program runs again with the variables named in `restore-envlist.conf` in the config directory (one name per
-line, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file; read at launch), as `env NAME="$AGTERM_KEPT_NAME" program ...`
-in a shell that has the values under those names. They are saved as plain text in a file that only the user can read, so name
-none that holds a secret.
+line, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file; read at launch), as
+`/bin/sh -c 'export NAME="${AGTERM_KEPT_NAME?}"; exec "$0" "$@"' program ...` in a shell that has the values under those names. They are saved as plain text in a file that only the user can read, so name
+none that holds a secret. A program is not run again when these variables are over 4096 bytes together or not valid UTF-8. macOS does not tell the variables of its own programs, a script's
+shell included: those run again without them.
 
 For a PER-SESSION, per-pane override that pins (or suppresses) what a pane restores, use
 `session restore` (in the session section above): it wins over the captured foreground, bypasses the

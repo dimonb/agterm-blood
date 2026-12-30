@@ -591,10 +591,12 @@ Programs named in `restore-denylist.conf`, one a line, never run again by themse
 `tmux`, `screen` and `zellij`. A program gets back the variables named in `restore-envlist.conf`, one a line, with the
 values it was started with; without the file these are `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, so that Claude Code and Codex
 come back with the account they had, also when `session.restart` or the copy of a companion runs them again. The new shell has the
-values in its environment, and its line says only `env CODEX_HOME="$AGTERM_KEPT_CODEX_HOME" codex`, which zsh, bash and fish
-read. They are not in `tree`, in replies or in errors, but in the state file as plain text, which only you can read, so name no
-variable that has a token. macOS does not tell the variables of its own programs, such as `/usr/bin/vim`. Both files are read when
-the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
+values in its environment, and its line has only the names: `/bin/sh -c 'export CODEX_HOME="${AGTERM_KEPT_CODEX_HOME?}"; exec "$0" "$@"' codex`. Taken from
+the history into another shell, that stops with an error. The values are not in `tree`, in replies or in errors, but in the state file as plain text, which only you can read, so name no
+variable that has a token. A program is not started again, rather than with another account, when its variables are over 4096
+bytes together or no UTF-8. macOS does not tell the variables of its
+own programs, such as `/usr/bin/vim` and the shell that runs a script, so these come back without them. Both files are read
+when the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
 again, `none` does neither.
 
 ## Sessions on other Macs
