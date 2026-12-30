@@ -15,6 +15,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - `make test-tsan` reports races in `ui_metal_render_frame` (library `ui`) in one window-drag test on `master` too; only other reports matter
 - `python3 tools/same-answers.py <old build> <new build> [seed]` (~1 min) asks two built apps the same 3000 requests and compares the answers: run it after a change to commands that must not alter any; one run at a time, it opens many web views
 - `python3 tools/try-calls.py build/agterm-blood build/agbloodctl` (~1 min, macOS) calls methods of a page in a hidden app: run it after a change to `native/calls.m` or `src/page_calls.blood`, for a test has no web view
+- `make test-rest` (10 s, macOS) tries the wait of the main loop: run it after a change to `agb_rest` or `agb_text` in `native/events.m`
 - `make test-pages` (`make pages-tools` once before it: 500 MB in `build/`) does what a user does in the pages of reviews and files, in a headless WebKit with the real app at the other end: run it after a change to `src/review_page.blood`, `src/review_diff_page.blood` or `src/viewer_page.blood`, and add a case to `tools/try-pages.py`; what only the web view of macOS does still needs a hidden app
 - Property tests use `pkg/verify`; `ctt_app` and `ctt_broken` in `src/control_tests.blood` give a whole app without processes and check that it is consistent
 - `make lint` fails on `master` too (~90 old findings): compare with the base commit, only new findings matter

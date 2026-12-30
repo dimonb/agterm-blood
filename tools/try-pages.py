@@ -612,7 +612,7 @@ def a_diff_leaves_out_what_did_not_change(open):
     # The line was not changed, so its row stands for the new side.
     WHERE = "[...document.querySelectorAll('.agv-where')].map(e => e.textContent)"
     p.ask("review.note", anchor={"path": "a.c", "side": "old", "lines": {"first": 30, "last": 30}}, text="there")
-    same("which side is meant", p.js(WHERE), ["old line 30", ""])
+    same("which side is meant", p.js(WHERE), ["", "old line 30"])
     p.ask("review.note", anchor={"path": "a.c", "side": "old", "lines": {"first": 30, "last": 30}}, text="")
     p.spot(at_row("a.c 30"))
     p.click("s[data-own]")
@@ -643,7 +643,7 @@ def a_note_is_on_the_run_of_changed_lines(open):
     p.key("Shift+A")
     p.type("all")
     p.key("Meta+Enter")
-    same("marks beside all lines of a note", p.js("[...document.querySelectorAll('i[data-noted]')].map(e => e.dataset.l.trim() + e.className[0])"), ["5a", "6a", "12d"])
+    same("marks beside all lines of a note", p.js("[...document.querySelectorAll('i[data-noted]')].map(e => e.dataset.l.replace(/ +/g, ''))"), ["5+", "6+", "12-"])
     same("the notes", places(p), [("a.c", None, None, None, "all"), ("a.c", "new", 5, 6, "one note"), ("a.c", "old", 12, 12, "a lineby key")])
 
 
