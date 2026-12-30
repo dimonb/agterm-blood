@@ -51,7 +51,7 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - A window always has a session: `workspace delete` of the workspace that holds all of them, or of the last one, first
 >   starts a new session in the workspace used last of those that stay, else a top-level one. A window whose last session
 >   ends is gone, not kept closed.
-> - Refused: `--op-id` and `--attach-pending`.
+> - Refused: `--op-id`, `--epoch`, `--expect-panes`, `--expect-scratch` and `--attach-pending`.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
 >   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
@@ -618,7 +618,7 @@ omitted when expanded; a workspace opened to reveal a session still reports its 
   `session overlay hide|show|toggle [--pane left|right]` ·
   `session overlay reload [--current] [--pane left|right]` ·
   `session overlay navigate back|forward|browser|finder [--pane left|right]` ·
-  `session overlay result [--pane left|right] | --page ID` ·
+  `session overlay result [--pane left|right] | --page ID | --overlay ID` ·
   `session overlay submit --value TEXT [--pane left|right]` ·
   `session overlay copy [--pane left|right]` ·
   `session overlay text [--all] [--lines N] [--pane left|right]` ·

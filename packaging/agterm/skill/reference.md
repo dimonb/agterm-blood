@@ -595,8 +595,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   `--workspace-name`, `--create-workspace`, `--after` and `--before`; a raw socket request carrying them
   gets `a companion takes no workspace or placement: it lands under its parent`. Wire command
   `session.companion.new` with the parent as target. Returns `result.id` (the new companion; the human
-  output prints it) and `result.parent` (the parent id). Against an app too old for companions the CLI
-  prints `error: the running app is too old for companions`, exits 1, and nothing was created.
+  output prints it) and `result.parent` (the parent id).
   On a parent attached from another Mac, that Mac's agterm creates the companion under its own session, and
   it is attached here under the row once its panes run; closing it here only detaches it. Errors: `the agterm
   on HOST is too old for companions`, the origin's own refusal, or `created companion ID on HOST but could not
@@ -633,7 +632,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   sessions or agterm-server is refused before anything is created. The create is sent once: a session created but
   not attached is named in the error for `zmx attach HOST ID`, and a lost reply is reported as an unknown outcome. Refuses `--parent`,
   `--create-workspace`, `--after`, `--before`, `--wait`, `--name`, `--tint` and
-  `--op-id`; refused in a remote window. Too old an app: `the running app is too old for remote sessions`. GUI twin:
+  `--op-id`; refused in a remote window. GUI twin:
   File ▸ New Remote Session…, a palette row, keyless `new_remote_session`. Read back `remoteHost` and
   `remoteSessionID`. Wire command `session.remote.new`.
 - `session collapse [--target] [--window W]` - fold a parent's companions in the sidebar tree; returns the
@@ -670,8 +669,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   group, rows this Mac detached included. The current parent reorders it. Takes no
   workspace, `--to`, `--after`/`--before`, and one target. Refusals: `a session cannot move under itself`, `the new parent must be a
   top-level session`, `a companion moves only under a session from the same host`; an owner predating top-level
-  movers refuses nesting a top-level session with `not a companion`; an app predating it answers
-  `the running app is too old for companion moves`. A remote window's row moves on its server or Mac (an older one
+  movers refuses nesting a top-level session with `not a companion`. A remote window's row moves on its server or Mac (an older one
   answers `the agterm-server on HOST is too old for companion moves`, or `the agterm on HOST ...` for a Mac); on a session attached from another Mac
   both rows must come from it; for a new parent that Mac moves its own session, with the companions it has there, and then the row moves here with the
   companions shown under it (a reorder under the same parent stays here), and another Mac attached
@@ -682,8 +680,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   top-level session, keeping its id and running panes: right after the group it leaves when no destination is given,
   appended to a workspace (`root` for the top-level sessions), or beside the anchor's whole group, its former
   parent included. Takes no `--parent`, `--index` or `--to`, and one target. Refusals: `not a companion`,
-  `a session cannot be placed beside itself`; an app predating it answers
-  `the running app is too old for companion promotion`. A plain `session move` that would take a companion out of its
+  `a session cannot be placed beside itself`. A plain `session move` that would take a companion out of its
   group still refuses. A remote window's row is promoted by its server or Mac (an older one answers `the agterm-server
   on HOST is too old for companion promotion`, or `the agterm on HOST ...` for a Mac); an older Mac a session is
   attached from answers `the agterm on HOST is too old for this`. On a session attached from another Mac whose parent comes
@@ -730,8 +727,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
   `--terminate` (wire command `session.terminate`) ends a session attached from another host on that host too: the
   host closes its own session and group, `--undoable` passed through, and every row here showing a session it
   closed closes; a companion it did not end stays here at top level. Any other session closes as without it. Several targets send one close per host; when a host fails or gives no
-  answer, the error names it and what did close, and an unanswered host is never asked again. An app too old for
-  it refuses with `the running app is too old for terminate`.
+  answer, the error names it and what did close, and an unanswered host is never asked again.
 - `session close --window W --target UUID --expect-companions UUIDS` — close a session and its
   companions immediately if their IDs match the supplied set: a local session on a Mac, or any session on
   agterm-server, whose one window is the id `window list` reports. Pass full UUIDs for the window and
@@ -745,8 +741,7 @@ workspace (rename, delete, select, move, collapse, expand, tint and detach) refu
 - `session undo --target UNDO_ID [--window W]` — undo a close still inside its grace. `UNDO_ID` is the
   `result.undoID` an undoable close answered; the whole close comes back with its running shells. Once the grace
   ended or the close was undone it errors `the close is no longer undoable`, and the sessions stay in Recent Closed
-  for `recent open`. `--window` naming a server window runs it on that server. An app too old for it refuses with
-  `the running app is too old for session undo`.
+  for `recent open`. `--window` naming a server window runs it on that server.
 - `session select [--no-reveal] [--target] [--window W]`. Selecting another session opens the folded workspace or
   parent holding it, and that group folds again once it holds no selected session. `--no-reveal` selects without opening the folded
   workspace or parent that holds the session and without scrolling to it (a hotkey to a companion kept
@@ -853,7 +848,7 @@ error keeps those names for compatibility.
   turned bracketed paste on, so it lands unsubmitted; otherwise each newline submits. `--pane-id` takes
   `$AGTERM_PANE_ID` and wins over `--pane`, as in `session type`. Selected control bytes, including ESC, BS, DEL, Ctrl-C,
   Ctrl-Z, Ctrl-U and Ctrl-W, become spaces; other control bytes and tab pass through, and without bracketed paste each LF
-  arrives as CR. Empty stdin and NUL are refused. An app predating it rejects the request before pasting, usually with `the running app is too old for text paste`. agterm-server
+  arrives as CR. Empty stdin and NUL are refused. agterm-server
   refuses it directly; a Mac showing a server row pastes through its own pane.
 - `paste receive` — internal, run by agterm over ssh on the host where a pasted file must land; never run it by
   hand.
@@ -1260,7 +1255,8 @@ error keeps those names for compatibility.
   background); it honors the Settings window translucency, captured when the overlay opens. `--wait` keeps the overlay open after the command exits (press a key
   to close). `--block` waits for the command to exit and makes agtermctl exit with the command's status
   (cannot combine with `--wait`); the program renders normally — capture its OUTPUT via the program's
-  own output file, not the control channel. Returns the overlay's session id. `--target` defaults to
+  own output file, not the control channel. Returns the overlay's session id in `result.id`, and in `result.overlayID` the id of this
+  opening, for `session overlay result --overlay`. `--target` defaults to
   `active`, so an automated caller should pass `--target "$AGTERM_SESSION_ID"` — otherwise a (usually
   blocking, full-pane) overlay lands on whatever session is currently active, not the calling one.
   `--pane left|right` scopes the overlay to ONE split pane rather than the whole session: it covers
@@ -1388,7 +1384,9 @@ error keeps those names for compatibility.
   window; `sidebar.projection.*` act on the page's window. Refused from a page:
   `zmx.present`, `zmx.reset`, `catalog.subscribe`, `session.overlay.job.run`, `session.overlay.page.serve`,
   `session.companion.page.attach`, `sidebar.panel.attach`, `session.overlay.page` (it would read a page this Mac renders with its logins for a
-  page shown on another Mac), `insert` and `insert.submit` (a page must not type into another field), and any request from a frame. Escape outside text you put in a page: it
+  page shown on another Mac), `window.screenshot` for the same reason, `insert` and `insert.submit` (a page must not type into another field),
+  `window.input` and `debug.appearance`, what the app's own helpers and other Macs report (`job.*`, `install.done`, `catalog.op`,
+  `remote.*` other than `remote.list` and `remote.menu`, and `zmx.tree` with a `viewer`), and any request from a frame. The error is `COMMAND is not available to a page`. Escape outside text you put in a page: it
   can run commands.
 - `session overlay open --url URL [--navigation | --chromeless [--file-drops]] [--js] [--persistent] [--browse] [--esc close|hide] [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
   — show a web page by URL in the overlay slot, typically a dev server you are running
@@ -1576,8 +1574,7 @@ error keeps those names for compatibility.
   takes `--block`, which waits on the page's outcome as for any page. Wire
   command `session.companion.page`, target the parent (a companion target means its parent); the parent's
   own overlay slot is never touched. Returns `result.id` (the new companion; the human output prints it),
-  `result.parent`, and `result.pageID` for `session overlay result --page`. Against an app too old for
-  companions the CLI prints `error: the running app is too old for companions`, with nothing created.
+  `result.parent`, and `result.pageID` for `session overlay result --page`.
   On a parent attached from another Mac, that Mac opens the page as its own companion (a `--html` path is a
   path there) and it is shown here under the row, through its own channel; closing it here ends only this
   view, and closing it there closes every view. Each view has its own browser state, and the page's own
@@ -1607,8 +1604,7 @@ error keeps those names for compatibility.
   the new row. A target attached from another Mac only places it: the page is this Mac's. On a row of a remote
   window, agterm-server creates it. Wire command
   `session.page`. Returns `result.id` (the new session; the human output prints it) and `result.pageID`.
-  Against an app too old for page sessions the CLI prints `error: the running app is too old for page
-  sessions`, with nothing created. Read back from the tree node's `content: "page"` with no `parent`.
+  Read back from the tree node's `content: "page"` with no `parent`.
   Closing and the refused commands work as for a page companion. Every local page row, top-level or companion,
   is saved with its source and flags and comes back with its companions after a relaunch, in every restore
   mode, and from Recent Closed; when its file or server is gone, the row stays with the error and a Reload
@@ -1656,6 +1652,10 @@ error keeps those names for compatibility.
   with TEXT (empty is a real answer) and close it, as its `session.overlay.submit` control does; a
   `--block` caller prints the outcome JSON carrying it. Errors `no overlay`, `the overlay is not an html page`, and on the presenting
   Mac, for a page shown there for another Mac, `submit on the Mac that opened the page` (the page stays open).
+- `session overlay result --overlay ID` — the exit status of the program that one `session overlay open` started, by the
+  `result.overlayID` of its `--json` reply. It holds for that program alone: after its panes changed places, after its session is gone and
+  after another overlay opened in its place. Errors `overlay still running` while up, `overlay ended: REASON` as below, and `no overlay result` for
+  one that was closed, or aged out after 256 more had ended. `--block` waits by this id. `--overlay cannot be combined with --page or --pane`.
 - `session overlay result [--pane left|right] [--target] [--window W]` — returns `result.exitCode` once
   the overlay has closed. Errors `overlay still running` while up, `no overlay result` if none ran.
   `--pane` reads that pane's overlay; omit it for the session-wide one. A HUD shows the app's own message,
@@ -1666,8 +1666,7 @@ error keeps those names for compatibility.
   another Mac the result is readable once its job ends, even while a held `--wait` surface there keeps the slot or
   a HUD opened here during the run holds it. A job with no exit code errors `overlay ended: launch-failed`,
   `overlay ended: canceled` or `overlay ended: unknown` (its helper stopped reporting, which does not prove
-  the program stopped), and `open --block` exits 1 for it. `--block` polls the slot, so an overlay
-  opened on it before the next poll answers for it.
+  the program stopped), and `open --block` exits 1 for it.
 - `session overlay copy [--pane left|right] [--target] [--window W]` — returns `result.text` with the
   selection made INSIDE the overlay. `session copy` cannot reach it: that one addresses the pane the overlay
   covers, so a selection the user made in the overlay reads as `no selection` there. Does NOT touch the
@@ -2161,8 +2160,7 @@ GUI pane selectors require it. Terminal asks can coexist with GUI asks and picks
 `--follow`): it is held for a paired iPhone's NEEDS YOU list while no Mac is in use, the pane is not open on a phone and,
 on agterm-server, no Mac or terminal is attached to it, and otherwise fails `not presented` with nothing opened. With `--no-block` it prints `{"id":"…","token":"…"}`;
 `--agent-token TOKEN` passes that token with the same call's next question, which is then held by the same rule; a
-token this host never issued fails `not presented`. An agterm too old for it opens nothing and fails, printing
-`the running app is too old for agent questions` without `--json`.
+token this host never issued fails `not presented`.
 
 Supply one to six buttons with unique ids and nonempty labels; a question with a field or a list may omit
 them. A token without `=` is both id and label;
@@ -2934,8 +2932,7 @@ three-second undo. It refuses a daemon already gone, one zmx could not read (for
 live daemon's socket and leave it running unreachable), and a session inside its undo window. Killing the
 daemon of the pane you are typing in can kill the calling `agtermctl` before it reads the reply.
 `--pane-id TOKEN` pins the kill to that pane (wire command `zmx.kill.pane`): it is refused, killing nothing, when
-the role now names another pane, and an app too old for it refuses with
-`the running app is too old for a pinned pane kill`. On a session attached from another host the kill runs on that
+the role now names another pane. On a session attached from another host the kill runs on that
 host, pinned to its pane.
 
 `agtermctl zmx reset --force` — Agterm ▸ Reset Live Sessions… without the dialog. A live session created
