@@ -65,21 +65,26 @@ priv const MI_PICK_HIDDEN: str = "remote-hidden:"
 
 priv fn mi_of(app: BtApp, wi: u64) -> Option<TrMirror> { app.wins[wi].model.tree.mirror.clone() }
 
-/// The request with its target and `more` in place of what it named; `drop` lists the arguments left out.
-priv fn mi_line(cmd: str, target: str, args: std.json.DocNode, drop: str, more: [(str, str)], quiet: bool) -> str {
-    let whole: str = mn_request(cmd, target, more)
-    let out: str = whole[0u64..whole.len() - 2u64].clone()
-    let first: bool = more.is_empty()
-    let it: std.json.DocFields = args.fields()
-    while it.next(args) is .Some(f) {
-        let key: str = f.key_str()
-        if drop.contains(" ${key} ") || (quiet && key == "noSelect") || key.contains("\"") || key.contains("\\") { continue }
-        out.push("${if first { "" } else { "," }}\"${key}\":${f.value.encode()}")
-        first = false
-    }
-    if quiet { out.push("${if first { "" } else { "," }}\"noSelect\":true") }
-    out.push("}}")
-    out
+/// The request with its target, or the `targets` that take its place, and `more` instead of what it named; `drop` lists the
+/// arguments left out.
+priv fn mi_line(cmd: str, target: str, args: std.json.DocNode, drop: str, more: [(str, str)], quiet: bool, targets: [str] = []) -> str {
+    ca_object(|mut w| {
+        w.field_str("cmd", cmd)
+        if !target.is_empty() { w.field_str("target", target) }
+        w.key("args")
+        w.begin_object()
+        if targets.len() > 0u64 { ms_write_strings(mut w, "targets", targets) }
+        for m in more { w.field_str(m.0, m.1) }
+        let it: std.json.DocFields = args.fields()
+        while it.next(args) is .Some(f) {
+            let key: str = f.key_str()
+            if drop.contains(" ${key} ") || (quiet && key == "noSelect") { continue }
+            w.key(key)
+            ca_raw(mut w, f.value.encode())
+        }
+        if quiet { w.field_bool("noSelect", true) }
+        w.end_object()
+    })
 }
 
 /// A request on its way to the host of window `wi`.
@@ -170,17 +175,8 @@ priv fn mi_route(app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNo
     }
     let aim: str = ""
     if ids.len() == 1u64 { aim = ids[0u64].clone() } else if on_window && !clears && target is .Some(t) { aim = t.clone() }
-    let line: str = mi_line(cmd, aim, args, drop, more.view_of(), makes || beside)
-    if ids.len() > 1u64 {
-        let list: std.json.Writer = std.json.Writer.new()
-        list.begin_object()
-        ms_write_strings(mut list, "targets", ids.view_of())
-        list.end_object()
-        let all: str = std.json.Writer.finish(move list)
-        let cut: u64 = line.find("\"args\":{") ?? 0u64
-        let rest: str = line[cut + 8u64..line.len()].clone()
-        line = "${line[0u64..cut + 8u64]}${all[1u64..all.len() - 1u64]}${if rest.starts_with("}") { "" } else { "," }}${rest}"
-    }
+    let several: Vec<str> = if ids.len() > 1u64 { ids.clone() } else { Vec.new<str>() }
+    let line: str = mi_line(cmd, aim, args, drop, more.view_of(), makes || beside, several.view_of())
     .Some(.Ok(MiSend { wi, ids: move ids, aim, makes, line }))
 }
 
@@ -308,10 +304,10 @@ priv fn mi_target(app: BtApp, wi: u64, args: std.json.DocNode) -> str {
     app.wins[wi].model.tree.active_workspace.clone()
 }
 
-/// The rows a request brought into its window: those its answer names, and those of the close it took back.
-priv fn mi_made(job: RmJob) -> Vec<str> {
+/// The rows a request brought into its window: those its answer `reply` names, and those of the close it took back.
+priv fn mi_made(job: RmJob, reply: str) -> Vec<str> {
     let out: Vec<str> = job.rows.clone()
-    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(job.reply)
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(reply)
     let .Ok(doc) = move parsed else { return out }
     // Of a session that got a new one over it, that one is new.
     if ca_str(doc.root(), if job.converts { "parent" } else { "id" }) is .Some(id) { out.push(id) }
@@ -355,10 +351,8 @@ priv fn mi_places(m: TrMirror, window: std.json.DocNode, old: [TrWorkspace]) -> 
         let .Some(w) = list.at(i) else { continue }
         let id: str = ca_str(w, "id") ?? ""
         if id.is_empty() || m.workspaces.contains(id) { continue }
-        let place: TrWorkspace = TrWorkspace {
-            id: id.clone(), name: rn_clean(ca_str(w, "name") ?? ""), collapsed: false, focused: false,
-            tint: ca_str(w, "tint") ?? "", tint_on: (ca_u64(w, "tintOn") ?? 1u64).to_u8(), root: ca_bool(w, "root"),
-        }
+        let (tint, tint_on): (str, u8) = rm_tint(w)
+        let place: TrWorkspace = TrWorkspace { id: id.clone(), name: rm_name(w, "name"), collapsed: false, focused: false, tint, tint_on, root: ca_bool(w, "root") }
         for o in old { if o.id == id { place.collapsed = o.collapsed; place.focused = o.focused } }
         if place.root { out.push(move place) } else { named.push(move place) }
     }
@@ -366,9 +360,9 @@ priv fn mi_places(m: TrMirror, window: std.json.DocNode, old: [TrWorkspace]) -> 
     out
 }
 
-/// Opens a window on `job.session`, an id or its beginning, or on the host's only one.
+/// Opens a window on `window`, an id or its beginning, or on the host's only one.
 priv fn mi_open(
-    mut app: BtApp, job: RmJob, remote: std.json.DocNode, mux: view BtMux, now_ns: u64,
+    mut app: BtApp, job: RmJob, window: str, remote: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtHost } {
     let .Some(all) = remote.get("windows") else { return .Fail("${job.host} runs an older agterm-blood") }
     let hits: Vec<u64> = Vec.new<u64>()
@@ -378,9 +372,9 @@ priv fn mi_open(
         let id: str = ca_str(w, "id") ?? ""
         let name: str = rm_line(w, "name")
         names.push((id.clone(), if name.is_empty() { id.clone() } else { name }, ""))
-        if id.starts_with(tr_lower(job.session)) { hits.push(i) }
+        if id.starts_with(tr_lower(window)) { hits.push(i) }
     }
-    if hits.is_empty() { return .Fail(if job.session.is_empty() { "${job.host} has no open window" } else { "${job.host} has no window ${job.session}" }) }
+    if hits.is_empty() { return .Fail(if window.is_empty() { "${job.host} has no open window" } else { "${job.host} has no window ${window}" }) }
     if hits.len() > 1u64 {
         if job.conn == 0u64 { return rm_offer(mut app, job.win_id, "${MI_PICK}${job.host}", "Window of ${job.host}", names.view_of(), mux, now_ns) }
         let said: str = ""
@@ -428,7 +422,7 @@ priv fn mi_recent(remote: std.json.DocNode) -> Vec<TrClosed> {
     let out: Vec<TrClosed> = Vec.new<TrClosed>()
     let .Some(list) = remote.get("recent") else { return out }
     for i in 0..std.num.min(list.len(), RC_KEPT) {
-        if list.at(i) is .Some(r) && ca_str(r, "id") is .Some(id) { out.push(TrClosed { id, title: ca_str(r, "title") ?? "", place: ca_str(r, "subtitle") ?? "", workspace: ca_str(r, "kind") == .Some("workspace") }) }
+        if list.at(i) is .Some(r) && ca_str(r, "id") is .Some(id) { out.push(TrClosed { id, title: rm_name(r, "title"), place: rm_name(r, "subtitle"), workspace: ca_str(r, "kind") == .Some("workspace") }) }
     }
     out
 }
@@ -513,7 +507,8 @@ priv fn mi_sync(
         if tr_find_session(app.wins[wi].model.tree, id) is .None && rm_open(mut app, wi, m.host, e, id, parent, place) is .Err(_) { continue }
         order.push(id.clone())
         let .Some(si) = tr_find_session(app.wins[wi].model.tree, id) else { continue }
-        let (tint, on, flagged, name): (str, u8, bool, str) = (ca_str(e, "tint") ?? "", (ca_u64(e, "tintOn") ?? 1u64).to_u8(), ca_bool(e, "flagged"), rn_clean(ca_str(e, "name") ?? ""))
+        let (tint, on): (str, u8) = rm_tint(e)
+        let (flagged, name): (bool, str) = (ca_bool(e, "flagged"), rm_name(e, "name"))
         let same: bool = {
             let s: view TrSession = app.wins[wi].model.tree.sessions[si]
             s.workspace == place && s.parent == parent && s.flagged == flagged && s.tint == tint && s.tint_on == on && s.name == name
@@ -538,7 +533,7 @@ priv fn mi_still(mut agent: BtAgent, hidden: [str], list: std.json.DocNode) -> V
     for i in 0..list.len() {
         let .Some(e) = list.at(i) else { continue }
         let id: str = ca_str(e, "id") ?? ""
-        for h in hidden { if h == id { out.push(id.clone()); mi_name(mut agent, id, ca_str(e, "name") ?? "") } }
+        for h in hidden { if h == id { out.push(id.clone()); mi_name(mut agent, id, rm_name(e, "name")) } }
     }
     out
 }
@@ -591,7 +586,7 @@ priv fn mi_command(
         if app.serving { return .Fail("window.remote.open: this host has no windows") }
         let win_id: u64 = match ca_window(app, .None) { .Ok(id) => id, .Err(e) => return .Fail(e.clone()) }
         fw_pages(mut app, now_ns)
-        let job: RmJob = rm_job(mut app.agent, .Open, win_id, host, ca_str(args, "originWindow") ?? "")
+        let job: RmJob = rm_job(mut app.agent, .Open { window: ca_str(args, "originWindow") ?? "" }, win_id, host, "")
         job.paged_ns = wv_used(app)
         return rm_send(mut app.agent, move job, RM_LIST)
     }
@@ -603,7 +598,7 @@ priv fn mi_command(
     let .Some(m) = mi_of(app, wi) else { return .Fail("${cmd}: not a remote window") }
     let uuid: str = app.wins[wi].model.uuid.clone()
     match cmd {
-        "window.remote.dismiss" => .Result("{\"text\":\"${mk_keep(mut app.wins[wi].model, |_| false)} dismissed\"}"),
+        "window.remote.dismiss" => ca_one("text", "${mk_keep(mut app.wins[wi].model, |_| false)} dismissed"),
         "window.remote.reconnect" => {
             if mi_up(app.wins[wi].model.tree) { return .Id(uuid) }
             rh_try_now(mut app, m.host, mux, now_ns)
@@ -632,8 +627,7 @@ priv fn mi_command(
             if places { let _ = m.workspaces.try_remove(at) } else { let _ = m.sessions.try_remove(at) }
             app.wins[wi].model.tree.mirror = .Some(move m)
             tr_touch(mut app.wins[wi].model.tree)
-            let job: RmJob = rm_job(mut app.agent, .Shown, win_id, (mi_of(app, wi) ?? TrMirror { host: "", window: "" }).host, if places { "" } else { id.clone() })
-            job.reply = "{\"id\":\"${id}\"}"
+            let job: RmJob = rm_job(mut app.agent, .Shown { made: if places { "" } else { id.clone() }, reply: ca_texts([("id", id.clone())]) }, win_id, (mi_of(app, wi) ?? TrMirror { host: "", window: "" }).host, "")
             job.paged_ns = app.wins[wi].model.follow.paged_ns
             rm_send(mut app.agent, move job, RM_LIST)
         }
@@ -693,7 +687,7 @@ priv fn mi_detach(
     tr_touch(mut app.wins[wi].model.tree)
     let win_id: u64 = app.wins[wi].model.win_id
     mi_drop(mut app, win_id, keep.view_of(), mux, now_ns)
-    if ids.len() == 1u64 { .Id(ids[0u64].clone()) } else { .Result("{\"affected\":${hidden}}") }
+    if ids.len() == 1u64 { .Id(ids[0u64].clone()) } else { .Result(ca_object(|mut w| w.field_u64("affected", hidden))) }
 }
 
 priv fn mi_node(mut w: std.json.Writer, win: BtWinModel, agent: BtAgent) {
