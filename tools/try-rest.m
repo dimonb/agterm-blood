@@ -39,7 +39,7 @@ static void disturb(unsigned seed) {
     }
 }
 
-/// Without `others` nothing but the output ends a rest, so a lost wake is a rest that lasts to its end. The others would cover it up,
+/// Without `others` nothing but the output ends a rest, so a lost wake is a rest that ends by time. The others would cover it up,
 /// and are there for what they may not lose themselves.
 static bool try_for(double seconds, bool others) {
     dispatch_group_t all = dispatch_group_create();
@@ -60,10 +60,11 @@ static bool try_for(double seconds, bool others) {
     g_over = true;
     dispatch_group_wait(all, DISPATCH_TIME_FOREVER);
     while (agb_rest(0) != 1) {}
-    printf("%s: %ld wakes, %ld rests ended by output alone, %ld by something else; ", others ? "with others" : "output alone", (long)g_said, ended[2], ended[0]);
-    if (others) printf("%ld hid something else, %ld inner loops stopped\n", hidden, (long)g_inner);
-    else printf("%ld wakes lost\n", ended[1]);
-    return taken > 1000 && ended[2] > taken / 4 && ended[1] == 0 && hidden == 0 && g_inner == 0;
+    printf("%s: %ld wakes, %ld taken after a rest; rests ended by output alone %ld, by something else %ld, by time %ld", others ? "with others" : "output alone",
+           (long)g_said, taken, ended[2], ended[0], ended[1]);
+    if (others) printf("; %ld hid something else, %ld inner loops stopped", hidden, (long)g_inner);
+    printf("\n");
+    return taken > 1000 && ended[2] > 1000 && ended[1] == 0 && hidden == 0 && g_inner == 0;
 }
 
 int main(void) {
