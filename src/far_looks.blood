@@ -1,0 +1,223 @@
+/// What a session attached from another Mac shows of that Mac besides its shells: how its status looks, the info line, the HUD
+/// and progress bars. `zmx.tree` carries it.
+namespace bterm
+
+/// A HUD's text from another Mac is no longer than this.
+priv const EC_TEXT_MAX: u64 = 4_096u64
+
+priv const EC_LINES_MAX: u64 = 24u64
+priv const EC_INFO_MAX: u64 = 512u64
+
+/// Text from outside, line by line without control characters.
+priv fn ec_text(raw: str) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    for line in ch_truncate_utf8(raw, EC_TEXT_MAX).split("\n") { if lines.len() < EC_LINES_MAX { lines.push(dm_sanitize_line_bounded(line, EC_TEXT_MAX, false)) } }
+    std.text.join(lines, "\n")
+}
+
+/// Markdown from outside, with its lines and tabs.
+priv fn ec_markdown(raw: str) -> str {
+    let out: str = ""
+    for c in ch_truncate_utf8(raw, HU_TEXT_MAX).chars() {
+        if dm_is_bidi_control(c) { continue }
+        if dm_is_line_control(c) && c != 0x0Au32 && c != 0x09u32 { out.push(" ") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn ec_hud_node(mut w: std.json.Writer, s: TrSession, h: TrHud) {
+    w.field_str("message", h.message)
+    if !h.detail.is_empty() { w.field_str("detail", h.detail) }
+    w.field_str("spinner", if h.spinner.is_empty() { "none" } else { h.spinner.clone() })
+    if !h.background.is_empty() { w.field_str("backgroundColor", h.background) }
+    if !h.ink.is_empty() { w.field_str("textColor", h.ink) }
+    w.field_str("position", TR_HUD_POSITIONS[h.position])
+    if !tr_hud_side(s, h).is_empty() { w.field_str("pane", tr_hud_side(s, h)) }
+    w.field_f64("hideAfter", h.hide_after)
+    w.field_bool("markdown", h.markdown)
+    if h.font_size is .Some(pt) { w.field_f64("fontSize", pt) }
+    w.field_bool("sticky", h.sticky)
+    w.field_bool("frame", h.frame)
+}
+
+priv fn ec_bar_word(state: vt.ProgressState) -> str {
+    match state { .Error => "error", .Paused => "pause", .Indeterminate => "indeterminate", _ => "set" }
+}
+
+priv fn ec_bar_node(mut w: std.json.Writer, p: PaneProgress) {
+    w.field_str("state", ec_bar_word(p.state))
+    if p.progress is .Some(n) { w.field_u64("percent", n.to_u64()) }
+}
+
+/// The part of a session's `zmx.tree` entry that this file reads on the other side, but for the panes.
+priv fn ec_entry(mut w: std.json.Writer, s: TrSession) {
+    if !(s.mark.status is .Idle) {
+        if s.mark.blink { w.field_bool("statusBlink", true) }
+        if s.mark.color is .Some(c) { w.field_str("statusColor", sb_hex(c)) }
+        if s.mark.shape is .Some(k) { w.field_str("statusShape", TR_SHAPES[k].0) }
+    }
+    if !s.info.is_empty() {
+        w.field_str("info", s.info)
+        if s.info_md { w.field_bool("infoMarkdown", true) }
+        if s.info_after > 0.0f64 { w.field_f64("infoHideAfter", s.info_after) }
+    }
+    if s.hud is .Some(h) {
+        w.key("hud")
+        w.begin_object()
+        ec_hud_node(mut w, s, h)
+        // As asked for: the other Mac measures the text in its own window.
+        if hu_asked(h) > 0u64 { w.field_u64("sizePercent", hu_asked(h)) }
+        // The same pane can stand on the other side on another Mac.
+        if h.pane is .Some(p) && tr_pane_at(s, p) is .Some(k) { w.field_str("daemon", kp_name(s.panes[k].id)) }
+        // By the clock of this Mac, which goes along as `now`. It also tells a HUD from the same one put up again.
+        if h.until_ns > 0u64 { w.field_u64("until", h.until_ns) }
+        w.end_object()
+    }
+}
+
+/// The status of an entry, as a mark that names no pane here.
+priv fn ec_mark(e: std.json.DocNode) -> TrMark {
+    let status: TrStatus = tr_status_parse(ca_str(e, "status") ?? "idle") ?? .Idle
+    if status is .Idle { return TrMark {} }
+    TrMark { status, blink: ca_bool(e, "statusBlink"), auto_reset: ca_bool(e, "statusAutoReset"), color: sb_parse_hex(ca_str(e, "statusColor") ?? ""), shape: tr_shape_parse(ca_str(e, "statusShape") ?? "") }
+}
+
+priv fn ec_color(h: std.json.DocNode, key: str) -> str {
+    let c: str = ca_str(h, key) ?? ""
+    if bk_is_color(c) { c } else { "" }
+}
+
+/// The HUD of an entry. `clock` is the time there, by which it says when it goes; from then on this Mac counts alone.
+priv fn ec_parse_hud(h: std.json.DocNode, clock: u64, now_ns: u64) -> Option<TrHud> {
+    let markdown: bool = ca_bool(h, "markdown")
+    let message: str = if markdown { ec_markdown(ca_str(h, "message") ?? "") } else { ec_text(ca_str(h, "message") ?? "") }
+    let hide: f64 = ca_f64(h, "hideAfter") ?? 0.0f64
+    if message.trim().is_empty() || !(hide >= 0.0f64 && hide <= 86_400.0f64) { return .None }
+    let place: u64 = 4u64
+    for i in 0..TR_HUD_POSITIONS.len() { if ca_str(h, "position") == .Some(TR_HUD_POSITIONS[i].clone()) { place = i } }
+    let left: u64 = 0u64
+    if hide > 0.0f64 {
+        left = std.num.min((ca_u64(h, "until") ?? 0u64).saturating_sub(clock), (hide * 1_000.0f64).to_u64() * 1_000_000u64)
+        if left == 0u64 { return .None }
+    }
+    // A width no script can ask for is none.
+    let percent: u64 = ca_u64(h, "sizePercent") ?? 0u64
+    if percent > 100u64 { percent = 0u64 }
+    let font: Option<f64> = .None
+    if ca_f64(h, "fontSize") is .Some(pt) && pt >= 6.0f64 && pt <= 72.0f64 { font = .Some(pt) }
+    .Some(TrHud {
+        message, detail: ec_text(ca_str(h, "detail") ?? ""), position: place, background: ec_color(h, "backgroundColor"), ink: ec_color(h, "textColor"),
+        spinner: if hs_style(ca_str(h, "spinner") ?? "") is .Some(k) { k.name.clone() } else { "" }, hide_after: hide, until_ns: if left > 0u64 { now_ns + left } else { 0u64 }, far: true,
+        markdown, size_percent: percent, font_size: font, sticky: ca_bool(h, "sticky"),
+        frame: match h.get("frame") { .Some(n) => n.as_bool() ?? true, .None => true },
+    })
+}
+
+/// Shows the host's HUD on its row, or takes it down. One of this Mac, and an overlay, are left alone.
+priv fn ec_hud(mut m: BtWinModel, si: u64, mut far: TrFar, e: std.json.DocNode, clock: u64, now_ns: u64) -> bool {
+    let said: str = match e.get("hud") { .Some(h) => h.encode(), .None => "" }
+    if said == far.hud { return false }
+    far.hud = said
+    let (own, mine): (bool, bool) = match m.tree.sessions[si].hud { .Some(h) => (!h.far, h.far), .None => (false, false) }
+    if own { return false }
+    let next: Option<TrHud> = if e.get("hud") is .Some(h) && tr_cover_of(m.tree.sessions[si], .Overlay) is .None { ec_parse_hud(h, clock, now_ns) } else { .None }
+    let changed: bool = mine || next is .Some(_)
+    if next is .Some(n) {
+        // Over the whole session when that pane is not on screen here.
+        let put: TrHud = n.clone()
+        let daemon: str = match e.get("hud") { .Some(h) => ca_str(h, "daemon") ?? "", .None => "" }
+        let s: view TrSession = m.tree.sessions[si]
+        for p in s.panes { if !daemon.is_empty() && p.far == daemon && tr_pane_shown(m.ws, s, p.pane) { put.pane = .Some(p.pane) } }
+        // An update there does not change the size here either.
+        put.font_pt = match m.tree.sessions[si].hud { .Some(h) if h.far && h.font_size == put.font_size => h.font_pt, _ => hu_points(m, si, put.font_size) }
+        next = .Some(put)
+    }
+    m.tree.sessions[si].hud = move next
+    changed
+}
+
+/// A HUD gives way to the program or page that opens in its place, and is handed over in case that fails.
+priv fn ec_yield(mut s: TrSession) -> Option<TrHud> { std.mem.replace(mut s.hud, .None) }
+
+/// Takes the host's info line. One set here hides it.
+priv fn ec_info(mut far: TrFar, e: std.json.DocNode) -> bool {
+    let line: str = dm_sanitize_line_bounded(ca_str(e, "info") ?? "", EC_INFO_MAX, true)
+    let after: f64 = ca_f64(e, "infoHideAfter") ?? 0.0f64
+    if !(after >= 0.0f64 && after <= 86_400.0f64) { after = 0.0f64 }
+    let marked: bool = ca_bool(e, "infoMarkdown")
+    if line == far.info && after == far.info_after && marked == far.info_md { return false }
+    far.info = line
+    far.info_md = marked
+    far.info_after = after
+    true
+}
+
+priv fn ec_parse_bar(p: std.json.DocNode) -> Option<PaneProgress> {
+    let .Some(bar) = p.get("progress") else { return .None }
+    let state: vt.ProgressState = match ca_str(bar, "state") ?? "" { "set" => .Normal, "pause" => .Paused, "error" => .Error, "indeterminate" => .Indeterminate, _ => return .None }
+    apply_progress(state, match ca_u64(bar, "percent") { .Some(n) => .Some(std.num.min(n, 100u64).to_u8()), .None => .None })
+}
+
+/// Shows the progress bars of the host's panes. The last word counts, the host's or one set on the pane here.
+priv fn ec_bars(mut m: BtWinModel, si: u64, panes: std.json.DocNode) {
+    for k in 0..panes.len() {
+        let .Some(p) = panes.at(k) else { continue }
+        let daemon: str = ca_str(p, "daemon") ?? ""
+        let bar: Option<PaneProgress> = ec_parse_bar(p)
+        for i in 0..m.tree.sessions[si].panes.len() {
+            if daemon.is_empty() || m.tree.sessions[si].panes[i].far != daemon || m.tree.sessions[si].panes[i].bar_said == bar { continue }
+            m.tree.sessions[si].panes[i].bar_said = bar
+            m.tree.sessions[si].panes[i].bar = bar
+            if bt_find_pane_idx(m.panes.view_of(), m.tree.sessions[si].panes[i].pane) is .Some(pi) {
+                m.panes[pi].progress = .None
+                m.panes[pi].progress_until_ns = 0u64
+            }
+            m.dirty = true
+        }
+    }
+}
+
+/// Notes the id of each of the host's panes, and how many messages wait for it.
+priv fn ec_mail(mut s: TrSession, panes: std.json.DocNode) {
+    for k in 0..panes.len() {
+        let .Some(p) = panes.at(k) else { continue }
+        let daemon: str = ca_str(p, "daemon") ?? ""
+        if daemon.is_empty() { continue }
+        for i in 0..s.panes.len() { if s.panes[i].far == daemon { s.panes[i].mail = ca_u64(p, "pendingMessages") ?? 0u64; s.panes[i].there = match ca_str(p, "id") { .Some(id) if ms_is_uuid(id) => id.clone(), _ => "" } } }
+    }
+}
+
+/// A bar set or taken away in the pane here, which the host's gives way to.
+priv fn ec_drop_bar(mut t: TrTree, pane: PaneId) {
+    if tr_find_pane(t, pane) is .Some((si, k)) { t.sessions[si].panes[k].bar = .None }
+}
+
+/// The host's bar for a pane of the row, which shows while the pane has none here.
+priv fn ec_pane_bar(s: TrSession, pane: PaneId) -> Option<PaneProgress> {
+    match tr_pane_at(s, pane) { .Some(k) => s.panes[k].bar, .None => .None }
+}
+
+/// The bar of a terminal of the session: its own, else the host's.
+priv fn ec_bar(m: BtWinModel, s: TrSession, pane: PaneId) -> Option<PaneProgress> {
+    if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) && m.panes[pi].progress is .Some(own) { return .Some(own) }
+    ec_pane_bar(s, pane)
+}
+
+/// The host is out of reach or has the session no more, so nobody can vouch for what it said. The next report says it anew.
+priv fn ec_withdraw(mut m: BtWinModel, si: u64, mut far: TrFar) {
+    if m.tree.sessions[si].hud is .Some(h) && h.far { m.tree.sessions[si].hud = .None }
+    for k in 0..m.tree.sessions[si].panes.len() {
+        m.tree.sessions[si].panes[k].bar = .None
+        m.tree.sessions[si].panes[k].bar_said = .None
+        m.tree.sessions[si].panes[k].mail = 0u64
+    }
+    far.hud = ""
+    far.info = ""
+    far.info_md = false
+    far.info_after = 0.0f64
+    far.layout = ""
+    far.asked = false
+    // What the user asked of its scratch terminal has no claim any more, see `og_scratch_turns`. No page is used at that time.
+    far.paged_ns = std.u64.MAX
+    m.dirty = true
+}
