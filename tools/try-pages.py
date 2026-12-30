@@ -601,6 +601,15 @@ def a_diff_shows_one_file_at_a_time(open):
 
 
 @case
+def a_name_that_turns_text_around_is_spelled_out(open):
+    p = diff(open, ("a.c", 9, [5]), ("x\u202ey.c", 9, [4]))
+    p.key("Tab")
+    same("the list", [t.split()[1] for t in p.text(".agv-row")], ["a.c", "x\\u{202e}y.c"])
+    p.key("Escape")
+    same("opened as it is shown", p.js("V.go('x\\\\u{202e}y.c')")["text"], "2 of 2: x\u202ey.c")
+
+
+@case
 def a_diff_leaves_out_what_did_not_change(open):
     p = diff(open, ("a.c", 40, [10]))
     same("all lines", (len(p.js(SHOWN)), p.js(STRIPS)), (41, []))
@@ -667,6 +676,13 @@ def going_to_another_file_saves_the_open_note(open):
     p.key("m")
     p.click(".agv-row:nth-of-type(2)")
     same("its file and change", (p.js(FILE), p.js("V.cur")), ("b.c", 2))
+    p.key("K")
+    # A page that comes back with a note open shows that one.
+    p.key("J")
+    p.click(at_row("b.c 7"))
+    p.js("D.start(true, '', 0)()")
+    same("the open note", (p.js(FILE), p.editor() is not None), ("b.c", True))
+    p.key("Escape")
     p.key("K")
     # Refused text stays, and so does the file.
     p.click(at_row("a.c 7"))
