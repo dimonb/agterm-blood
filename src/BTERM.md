@@ -58,6 +58,8 @@ blood build --dev bterm.main -o /tmp/bterm
 | `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and the import from Ghostty |
 | `redact.blood` | `dm_` | Stdio helpers and URL redaction for logs |
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
+| `actions.blood` | `ac_` | One row per action: where it works, what its key does over a sheet, whether it repeats, what it changes, and the request behind it |
+| `request.blood` | `rq` / `mn_` / `sl_` | The control requests that the app writes for itself |
 | `transport.blood` | `dm_` / `bt_` | Local PTY launch, `OSC 7` CWD decoding, and shell-integration setup |
 | `win_model.blood` | `bt_` / `Bt` | What a window shows (`BtWinModel`) and the messages it sends (`BtMsg`) |
 | `draw.blood` | `ch_` | Drawing helpers: colors, fills, text styles, symbols, sheets, buttons |
