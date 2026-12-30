@@ -9,7 +9,7 @@ priv const CT_WAKER_TOKEN: u64 = 2u64
 priv const CT_CONN_TOKEN_BASE: u64 = 16u64
 /// agterm's own request cap.
 priv const CT_MAX_REQUEST: u64 = 1_048_576u64
-/// How many are served at once. The next ones wait in the listener's backlog, which is as long as macOS allows.
+/// How many are served at once, beside those that are held, see `bt_ctl_hold`. The next ones wait in the listener's backlog, which is as long as macOS allows.
 priv const CT_MAX_CONNS: u64 = 64u64
 priv const CT_BACKLOG: i32 = 128i32
 /// A peer that has not sent a whole request by then is told so, and one that has not read its reply is dropped.
@@ -37,6 +37,8 @@ priv struct CtShared {
     priv listener_init: Option<std.os.Fd>,
     priv requests: Vec<CtRequest>,
     priv replies: Vec<CtReply>,
+    /// The connections in no other's way, until they are closed.
+    priv held: Vec<u64>,
     priv shutdown: bool,
 }
 
@@ -129,6 +131,7 @@ priv fn ct_new_shared(move poller: std.sys.Poller, move listener: std.os.Fd) -> 
         listener_init: .Some(move listener),
         requests: Vec.new<CtRequest>(),
         replies: Vec.new<CtReply>(),
+        held: Vec.new<u64>(),
         shutdown: false,
     })
     std.sync.Shared.new_mutex<Vec<CtShared>>(move boxed)
@@ -170,6 +173,23 @@ priv fn bt_ctl_reply(ctl: view BtCtl, conn: u64, move line: str) {
             stb[0u64].replies.push(CtReply { conn, line: move line })
         })
         std.sys.Waker.wake(waker)
+    }
+}
+
+/// The answer for `conn` can take long to come, for it depends on a page. From now on it takes no place from the others: however many
+/// such callers wait, the next request is read.
+priv fn bt_ctl_hold(ctl: view BtCtl, conn: u64) {
+    if ctl is .Active { shared, waker } {
+        std.sync.Shared.with_mutex<Vec<CtShared>, ()>(shared, |mut stb: Vec<CtShared>| { stb[0u64].held.push(conn) })
+        std.sys.Waker.wake(waker)
+    }
+}
+
+/// How many are held. One counts until its answer is written or its client is given up.
+priv fn bt_ctl_held(ctl: view BtCtl) -> u64 {
+    match ctl {
+        .None => 0u64,
+        .Active { shared, .. } => std.sync.Shared.with_mutex<Vec<CtShared>, u64>(shared, |mut stb: Vec<CtShared>| -> u64 { stb[0u64].held.len() }),
     }
 }
 
@@ -241,10 +261,12 @@ priv fn ct_drop_conn(mut conns: Vec<CtConn>, mut poller: std.sys.Poller, i: u64)
     }
 }
 
+/// Returns whether to look again as soon as one more comes. Without a descriptor left for it, one that waits would have the
+/// server look at it again and again.
 priv fn ct_accept_all(
-    listener: std.os.Fd, mut conns: Vec<CtConn>, mut next_id: u64, now_ns: u64,
-) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    while conns.len() < CT_MAX_CONNS {
+    listener: std.os.Fd, mut conns: Vec<CtConn>, most: u64, mut next_id: u64, now_ns: u64,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    while conns.len() < most {
         let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
         match move got {
             .Ok(fd) => {
@@ -260,9 +282,10 @@ priv fn ct_accept_all(
                 })
                 next_id += 1u64
             }
-            .Err(_) => return,
+            .Err(e) => return e.kind == .WouldBlock,
         }
     }
+    true
 }
 
 priv fn ct_wake_ui(mux: view BtMuxHub) needs { DmHostPostSys } {
@@ -298,8 +321,10 @@ priv fn bt_ctl_worker_main(
     let reported: bool = false
     loop {
         let stop: bool = false
+        let most: u64 = CT_MAX_CONNS
         let replies: Vec<CtReply> = std.sync.Shared.with_mutex<Vec<CtShared>, Vec<CtReply>>(shared, |mut stb: Vec<CtShared>| -> Vec<CtReply> {
             stop = stb[0u64].shutdown
+            most += stb[0u64].held.len()
             std.mem.replace(mut stb[0u64].replies, Vec.new<CtReply>())
         })
         let now_ns: u64 = std.sys.Clock.now()
@@ -311,8 +336,9 @@ priv fn bt_ctl_worker_main(
                 }
             }
         }
-        if !stop { ct_accept_all(listener, mut conns, mut next_id, now_ns) }
+        let open: bool = stop || ct_accept_all(listener, mut conns, most, mut next_id, now_ns)
         let asks: Vec<CtRequest> = Vec.new<CtRequest>()
+        let closed: Vec<u64> = Vec.new<u64>()
         let i: u64 = 0u64
         while i < conns.len() {
             let done: bool = false
@@ -337,6 +363,7 @@ priv fn bt_ctl_worker_main(
             if conns[i].has_reply && ct_flush(mut conns[i]) { done = true }
             if conns[i].has_reply && dm_elapsed_ns(conns[i].since_ns, now_ns) > CT_STALL_NS { done = true }
             if done {
+                closed.push(conns[i].id)
                 ct_drop_conn(mut conns, mut poller, i)
                 continue
             }
@@ -348,6 +375,12 @@ priv fn bt_ctl_worker_main(
             i += 1u64
         }
         if stop { break }
+        if !closed.is_empty() {
+            std.sync.Shared.with_mutex<Vec<CtShared>, ()>(shared, |mut stb: Vec<CtShared>| {
+                stb[0u64].held.retain(|id| !closed.contains(id))
+                most = CT_MAX_CONNS + stb[0u64].held.len()
+            })
+        }
         if asks.len() > 0u64 {
             std.sync.Shared.with_mutex<Vec<CtShared>, ()>(shared, |mut stb: Vec<CtShared>| {
                 for a in asks { stb[0u64].requests.push(a.clone()) }
@@ -355,9 +388,9 @@ priv fn bt_ctl_worker_main(
             ct_wake_ui(mux)
         }
         // A full house leaves the next ones in the backlog, and is not told of them until there is room.
-        let room: u8 = if conns.len() < CT_MAX_CONNS { 1u8 } else { 0u8 }
+        let room: u8 = if open && conns.len() < most { 1u8 } else { 0u8 }
         let _ = dm_sync_pty_watch_token(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: CT_LISTENER_TOKEN }, room, mut listen_watch)
-        let timeout_ns: Option<u64> = if conns.len() > 0u64 { .Some(1_000_000_000u64) } else { .None }
+        let timeout_ns: Option<u64> = if conns.len() > 0u64 || !open { .Some(1_000_000_000u64) } else { .None }
         if !dm_poll_wait(mut poller, mut events, timeout_ns, mut reported) { dm_sleep_backoff_ms(20u64) }
     }
     for c in move conns {

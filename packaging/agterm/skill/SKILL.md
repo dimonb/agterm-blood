@@ -3,7 +3,7 @@ name: agterm
 description: >
   Drive agterm via agtermctl:
   manage/move/snooze sessions, companions, workspaces, top-level sessions; checked close; split panes; toggle scratch; run/hide/show overlays;
-  read exit status; show HTML/file drops, URLs/dev servers in overlays/page rows, read page HTML;
+  read exit status; show HTML/file drops, URLs/dev servers in overlays/page rows, find/read/call pages;
   post a HUD/caption/notification/sidebar activity line/progress bar/HTML panel; message panes; show a picker/question/input dialog; get a text or markdown file reviewed; show images/markdown/code/JSONL/PDF; type
   into a pane by id or a page/question field, restart a pane, copy selection, set clipboard, paste files/images, search scrollback; manage windows/font size/
   theme; reload/edit keymap/event hooks/agterm-scoped ghostty config; run a custom command/file renderer; read
@@ -57,8 +57,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   action is accepted, and refuses one that is dimmed, or any while a dialog or a menu is open. An open palette dims most
 >   actions, but not those for the palettes and the lists of sessions and workspaces, and `close_session` then closes the
 >   palette only. A command with a target is the
->   better one when the session must stay the same. There is no `open_files`, and `call` takes no functions of a page
->   (`PAGE_UUID:group.method`), no arguments of the catalog, and none of the streaming commands.
+>   better one when the session must stay the same. There is no `open_files`, and `call` takes no arguments
+>   of the catalog and none of the streaming commands.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
 >   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
@@ -1288,6 +1288,11 @@ A button outside a form needs `type="button"`.
 - Rows written into the file are a snapshot. For a live list open the page with `--js` and call
   `agterm.request(cmd, {target, args})`, which returns a promise with the reply: build rows from
   `agterm.request('tree')` and redraw on a Refresh button.
+- To change an open page without a reload (add an answer beside a half-written comment), open it with `--html --js`,
+  register functions in it with `await agterm.expose("comments", {reply({text}) { ... }})`, and once the page has loaded and
+  registered them run one with `agtermctl call "${page}:comments.reply" --args JSON`, `page` being the full
+  `result.pageID` from open. For a page you did not open, find the ID by `htmlOverlays[].methods` in each open window's
+  `tree --json`, and ask the user when several match. Local file pages of a session only. Error codes and when a retry can repeat work: "Call a file page" in reference.md.
 - A page that should take files dropped or pasted on it (an inbox, an attachment picker) opens with
   `--js --accept-files`. agterm turns each drop or paste of files, or of an image offered alone, into paths,
   like a pane paste, and fires `agterm:files` on `window` with `{paths, kind: "drop"|"paste", x?, y?}`

@@ -151,6 +151,16 @@ enum : uint64_t {
     NV_MOST_ASKED = 65536,
 };
 
+/// The limits of `agterm.expose`, see `src/page_calls.blood`: the calls of a page that wait at once, the bytes of an answer and how
+/// deep it may lie, the methods that a page offers and the bytes of the name of one.
+enum : uint64_t {
+    NV_MOST_CALLS = 64,
+    NV_MOST_ANSWER = 1048576,
+    NV_MOST_DEPTH = 126,
+    NV_MOST_METHODS = 256,
+    NV_MOST_NAME = 200,
+};
+
 uint64_t agb_host_kind(const uint8_t *host, size_t len);
 
 /// Whether this is a test run without a visible window, which has to leave alone what is the user's. In posix.c.
@@ -161,7 +171,7 @@ uint64_t agb_hidden(void);
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
-@class NSColor, NSEvent, NSPasteboard, NSView, NSWindow, WKContentWorld, WKUserContentController, WKWebView;
+@class NSColor, NSEvent, NSPasteboard, NSView, NSWindow, WKContentWorld, WKScriptMessage, WKUserContentController, WKWebView;
 
 /// Puts an event in the queue of the window library.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -241,8 +251,20 @@ void agb_keep_picture(NSData *picture);
 /// The window of the library's that the events of a view are for, 0 for a view that draws no terminals.
 uint64_t agb_drops_host(NSView *view);
 
+// calls.m
+/// Whether what a page with these flags offers can be called.
+BOOL agb_calls_taken(uint64_t flags);
+/// The object, as a script, with what such a page has in `window.agterm` beside `request`.
+NSString *agb_calls_script(uint64_t flags);
+/// `text` with a mark in place of each half of a pair of surrogates: an event that has one is lost.
+NSString *agb_whole(NSString *text);
+/// What a page says it offers, as the event for the app. nil when it is refused, and `why`.
+NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why);
+
 // pages.m
 WKWebView *agb_page_web(uint64_t ident);
+/// Tells the app something about a page. NO when the page is closed.
+BOOL agb_page_tell(uint64_t ident, NSString *kind, NSDictionary *more);
 WKWebView *agb_page_over(NSWindow *w, NSPoint at);
 /// Runs a script in a page's main frame and waits up to 5 seconds for what it returns. nil when it failed, or when it was `late`,
 /// which may be NULL.
