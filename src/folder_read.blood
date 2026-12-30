@@ -3,13 +3,12 @@
 /// `src/folder_hub.blood` and never on the main one, and nothing of the app is in reach.
 ///
 /// Neither the folder nor what git says of it is trusted. A repository's own config can name programs that git would run while
-/// it lists or compares: `fg_git` and `fg_filters` switch all of them off, and the user's own filters with them unless that config
-/// is a plain one. What stays open is the time between the two calls that
+/// it lists or compares: `fg_git` and `fg_filters` switch all of them off, and the user's own filters with them. What stays open is the time between the two calls that
 /// name them and compare: somebody who writes into the config then, or puts another repository in the folder's place, has theirs
 /// run. Git has no option for that. And no path leaves `native/folder.c`, which opens nothing outside the folder.
 namespace bterm
 
-priv bundle FgHost = { FgSys, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.Log }
+priv bundle FgHost = { FgSys, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
 
 /// How many entries are read from disk itself: a folder outside git, and ignored files.
 priv const FG_MOST: u64 = 20_000u64
@@ -24,7 +23,7 @@ priv const FG_GIT_BYTES: u64 = 67_108_864u64
 priv const FG_UNREAD: str = "the folder cannot be read"
 priv const FG_WIDE: str = "the folder must not be / or the home directory"
 priv const FG_DEEP: str = "more folders than can be shown"
-priv const FG_BARE: str = "compared without filters such as git-lfs, as this repository has unusual settings"
+priv const FG_DOUBT: str = "files with a git filter (git-lfs) may be marked M without a change"
 priv const FG_SLOW: str = "git did not answer in time"
 
 /// What a root is, looked up once for a page and again when it is reloaded.
@@ -139,127 +138,35 @@ priv fn fg_fields(bytes: [u8]) -> Vec<str> {
     out
 }
 
-/// What a comparison may run. Every hook that a config names is off, which git runs from 2.54 on. Filters that clean files, such
-/// as git-lfs, run for the user only: in a repository whose own config, with what it includes, and whose `.lfsconfig` hold
-/// nothing but what `fg_harmless` knows. With anything else in there all of them are off, for a filter reads that config too, and
-/// what can make it run a program is for its authors to know. `.None` when a program cannot be switched off, and then nothing is
-/// compared.
-priv fn fg_filters(root: str) -> Option<FgOff> needs { FgHost } {
-    let .Ok(said) = fg_git(root, [], ["config", "--show-scope", "-z", "--list"]) else { return .None }
-    if said.code != 0u64 { return .None }
-    let fields: Vec<str> = fg_fields(said.out.view_of())
-    let .Some(off) = fg_off(fields.view_of(), true) else { return .None }
-    if off.runs && !fg_lfsconfig(root) { fg_off(fields.view_of(), false) } else { .Some(off) }
+/// The settings that switch off every program that a config names for a comparison: each filter that cleans files, and each hook,
+/// which git runs from 2.54 on. Those of the user's own config are among them, git-lfs too: git starts a filter in the folder of the
+/// repository, where it can read settings and load code that the repository brings. `.None` when one cannot be switched off, and
+/// then nothing is compared.
+priv fn fg_filters(root: str) -> Option<Vec<str>> needs { FgHost } {
+    let .Ok(said) = fg_git(root, [], ["config", "-z", "--name-only", "--get-regexp", "^(filter|hook)\\."]) else { return .None }
+    // 1 says that nothing matched.
+    if said.code != 0u64 && !(said.code == 1u64 && said.out.is_empty()) { return .None }
+    fg_off(fg_fields(said.out.view_of()).view_of())
 }
-
-/// Whether a setting of this scope is the user's, the system's or the app's, and not the repository's. Apple's git has a file of
-/// its own besides the system's, and no name for its scope.
-priv fn fg_own(scope: str) -> bool { scope == "system" || scope == "global" || scope == "command" || scope == "unknown" && fg_mac() }
 
 /// How many names are switched off one by one. More of them fit in no command line.
 priv const FG_OFF_MOST: u64 = 1000u64
 
-priv struct FgOff {
-    priv set: Vec<str> = Vec.new<str>(),
-    /// Filters of the user's run.
-    priv runs: bool = false,
-    /// There are filters, and none of them runs.
-    priv bare: bool = false,
-}
-
-/// What switches off the programs in `fields`, where each `key\nvalue` comes after its scope. `trusted` is whether filters may run
-/// at all.
-priv fn fg_off(fields: [str], trusted: bool) -> Option<FgOff> {
-    if fields.len() % 2u64 != 0u64 { return .None }
-    let (hooks, filters, runs): (Vec<str>, Vec<str>, bool) = (Vec.new<str>(), Vec.new<str>(), trusted)
-    for i in 0..fields.len() / 2u64 {
-        let (key, value): (str, str) = fg_pair(fields[i * 2u64 + 1u64])
-        if !fg_own(fields[i * 2u64]) && !fg_harmless(key, value) { runs = false }
+priv fn fg_off(keys: [str]) -> Option<Vec<str>> {
+    let (names, out): (Vec<str>, Vec<str>) = (Vec.new<str>(), Vec.new<str>())
+    for key in keys {
         let (hook, first, last): (bool, u64, u64) = (key.starts_with("hook."), key.find(".") ?? 0u64, key.rfind(".") ?? 0u64)
         // A key without a name, as `hook.command`, is a hook with an empty one in git 2.54. A filter needs a name.
-        if !hook && (!key.starts_with("filter.") || first == last) { continue }
-        let name: str = if first < last { key[first + 1u64..last].clone() } else { "" }
-        let seen: bool = if hook { hooks.any(|n| n == name) } else { filters.any(|n| n == name) }
-        if seen { continue }
-        if hooks.len() + filters.len() == FG_OFF_MOST { return .None }
-        if hook { hooks.push(name) } else { filters.push(name) }
-    }
-    let out: FgOff = FgOff { runs: runs && !filters.is_empty(), bare: !runs && !filters.is_empty() }
-    for name in hooks { if !fg_namable(name) { return .None }; out.set.push("hook.${name}.enabled=false") }
-    if out.bare {
-        for name in filters {
-            if !fg_namable(name) { return .None }
-            for set in ["clean=", "smudge=", "process=", "required=false"] { out.set.push("filter.${name}.${set}") }
-        }
+        if !hook && first == last { continue }
+        let name: str = if hook { "hook." } else { "filter." }
+        if first < last { name.push(key[first + 1u64..last]) }
+        if names.any(|n| n == name) { continue }
+        // `-c` takes what is before the first sign for the key, and other bytes than text have been replaced by now.
+        if name.contains("=") || name.contains("\n") || name.contains("\u{fffd}") || names.len() == FG_OFF_MOST { return .None }
+        if hook { out.push("${name}.enabled=false") } else { for set in ["clean=", "smudge=", "process=", "required=false"] { out.push("${name}.${set}") } }
+        names.push(name)
     }
     .Some(out)
-}
-
-/// A key and its value as `git config -z` writes them. A key has no line end.
-priv fn fg_pair(field: str) -> (str, str) {
-    let at: u64 = field.find("\n") ?? field.len()
-    (field[0u64..at].clone(), if at < field.len() { field[at + 1u64..].clone() } else { "" })
-}
-
-/// Whether `-c` can name it: it takes what is before the first sign for the key, and other bytes than text have been replaced.
-priv fn fg_namable(name: str) -> bool { !name.contains("=") && !name.contains("\n") && !name.contains("\u{fffd}") }
-
-/// What the config of a repository may hold beside a filter that runs: what git itself writes there for a clone, a branch or a
-/// remote, and git-lfs for a server.
-priv const FG_HARMLESS: [str; 22] = [
-    "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode",
-    "core.symlinks", "core.autocrlf", "core.eol", "extensions.objectformat", "extensions.refstorage", "extensions.worktreeconfig",
-    "user.name", "user.email", "pull.rebase", "push.default", "lfs.repositoryformatversion", "lfs.url", "lfs.pushurl", "lfs.locksverify",
-    "lfs.fetchinclude", "lfs.fetchexclude",
-]
-
-/// The same for keys with a name in the middle.
-priv const FG_HARMLESS_OF: [str; 9] = [
-    "remote.url", "remote.pushurl", "remote.fetch", "remote.tagopt", "branch.remote", "branch.merge", "branch.rebase", "submodule.url",
-    "submodule.active",
-]
-
-/// Whether a filter may read this setting. Git-lfs takes the config apart by lines, so one with a line end would be two to it;
-/// and an address can name a program: `ext::` for git, others than `https` for git-lfs.
-priv fn fg_harmless(key: str, value: str) -> bool {
-    for c in "${key}${value}".chars() { if ui.tokens.is_hidden_or_control(c) { return false } }
-    if !fg_namable(key) || value.contains("::") { return false }
-    let (first, last): (u64, u64) = (key.find(".") ?? 0u64, key.rfind(".") ?? 0u64)
-    if first == last {
-        if (key == "lfs.url" || key == "lfs.pushurl") && !value.starts_with("https://") { return false }
-        return FG_HARMLESS.any(|k| k == key)
-    }
-    let (name, kind): (str, str) = (key[first + 1u64..last].clone(), "${key[0u64..first]}.${key[last + 1u64..]}")
-    if kind == "lfs.access" || kind == "lfs.locksverify" { return name.starts_with("https://") }
-    FG_HARMLESS_OF.any(|k| k == kind)
-}
-
-/// Whether the `.lfsconfig` of a repository, which git-lfs reads as a part of the config, holds nothing else either. It takes the
-/// one of the last commit or the index when there is none on disk: such a one is not looked into, and counts as harmful.
-priv fn fg_lfsconfig(root: str) -> bool needs { FgHost } {
-    let .Ok(up) = fg_git(root, [], ["rev-parse", "--show-cdup"]) else { return false }
-    let top: str = fg_real("${root}/${fg_text(up.out.view_of()).trim()}").1
-    if up.code != 0u64 || top.is_empty() || !fg_is_top(top) { return false }
-    let mark: u64 = 0u64
-    let kind: u64 = FgSys.look(nv(top).view_of(), [], nv(".lfsconfig").view_of(), 0u64, mut mark)
-    if kind == NV_IN_NOTHING {
-        for args in [["ls-files", "-z", "--", ".lfsconfig"], ["ls-tree", "-z", "HEAD", ".lfsconfig"]] {
-            let .Ok(said) = fg_git(top, [], args) else { return false }
-            if said.code != 0u64 || !said.out.is_empty() { return false }
-        }
-        return true
-    }
-    if kind != NV_IN_FILE { return false }
-    let .Ok(said) = fg_git(top, [], ["config", "-z", "--list", "--file", ".lfsconfig"]) else { return false }
-    if said.code != 0u64 { return false }
-    for field in fg_fields(said.out.view_of()) { let (key, value): (str, str) = fg_pair(field); if !fg_harmless(key, value) { return false } }
-    true
-}
-
-/// Whether a file in this folder has a filter, by name. If git does not say, one could have.
-priv fn fg_filtered(root: str) -> bool needs { FgHost } {
-    let .Ok(said) = fg_git(root, [], ["ls-files", "-z", "--", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"]) else { return true }
-    said.code != 0u64 || !said.out.is_empty()
 }
 
 // ---- A folder
@@ -456,20 +363,17 @@ priv fn fg_hash(text: str) -> bool {
 priv fn fg_compare(root: str, commit: str, mut out: std.SecureMap<str, FtMark>, mut notes: Vec<str>) -> bool needs { FgHost } {
     if commit.is_empty() { return true }
     let .Some(off) = fg_filters(root) else { return false }
-    if off.bare && fg_filtered(root) { notes.push(FG_BARE.clone()) }
-    if !off.runs { return fg_differ(root, commit, off.set.view_of(), mut out) }
-    // Git-lfs keeps a copy of each file that it cleans, in the repository. It gets another folder, which goes again.
-    let name: str = "agterm-blood-${bt_fresh_id()}"
-    let made: Option<str> = for at in [std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "/tmp"] { if fg_made("${at}/${name}") { break .Some("${at}/${name}") } } else { .None }
-    let .Some(own) = made else { return false }
-    off.set.push("lfs.storage=${own}")
-    let done: bool = fg_differ(root, commit, off.set.view_of(), mut out)
-    try { std.sys.Fs.remove_tree(own)? } catch { why => dm_report_io("what git-lfs left was not removed", why) }
-    done
+    if !fg_differ(root, commit, off.view_of(), mut out) { return false }
+    if off.any(|s| s.starts_with("filter.")) && fg_in_doubt(root, out) { notes.push(FG_DOUBT.clone()) }
+    true
 }
 
-priv fn fg_made(folder: str) -> bool needs { std.sys.Fs, std.Log } {
-    try { std.sys.Fs.create_dir_mode(folder, 0o700u32)?; true } catch { why => { dm_report_io("no folder for what git-lfs keeps", why); false } }
+/// Whether a file with a filter is among the modified ones. Without the filter git sees a difference as soon as the file was
+/// touched. If git does not say, one could be.
+priv fn fg_in_doubt(root: str, changes: std.SecureMap<str, FtMark>) -> bool needs { FgHost } {
+    if changes.keys().is_empty() { return false }
+    let .Ok(said) = fg_git(root, [], ["ls-files", "-z", "--", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"]) else { return true }
+    said.code != 0u64 || fg_fields(said.out.view_of()).any(|f| changes.get_cloned(f) == .Some(FtMark.Modified))
 }
 
 priv fn fg_differ(root: str, commit: str, set: [str], mut out: std.SecureMap<str, FtMark>) -> bool needs { FgHost } {
