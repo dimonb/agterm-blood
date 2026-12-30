@@ -15,6 +15,11 @@ priv struct FcOf {
     priv commit: Option<str> = .None,
 }
 
+priv fn fc_of(nodes: FtNodes, path: str, commit: Option<str>) -> FcOf {
+    let node: FtNode = nodes.nodes[ft_find(nodes, path)]
+    FcOf { kind: node.kind, mark: node.mark, from: ft_old(nodes, path), ignored: node.ignored, commit: commit.clone() }
+}
+
 priv struct FcGot {
     /// What the lines do not say: that the file is new, renamed, binary or as it was, or why it is not compared.
     priv note: str = "",
@@ -25,33 +30,61 @@ priv struct FcGot {
     priv gone: bool = false,
 }
 
+priv const FC_SAME: str = "no changes"
 priv const FC_FAILED: str = "git could not compare it"
 priv const FC_LARGE: str = "too large to compare"
 
 /// Compares the file `path` of the folder `root`, which was opened as `named`.
 priv fn fc_changes(root: str, named: str, path: str, of: FcOf) -> FcGot needs { FgHost } {
+    // A repository of its own has no lines, and of a path that is not in the listing nothing is known.
+    if of.kind != .File { return FcGot {} }
     if of.ignored { return FcGot { note: "ignored by git" } }
     let .Some(commit) = of.commit else { return FcGot { note: FC_FAILED.clone() } }
-    if of.mark == .None { return FcGot { note: "no changes" } }
+    if of.mark == .None { return FcGot { note: FC_SAME.clone() } }
+    // The page's folder can be another by now, and so can the one that the repository calls its checkout.
+    let (at, real): (u64, str) = fg_real(root)
+    if at != NV_IN_FOLDER || real != root || !(fg_checkout(root) is .Ok(.Some(_))) { return FcGot { note: FC_FAILED.clone() } }
     // Git has nothing to compare these with.
     let fresh: bool = commit.is_empty() || of.mark == .Untracked
     let (mark, size): (u64, u64) = (0u64, 0u64)
     let there: u64 = FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 0u64, mut mark)
-    // `--no-index` opens what it is told to: a link to a folder on the way would lead it out of this one.
+    // `--no-index` opens what it is told to, and what a link leads to: out of this folder, or a pipe that nobody writes to.
     if there == NV_IN_OUTSIDE || (fresh && there != NV_IN_FILE && there != NV_IN_LINK) { return FcGot { note: FC_FAILED.clone() } }
+    if fresh && there == NV_IN_LINK { return fc_link(root, named, path) }
     let none: Vec<u8> = Vec.new<u8>()
     if there == NV_IN_FILE && FgSys.read(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), DG_SHOWN, mut none.view_of_mut(), mut size, mut mark) == NV_IN_LARGE { return FcGot { note: FC_LARGE.clone() } }
     let .Some(off) = fg_filters(root) else { return FcGot { note: FC_FAILED.clone() } }
-    // Git says with 1 that two files differ, as any file does from none.
-    if fresh { return fc_patch(root, off, ["--no-index", "--", "/dev/null", path.clone()], 1u64) }
+    // Git says with 1 that two files differ, as any file does from none, and `-` is its standard input.
+    if fresh { return fc_patch(root, off, "", ["--no-index", "--", "/dev/null", if path == "-" { "./-" } else { path.clone() }], 1u64) }
     let old: str = if of.from.is_empty() { path.clone() } else { of.from.clone() }
     if of.mark != .Added && fc_size(root, "${commit}:./${old}") > DG_SHOWN { return FcGot { note: FC_LARGE.clone() } }
-    let args: Vec<str> = ["--relative", "--ignore-submodules=dirty", "-M", commit.clone(), "--"]
+    // A folder of the same name can have been there, or be there now, whose files git takes for this one: they are no part of what
+    // is new, nor of a renamed pair.
+    let only: str = match of.mark { .Added => "--diff-filter=d", .Renamed => "--diff-filter=R", _ => "--diff-filter=" }
+    let args: Vec<str> = ["--relative", "--ignore-submodules=dirty", "-M", only, commit.clone(), "--"]
     if !of.from.is_empty() { args.push(of.from.clone()) }
     args.push(path.clone())
-    let found: FcGot = fc_patch(root, off, args.view_of(), 0u64)
+    let found: FcGot = fc_patch(root, off, path, args.view_of(), 0u64)
+    // The file is another by now, and no pair with the old one.
+    if of.mark == .Renamed && found.note == FC_SAME {
+        args[3u64] = "--diff-filter="
+        found = fc_patch(root, off, path, args.view_of(), 0u64)
+    }
     // Of a file that git no longer tracks only the content can be compared: git calls it deleted while it is on disk.
-    if of.mark == .Modified && found.gone { fc_patch(root, off, ["${commit}:./${path}", "--", path.clone()], 0u64) } else { found }
+    if of.mark == .Modified && found.gone { fc_patch(root, off, path, ["${commit}:./${path}", "--", path.clone()], 0u64) } else { found }
+}
+
+/// The changes of a link that is new: what it says, as git writes it.
+priv fn fc_link(root: str, named: str, path: str) -> FcGot needs { FgSys } {
+    let (out, size): (Vec<u8>, u64) = (Vec.filled<u8>(4096u64, 0u8), 0u64)
+    if FgSys.link(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), mut out.view_of_mut(), mut size) != NV_IN_LINK { return FcGot { note: FC_FAILED.clone() } }
+    let to: str = dg_clean(out.view_of()[0u64..size])
+    let whole: bool = to.ends_with("\n")
+    let lines: Vec<str> = (if whole { to[0u64..to.len() - 1u64].clone() } else { to }).split("\n")
+    let got: FcGot = fc_read("diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1,${lines.len()} @@\n+${std.text.join(lines, "\n+")}\n${if whole { "" } else { "\\ No newline at end of file\n" }}")
+    let .Some(p) = got.patch.clone() else { return got }
+    let one: DgFile = DgFile { path: path.clone(), ..p.files[0u64].clone() }
+    FcGot { patch: .Some(DgPatch { files: [move one], sorted: [0u64] }), ..got }
 }
 
 /// How large a file is in a commit, 0 when git does not say.
@@ -60,26 +93,30 @@ priv fn fc_size(root: str, object: str) -> u64 needs { FgHost } {
     if said.code != 0u64 { 0u64 } else { li_number(fg_text(said.out.view_of()).trim()) ?? 0u64 }
 }
 
-/// Runs `git diff`, whose output has one form whatever the config says. `answers` is a code that is an answer too.
-priv fn fc_patch(root: str, off: Vec<str>, args: [str], answers: u64) -> FcGot needs { FgHost } {
+/// Runs `git diff` for the file `path`, whose output has one form whatever the config says. `answers` is a code that is an answer
+/// too.
+priv fn fc_patch(root: str, off: Vec<str>, path: str, args: [str], answers: u64) -> FcGot needs { FgHost } {
     let set: Vec<str> = off.clone()
-    for s in ["core.quotePath=false", "diff.suppressBlankEmpty=false", "diff.algorithm=default", "diff.indentHeuristic=true"] { set.push(s.clone()) }
+    for s in ["core.quotePath=false", "diff.suppressBlankEmpty=false", "diff.indentHeuristic=true", "core.bigFileThreshold=512m"] { set.push(s.clone()) }
     let all: Vec<str> = [
-        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "-U1000000", "--src-prefix=a/", "--dst-prefix=b/",
+        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--diff-algorithm=default", "-U1000000", "--src-prefix=a/", "--dst-prefix=b/",
     ]
     for a in args { all.push(a.clone()) }
     let .Ok(said) = fg_git(root, set.view_of(), all.view_of()) else { return FcGot { note: FC_FAILED.clone() } }
     if said.code != 0u64 && (said.code != answers || said.out.is_empty()) { return FcGot { note: FC_FAILED.clone() } }
     if said.out.len() > DG_SHOWN { return FcGot { note: FC_LARGE.clone() } }
-    fc_read(dg_clean(said.out.view_of()))
+    fc_read(dg_clean(said.out.view_of()), path)
 }
 
-/// Reads the patch of one file. For one that became a link, or the reverse, git writes two: one goes and one comes.
-priv fn fc_read(move text: str) -> FcGot {
+/// Reads the patch of the file `path`, "" when no other can be in it. For one that became a link, or the reverse, git writes two:
+/// one goes and one comes.
+priv fn fc_read(move text: str, path: str = "") -> FcGot {
     let p: DgPatch = dg_parse(text)
     // Beside a file in conflict git can say no more than that.
     if p.files.len() > 1u64 { p.files.retain(|f| dg_unmerged(text[f.head.0..f.head.1]) is .None) }
-    if p.files.is_empty() { return FcGot { note: "no changes" } }
+    // Git takes the name of a file for that of a folder too, which can have had it.
+    if !path.is_empty() && p.files.any(|f| f.path == path) { p.files.retain(|f| f.path == path) }
+    if p.files.is_empty() { return FcGot { note: FC_SAME.clone() } }
     let notes: Vec<str> = Vec.new<str>()
     if p.files.len() > 1u64 { notes.push("changed its type") }
     else if p.files[0u64].mark == "A" { notes.push("new file") }
@@ -144,7 +181,8 @@ globalThis.F={
     const land=D.start(true,y==null?undefined:D.files[0].path,y);
     if(y!=null&&V.ch()[n-1]){V.cur=n;V.mark();R.stand(V.ch()[n-1][0]);V.moved=true}
     land();V.draw();return{}}};
+// By the key where the layout has no Latin letters, as in the tree.
 addEventListener('keydown',e=>{
-  if(e.key!=='d'||e.repeat||e.metaKey||e.ctrlKey||e.altKey||e.isComposing)return;
-  e.preventDefault();webkit.messageHandlers.agterm.postMessage({...V.state(),diff:true}).catch(()=>{})})})()
+  if(!(e.key.toLowerCase()==='d'||e.code==='KeyD'&&e.key>='\u0370')||e.shiftKey||e.metaKey||e.ctrlKey||e.altKey||V.composing(e))return;
+  e.preventDefault();if(!e.repeat)webkit.messageHandlers.agterm.postMessage({...V.state(),diff:true}).catch(()=>{})})})()
 "#

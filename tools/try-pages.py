@@ -783,6 +783,7 @@ def keys_step_through_the_changes_of_a_file(open):
     p.spot(at_row("a.c 90 old"))
     p.key("[", "[")
     same("around to the last", p.js(CHANGE)[0], "a.c 150 old")
+    same("a step by the command", [p.js(f"V.change({to})") for to in (-1, 1)], [{"text": "2 of 3"}, {"text": "3 of 3"}])
     p.key("]")
     same("and to the first", p.js(CHANGE)[0], "a.c 10 old")
     p.click(".agv-steps button:nth-of-type(2)")
@@ -818,6 +819,12 @@ def d_goes_from_a_file_to_its_changes(open):
     p = open("# One\n\ntwo\n", "a.md", page=File, files=True)
     p.key("d")
     same("the switch", p.switched, 1)
+    # Caps Lock, and layouts without Latin letters, where the place of the key counts.
+    for key, code, more, n in [("D", "KeyD", "", 2), ("в", "KeyD", "", 3), ("δ", "KeyD", "", 4), ("D", "KeyD", ",shiftKey:true", 4), ("В", "KeyD", ",shiftKey:true", 4),
+                               ("а", "KeyF", "", 4), ("e", "KeyD", "", 4), ("d", "KeyD", ",repeat:true", 4), ("d", "KeyD", ",metaKey:true", 4)]:
+        p.js(f"void document.body.dispatchEvent(new KeyboardEvent('keydown',{{bubbles:true,key:'{key}',code:'{code}'{more}}}))")
+        p.settle()
+        same(f"{key} {code} {more}", p.switched, n)
 
 
 @case

@@ -228,8 +228,10 @@ static __weak NSWindow *g_used;
         if (!event.isARepeat) self.onTab();
         return;
     }
-    NSEventModifierFlags held = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
-    if (self.onSwitch && !held && [event.characters isEqualToString:@"d"]) {
+    if (self.onSwitch && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift))) {
+        NSString *typed = event.charactersIgnoringModifiers.lowercaseString;
+        // By the key where the layout has no Latin letters, as in the tree.
+        if (![typed isEqualToString:@"d"] && !(event.keyCode == kVK_ANSI_D && typed.length && [typed characterAtIndex:0] >= 0x370)) { [super keyDown:event]; return; }
         if (!event.isARepeat) self.onSwitch();
         return;
     }
