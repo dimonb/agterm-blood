@@ -653,16 +653,33 @@ def marks_have_their_place_in_a_long_line(open):
     p = open(text + "\n", "a.txt", page=File)
     cell, left, wide = p.js("(() => { const { cell, left, walk } = V.lines(), t = V.read().all; return [cell, left, walk(t, 1, t.indexOf('needle'), () => false)] })()")
     # Each mark is as wide as the eight letters it shows.
-    seen = p.js("(() => { const n = document.querySelector('pre.agv i').lastChild, r = new Range(); r.setStart(n, n.length - 6); r.setEnd(n, n.length - 5); return r.getBoundingClientRect() })()")
-    assert abs(wide - (5000 + 20 + 24) * cell) < 2 and (not seen["width"] or abs(seen["left"] - left - wide) < 4), (cell, left, wide, seen)
+    seen = p.js("(() => { const r = new Range(); r.setStart(document.querySelector('pre.agv i').lastChild, 0); r.setEnd(r.startContainer, 1); return r.getBoundingClientRect() })()")
+    assert seen["width"] and abs(seen["left"] - left - (20 + 24) * cell) < 1 and abs(wide - (5000 + 20 + 24) * cell) < 2, (cell, left, wide, seen)
+
+
+@case
+def a_mark_at_the_start_of_the_page(open):
+    p = open("\u202eabc\n", "a.txt", page=File)
+    same("where the lines start", p.js("Math.round(V.lines().left - V.rect(document.querySelector('pre.agv i')).left)"), 64)
 
 
 @case
 def marks_stay_in_columns(open):
     p = open('a,b\n"x\u202ey",z\n', "a.csv", page=File)
     same("in the columns", (p.js(MARKS), p.text("pre.agv > i")[0]), (["202e"], "a           b"))
+    same("which stay lined up", p.js("document.querySelectorAll('pre.agv i')[1].textContent"), "x\u202ey  z")
     p.key("e")
     same("as written", (p.js(MARKS), copied(p, "document.querySelectorAll('pre.agv i')[1]")), (["202e"], '"x\u202ey",z'))
+
+
+@case
+def find_in_columns_under_a_blank_line(open):
+    p = open("\nname,why\nab,x\nab,y\n", "a.csv", page=File)
+    p.key("/")
+    p.type("ab")
+    p.tab.wait_for_timeout(200)
+    p.settle()
+    same("the count", (p.text(".agv-count"), p.js("CSS.highlights.get('agv')?.size")), (["1 of 2"], 2))
 
 
 @case
@@ -681,6 +698,9 @@ def marks_in_a_review_of_a_diff(open):
     p.type("why?")
     p.key("Meta+Enter")
     same("a note on that line", places(p), [("a.c", "new", 5, 5, "why?")])
+    # A program can write a note too, which the user then sends as their own.
+    p.ask("review.note", anchor={"path": "a.c", "side": "new", "lines": {"first": 7, "last": 7}}, text="no \u202eyes")
+    same("the text of a note", (p.js("[...document.querySelectorAll('.agv-mine bdi')].map(e => e.dataset.u)"), p.js("[...document.querySelectorAll('.agv-mine')].map(e => e.textContent)")), (["202e"], ["why?", "no \u202eyes"]))
 
 
 @case
@@ -705,9 +725,13 @@ def the_strip_keeps_the_name_of_the_file(open):
         seen[width] = p.js(STRIP)
         assert seen[width]["whole"] and seen[width]["out"], (width, seen[width])
     same("the words when there is room", (seen[1400]["words"], seen[1400]["left"]), (True, True))
-    same("and not when there is none", seen[560]["words"], False)
+    same("and not when there is none", (seen[560]["words"], seen[560]["left"]), (False, False))
+    p.tab.set_viewport_size({"width": 560, "height": 600})
+    p.settle()
+    same("the place among the changes stays", p.js("getComputedStyle(V.count, '::after').content"), '"1/5"')
     p.tab.set_viewport_size({"width": 820, "height": 600})
     p.settle()
+    same("the tooltip of a file without a folder", p.js("V.bParts.title"), "README.md\nFiles (f)")
     p.key("J")
     same("a file in a folder", {k: v for k, v in p.js(STRIP).items() if k in ("whole", "out")}, {"whole": True, "out": True})
     same("the tooltip", p.js("V.bParts.title"), "src/some/deep/folder/with/a_name_of_a_file.c\nFiles (f)")
