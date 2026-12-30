@@ -197,7 +197,7 @@ uint64_t agb_held(NSEvent *event);
 void agb_press(uint64_t host, uint64_t held, int64_t key, NSEvent *event);
 
 // insert.m
-/// Notes which field of a page the user is in, for `agb_insert`.
+/// Lets the pages of `ucc` keep track of an input method that composes, which WebKit does not tell `agb_insert`.
 void agb_insert_track(WKUserContentController *ucc);
 
 // files.m
