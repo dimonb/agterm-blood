@@ -10,6 +10,8 @@ priv const RP_MAX_LINE: u64 = 4_096u64
 /// A terminal that no shell reads yet keeps at most 1024 bytes of a line.
 priv const RP_MAX_TYPED: u64 = 900u64
 priv const RP_SURVIVOR_NS: u64 = 1_000_000_000u64
+/// Begins the names under which a new shell has the variables of the program it starts again.
+priv const RP_KEPT: str = "AGTERM_KEPT_"
 priv const RP_SHELLS: str = " zsh bash sh fish dash ksh tcsh csh "
 
 /// The program in front of a pane's terminal.
@@ -80,39 +82,29 @@ priv fn rp_line(argv: [str]) -> str {
     std.text.Builder.finish(move out)
 }
 
-/// Such a line of `env` for others to read: each variable in front of the program has a `…` for its value. Those of
-/// `rp_replayable` are always quoted.
-priv fn rp_masked(line: str) -> str {
+/// What stands before a program that gets `env` back, each `NAME=value`. The values are in the environment of its shell (see
+/// `rp_env`), and not here: this line is on the screen, in the title, in the history of the shell and in lists of processes.
+/// The names are those of `rp_is_variable`.
+priv fn rp_given(env: [str]) -> str {
+    if env.is_empty() { return "" }
     let out: std.text.Builder = std.text.Builder.new()
-    out.push_str("env")
-    let at: u64 = 3u64
-    while at + 1u64 < line.len() && line.byte(at) == 32u8 && line.byte(at + 1u64) == 39u8 {
-        let (end, name, quoted): (u64, u64, bool) = (at + 1u64, 0u64, false)
-        while end < line.len() && (quoted || line.byte(end) != 32u8) {
-            let c: u8 = line.byte(end)
-            if c == 39u8 { quoted = !quoted } else if c == 92u8 && !quoted { end += 1u64 } else if c == 61u8 && name == 0u64 { name = end }
-            end += 1u64
-        }
-        if name == 0u64 { break }
-        out.push_str(line[at..name])
-        out.push_str("=…'")
-        at = std.num.min(end, line.len())
-    }
-    out.push_str(line[at..line.len()])
+    out.push_str("env ")
+    for e in env { let name: str = rp_name(e); out.push_str("${name}=\"$$${RP_KEPT}${name}\" ") }
     std.text.Builder.finish(move out)
 }
 
-/// Arguments for others to read. The copy of a pane is a shell with a line of `rp_replayable` until that has become the
-/// program, and before that it is `env`: the values of variables stay out of `tree` and of replies.
-priv fn rp_shown(argv: [str]) -> Vec<str> {
-    let out: Vec<str> = Vec.new<str>()
-    let env: bool = !argv.is_empty() && rp_base(argv[0u64]) == "env"
-    for i in 0..argv.len() {
-        if i > 0u64 && argv[i].starts_with("env '") { out.push(rp_masked(argv[i])); continue }
-        // Up to the first word without a `=`, which is the program.
-        env = env && (i == 0u64 || argv[i].contains("="))
-        out.push(if env && i > 0u64 { "${argv[i][0u64..argv[i].find("=") ?? 0u64]}=…" } else { argv[i].clone() })
+priv fn rp_name(e: str) -> str { e[0u64..e.find("=") ?? e.len()].clone() }
+
+/// What the next shell of the pane has in its environment for the line that it runs, `cmd` or what `rp_replay` types: the
+/// values of the variables that the program gets back.
+priv fn rp_env(mut app: BtApp, wi: u64, pane: PaneId, cmd: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let env: Vec<str> = std.mem.replace(mut app.agent.run_env, Vec.new<str>())
+    if env.is_empty() && app.agent.run_next.is_empty() && tr_find_pane(app.wins[wi].model.tree, pane) is .Some((si, k)) {
+        let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
+        if !cmd.is_empty() { if cmd == a.made { env = a.made_env.clone() } } else if rp_again(app, a) { env = a.ran_env.clone() }
     }
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    for e in env { let name: str = rp_name(e); if name.len() < e.len() { out.push(("${RP_KEPT}${name}", e[name.len() + 1u64..e.len()].clone())) } }
     out
 }
 
@@ -124,15 +116,12 @@ priv fn rp_replayable(f: RpFront, denied: [str]) -> Result<str, str> {
     for d in denied { if d == name { return .Err("${name} is on the restore denylist") } }
     for a in f.argv { if ak_controls(a, false) || a.contains("\u{FFFD}") { return .Err("the foreground program's arguments cannot be replayed") } }
     // Never without a variable it had: that would be another account, and nobody would know.
-    for e in f.env { if ak_controls(e, false) || e.contains("\u{FFFD}") { return .Err("the foreground program's environment cannot be replayed") } }
+    let size: u64 = 0u64
+    for e in f.env { size += e.len(); if e.contains("\u{FFFD}") { return .Err("the foreground program's environment cannot be replayed") } }
+    if size > RP_MAX_LINE { return .Err("the foreground program's environment is too long to replay (max ${RP_MAX_LINE} bytes)") }
     // `env` would take a program with such a name for one more variable.
     if !f.env.is_empty() && f.argv[0u64].contains("=") { return .Err("the foreground program's environment cannot be replayed") }
-    let words: Vec<str> = Vec.new<str>()
-    // `rp_masked` knows this form.
-    if !f.env.is_empty() { words.push("env") }
-    for e in f.env { words.push(e.clone()) }
-    for a in f.argv { words.push(a.clone()) }
-    let line: str = rp_line(words.view_of())
+    let line: str = "${rp_given(f.env.view_of())}${rp_line(f.argv.view_of())}"
     if line.len() > RP_MAX_LINE { return .Err("the foreground program's command line is too long to replay (max ${RP_MAX_LINE} bytes)") }
     if f.cwd.is_empty() { return .Err("the foreground program's working directory is unavailable") }
     .Ok(line)
@@ -201,7 +190,7 @@ priv fn rp_told(move argv: Vec<str>, login: str) -> (Vec<str>, str) {
     if argv[0u64].starts_with("-") { argv[0u64] = argv[0u64][1u64..argv[0u64].len()].clone() }
     let name: str = rp_base(argv[0u64])
     if rp_idle(argv.view_of()) || (!login.is_empty() && name == login && !argv[1u64..argv.len()].any(|a| !a.starts_with("-"))) { return (Vec.new<str>(), name) }
-    (rp_shown(argv.view_of()), "")
+    (move argv, "")
 }
 
 /// The shell of a pane, also of one not shown yet since the app started. 0 when it has none.
@@ -225,13 +214,13 @@ priv fn rp_capture(mut app: BtApp) -> u64 needs { NvSys, std.sys.Unix, std.sys.N
                 if !app.wins[wi].model.tree.sessions[si].panes[k].far.is_empty() { continue }
                 let shell: u64 = rp_shell(app, wi, app.wins[wi].model.tree.sessions[si].panes[k].pane)
                 if shell == 0u64 { continue }
-                let (line, cwd): (str, str) = match rp_front(shell, app.agent.kept_env.view_of()) {
-                    .Some(f) => match rp_replayable(f, app.agent.denied.view_of()) { .Ok(l) => (l.clone(), f.cwd.clone()), .Err(_) => ("", "") },
-                    .None => ("", ""),
-                }
-                if !line.is_empty() { count += 1u64 }
+                rp_forget(mut app.wins[wi].model.tree.sessions[si].panes[k].again)
+                let .Some(f) = rp_front(shell, app.agent.kept_env.view_of()) else { continue }
+                let .Ok(line) = rp_replayable(f, app.agent.denied.view_of()) else { continue }
+                count += 1u64
                 app.wins[wi].model.tree.sessions[si].panes[k].again.ran = line
-                app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = cwd
+                app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = f.cwd.clone()
+                app.wins[wi].model.tree.sessions[si].panes[k].again.ran_env = f.env.clone()
             }
         }
     }
@@ -304,13 +293,12 @@ priv fn rp_replay(mut app: BtApp, wi: u64, pane: PaneId, mux_id: u64, fresh: boo
             let a: view TrAgain = app.wins[wi].model.tree.sessions[si].panes[k].again
             if a.pinned { line = a.pin.clone() } else if rp_again(app, a) { line = a.ran.clone() }
         }
-        app.wins[wi].model.tree.sessions[si].panes[k].again.ran = ""
-        app.wins[wi].model.tree.sessions[si].panes[k].again.ran_cwd = ""
+        rp_forget(mut app.wins[wi].model.tree.sessions[si].panes[k].again)
     }
     if !gone.is_empty() || line.is_empty() || ak_controls(line, false) { return }
     if line.len() > RP_MAX_TYPED {
         let path: str = "${app.agent.state_dir}/run-${mux_id}.sh"
-        let kept: bool = try { dm_write_own(path, "${line}\n")?; true } catch {
+        let kept: bool = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${line}\n"))?; true } catch {
             err => { dm_report_io("a pane's command is not started again", err); false }
         }
         if !kept { return }
@@ -322,9 +310,17 @@ priv fn rp_replay(mut app: BtApp, wi: u64, pane: PaneId, mux_id: u64, fresh: boo
     bt_send_pty_bytes(mux_id, move out, mux)
 }
 
+/// Forgets the program seen last in the pane.
+priv fn rp_forget(mut a: TrAgain) {
+    a.ran = ""
+    a.ran_cwd = ""
+    a.ran_env = Vec.new<str>()
+}
+
 /// Forgets the command the pane was created with. What is pinned to it stays until it is cleared.
 priv fn rp_unmake(mut a: TrAgain) {
     a.made = ""
+    a.made_env = Vec.new<str>()
     a.made_from = ""
     a.wait = false
 }
@@ -374,7 +370,7 @@ priv fn rp_command(mut app: BtApp, cmd: str, args: std.json.DocNode, now_ns: u64
         _ => {
             for wi in 0..app.wins.len() {
                 for si in 0..app.wins[wi].model.tree.sessions.len() {
-                    for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() { app.wins[wi].model.tree.sessions[si].panes[k].again.ran = "" }
+                    for k in 0..app.wins[wi].model.tree.sessions[si].panes.len() { rp_forget(mut app.wins[wi].model.tree.sessions[si].panes[k].again) }
                 }
             }
             for k in 0..app.agent.closed.len() { lb_forget_ran(mut app.agent.closed[k]) }
@@ -459,7 +455,7 @@ priv fn rp_restart(
     let front: Option<RpFront> = rp_front(old, app.agent.kept_env.view_of())
     let cwd: str = app.wins[wi].model.tree.sessions[si].panes[k].cwd.clone()
     let line: str = match given { .Some(c) => c.clone(), .None => "" }
-    let told: Vec<str> = match front { .Some(f) => rp_shown(f.argv.view_of()), .None => Vec.new<str>() }
+    let argv: Vec<str> = match front { .Some(f) => f.argv.clone(), .None => Vec.new<str>() }
     if given is .None {
         let why: str = "the pane's foreground program cannot be read"
         if front is .Some(f) {
@@ -485,6 +481,7 @@ priv fn rp_restart(
     wt_end(mut app, wi, pane, "replaced")
     bt_drop_terminal(mut app, wi, pi, mux)
     app.agent.run_next = line.clone()
+    app.agent.run_env = if given is .Some(_) { Vec.new<str>() } else { match front { .Some(f) => f.env.clone(), .None => Vec.new<str>() } }
     rp_unmake(mut app.wins[wi].model.tree.sessions[si].panes[k].again)
     let begun: bool = bt_spawn_pane(mut app, win_id, pane, size, cwd, "", true, mux, now_ns)
     app.agent.run_next = ""
@@ -509,14 +506,14 @@ priv fn rp_restart(
     if new == 0u64 { fail .Why("the old shell ended (pid ${old}) and the new one has not started yet") }
     .Result(ca_object(|mut w| {
         w.field_str("id", app.wins[wi].model.tree.sessions[si].id)
-        w.field_str("text", "restarted ${side} pane: shell ${old} -> ${new}${if given is .None { "; replay requested: ${rp_line(told.view_of())}" } else { "" }}")
+        w.field_str("text", "restarted ${side} pane: shell ${old} -> ${new}${if given is .None { "; replay requested: ${rp_line(argv.view_of())}" } else { "" }}")
         w.field_str("pane", side)
         w.key("restart")
         w.begin_object()
         w.field_str("paneID", pane_id)
         w.field_u64("oldPid", old)
         w.field_u64("newPid", new)
-        if given is .None { ca_write_strings(mut w, "replayedArgv", told.view_of()) }
+        if given is .None { ca_write_strings(mut w, "replayedArgv", argv.view_of()) }
         w.end_object()
     }))
 }

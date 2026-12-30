@@ -3225,9 +3225,9 @@ would run an argument the process never had. A `!` anywhere in a command re-run 
 tcsh pane: those shells expand it as history even inside quotes.
 
 A captured program runs again with the variables named in `restore-envlist.conf` in the config directory (one name per
-line, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file; read at launch), as `env NAME=value program ...`. Their values
-are saved as plain text in a file that only the user can read, and are on the pane's command line, so name none that holds
-a secret. `tree` and `restart.replayedArgv` have the arguments without the values.
+line, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file; read at launch), as `env NAME="$AGTERM_KEPT_NAME" program ...`
+in a shell that has the values under those names. They are saved as plain text in a file that only the user can read, so name
+none that holds a secret.
 
 For a PER-SESSION, per-pane override that pins (or suppresses) what a pane restores, use
 `session restore` (in the session section above): it wins over the captured foreground, bypasses the

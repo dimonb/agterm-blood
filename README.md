@@ -589,10 +589,10 @@ After a reboot the shells are gone. A pane shown again then gets a new shell, wh
 Programs named in `restore-denylist.conf`, one a line, never run again by themselves; without the file these are
 `tmux`, `screen` and `zellij`. A program gets back the variables named in `restore-envlist.conf`, one a line, with the
 values it was started with; without the file these are `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, so that Claude Code and Codex
-come back with the account they had. They are put before the program with `env`, also when `session.restart` or the copy of a
-companion runs it again. `tree`, replies and errors have no values. But the state file has them as plain text, which only you can
-read, and so has the command line in the pane, which a shell may show in its title and keep in its history: name no variable
-there that has a token. macOS does not tell the variables of its own programs, such as `/usr/bin/vim`. Both files are read when
+come back with the account they had, also when `session.restart` or the copy of a companion runs them again. The new shell has the
+values in its environment, and its line says only `env CODEX_HOME="$AGTERM_KEPT_CODEX_HOME" codex`, which zsh, bash and fish
+read. They are not in `tree`, in replies or in errors, but in the state file as plain text, which only you can read, so name no
+variable that has a token. macOS does not tell the variables of its own programs, such as `/usr/bin/vim`. Both files are read when
 the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
 again, `none` does neither.
 
