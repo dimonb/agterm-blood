@@ -1,0 +1,95 @@
+/// Questions to another Mac and their long answers, see `far_wire.blood`.
+namespace bterm
+
+priv fn wrt_taker(dir: str) -> WrTaker { WrTaker { folder: dir.clone(), name: "7" } }
+
+/// All that `o` writes, in one go.
+priv fn wrt_all(mut o: WrOut) -> std.bytes.Bytes {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    while wr_busy(o) {
+        wr_fill(mut o)
+        all.push_bytes(o.tx.view_of()[o.at..])
+        o.at = o.tx.len()
+    }
+    all
+}
+
+/// Takes `data` in, `step` bytes at a time. Returns why it ended, and the answers.
+priv fn wrt_take(mut t: WrTaker, data: [u8], step: u64) -> (str, Vec<WrAnswer>) needs { std.sys.Fs } {
+    let (out, at): (Vec<WrAnswer>, u64) = (Vec.new<WrAnswer>(), 0u64)
+    while at < data.len {
+        let end: u64 = std.num.min(data.len, at + step)
+        let why: str = wr_take(mut t, data[at..end], mut out)
+        if !why.is_empty() { return (why, move out) }
+        at = end
+    }
+    ("", move out)
+}
+
+priv fn wrt_bytes(data: [u8]) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_bytes(data); b }
+
+test "answers come through whole, in pieces of any size, and one that is given up leaves nothing (seed)" (seed: u64) {
+    provide { TsReal } {
+        let dir: str = ts_dir_in("/tmp")?
+        let rng: std.rand.Rng = std.rand.seeded(seed)
+        let o: WrOut = WrOut {}
+        let all: std.bytes.Bytes = std.bytes.Bytes.new()
+        let want: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+        for n in 1u64..6u64 {
+            let (a, b): (u64, u64) = (rng.below(100u64), if rng.below(3u64) == 0u64 { 0u64 } else { rng.below(200_000u64) })
+            let data: Vec<u8> = Vec.new<u8>()
+            for i in 0u64..a + b { data.push(((i * n) % 251u64).to_u8()) }
+            wr_begin(mut o, n, [a, b], wrt_bytes(data.view_of()), 0u64)
+            if rng.below(3u64) == 0u64 {
+                wr_fill(mut o)
+                all.push_bytes(o.tx.view_of()[o.at..])
+                o.at = o.tx.len()
+                if !wr_drop(mut o) { want.push((n, a, b)) }
+            } else { want.push((n, a, b)) }
+            wr_say(mut o, "{}")
+            all.push_bytes(wrt_all(mut o).view_of())
+        }
+        let t: WrTaker = wrt_taker(dir)
+        let (why, got): (str, Vec<WrAnswer>) = wrt_take(mut t, all.view_of(), 1u64 + rng.below(70_000u64))
+        assert why == "" && t.lives && t.n == 0u64
+        assert got.len() == want.len()
+        for i in 0..got.len() {
+            assert (got[i].n, got[i].sizes[0u64], got[i].sizes[1u64]) == want[i]
+            let read: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(got[i].file, WR_MOST)?
+            assert read.len() == want[i].1 + want[i].2
+            for k in 0..read.len() { if read.view_of()[k] != ((k * got[i].n) % 251u64).to_u8() { assert false; return } }
+            assert (std.sys.Fs.lstat(got[i].file)?.mode & 0o777u16) == 0o600u16
+        }
+        assert std.sys.Fs.list(dir)?.len() == got.len()
+        assert ts_gone(dir)
+    }
+}
+
+test "a host that lies about an answer ends the connection, and what a shell says before it does not" {
+    provide { TsReal } {
+        let dir: str = ts_dir_in("/tmp")?
+        for (said, why) in [
+            ("Last login: today\n{\"x\":1}\n{}\n", ""),
+            ("{}\nLast login: today\n", WR_BAD),
+            ("{\"n\":1,\"sizes\":[4]}\n{\"piece\":5}\n", WR_BAD), ("{\"n\":1,\"sizes\":[4]}\n{\"piece\":0}\n", WR_BAD), ("{\"piece\":1}\nx", WR_BAD),
+            ("{\"n\":1,\"sizes\":[4]}\n{\"piece\":2}\nab{\"n\":2,\"sizes\":[1]}\n", WR_BAD), ("{\"n\":1,\"sizes\":[4]}\n{\"piece\":4}\nabcdef\n", WR_BAD),
+            ("{\"n\":0,\"sizes\":[1]}\n", WR_BAD), ("{\"n\":1}\n", WR_BAD), ("{\"n\":1,\"sizes\":[-1]}\n", WR_BAD), ("{\"n\":1,\"sizes\":[${WR_MOST + 1u64}]}\n", WR_BAD),
+            ("{\"n\":1,\"sizes\":[${WR_MOST},1]}\n", WR_BAD), ("{\"n\":1,\"sizes\":[18446744073709551615,2]}\n", WR_BAD), ("{\"n\":1,\"sizes\":[${"0,".repeat(WR_PARTS)}0]}\n", WR_BAD),
+            ("{\"drop\":1}\n", WR_BAD), ("{\"n\":1,\"sizes\":[4]}\n{\"drop\":2}\n", WR_BAD), ("{\"n\":1,\"sizes\":[4]}\n{\"piece\":${WR_PIECE + 1u64}}\n", WR_BAD),
+            ("{not json}\n", WR_BAD), ("y".repeat(WR_LINE + 1u64), WR_BAD), ("{\"error\":\"no\\u001b[31m\\nmore\"}\n", "no [31m more"), ("{\"error\":\"\"}\n", "the host refused"),
+        ] {
+            for step in [1u64, 100_000u64] {
+                if step == 1u64 && said.len() > 10_000u64 { continue }
+                let t: WrTaker = wrt_taker(dir)
+                let (got, _): (str, Vec<WrAnswer>) = wrt_take(mut t, std.bytes.of_str(said), step)
+                assert "${said[0u64..std.num.min(said.len(), 60u64)]}: ${got}" == "${said[0u64..std.num.min(said.len(), 60u64)]}: ${why}"
+                for left in std.sys.Fs.list(dir)? { let _ = wr_remove("${dir}/${left.name}") }
+            }
+        }
+        // Nothing is written through a link that lies in the way.
+        let t: WrTaker = wrt_taker(dir)
+        std.sys.Fs.symlink("${dir}/other", "${dir}/7-1")?
+        assert wrt_take(mut t, std.bytes.of_str("{\"n\":1,\"sizes\":[1]}\n{\"piece\":1}\nx"), 100u64).0 == BU_FULL && !std.sys.Fs.exists("${dir}/other")?
+        assert ts_gone(dir)
+    }
+}

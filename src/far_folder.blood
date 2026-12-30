@@ -1,0 +1,726 @@
+/// The folder of a Files page that is on another Mac, on both Macs. The page itself is one of an offer, see `offer_folder.blood`.
+///
+/// A page here asks the same questions as one of a folder of this Mac, with the same numbers, but `fv_ask` gives them to the page's
+/// `FxLook`. While the page is on screen that has one helper, `__look` (`far_wire.blood`), which runs `__folder` on the host. The
+/// answers are what was read there, never a document: `fx_made` makes these here, on the reader's thread.
+///
+/// The host trusts no question. For each `__folder` asks the app there whether the offer still stands and which folder was opened,
+/// and again each second for as long as the answer takes. A process of its own, `__folderread`, looks at the disk by the same rules
+/// as for a page there, in that folder or in a worktree of its repository, and is ended when nobody wants the answer any more: a
+/// question about a file does not wait for a listing.
+namespace bterm
+
+/// How long the host takes over one question.
+priv const FX_LONG_NS: u64 = 60_000_000_000u64
+
+/// How many folders one Mac reads for others at once, and how long one counts that asks for nothing.
+priv const FX_SERVED: u64 = 8u64
+priv const FX_IDLE_NS: u64 = 15_000_000_000u64
+
+/// How many bytes of open folders go with a question or with the state of a page, as in agterm.
+priv const FX_OPEN: u64 = 32_768u64
+
+/// How long a list may be that goes out. The rest is cut.
+priv const FX_LIST: u64 = 33_554_432u64
+
+priv const FX_MANY: str = "too many open folders, some are shown empty"
+priv const FX_CLOSED: str = "this page is closed"
+
+// ---- What goes over the wire
+
+/// The first of the folders that fit, and whether these are all.
+priv fn fx_open(open: [str]) -> (Vec<str>, bool) {
+    let (out, left): (Vec<str>, u64) = (Vec.new<str>(), FX_OPEN)
+    for folder in open {
+        // As it is written in quotes, inside of a text in quotes.
+        let size: u64 = vw_quote(vw_quote(folder)).len() + 1u64
+        if size > left { return (out, false) }
+        left -= size
+        out.push(folder.clone())
+    }
+    (out, true)
+}
+
+/// A question as the host reads it, "" for one that is never asked there.
+priv fn fx_question(ask: FhAsk) -> str {
+    ca_object(|mut w| {
+        w.field_u64("n", ask.turn)
+        match ask.what {
+            .List(of) => {
+                w.field_str("do", "list")
+                w.field_str("root", of.root)
+                ca_write_strings(mut w, "open", fx_open(of.open.view_of()).0.view_of())
+                if of.ignored { w.field_bool("ignored", true) }
+                // Else the host goes by what it found the last time.
+                if of.place is .None { w.field_bool("anew", true) }
+                w.field_u64("known", of.known)
+            }
+            .File { root, path, known, of, .. } => {
+                w.field_str("do", "file")
+                w.field_str("root", root)
+                w.field_str("path", path)
+                w.field_u64("known", known)
+                if of is .Some(o) {
+                    w.key("of")
+                    w.begin_object()
+                    w.field_str("kind", ft_word(o.kind))
+                    w.field_str("mark", ft_letter(o.mark))
+                    if !o.from.is_empty() { w.field_str("from", o.from) }
+                    if o.ignored { w.field_bool("ignored", true) }
+                    // Which commit that is the host knows best.
+                    if o.commit is .Some(_) { w.field_bool("compared", true) }
+                    w.end_object()
+                }
+            }
+            .Inside { root, path, .. } => {
+                w.field_str("do", "inside")
+                w.field_str("root", root)
+                w.field_str("path", path)
+            }
+            _ => {}
+        }
+    })
+}
+
+priv fn fx_kind(word: str) -> Option<FtKind> {
+    for k in [FtKind.File, FtKind.Folder, FtKind.Repo] { if ft_word(k) == word { return .Some(k) } }
+    .None
+}
+
+priv fn fx_mark(letter: str) -> Option<FtMark> {
+    for m in [FtMark.None, .Modified, .Added, .Deleted, .Renamed, .Untracked, .Conflict] { if ft_letter(m) == letter { return .Some(m) } }
+    .None
+}
+
+/// Whether a text can be the path of a folder.
+priv fn fx_absolute(path: str) -> bool { path.starts_with("/") && path.len() <= AY_MAX_PATH && !path.contains("\u{0}") }
+
+/// What a question asks, and whether the folder is to be looked at anew; `.None` for what no page asks. `known` and the paths are
+/// all that is taken from it.
+priv fn fx_asked(line: str) -> Option<(u64, FhWhat, bool)> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { return .None }
+    let q: std.json.DocNode = doc.root()
+    let (n, root, path, known): (u64, str, str, u64) = (ca_u64(q, "n") ?? 0u64, ca_str(q, "root") ?? "", ca_str(q, "path") ?? "", ca_u64(q, "known") ?? 0u64)
+    if n == 0u64 || !fx_absolute(root) { return .None }
+    let what: FhWhat = match ca_str(q, "do") ?? "" {
+        "list" => {
+            let open: Vec<str> = ca_strings(q, "open")
+            open.retain(|f| ft_plain(f))
+            FhWhat.List(FgAsk { root, open: move open, ignored: ca_bool(q, "ignored"), known })
+        }
+        "file" if ft_plain(path) => {
+            let of: Option<FcOf> = .None
+            if q.get("of") is .Some(o) {
+                let (.Some(kind), .Some(mark)) = (fx_kind(ca_str(o, "kind") ?? ""), fx_mark(ca_str(o, "mark") ?? "")) else { return .None }
+                let from: str = ca_str(o, "from") ?? ""
+                if !from.is_empty() && !ft_plain(from) { return .None }
+                of = .Some(FcOf { kind, mark, from, ignored: ca_bool(o, "ignored"), commit: if ca_bool(o, "compared") { .Some("") } else { .None } })
+            }
+            FhWhat.File { root, named: "", path, known, of }
+        }
+        "inside" if ft_plain(path) => FhWhat.Inside { root, named: "", path },
+        _ => return .None,
+    }
+    .Some((n, what, ca_bool(q, "anew")))
+}
+
+/// The entries of a listing: of each three letters for what it is, then its path and a zero byte. After a renamed one comes the path
+/// it had, "." when that is not known, and another. And whether the list is cut.
+priv fn fx_entries(n: FtNodes, most: u64) -> (Vec<u8>, bool) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 1u64..n.nodes.len() {
+        let node: FtNode = n.nodes[i]
+        let path: str = ft_path(n, i)
+        let from: str = if node.mark != .Renamed { "" } else if ft_old(n, path).is_empty() { "." } else { ft_old(n, path) }
+        if out.len() + path.len() + from.len() + 5u64 > most { return (out.view_of().to_vec(), true) }
+        out.push_str(match node.kind { .File => "f", .Folder => "d", .Repo => "r" })
+        out.push_str(if node.mark == .None { "-" } else { ft_letter(node.mark) })
+        out.push_str(if node.ignored { "i" } else { "-" })
+        out.push_str(path)
+        out.push_byte(0u8)
+        if !from.is_empty() { out.push_str(from); out.push_byte(0u8) }
+    }
+    (out.view_of().to_vec(), n.cut)
+}
+
+/// The tree of such a list, `.None` for what is none. `ft_nodes` leaves out every path that no folder can hold.
+priv fn fx_nodes(data: [u8], cut: bool) -> Option<FtNodes> {
+    let (out, fields): (Vec<FtEntry>, Vec<str>) = (Vec.new<FtEntry>(), fg_fields(data))
+    if !fields.is_empty() && data[data.len - 1u64] != 0u8 { return .None }
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let head: view str = fields[i]
+        if head.len() < 4u64 || !head.is_char_boundary(3u64) || !head.is_char_boundary(1u64) || !head.is_char_boundary(2u64) { return .None }
+        let kind: FtKind = match head[0u64..1u64].clone() { "f" => .File, "d" => .Folder, "r" => .Repo, _ => return .None }
+        let letter: str = head[1u64..2u64].clone()
+        let .Some(mark) = fx_mark(if letter == "-" { "" } else { letter }) else { return .None }
+        let from: str = ""
+        if mark == .Renamed {
+            i += 1u64
+            if i == fields.len() { return .None }
+            from = fields[i].clone()
+        }
+        out.push(FtEntry { path: head[3u64..].clone(), kind, mark, ignored: head[2u64..3u64] == "i", from })
+        i += 1u64
+    }
+    let nodes: FtNodes = ft_nodes(move out)
+    .Some(FtNodes { cut: nodes.cut || cut, ..nodes })
+}
+
+// ---- The host: what reads
+
+/// What the reader knows of the folders it has read.
+priv struct FxMem {
+    /// The folder that was opened, and the path that it was named by.
+    priv opened: str,
+    priv named: str,
+    /// Of the last listing.
+    priv root: str = "",
+    priv place: Option<FgPlace> = .None,
+    priv kept: Map<u64, GlFound> = Map.new<u64, GlFound>(),
+}
+
+/// The key of the repository that `root` has to be a worktree of, "" for the opened folder itself. `.Err` when it can be none.
+priv fn fx_key(mem: FxMem, root: str) -> Result<str, str> needs { FgHost } {
+    let why: str = fg_refusal(mem.opened)
+    if !why.is_empty() { return .Err(why) }
+    if root == mem.opened { return .Ok("") }
+    match fg_place(mem.opened) {
+        // Only the top of a checkout has others beside it, see `fg_place`.
+        .Ok(p) => if fg_is_tree(p, p.key) { .Ok(p.key.clone()) } else { .Err(FG_STRAY.clone()) },
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+/// Why no file of `root` is read, "" when it is the opened folder or a worktree of the same repository, by its real path.
+priv fn fx_barred(mem: FxMem, root: str) -> str needs { FgHost } {
+    let key: str = match fx_key(mem, root) { .Ok(k) => k.clone(), .Err(why) => return why.clone() }
+    let (kind, real): (u64, str) = fg_real(root)
+    if kind != NV_IN_FOLDER || real != root { return FG_UNREAD.clone() }
+    if key.is_empty() { return "" }
+    let why: str = fg_refusal(root)
+    if !why.is_empty() { return why }
+    match fg_place(root) { .Ok(p) => if fg_is_tree(p, key) { "" } else { FG_STRAY.clone() }, .Err(why) => why.clone() }
+}
+
+/// Does what is asked. The first part of an answer is JSON, and the others are what it says.
+priv fn fx_answer(mut mem: FxMem, what: FhWhat, anew: bool) -> Vec<Vec<u8>> needs { FgHost } {
+    match what {
+        .List(of) => match fx_listed(mut mem, of, anew) {
+            .Ok(l) => {
+                let (list, cut): (Vec<u8>, bool) = if l.nodes is .Some(n) { fx_entries(n, FX_LIST) } else { (Vec.new<u8>(), false) }
+                [fx_text(fx_listing(l, cut)), move list]
+            }
+            .Err(why) => [fx_text(ca_texts([("why", why.clone())]))],
+        },
+        .File { root, path, known, of, .. } => {
+            let why: str = fx_barred(mem, root)
+            if !why.is_empty() { return [fx_text(ca_texts([("why", why)]))] }
+            let how: Option<FcOf> = match of {
+                .Some(o) => .Some(FcOf { commit: if o.commit is .None { .None } else { match fg_head(root) { .Some(h) => .Some(h.commit.clone()), .None => .None } }, ..o.clone() }),
+                .None => .None,
+            }
+            let raw: FhRaw = fh_raw(root, if root == mem.opened { mem.named } else { "" }, path, known, how)
+            let names: Vec<str> = Vec.new<str>()
+            for b in raw.beside { names.push(b.0.clone()) }
+            let out: Vec<Vec<u8>> = [fx_text(ca_object(|mut w| {
+                w.field_u64("mark", raw.mark)
+                for (key, on) in [("same", raw.same), ("patch", raw.patch)] { if on { w.field_bool(key, true) } }
+                for (key, text) in [("why", raw.why.clone()), ("note", raw.note.clone())] { if !text.is_empty() { w.field_str(key, text) } }
+                ca_write_strings(mut w, "beside", names.view_of())
+            }))]
+            let FhRaw { data, beside, .. } = move raw
+            out.push(move data)
+            for b in move beside { let (_, picture) = move b; out.push(move picture) }
+            out
+        }
+        .Inside { root, path, .. } => {
+            let inside: bool = fx_barred(mem, root).is_empty() && fh_inside(root, if root == mem.opened { mem.named } else { "" }, path)
+            [fx_text(ca_object(|mut w| { w.field_bool("inside", inside) }))]
+        }
+        _ => [fx_text(ca_texts([("why", WR_BAD.clone())]))],
+    }
+}
+
+priv fn fx_text(json: str) -> Vec<u8> { std.bytes.of_str(json).view_of().to_vec() }
+
+priv fn fx_listed(mut mem: FxMem, of: FgAsk, anew: bool) -> Result<FgListing, str> needs { FgHost } {
+    let key: str = match fx_key(mem, of.root) { .Ok(k) => k.clone(), .Err(why) => return .Err(why.clone()) }
+    if anew || of.root != mem.root { mem.place = .None; mem.kept = Map.new<u64, GlFound>() }
+    // Whether another worktree still is one is asked each time.
+    let got: Result<FgListing, str> = fg_list(FgAsk { of: key, place: if key.is_empty() { mem.place.clone() } else { .None }, kept: mem.kept.clone(), ..of.clone() })
+    if got is .Ok(l) { mem.root = l.root.clone(); mem.place = .Some(l.place.clone()); mem.kept = l.kept.clone() }
+    got
+}
+
+/// A listing without its entries.
+priv fn fx_listing(l: FgListing, cut: bool) -> str {
+    ca_object(|mut w| {
+        w.field_str("root", l.root)
+        w.field_u64("sum", l.sum)
+        if l.nodes is .None { w.field_bool("same", true) }
+        if cut { w.field_bool("cut", true) }
+        for (key, text) in [("base", l.base.clone()), ("branch", l.branch.clone()), ("note", l.note.clone()), ("key", l.place.key.clone()), ("prefix", l.place.prefix.clone())] { if !text.is_empty() { w.field_str(key, text) } }
+        if l.commit is .Some(c) { w.field_str("commit", c) }
+        if l.place.git { w.field_bool("git", true) }
+        w.key("trees")
+        w.begin_array()
+        for t in l.place.trees {
+            w.begin_object()
+            w.field_str("path", t.path)
+            if !t.branch.is_empty() { w.field_str("branch", t.branch) }
+            if t.main { w.field_bool("main", true) }
+            if t.locked { w.field_bool("locked", true) }
+            w.end_object()
+        }
+        w.end_array()
+    })
+}
+
+/// `__folderread FOLDER NAMED`: answers the questions that come as lines about the folder that was opened, one after the other.
+/// It ends with its input, and is ended with every git that it has started (`FG_GROUPED`).
+priv fn fx_read_main(words: [str]) -> u8 needs { FgHost, std.os.Libc } {
+    if words.len() < 2u64 { return 2u8 }
+    let (mem, i): (FxMem, WrIn) = (FxMem { opened: words[0u64].clone(), named: words[1u64].clone() }, WrIn {})
+    loop {
+        while wr_line(mut i) is .Some(line) {
+            let (n, parts): (u64, Vec<Vec<u8>>) = match fx_asked(line) { .Some((n, what, anew)) => (n, fx_answer(mut mem, what, anew)), .None => (0u64, [fx_text(ca_texts([("why", WR_BAD.clone())]))]) }
+            let sizes: Vec<u64> = Vec.new<u64>()
+            for p in parts { sizes.push(p.len()) }
+            if !fr_print("${wr_head(n, sizes.view_of())}\n") { return 0u8 }
+            for p in parts { if !fr_write(1i32, p.view_of()) { return 0u8 } }
+        }
+        if !wr_hear(mut i) { return 0u8 }
+    }
+}
+
+// ---- The host: what answers
+
+/// A question that waits. `list` is what gives way to any other.
+priv struct FxWait { priv n: u64, priv word: str, priv line: str }
+
+/// Whether the answer to `old` can wait, or is not wanted any more, once `new` is asked.
+priv fn fx_passes(new: FxWait, old: FxWait) -> bool { new.word == old.word || old.word == "list" }
+
+/// What became of a question.
+@derive(Eq, Show)
+priv enum FxEnd {
+    Answered,
+    /// Something else has to be done first. `true` when this is still to be answered after it.
+    Passed(bool),
+    /// The reader is of no use any more.
+    Lost,
+    /// Nobody is there to answer, or this must not be answered: why.
+    Over(str),
+}
+
+/// The connection of a `__folder`, and what it knows.
+priv struct FxServe {
+    priv socket: str,
+    priv item: str,
+    priv offer: str,
+    /// It calls itself so to the app here, which answers one for each offer.
+    priv name: str,
+    priv out: WrOut = WrOut {},
+    priv came: WrIn = WrIn {},
+    priv waits: Vec<FxWait> = Vec.new<FxWait>(),
+    /// When the app was asked last, and when a sign of life went out.
+    priv asked_ns: u64 = 0u64,
+    priv beat_ns: u64 = 0u64,
+}
+
+/// With what it asks the app: that it is the first time, too, for then it takes the place of another one.
+priv fn fx_words(s: FxServe) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("offer", s.offer.clone()), ("helper", s.name.clone())]
+    if s.asked_ns == 0u64 { out.push(("first", "1")) }
+    out
+}
+
+/// The folder that was opened for the page of an offer and its name, or why there is none. The app here says so.
+priv fn fx_opened(mut s: FxServe) -> Result<(str, str), str> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let line: Option<str> = fr_ask(s.socket, mn_request("remote.folder", s.item, fx_words(s).view_of()))
+    s.asked_ns = std.sys.Clock.now()
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line ?? "")
+    let .Ok(doc) = move parsed else { return .Err("the app gave no answer") }
+    let .Some(r) = doc.root().get("result") else { return .Err(ca_str(doc.root(), "error") ?? "the app refused") }
+    let folder: str = ca_str(r, "folder") ?? ""
+    if folder.is_empty() { .Err("the app gave no answer") } else { .Ok((folder, ca_str(r, "named") ?? "")) }
+}
+
+/// One turn: writes what goes out, takes in the questions that came, and waits up to `ms` for either. Returns why all is over, "" as
+/// long as it is not.
+priv fn fx_turn(mut s: FxServe, ms: i32) -> str needs { NvSys, std.os.Libc, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if !wr_busy(s.out) && dm_elapsed_ns(s.beat_ns, now) >= FR_BEAT_NS { wr_say(mut s.out, "{}"); s.out.moved_ns = now }
+    match wr_step(mut s.out, ms) {
+        .Gone => return "the other end is gone",
+        .Heard => if !wr_hear(mut s.came) { return "the other end is gone" },
+        .Quiet => {}
+    }
+    while wr_line(mut s.came) is .Some(line) {
+        let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+        let .Ok(doc) = move parsed else { return WR_BAD.clone() }
+        let new: FxWait = FxWait { n: ca_u64(doc.root(), "n") ?? 0u64, word: ca_str(doc.root(), "do") ?? "", line: line.clone() }
+        if new.n == 0u64 || line.len() > WR_ASK_MOST || !(["list", "file", "inside"].any(|w| w == new.word)) { return WR_BAD.clone() }
+        s.waits.retain(|w| w.word != new.word)
+        s.waits.push(move new)
+    }
+    let then: u64 = std.sys.Clock.now()
+    if wr_busy(s.out) { s.beat_ns = then; if dm_elapsed_ns(s.out.moved_ns, then) >= fr_patience(true) { return "the other end takes nothing" } }
+    if dm_elapsed_ns(s.came.heard_ns, then) >= WK_SILENT_NS { "the other end says nothing" } else { "" }
+}
+
+/// Whether the page is still the one to answer, asked each second. "" when it is.
+priv fn fx_stands(mut s: FxServe, every_ns: u64) -> str needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if dm_elapsed_ns(s.asked_ns, std.sys.Clock.now()) < every_ns { return "" }
+    match fx_opened(mut s) { .Ok(_) => "", .Err(why) => why.clone() }
+}
+
+/// The question that is next: a list only when there is nothing else.
+priv fn fx_next(mut waits: Vec<FxWait>) -> Option<FxWait> { waits.try_remove(waits.find_index(|w| w.word != "list") ?? 0u64) }
+
+/// `__folder ITEM OFFER`, started by ssh: the lines of stdin are questions about the folder of the page that the app here has offered,
+/// and the answers go out as `WrOut` has them.
+priv fn fx_serve_main(words: [str]) -> u8 needs { NvSys, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    if words.len() < 2u64 { return 2u8 }
+    let s: FxServe = FxServe { socket: ct_socket_path(fr_state_dir()), item: words[0u64].clone(), offer: words[1u64].clone(), name: bt_fresh_id(), came: WrIn { heard_ns: std.sys.Clock.now() } }
+    let why: str = match fx_opened(mut s) { .Ok((folder, named)) => fx_serve(mut s, folder, named), .Err(why) => why.clone() }
+    let _ = wr_drop(mut s.out)
+    wr_say(mut s.out, ca_texts([("error", why)]))
+    wr_finish(mut s.out)
+    0u8
+}
+
+/// Answers until all is over, and returns why it is. A reader that was stopped, or has ended, gets a successor.
+priv fn fx_serve(mut s: FxServe, folder: str, named: str) -> str needs { NvSys, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let .Ok(exe) = (try std.sys.Process.self_path()) else { return "the program is gone" }
+    loop {
+        let cmd: std.sys.Command = std.sys.command(exe)
+        cmd.args = ["__folderread", folder.clone(), named.clone()]
+        let env: Vec<str> = ["${FG_GROUPED}=1"]
+        for (key, value) in std.sys.Env.vars() { env.push("${key}=${value}") }
+        cmd.env = .Some(move env)
+        let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })
+        let .Ok(reader) = move started else { return "the folder cannot be read" }
+        let why: str = ""
+        loop {
+            while s.waits.is_empty() && why.is_empty() {
+                why = fx_turn(mut s, 1_000i32)
+                if why.is_empty() { why = fx_stands(mut s, FR_BEAT_NS / 2u64) }
+            }
+            if !why.is_empty() { break }
+            let .Some(ask) = fx_next(mut s.waits) else { break }
+            let end: FxEnd = fx_do(mut s, mut reader, ask)
+            match end {
+                .Answered => continue,
+                .Passed(again) => { if again { s.waits.push(move ask) } }
+                .Lost => {}
+                .Over(what) => { why = what.clone() }
+            }
+            // Whoever asks for something else all the time does not start a program each time.
+            if why.is_empty() { why = fx_turn(mut s, 50i32) }
+            break
+        }
+        reader.abort()
+        if !why.is_empty() { return why }
+    }
+}
+
+/// Has one question answered, and sends the answer.
+priv fn fx_do(mut s: FxServe, mut reader: std.sys.IoChild, ask: FxWait) -> FxEnd needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    // At every question, and not only when the last one is old.
+    let barred: str = fx_stands(mut s, 0u64)
+    if !barred.is_empty() { return .Over(barred) }
+    let asked: Result<(), std.sys.IoError> = try reader.write_all(std.bytes.of_str("${ask.line}\n"))
+    let (room, from, sizes): (std.bytes.Bytes, u64, Vec<u64>) = (std.bytes.Bytes.new(), 0u64, Vec.new<u64>())
+    let (since, lost): (u64, str) = (std.sys.Clock.now(), if asked is .Err(_) { FG_UNREAD.clone() } else { "" })
+    while lost.is_empty() && (from == 0u64 || room.len() < from + wr_sum(sizes.view_of())) {
+        let now: u64 = std.sys.Clock.now()
+        match fr_read(mut reader, mut room, now + 20_000_000u64) {
+            .End => { lost = FG_UNREAD.clone(); break }
+            _ => {}
+        }
+        if from == 0u64 {
+            let end: u64 = std.bytes.find_byte(room.view_of(), 0u64, room.len(), 0x0Au8)
+            if end < room.len() {
+                let head: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(std.text.from_utf8_lossy(room.view_of()[0u64..end]))
+                let found: Option<(u64, Vec<u64>)> = match head { .Ok(d) => wr_sizes(d.root()), .Err(_) => .None }
+                let .Some((_, all)) = move found else { lost = "too large to send"; break }
+                sizes = move all
+                from = end + 1u64
+            }
+        }
+        let why: str = fx_turn(mut s, 0i32)
+        if why.is_empty() { why = fx_stands(mut s, FR_POLL_MS * 1_000_000u64) }
+        if !why.is_empty() { return .Over(why) }
+        if s.waits.any(|w| fx_passes(w, ask)) { return .Passed(!s.waits.any(|w| w.word == ask.word)) }
+        if dm_elapsed_ns(since, now) >= FX_LONG_NS { lost = FH_SILENT.clone() }
+    }
+    if !lost.is_empty() {
+        let said: Vec<u8> = fx_text(ca_texts([("why", lost.clone())]))
+        room.clear()
+        room.push_bytes(said.view_of())
+        sizes = [said.len()]
+        from = 0u64
+    }
+    // One for a page that was closed meanwhile does not go out.
+    let late: str = fx_stands(mut s, FR_POLL_MS * 1_000_000u64)
+    if !late.is_empty() { return .Over(late) }
+    wr_begin(mut s.out, ask.n, sizes.view_of(), move room, from)
+    while wr_busy(s.out) {
+        let why: str = fx_turn(mut s, 1_000i32)
+        if why.is_empty() { why = fx_stands(mut s, FR_POLL_MS * 1_000_000u64) }
+        if !why.is_empty() { return .Over(why) }
+        if s.waits.any(|w| fx_passes(w, ask)) && wr_drop(mut s.out) {
+            if !s.waits.any(|w| w.word == ask.word) { s.waits.push(FxWait { n: ask.n, word: ask.word.clone(), line: ask.line.clone() }) }
+            break
+        }
+    }
+    if lost.is_empty() { .Answered } else { .Lost }
+}
+
+/// A `__folder` that the app here answers, for which item, and when it asked last.
+priv struct FxServed { priv item: str, priv helper: str, priv asked_ns: u64 }
+
+// ---- This Mac: the connection of a page
+
+/// What a page has asked a host, and the helper that gets the answers.
+priv struct FxLook {
+    /// The number of the page, see `FvPage.no`, and the offer that it is of.
+    priv page: u64,
+    priv host: str,
+    priv item: str,
+    priv offer: u64,
+    /// Where the answers are put.
+    priv folder: str,
+    /// The number of its helper, 0 when it has none, and whether the host has said something to it.
+    priv helper: u64 = 0u64,
+    priv lives: bool = false,
+    /// What is still to be asked, and what was: one question of each kind.
+    priv asks: Vec<FhAsk> = Vec.new<FhAsk>(),
+    priv sent: Vec<FhAsk> = Vec.new<FhAsk>(),
+    /// The connection of the `__feed` that waits for a question.
+    priv conn: u64 = 0u64,
+    /// How many helpers in a row came to nothing, why the last one did, and when there may be another one, under which link of the
+    /// host's watcher: a new link ends the wait.
+    priv fails: u64 = 0u64,
+    priv why: str = "",
+    priv next_ns: u64 = 0u64,
+    priv link: u64 = 0u64,
+}
+
+/// Asks for a page, here or on the Mac that has its folder. What it asked of this kind before is wanted no more.
+priv fn fv_ask(mut app: BtApp, move ask: FhAsk) {
+    let .Some(k) = app.agent.folders.looks.find_index(|l| l.page == ask.page) else { app.agent.folders.asks.push(move ask); return }
+    app.agent.folders.looks[k].asks.retain(|a| !fx_same_kind(a, ask))
+    app.agent.folders.looks[k].sent.retain(|a| !fx_same_kind(a, ask))
+    app.agent.folders.looks[k].asks.push(move ask)
+}
+
+priv fn fx_word(ask: FhAsk) -> str { match ask.what { .List(_) => "list", .File { .. } => "file", .Inside { .. } => "inside", _ => "" } }
+
+priv fn fx_same_kind(a: FhAsk, b: FhAsk) -> bool { fx_word(a) == fx_word(b) }
+
+/// The page `no` is one of a folder on `host` from now on.
+priv fn fx_begin(mut app: BtApp, no: u64, host: str, item: str, offer: u64) needs { std.sys.Random } {
+    app.agent.folders.looks.push(FxLook { page: no, host: host.clone(), item: item.clone(), offer, folder: "${fp_folder(app.agent.state_dir)}/${bt_fresh_id()}" })
+}
+
+/// Ends the helper of a page: its `__feed` hears so, and ends the others. What it was asked is asked again by the next one.
+priv fn fx_stop(mut app: BtApp, k: u64) {
+    let l: view FxLook = app.agent.folders.looks[k]
+    let conn: u64 = l.conn
+    app.agent.folders.looks[k].helper = 0u64
+    app.agent.folders.looks[k].lives = false
+    app.agent.folders.looks[k].conn = 0u64
+    let sent: Vec<FhAsk> = std.mem.replace(mut app.agent.folders.looks[k].sent, Vec.new<FhAsk>())
+    for a in sent { if !app.agent.folders.looks[k].asks.any(|x| fx_same_kind(x, a)) { app.agent.folders.looks[k].asks.push(a.clone()) } }
+    if conn != 0u64 { app.agent.remote.replies.push((conn, ct_error_line(RM_UNWATCHED))); app.news = true }
+}
+
+/// `remote.feed` of a `__feed` that is for a page.
+priv fn fx_feed(mut app: BtApp, id: u64) -> CaRes fails { CaNo } {
+    let .Some(k) = app.agent.folders.looks.find_index(|l| id != 0u64 && l.helper == id) else { fail .Why(RM_UNWATCHED) }
+    let old: u64 = app.agent.folders.looks[k].conn
+    if old != 0u64 { app.agent.remote.replies.push((old, ct_error_line("another one feeds this link"))) }
+    app.agent.folders.looks[k].conn = app.agent.asking
+    fx_push(mut app, k)
+    .Later
+}
+
+/// Gives the next question to the `__feed` that waits, a file's before a list.
+priv fn fx_push(mut app: BtApp, k: u64) {
+    let conn: u64 = app.agent.folders.looks[k].conn
+    if conn == 0u64 || app.agent.folders.looks[k].asks.is_empty() { return }
+    let at: u64 = app.agent.folders.looks[k].asks.find_index(|a| fx_word(a) != "list") ?? 0u64
+    let .Some(ask) = app.agent.folders.looks[k].asks.try_remove(at) else { return }
+    let say: str = fx_question(ask)
+    app.agent.remote.replies.push((conn, ca_line(.Result(ca_object(|mut w| { w.key("say"); ca_raw(mut w, say) })))))
+    app.agent.folders.looks[k].conn = 0u64
+    app.agent.folders.looks[k].sent.push(move ask)
+    app.news = true
+}
+
+/// `remote.looked`: what the helper of a page has.
+priv fn fx_looked(mut app: BtApp, args: std.json.DocNode, now_ns: u64) -> CaRes fails { CaNo } {
+    let id: u64 = jb_number(args, "id")
+    let .Some(k) = app.agent.folders.looks.find_index(|l| id != 0u64 && l.helper == id) else { fail .Why(RM_UNWATCHED) }
+    let text: str = ca_str(args, "text") ?? ""
+    match ca_str(args, "state") ?? "" {
+        "waiting" => {
+            app.agent.folders.looks[k].lives = true
+            app.agent.folders.looks[k].fails = 0u64
+            app.agent.folders.looks[k].why = ""
+        }
+        "ok" => {
+            let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+            let .Ok(doc) = move parsed else { fail .Why("invalid report") }
+            let file: str = ca_str(doc.root(), "file") ?? ""
+            let .Some(head) = doc.root().get("answer") else { fail .Why("invalid report") }
+            let .Some((n, sizes)) = wr_sizes(head) else { fail .Why("invalid report") }
+            if !file.starts_with("${app.agent.folders.looks[k].folder}/") { fail .Why("invalid report") }
+            let .Some(at) = app.agent.folders.looks[k].sent.find_index(|a| a.turn == n) else { fail .Why("nobody asked that") }
+            let .Some(ask) = app.agent.folders.looks[k].sent.try_remove(at) else { fail .Why("nobody asked that") }
+            app.agent.folders.asks.push(FhAsk { far: .Some(WrAnswer { n, sizes, file }), ..ask })
+        }
+        _ => {
+            // A host that answers and then ends each time is not asked without a pause either.
+            let l: view FxLook = app.agent.folders.looks[k]
+            let (fails, refused): (u64, bool) = (l.fails + 1u64, text == FR_REFUSED)
+            fx_stop(mut app, k)
+            app.agent.folders.looks[k].fails = fails
+            app.agent.folders.looks[k].why = dm_sanitize_line_bounded(text, 200u64, true)
+            // Each try could ask the user again.
+            app.agent.folders.looks[k].next_ns = if refused { std.u64.MAX } else { now_ns + fr_delay_ms(fails) * 1_000_000u64 }
+        }
+    }
+    app.news = true
+    .Done
+}
+
+/// Whether the page of a look is on screen, or a script waits for a file in it, by its window and place there. `.None` without one.
+priv fn fx_wanted(app: BtApp, l: FxLook) -> Option<bool> {
+    match fv_numbered(app, l.page) { .Some((wi, n)) => .Some(fv_in_sight(app, wi, n) || app.wins[wi].model.files[n].call is .Some(_)), .None => .None }
+}
+
+/// Starts and ends the helpers: called in each turn of the loop, after the pages have asked.
+priv fn fx_tick(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.Log } {
+    let k: u64 = 0u64
+    while k < app.agent.folders.looks.len() {
+        let .Some(wanted) = fx_wanted(app, app.agent.folders.looks[k]) else {
+            fx_stop(mut app, k)
+            if app.agent.folders.looks.try_remove(k) is .Some(l) { fp_remove(l.folder) }
+            continue
+        }
+        let host: str = app.agent.folders.looks[k].host.clone()
+        let (link, up): (u64, bool) = match rm_host(app.agent, host) { .Some(h) => (app.agent.remote.hosts[h].link, app.agent.remote.hosts[h].conn.link == .Connected), .None => (0u64, false) }
+        if link != app.agent.folders.looks[k].link {
+            app.agent.folders.looks[k].link = link
+            app.agent.folders.looks[k].next_ns = 0u64
+            app.agent.folders.looks[k].fails = 0u64
+        }
+        if !wanted && app.agent.folders.looks[k].helper != 0u64 { fx_stop(mut app, k) }
+        let l: view FxLook = app.agent.folders.looks[k]
+        if wanted && l.helper == 0u64 && up && !l.asks.is_empty() && now_ns >= l.next_ns { fx_start(mut app, k, now_ns) }
+        fx_push(mut app, k)
+        fx_line(mut app, k, up)
+        k += 1u64
+    }
+}
+
+priv fn fx_start(mut app: BtApp, k: u64, now_ns: u64) needs { std.sys.Env, std.sys.Process } {
+    let l: view FxLook = app.agent.folders.looks[k]
+    app.agent.remote.next += 1u64
+    let id: u64 = app.agent.remote.next - 1u64
+    let why: str = fr_helper(app.agent, l.host, "__look", id, [l.folder.clone(), fr_ssh(l.host, false, ["__folder", l.item.clone(), "${l.offer}"], "-o Compression=yes ")])
+    if why.is_empty() { app.agent.folders.looks[k].helper = id; return }
+    app.agent.folders.looks[k].fails += 1u64
+    app.agent.folders.looks[k].why = why
+    app.agent.folders.looks[k].next_ns = now_ns + fr_delay_ms(app.agent.folders.looks[k].fails) * 1_000_000u64
+}
+
+/// Notes on the page why its folder does not answer, "" when it does.
+priv fn fx_line(mut app: BtApp, k: u64, up: bool) {
+    let l: view FxLook = app.agent.folders.looks[k]
+    let line: str = if !up { "${l.host} is not connected" } else if l.fails > 0u64 && !l.why.is_empty() { "${l.host}: ${l.why}" } else { "" }
+    let .Some((wi, n)) = fv_numbered(app, l.page) else { return }
+    if app.wins[wi].model.files[n].line == line { return }
+    app.wins[wi].model.files[n].line = line
+    app.wins[wi].model.dirty = true
+}
+
+/// When the next helper is due.
+priv fn fx_due_ns(app: BtApp) -> Option<u64> {
+    let due: Option<u64> = .None
+    for l in app.agent.folders.looks { if l.helper == 0u64 && !l.asks.is_empty() && l.next_ns != 0u64 && l.next_ns != std.u64.MAX && fx_wanted(app, l) == .Some(true) { due = .Some(std.num.min(due ?? l.next_ns, l.next_ns)) } }
+    due
+}
+
+// ---- This Mac: what the reader makes of an answer
+
+/// What another Mac has answered to `what`, as if it had been read here. The file with it goes.
+priv fn fx_made(what: FhWhat, said: WrAnswer) -> FhGot needs { std.sys.Fs } {
+    let all: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded(said.file, WR_MOST)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = wr_remove(said.file)
+    let parts: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let at: u64 = 0u64
+    for size in said.sizes { parts.push((at, at + size)); at += size }
+    let data: std.bytes.Bytes = all ?? std.bytes.Bytes.new()
+    let whole: bool = !parts.is_empty() && data.len() == at
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(if whole { std.text.from_utf8_lossy(data.view_of()[0u64..parts[0u64].1]) } else { "" })
+    let .Ok(doc) = move parsed else { return fx_unread(what, WR_BAD) }
+    let root: std.json.DocNode = doc.root()
+    let why: str = ay_plain(ca_str(root, "why") ?? "", 500u64)
+    match what {
+        .List(of) => {
+            if !why.is_empty() { return .List(.Err(why)) }
+            let list: [u8] = if parts.len() > 1u64 { data.view_of()[parts[1u64].0..parts[1u64].1] } else { data.view_of()[0u64..0u64] }
+            .List(fx_read_list(of, root, list))
+        }
+        .File { root: top, path, .. } => {
+            let raw: FhRaw = FhRaw { mark: ca_u64(root, "mark") ?? 0u64, same: ca_bool(root, "same"), patch: ca_bool(root, "patch"), note: ay_plain(ca_str(root, "note") ?? "", 200u64), why }
+            if parts.len() > 1u64 { raw.data = data.view_of()[parts[1u64].0..parts[1u64].1].to_vec() }
+            if raw.data.len() > (if raw.patch { DG_SHOWN } else if pg_is(fh_kind(path)).media { LI_MAX_MEDIA } else { LI_MAX_TEXT }) { return fx_unread(what, "Too large to show") }
+            let names: Vec<str> = ca_strings(root, "beside")
+            for i in 0..names.len() { if parts.len() > i + 2u64 { raw.beside.push((names[i].clone(), data.view_of()[parts[i + 2u64].0..parts[i + 2u64].1].to_vec())) } }
+            .File(fh_doc(top, path, move raw))
+        }
+        .Inside { .. } => .Inside(ca_bool(root, "inside")),
+        _ => fx_unread(what, WR_BAD),
+    }
+}
+
+/// The answer for one that makes no sense.
+priv fn fx_unread(what: FhWhat, why: str) -> FhGot {
+    match what {
+        .List(_) => .List(.Err(why.clone())),
+        .File { path, .. } => .File(FhDoc { kind: fh_kind(path), why: why.clone() }),
+        .Inside { .. } => .Inside(false),
+        _ => .Place(.Err(why.clone())),
+    }
+}
+
+/// A listing of another Mac. Its names are drawn as those of a folder here are, and its paths go nowhere but back there.
+priv fn fx_read_list(of: FgAsk, said: std.json.DocNode, list: [u8]) -> Result<FgListing, str> {
+    let (root, sum, same): (str, u64, bool) = (ca_str(said, "root") ?? "", ca_u64(said, "sum") ?? 0u64, ca_bool(said, "same"))
+    let (key, prefix, git): (str, str, bool) = (ca_str(said, "key") ?? "", ca_str(said, "prefix") ?? "", ca_bool(said, "git"))
+    if !fp_path_ok(.Folder, root) || root.is_empty() || !fx_absolute(key) || prefix.len() > AY_MAX_PATH || sum == 0u64 || (same && sum != of.known) { return .Err(WR_BAD.clone()) }
+    let nodes: Option<FtNodes> = if same { .None } else { fx_nodes(list, ca_bool(said, "cut")) }
+    if !same && nodes is .None { return .Err(WR_BAD.clone()) }
+    let commit: Option<str> = ca_str(said, "commit")
+    if commit is .Some(c) && !c.is_empty() && !fg_hash(c) { return .Err(WR_BAD.clone()) }
+    let trees: Vec<FgTree> = Vec.new<FgTree>()
+    if said.get("trees") is .Some(all) {
+        for i in 0..std.num.min(all.len(), FG_TREES_MOST) {
+            let .Some(t) = all.at(i) else { continue }
+            let path: str = ca_str(t, "path") ?? ""
+            if fx_absolute(path) { trees.push(FgTree { path, branch: fg_shown(ca_str(t, "branch") ?? ""), main: ca_bool(t, "main"), locked: ca_bool(t, "locked") }) }
+        }
+    }
+    let notes: Vec<str> = Vec.new<str>()
+    for note in [ay_plain(ca_str(said, "note") ?? "", 500u64), if fx_open(of.open.view_of()).1 { "" } else { FX_MANY.clone() }] { if !note.is_empty() { notes.push(note.clone()) } }
+    .Ok(FgListing {
+        root, nodes, sum, place: FgPlace { git, key, prefix, trees }, base: fg_shown(ca_str(said, "base") ?? ""), commit, branch: fg_shown(ca_str(said, "branch") ?? ""), note: std.text.join(notes, ", "),
+    })
+}
