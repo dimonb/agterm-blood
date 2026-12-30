@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Tries a built app as a server without windows, on Linux and macOS: python3 tools/try-serve.py build/agterm-blood
 
-It uses a shell in it over the control socket, stops it and starts it again with what it saved, and checks that a system with one thread gets a message and exit
-code 1. Each server has a home, settings and state of its own in a temporary folder and is stopped by its own process, so a
-running app is not touched. Every wait has a limit; when something fails, what the server said is printed.
+It uses a shell in it over the control socket, stops it and starts it again with what it saved, and checks that a system with
+one thread gets a message and exit code 1. Each server has a home, settings and state of its own in a temporary folder and is
+stopped by its own process, so a running app is not touched. Every wait has a limit; when something fails, what the server said
+is printed.
 """
 import json
 import os
