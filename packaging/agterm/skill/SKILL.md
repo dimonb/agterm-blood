@@ -54,7 +54,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Refused: `--op-id`, `--epoch`, `--expect-panes`, `--expect-scratch` and `--attach-pending`.
 > - `act NAME` does a built-in action in the window in front, as its key or the palette does, and `call COMMAND [--target T] [--args JSON]`
 >   sends any control command and prints its JSON answer; `act --list` and `call --list` have the names. `act` answers once the
->   action is accepted, and refuses one that is dimmed, or any while a dialog or a menu is open. A command with a target is the
+>   action is accepted, and refuses one that is dimmed, or any while a dialog or a menu is open. An open palette dims all but the
+>   actions that open a palette or a list of sessions or workspaces. A command with a target is the
 >   better one when the session must stay the same. There is no `open_files`, and `call` takes no functions of a page
 >   (`PAGE_UUID:group.method`), no arguments of the catalog, and none of the streaming commands.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.

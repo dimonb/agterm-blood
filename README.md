@@ -124,7 +124,8 @@ What has a name can be asked for by it:
 `closeSplit`. The answer says that the action is accepted, and it is done right after that, on what is selected then. So an action
 that asks something holds nobody up. It is refused when the menu bar shows its row dimmed, when a dialog of the app or of macOS or a
 context menu is open, and while an edge or a row of the sidebar is dragged. An open list of the app, such as the palette, dims most
-rows too, but an action that opens a list still does so, and closes its own, as its key does. While a menu of the menu bar is open the
+rows too. Over nothing but such a list, the actions for the palettes and the lists of sessions and workspaces still put their own in
+its place, or close it, as their keys do. While a menu of the menu bar is open the
 app answers no command at all, and this one is done after it closes. On a host with `--serve` there is no `act`.
 
 `call` sends the command as it is, prints the JSON answer, a refusal too, and exits 1 for that one; `call --list` has the names. It
