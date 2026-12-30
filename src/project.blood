@@ -1,0 +1,267 @@
+/// The project that the folder of a terminal belongs to, by the remote of its git repository, and the address that `#12` or
+/// `!34` in the text of that terminal stands for. What is a link and how it opens is in `src/links.blood`.
+///
+/// Neither the text nor the repository is trusted. The remote gives a web address of a known kind of site or nothing: a host, the
+/// names of groups and a repository, and a number. Git runs in a small process of this same program (`pj_main`), which the app
+/// does not wait for, and its answer is kept.
+namespace bterm
+
+/// What has issues at an address that the remote alone tells.
+@derive(Copy, Eq, Show)
+priv enum PjKind { GitHub, GitLab }
+
+/// A project: `home` is the address of its page, without a slash at the end.
+@derive(Eq, Show)
+priv struct PjProject { priv kind: PjKind, priv home: str }
+
+/// What is known of a folder.
+priv struct PjFolder {
+    priv path: str,
+    /// `.None` too for a folder without one, and until the first answer.
+    priv project: Option<PjProject> = .None,
+    /// Of the last question about it, and when that was asked.
+    priv id: u64,
+    priv asked_ns: u64,
+    /// The answer to that is still to come.
+    priv open: bool = true,
+}
+
+priv struct PjState {
+    priv next: u64 = 1u64,
+    /// The one asked about last is at the end.
+    priv folders: Vec<PjFolder> = Vec.new<PjFolder>(),
+    /// The folder of the number under the pointer, to be asked about on the next pass.
+    priv wanted: str = "",
+}
+
+/// How many folders are remembered, and how long an answer is taken for fresh. An old one goes on to count until the next is here.
+priv const PJ_FOLDERS: u64 = 32u64
+priv const PJ_FRESH_NS: u64 = 60_000_000_000u64
+/// Then a question without an answer is asked again. Longer than the helper may take.
+priv const PJ_LOST_NS: u64 = 20_000_000_000u64
+/// How long each program that the helper runs may take.
+priv const PJ_GIT_NS: u64 = 5_000_000_000u64
+/// Longer than any number of an issue, and it fits in 32 bits.
+priv const PJ_DIGITS: u64 = 9u64
+
+// ---- The text
+
+/// The number of an issue or a merge request around byte `at` of a line, with its sign. It stands alone: `abc#12`, `#12ab`,
+/// `&#12;`, `#1.5` and `#007` are something else.
+priv fn pj_in(line: str, at: u64) -> Option<(u64, u64)> {
+    if at >= line.len() { return .None }
+    let from: u64 = at
+    while from > 0u64 && pj_digit(line, from) { from -= 1u64 }
+    if line.byte(from) != 35u8 && line.byte(from) != 33u8 { return .None }
+    let to: u64 = from + 1u64
+    while pj_digit(line, to) { to += 1u64 }
+    if to == from + 1u64 || to - from - 1u64 > PJ_DIGITS || line.byte(from + 1u64) == 48u8 { return .None }
+    if from > 0u64 {
+        let was: u32 = std.text.decode_char(line, line.floor_char_boundary(from - 1u64)).c
+        if li_letter(was) || (was < 128u32 && "#!&/\\$=%?".contains(std.text.from_scalar(was))) { return .None }
+    }
+    if to < line.len() {
+        let next: u32 = std.text.decode_char(line, to).c
+        if li_letter(next) || (next < 128u32 && ".,-".contains(std.text.from_scalar(next)) && pj_digit(line, to + 1u64)) { return .None }
+        if next == 46u32 && to + 1u64 < line.len() && li_letter(std.text.decode_char(line, to + 1u64).c) { return .None }
+    }
+    .Some((from, to))
+}
+
+/// The same as `li_in` answers.
+priv fn pj_link(line: str, at: u64) -> Option<(u64, u64, str, u64)> { match pj_in(line, at) { .Some((a, z)) => .Some((a, z, line[a..z].clone(), 0u64)), .None => .None } }
+
+/// Whether all of a text is such a number.
+priv fn pj_is(text: str) -> bool { pj_in(text, 0u64) == .Some((0u64, text.len())) }
+
+priv fn pj_digit(line: str, at: u64) -> bool { at < line.len() && line.byte(at) >= 48u8 && line.byte(at) <= 57u8 }
+
+/// The one place that says where a text of the terminal leads in a project. GitHub goes on from an issue to a pull request of
+/// that number by itself, and has no `!`.
+priv fn pj_address(p: PjProject, text: str) -> Option<str> {
+    if !pj_is(text) { return .None }
+    let number: str = text[1u64..].clone()
+    match p.kind {
+        .GitHub => if text.starts_with("#") { .Some("${p.home}/issues/${number}") } else { .None },
+        .GitLab => .Some("${p.home}/-/${if text.starts_with("#") { "issues" } else { "merge_requests" }}/${number}"),
+    }
+}
+
+// ---- The remote
+
+/// The project behind the address of a remote, as git takes one: `https://host/a/b.git`, `ssh://git@host:22/a/b` or
+/// `git@host:a/b`. A user, a password and the port of ssh are left out. `.None` for a host of no known kind, and for a path that
+/// is anything but names. Its own `home` leads to the same project again.
+priv fn pj_remote(remote: str) -> Option<PjProject> {
+    if remote.len() > LI_MAX_LINK { return .None }
+    let mark: u64 = remote.find("://") ?? remote.len()
+    let (web, port, rest): (str, bool, str) = ("https", false, "")
+    if mark < remote.len() {
+        let scheme: str = std.text.ascii_lower_str(remote[0u64..mark].clone())
+        match scheme { "http" => { web = "http"; port = true }, "https" => { port = true }, "ssh" | "git+ssh" | "ssh+git" | "git" => {}, _ => return .None }
+        rest = remote[mark + 3u64..].clone()
+    } else {
+        // The form of scp has a colon before any slash.
+        let colon: u64 = remote.find(":") ?? remote.len()
+        if colon >= (remote.find("/") ?? remote.len()) { return .None }
+        rest = "${remote[0u64..colon]}/${remote[colon + 1u64..]}"
+    }
+    let slash: u64 = rest.find("/") ?? return .None
+    let host: str = rest[0u64..slash].clone()
+    if host.contains("@") { host = host[(host.rfind("@") ?? 0u64) + 1u64..].clone() }
+    host = std.text.ascii_lower_str(host)
+    let door: str = ""
+    let at: u64 = host.find(":") ?? host.len()
+    if at < host.len() {
+        let .Some(n) = li_number(host[at + 1u64..].clone()) else { return .None }
+        if n == 0u64 || n > 65_535u64 { return .None }
+        if port { door = ":${n}" }
+        host = host[0u64..at].clone()
+    }
+    // A name that is for ssh alone, as `ssh.github.com` and `altssh.gitlab.com` are.
+    if !port { for own in ["altssh.", "ssh."] { if host.starts_with(own) { host = host[own.len()..].clone(); break } } }
+    if host == "www.github.com" { host = "github.com" }
+    let kind: PjKind = pj_kind(host) ?? return .None
+    let path: str = rest[slash..].clone()
+    while path.starts_with("/") { path = path[1u64..].clone() }
+    while path.ends_with("/") { path = path[0u64..path.len() - 1u64].clone() }
+    if path.ends_with(".git") { path = path[0u64..path.len() - 4u64].clone() }
+    let names: Vec<str> = [n.clone() for n in path.split("/")]
+    if names.len() < 2u64 || (kind == .GitHub && names.len() != 2u64) || names.any(|n| !pj_name(n)) { return .None }
+    .Some(PjProject { kind, home: "${web}://${host}${door}/${path}" })
+}
+
+/// The kind of site at a host in small letters. A GitLab of one's own says so in its name; any other host is not known.
+priv fn pj_kind(host: str) -> Option<PjKind> {
+    if host.len() > 253u64 { return .None }
+    for label in host.split(".") {
+        if label.is_empty() || label.starts_with("-") { return .None }
+        for i in 0..label.len() { if !pj_plain(label.byte(i)) || label.byte(i) == 95u8 || label.byte(i) == 46u8 { return .None } }
+    }
+    if host == "github.com" { .Some(.GitHub) } else if host.contains("gitlab") { .Some(.GitLab) } else { .None }
+}
+
+/// Whether a part of the path is the name of a group or a repository. Nothing in one has a meaning in an address.
+priv fn pj_name(name: str) -> bool {
+    // `-` alone is where the pages of GitLab itself begin.
+    if name.is_empty() || name == "." || name == ".." || name == "-" || name.ends_with(".git") { return false }
+    for i in 0..name.len() { if !pj_plain(name.byte(i)) { return false } }
+    true
+}
+
+priv fn pj_plain(c: u8) -> bool { (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8 || c == 95u8 }
+
+/// The address of the remote in what `git remote -v` prints, a line for each: the name, a tab, the address and ` (fetch)`.
+/// `origin` counts, else the only one there is; which of several is the project's nobody can tell.
+priv fn pj_listed(said: str) -> str {
+    let all: Vec<str> = Vec.new<str>()
+    for line in said.split("\n") {
+        let tab: u64 = line.find("\t") ?? continue
+        let end: u64 = line.find(" (fetch)") ?? continue
+        if end <= tab { continue }
+        let url: str = line[tab + 1u64..end].clone()
+        if line[0u64..tab] == "origin" { return url }
+        all.push(url)
+    }
+    if all.len() == 1u64 { all[0u64].clone() } else { "" }
+}
+
+// ---- The app's side
+
+/// The address that a text of a pane stands for, by what is known of the pane's folder by now.
+priv fn pj_of(app: BtApp, folder: str, text: str) -> Option<str> {
+    for f in app.agent.projects.folders { if f.path == folder { return match f.project { .Some(p) => pj_address(p, text), .None => .None } } }
+    .None
+}
+
+/// Has the next pass ask about a folder, unless its answer is fresh. A folder that a program made up is not looked at when its
+/// path could mount a disk.
+priv fn pj_want(mut agent: BtAgent, folder: str) {
+    if !agent.state_dir.is_empty() && !agent.jobs.exe.is_empty() && li_guard(folder) is .Some(_) { agent.projects.wanted = folder.clone() }
+}
+
+/// Whether to ask about a folder again.
+priv fn pj_due(f: PjFolder, now_ns: u64) -> bool { dm_elapsed_ns(f.asked_ns, now_ns) >= (if f.open { PJ_LOST_NS } else { PJ_FRESH_NS }) }
+
+/// Asks about the folder that is wanted.
+priv fn pj_tick(mut app: BtApp, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    if app.agent.projects.wanted.is_empty() { return }
+    let folder: str = std.mem.replace(mut app.agent.projects.wanted, "")
+    let .Some(id) = pj_note(mut app.agent.projects, folder, now_ns) else { return }
+    // One that does not start is a question without an answer.
+    let _ = kp_detach([], [app.agent.jobs.exe.clone(), "__project", ct_socket_path(app.agent.state_dir), "${id}", folder], "")
+}
+
+/// Writes down that a folder is asked about, and returns the number of the question; `.None` when it is too early for one.
+priv fn pj_note(mut s: PjState, folder: str, now_ns: u64) -> Option<u64> {
+    let kept: Option<PjProject> = .None
+    for i in 0..s.folders.len() {
+        if s.folders[i].path != folder { continue }
+        if !pj_due(s.folders[i], now_ns) { return .None }
+        if s.folders.try_remove(i) is .Some(was) { kept = was.project.clone() }
+        break
+    }
+    if s.folders.len() >= PJ_FOLDERS { let _ = s.folders.try_remove(0u64) }
+    let id: u64 = s.next
+    s.next += 1u64
+    s.folders.push(PjFolder { path: folder.clone(), project: kept, id, asked_ns: now_ns })
+    .Some(id)
+}
+
+/// `project.done`, sent by `pj_main`. The hint under a pointer that rests follows at once, so a click opens what it shows.
+priv fn pj_done(mut app: BtApp, args: std.json.DocNode) -> CaRes fails { CaNo } {
+    let id: u64 = jb_number(args, "id")
+    for i in 0..app.agent.projects.folders.len() {
+        if app.agent.projects.folders[i].id != id || !app.agent.projects.folders[i].open { continue }
+        app.agent.projects.folders[i].open = false
+        app.agent.projects.folders[i].project = pj_remote(ca_str(args, "text") ?? "")
+        li_again(mut app)
+        return .Done
+    }
+    fail .Why("no such question")
+}
+
+// ---- The helper's side
+
+/// `__project SOCKET ID FOLDER`: tells the app the page of the project that a folder belongs to, "" for none. Nothing else of the
+/// remote leaves this process, as it may hold a password.
+priv fn pj_main(words: [str]) -> u8 needs { NvSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if words.len() < 3u64 { return 2u8 }
+    let home: str = match pj_read(words[2u64]) { .Some(p) => p.home.clone(), .None => "" }
+    if fr_report(words[0u64], "project.done", words[1u64], .Ok, home) { 0u8 } else { 1u8 }
+}
+
+/// The project of a folder. One on a disk of another machine has none, as no file there is opened by a click either.
+priv fn pj_read(folder: str) -> Option<PjProject> needs { NvSys, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(flat) = li_guard(folder) else { return .None }
+    let mac: bool = std.os.target_os() == 1u8
+    if mac && li_code(NvSys.path_look(nv(flat).view_of())) != LI_FOLDER { return .None }
+    let git: str = if mac { "/usr/bin/git" } else { std.sys.which("git", .BinaryOnly) ?? return .None }
+    // Without the developer tools the git of macOS opens a dialog to install them.
+    if mac && pj_said("/usr/bin/xcode-select", ["-p"]).is_empty() { return .None }
+    pj_remote(pj_listed(pj_said(git, pj_words(flat).view_of())))
+}
+
+/// What git is asked with. It only reads its config for this. What a repository's own config could name to be run is off all the
+/// same, and there is nothing here to page, to fetch or to write.
+priv fn pj_words(folder: str) -> Vec<str> {
+    ["-C", folder.clone(), "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never", "remote", "-v"]
+}
+
+/// What a program prints, "" when it fails or takes too long.
+priv fn pj_said(program: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = [a.clone() for a in args]
+    cmd.env = .Some(pj_env(std.sys.Env.vars().view_of()))
+    cmd.timeout_ns = PJ_GIT_NS
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move got { .Ok(o) if o.status is .Code { code } && code == 0u8 => o.stdout.clone(), _ => "" }
+}
+
+/// The app's environment without the variables of git, which could name another repository, more config or a program.
+priv fn pj_env(all: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for (name, value) in all { if !name.is_empty() && !name.starts_with("GIT_") && name != "LC_ALL" && name != "LANGUAGE" { out.push("${name}=${value}") } }
+    for own in ["LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1"] { out.push(own.clone()) }
+    out
+}
