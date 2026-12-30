@@ -1036,10 +1036,10 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 |---|---|
 | `j`, `k`, arrows | next and previous line, or the one under the mouse; Space and the page keys go by a screen |
 | Return, a click | write a note on the line, or change the note |
-| `a` | write a note on the marked line: the one under the mouse, else the current one, or that of the current note |
+| `a` | write a note on the marked line: the one under the mouse, else the current one, or that of the current note or card |
 | `A` | write a note on the whole file |
 | `n`, `p` | next and previous note |
-| `m`, `s` | the list of the notes, where a pick saves and closes the open note first; hide or show notes and cards |
+| `m`, `s` | the list of the notes, where a pick saves and closes the open note or reply first; hide or show notes and cards |
 | Tab, ⇧Tab | next and previous card; `j` and `k` go through the cards too, choice by choice |
 | Space, a click | pick the choice or take it back; elsewhere Space goes by a screen |
 | Return, a click on a card | reply in words |

@@ -503,6 +503,12 @@ def hiding_a_card_that_fills_the_view_shows_its_line(open):
         p.key("s")
         same("its line", p.js(CURRENT), [at])
         p.spot(".agv-cur")
+        # But not when the user has gone elsewhere.
+        p.key("s", "Tab")
+        p.js("scrollTo(0, 0)")
+        p.settle()
+        p.key("s")
+        same("the view", p.js("scrollY"), 0)
         p.close()
 
 
@@ -514,8 +520,8 @@ def cards_of_a_text_file_and_of_an_empty_one(open):
     same("the pick", p.replies(), {"A1": (["Yes"], "")})
     p.close()
     p = open("", "/empty.txt", cards=[{"kind": "question", "text": "Sure?", "lines": None, "options": [{"label": "Yes"}]}], fit=True)
-    assert any(m["do"] == "fit" and m["wide"] > 300 and 40 < m["tall"] < 400 for m in p.first), p.first
-    p.key("Tab", "Space")
+    assert any(m["do"] == "fit" and m["wide"] > 300 and 100 < m["tall"] < 400 for m in p.first), p.first
+    p.key("j", "Space")
     same("the pick", p.replies(), {"A1": (["Yes"], "")})
 
 
@@ -527,11 +533,19 @@ def a_pick_closes_the_reply_of_another_card(open):
     p.did()
     p.click(card("A1", 0))
     same("both are there", (p.did(), p.editor(), p.replies()), (["pick"], None, {"A1": (["One"], ""), "A2": ([], "both")}))
+    # A pick from the list closes it too, and opens the reply of the card that was picked.
+    p.click(card("A2") + " .agv-text")
+    p.type("!")
+    p.click("button[title^='Questions']")
+    p.click(".agv-row:nth-child(2)")
+    same("the list has the answered ones last", p.text(".agv-card.agv-writing .agv-text"), ["Which one?"])
+    same("the reply that opened", (p.editor(), p.replies()["A2"]), (["", True], ([], "both!")))
+    p.key("Escape")
     # Of several, a pick leaves the field open and the keyboard in it.
     p.click(card("A2") + " .agv-text")
     p.type("!")
     p.click(card("A2", 1))
-    same("the open field", (p.editor(), p.replies()["A2"][0]), (["both!", True], ["b"]))
+    same("the open field", (p.editor(), p.replies()["A2"][0]), (["both!!", True], ["b"]))
 
 
 def table(columns, rows):
