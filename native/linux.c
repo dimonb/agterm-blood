@@ -2,6 +2,7 @@
 // the programs in the panes yet, so `session.restart`, the replay after a reboot and the programs in `tree` need a Mac, as
 // does the commit in `version`, which is in the app's bundle.
 
+#include "agb.h"
 #include <stddef.h>
 #include <limits.h>
 #include <stdint.h>
@@ -15,13 +16,12 @@ void agb_taken_mark(void) {}
 uint64_t agb_taken_more(void) { return 0; }
 uint64_t agb_claim(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_seen(uint64_t a0) { (void)a0; return 2; }
-uint64_t agb_page_open(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, const void *a5, size_t a6, const void *a7, size_t a8, const void *a9, size_t a10) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; return 0; }
-void agb_page_home(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
+uint64_t agb_page_open(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, const void *a5, size_t a6, const void *a7, size_t a8, const void *a9, size_t a10, const void *a11, size_t a12, const void *a13, size_t a14) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; (void)a12; (void)a13; (void)a14; return 0; }
 void agb_page_label(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 void agb_page_zoom(uint64_t a0, float a1) { (void)a0; (void)a1; }
 uint64_t agb_page_load(uint64_t a0, uint64_t a1, uint64_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0; }
 void agb_page_under(uint64_t a0, uint64_t a1, float a2, const float *p3, size_t n3) { (void)a0; (void)a1; (void)a2; (void)p3; (void)n3; }
-void agb_page_place(uint64_t a0, float a1, float a2, float a3, float a4, float a5, uint64_t a6, uint64_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }
+void agb_page_place(uint64_t a0, float a1, float a2, float a3, float a4, float a5, float a6, uint64_t a7, uint64_t a8) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; }
 uint64_t agb_page_reload(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_do(uint64_t a0, uint64_t a1) { (void)a0; (void)a1; return 0; }
 void agb_page_close(uint64_t a0) { (void)a0; }
@@ -37,7 +37,7 @@ uint64_t agb_path_look(const void *a0, size_t a1) { (void)a0; (void)a1; return 0
 uint64_t agb_dir_told(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_path_mark(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 void agb_mount_test(const void *a0, size_t a1) { (void)a0; (void)a1; }
-uint64_t agb_path_open(const void *a0, size_t a1, uint64_t a2, uint64_t a3) { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+uint64_t agb_path_open(const void *a0, size_t a1, uint64_t a2, uint64_t a3, uint64_t a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
 uint64_t agb_picture(const void *a0, size_t a1, const void *a2, size_t a3, uint64_t a4, uint64_t a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 uint64_t agb_take(const void *a0, size_t a1) { (void)a0; (void)a1; return 0; }
 uint64_t agb_page_snapshot(uint64_t a0, const void *a1, size_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
@@ -71,13 +71,13 @@ static int real_path(const void *path, size_t len, char *out) {
 uint64_t agb_file_check(const void *file, size_t file_len, const void *dir, size_t dir_len) {
     char f[PATH_MAX], d[PATH_MAX], home[PATH_MAX];
     struct stat st;
-    if (!real_path(file, file_len, f) || stat(f, &st) != 0 || !S_ISREG(st.st_mode)) return 1;
-    if (dir_len == 0) return 0;
-    if (!real_path(dir, dir_len, d) || stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return 2;
+    if (!real_path(file, file_len, f) || stat(f, &st) != 0 || !S_ISREG(st.st_mode)) return NV_CHECK_FILE;
+    if (dir_len == 0) return NV_CHECK_FINE;
+    if (!real_path(dir, dir_len, d) || stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return NV_CHECK_FOLDER;
     const char *own = getenv("HOME");
-    if (!strcmp(d, "/") || (own && real_path(own, strlen(own), home) && !strcmp(d, home))) return 3;
+    if (!strcmp(d, "/") || (own && real_path(own, strlen(own), home) && !strcmp(d, home))) return NV_CHECK_WIDE;
     size_t n = strlen(d);
-    return strncmp(f, d, n) == 0 && f[n] == '/' ? 0 : 4;
+    return strncmp(f, d, n) == 0 && f[n] == '/' ? NV_CHECK_FINE : NV_CHECK_OUTSIDE;
 }
 uint64_t agb_picture_load(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, uint64_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
 uint64_t agb_picture_size(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
