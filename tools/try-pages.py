@@ -1735,6 +1735,37 @@ def a_page_as_it_looks_keeps_its_place_under_a_heading_that_stays(open):
     line, y = inside(p, first), p.js("V.y()")
     same("the first block", [inside(p, first) for _ in widths(p, 600, 420)], [line] * 3)
     same("back where it was", p.js("V.y()"), y)
+    # The heading that was gone to stays at the top, so it is the text under it that is kept.
+    same("a heading", p.js("V.go('Part 150')").get("error"), None)
+    p.settle()
+    y = p.js("V.y()")
+    same("its text", [inside(p, first) for _ in widths(p, 600, 420, 1100)], ["p150"] * 4)
+    same("back at the heading", p.js("V.y()"), y)
+
+
+@case
+def a_page_narrower_than_the_view_opens_as_it_looks(open):
+    # Beside its text WebKit finds the document itself.
+    p = drawn(open, "".join(f"<p id=p{n}>{n} a b c</p>\n" for n in range(100, 200)), head="<style>html{display:table;width:10px}</style>")
+    same("nothing is thrown", p.js("(() => { V.settle(); return V.held })()"), None)
+    p.key("j")
+    same("the keys", inside(p, "f.querySelector('[data-agterm-cur]')?.id"), "p100")
+
+
+@case
+def a_box_that_scrolls_over_a_page_keeps_its_place_and_not_that_of_the_page(open):
+    body = "".join(f"<p id=p{n}>{n} {WORDS}</p>\n" for n in range(100, 200))
+    p = drawn(open, body + "<div id=box style='position:fixed;top:0;left:20%;width:60%;height:300px;overflow:auto;background:#fff'>" + body.replace("id=p", "id=b") + "</div>")
+    p.tab.mouse.move(400, 500)
+    p.tab.mouse.wheel(0, 2000)
+    p.settle()
+    p.tab.mouse.move(400, 100)
+    p.tab.mouse.wheel(0, 2010)
+    p.settle()
+    first = "[...f.querySelectorAll('#box p')].find(e => e.getBoundingClientRect().bottom > 2).id"
+    line, y = inside(p, first), p.js("V.y()")
+    assert y > 1000 and line != "b100", (y, line)
+    same("the box, and the page behind it", [(inside(p, first), p.js("V.y()")) for _ in widths(p, 700, 600)], [(line, y)] * 3)
 
 
 @case
