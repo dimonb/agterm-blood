@@ -165,6 +165,14 @@ uint64_t agb_hidden(void);
 /// Puts an event in the queue of the window library.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *pool);
+static inline void agb_pool_end(void **pool) { objc_autoreleasePoolPop(*pool); }
+/// First in a function that Blood calls and that touches a page or another large object: an `@autoreleasepool` to its end.
+/// Blood's loop has none, so what a getter such as `p.web` hands out there would live as long as the app, and a web view
+/// keeps a process of its own.
+#define AGB_POOL __attribute__((cleanup(agb_pool_end), unused)) void *agb_pool = objc_autoreleasePoolPush()
+
 /// A text of Blood's; an empty one when it is not UTF-8.
 static inline NSString *str(const uint8_t *p, size_t n) {
     if (!p || n == 0) return @"";

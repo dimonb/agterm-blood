@@ -4,6 +4,8 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 static NSMapTable<NSNumber *, NSWindow *> *g_windows;
 
@@ -16,7 +18,50 @@ BOOL agb_holds_keys(NSView *view) {
 
 NSPoint agb_from_top(NSView *view, NSPoint p) { return view.isFlipped ? p : NSMakePoint(p.x, view.bounds.size.height - p.y); }
 
+/// macOS gives a click in the Dock, and `open`, to any running instance of the bundle, a hidden one too, whatever its
+/// activation policy. There is nothing to see in that one, so it starts the app that was wanted.
+@interface AgbStandIn : NSObject
+@end
+
+@implementation AgbStandIn
+- (void)reopen:(NSAppleEventDescriptor *)event withReply:(NSAppleEventDescriptor *)reply {
+    NSURL *bundle = NSBundle.mainBundle.bundleURL;
+    if (![bundle.pathExtension isEqualToString:@"app"]) return;
+    // Not by NSWorkspace, which hands on the environment, and with it what makes this one hidden.
+    NSDictionary<NSString *, NSString *> *mine = NSProcessInfo.processInfo.environment;
+    NSMutableDictionary<NSString *, NSString *> *env = [@{ @"PATH" : @"/usr/bin:/bin:/usr/sbin:/sbin" } mutableCopy];
+    for (NSString *name in @[ @"HOME", @"USER", @"LOGNAME", @"SHELL", @"TMPDIR", @"SSH_AUTH_SOCK" ]) env[name] = mine[name];
+    NSTask *open = [NSTask new];
+    open.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+    open.arguments = @[ @"-n", bundle.path ];
+    open.environment = env;
+    [open launchAndReturnError:nil];
+}
+@end
+
+static void stand_in(void) {
+    static AgbStandIn *one;
+    if (one || !agb_hidden()) return;
+    one = [AgbStandIn new];
+    [NSAppleEventManager.sharedAppleEventManager setEventHandler:one andSelector:@selector(reopen:withReply:)
+                                                   forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
+}
+
+/// Ends a hidden instance whose state directory is taken away: the test that started it is over. It saves nothing, for
+/// another one may have the same place by now.
+void agb_end_with(const uint8_t *dir, size_t dir_len) {
+    static dispatch_source_t gone;
+    if (gone || !agb_hidden()) return;
+    int fd = open(str(dir, dir_len).fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    gone = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE,
+                                  dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_event_handler(gone, ^{ _exit(0); });
+    dispatch_resume(gone);
+}
+
 uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
+    stand_in();
     if (!g_windows) g_windows = [NSMapTable strongToWeakObjectsMapTable];
     NSString *want = str(title, title_len);
     for (NSWindow *w in NSApp.windows) {
