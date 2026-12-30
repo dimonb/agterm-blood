@@ -23,7 +23,8 @@ without AVX2 set `BLOOD_CPU=generic`, both for building the compiler and for eve
 
 CI (`.github/workflows/ci.yml`) does the same on Linux and caches the result until the pinned commit changes. It runs
 `make check`, `make test`, `make linux` and what `make test-deep` consists of (guard, more seeds, asan, ubsan) on every
-pull request. The macOS parts, `native/*.m` and `make app`, are not built there.
+pull request, and tries the built app as a server: `python3 tools/try-serve.py build/agterm-blood`, which works on
+macOS too. The macOS parts, `native/*.m` and `make app`, are not built there.
 
 `make app` also needs Xcode 26 for the icon.
 

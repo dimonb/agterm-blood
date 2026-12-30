@@ -2,10 +2,7 @@
 namespace bterm
 
 priv const dm_EVENT_BUF_CAP: u64 = 32u64
-priv const dm_LOCAL_RX_CAP: u64 = 65_536u64
 priv const dm_MIN_FRAME_NS: u64 = 8_000_000u64
-priv const dm_POSIX_RETRY_READS: u64 = 8u64
-priv const dm_LINE_MODE_CHECK_INTERVAL_NS: u64 = 50_000_000u64
 // Distinct from `ui.app.FD_WAKE_EVENT_KIND` (`0x4001u32`).
 priv const dm_EV_PTY_WAKE: u32 = 0x4002u32
 priv const dm_EXIT_REAP_POLL_NS: u64 = 20_000_000u64
@@ -76,20 +73,15 @@ priv struct BtPace {
 priv enum BtMux {
     None,
     Active {
-        shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+        shared: BtMuxHub,
         waker: std.sys.Waker,
     },
 }
 
-priv struct BtInlineLocal {
-    mux_id: u64,
-    local: PaneIo,
-    tx_buf: std.bytes.Bytes,
-    tx_off: u64 = 0u64,
-    draining: bool = false,
-    closed_sent: bool = false,
-    last_pw: bool = false,
-    last_pw_check_ns: u64 = 0u64,
+@derive(Copy)
+priv struct DmCursorIme {
+    cursor: ui.PointerCursor = ui.PointerCursor.Default,
+    ime: ui.ImeCursor = ui.ImeCursor.inactive(),
 }
 
 priv struct BtWin {
@@ -237,14 +229,12 @@ priv struct BtApp {
     last_quit_token: i32 = 0i32,
     quit_prompted_this_tick: bool = false,
     quitting: bool = false,
-    inline_locals: Vec<BtInlineLocal>,
     /// Connections to holders that are not a pane's yet.
     priv meeting: Vec<MtLink> = Vec.new<MtLink>(),
     priv adrift: Vec<RlPane> = Vec.new<RlPane>(),
     /// The panes the reader was last told nobody sees.
     quiet: Vec<u64>,
     ev_buf: buf<ui.engine.HostEvent>,
-    rx_buf: std.bytes.Bytes,
     /// What the shells sent during a drag and only the main loop may handle.
     held: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>(),
     /// Something came besides the text of a pane, since the end of the last turn.
@@ -289,7 +279,7 @@ priv fn bt_mux_release(move mux: BtMux) needs { pty.PtySys, std.sys.Poll, std.os
         .None => {}
         .Active { shared, waker } => {
             std.sys.Waker.release(move waker)
-            bt_mux_release_shared(move shared)
+            bt_hub_release(move shared)
         }
     }
 }
@@ -326,239 +316,28 @@ priv fn bt_sync_mux_hosts(app: BtApp, mux: view BtMux, exclude_win_id: u64) {
     }
 }
 
-priv fn bt_find_inline_idx(slots: [BtInlineLocal], mux_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < slots.len() {
-        if slots[i].mux_id == mux_id {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn bt_inline_queue_tx_bytes(mut slot: BtInlineLocal, data: [u8]) needs { std.Log } {
-    if data.len() == 0u64 {
-        return
-    }
-    let pending: u64 = if slot.tx_buf.len() > slot.tx_off {
-        slot.tx_buf.len() - slot.tx_off
-    } else {
-        0u64
-    }
-    if pending > bt_MUX_MAX_TX_PER_PANE || data.len() > bt_MUX_MAX_TX_PER_PANE - pending {
-        std.Log.log(.Warn, "bterm", "PTY outbound overflow buffer full; dropping write", [
-            .Uint("pending", pending),
-            .Uint("incoming", data.len()),
-            .Uint("limit", bt_MUX_MAX_TX_PER_PANE),
-        ])
-        return
-    }
-    slot.tx_buf.push_bytes(data)
-}
-
-priv fn bt_inline_flush_tx(mut slot: BtInlineLocal) needs { pty.PtySys, std.os.Libc, std.Log } {
-    bt_mux_flush_tx_parts(mut slot.local, mut slot.tx_buf, mut slot.tx_off)
-}
-
-priv fn bt_inline_send_tx(mut slot: BtInlineLocal, data: [u8]) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if data.len() == 0u64 {
-        return
-    }
-    if slot.tx_off < slot.tx_buf.len() {
-        bt_inline_queue_tx_bytes(mut slot, data)
-        bt_inline_flush_tx(mut slot)
-        return
-    }
-    if io_has_pending_tx(slot.local) {
-        let flush_err: bool = io_flush(mut slot.local)
-        if flush_err {
-            io_clear_tx(mut slot.local)
-            return
-        }
-    }
-    let sent: u64 = 0u64
-    while sent < data.len() {
-        let rem: u64 = data.len() - sent
-        let used_now: u64 = io_pending_tx_len(slot.local)
-        let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES {
-            ui.terminal.TX_QUEUE_CAP_BYTES - used_now
-        } else {
-            0u64
-        }
-        let take_now: u64 = if room_now < rem { room_now } else { rem }
-        if take_now == 0u64 {
-            break
-        }
-        let hard_err: bool = false
-        let sent_ok: bool = io_try_send(mut slot.local, data[sent..(sent + take_now)], mut hard_err)
-        if sent_ok {
-            sent += take_now
-        } else if hard_err {
-            io_clear_tx(mut slot.local)
-            return
-        } else {
-            break
-        }
-    }
-    if sent < data.len() {
-        bt_inline_queue_tx_bytes(mut slot, data[sent..data.len()])
-    }
-}
-
-priv fn bt_send_pty_bytes(
-    mut app: BtApp,
-    mux_id: u64,
-    move bytes: std.bytes.Bytes,
-    mux: view BtMux,
-) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if mux_id == 0u64 || bytes.len() == 0u64 {
-        return
-    }
-    if bt_mux_is_active(mux) {
-        bt_mux_send_cmd(mux, BtMuxCmd.Send { mux_id, bytes: move bytes })
-    } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
-        if !app.inline_locals[idx].draining {
-            bt_inline_send_tx(mut app.inline_locals[idx], bytes.view_of())
-        }
-    }
+priv fn bt_send_pty_bytes(mux_id: u64, move bytes: std.bytes.Bytes, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    if mux_id != 0u64 && bytes.len() > 0u64 { bt_mux_send_cmd(mux, BtMuxCmd.Send { mux_id, bytes: move bytes }) }
 }
 
 /// Takes the lead of a pane here.
-priv fn bt_claim_pty(mut app: BtApp, mux_id: u64, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
-    if mux_id == 0u64 { return }
-    if bt_mux_is_active(mux) { bt_mux_send_cmd(mux, BtMuxCmd.Claim { mux_id }) }
-    else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) && !app.inline_locals[idx].draining { io_claim(mut app.inline_locals[idx].local) }
+priv fn bt_claim_pty(mux_id: u64, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    if mux_id != 0u64 { bt_mux_send_cmd(mux, BtMuxCmd.Claim { mux_id }) }
 }
 
 /// Gives a script's text to the program of a pane here that does not lead.
-priv fn bt_type_pty(mut app: BtApp, mux_id: u64, move bytes: std.bytes.Bytes, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+priv fn bt_type_pty(mux_id: u64, move bytes: std.bytes.Bytes, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    if mux_id != 0u64 { bt_mux_send_cmd(mux, BtMuxCmd.Type { mux_id, bytes: move bytes }) }
+}
+
+priv fn bt_resize_pty(mux_id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize>, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    if mux_id != 0u64 { bt_mux_send_cmd(mux, BtMuxCmd.Resize { mux_id, size, pixels }) }
+}
+
+priv fn bt_remove_pty(mut app: BtApp, mux_id: u64, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
     if mux_id == 0u64 { return }
-    if bt_mux_is_active(mux) { bt_mux_send_cmd(mux, BtMuxCmd.Type { mux_id, bytes: move bytes }) }
-    else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) && !app.inline_locals[idx].draining { io_type(mut app.inline_locals[idx].local, bytes.view_of()) }
-}
-
-priv fn bt_resize_pty(
-    mut app: BtApp,
-    mux_id: u64,
-    size: vt.GridSize,
-    pixels: Option<vt.PixelSize>,
-    mux: view BtMux,
-) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if mux_id == 0u64 {
-        return
-    }
-    if bt_mux_is_active(mux) {
-        bt_mux_send_cmd(mux, BtMuxCmd.Resize { mux_id, size, pixels })
-    } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
-        if !app.inline_locals[idx].draining {
-            try {
-                io_resize(mut app.inline_locals[idx].local, size, pixels)?
-            } catch {
-                err => dm_report_io("PTY resize failed", err)
-            }
-        }
-    }
-}
-
-priv fn bt_remove_pty(mut app: BtApp, mux_id: u64, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if mux_id == 0u64 {
-        return
-    }
     for wi in 0..app.wins.len() { cp_refuse(mut app, wi, .Some(mux_id), mux) }
-    if bt_mux_is_active(mux) {
-        bt_mux_send_cmd(mux, BtMuxCmd.Remove { mux_id })
-    } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
-        match app.inline_locals.try_remove(idx) {
-            .Some(slot) => {
-                let BtInlineLocal { local, .. } = move slot
-                io_release(move local)
-            }
-            .None => {}
-        }
-    }
-}
-
-priv fn bt_poll_inline_locals(
-    mut app: BtApp,
-    now_ns: u64,
-    mut out: Vec<BtMuxEvent>,
-) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.Log } {
-    let i: u64 = 0u64
-    while i < app.inline_locals.len() {
-        let slot_id: u64 = app.inline_locals[i].mux_id
-        let removed: bool = false
-        if !app.inline_locals[i].draining {
-            if app.inline_locals[i].tx_off < app.inline_locals[i].tx_buf.len() || io_has_pending_tx(app.inline_locals[i].local) {
-                bt_inline_flush_tx(mut app.inline_locals[i])
-            }
-            app.rx_buf.clear()
-            let reads: u64 = 0u64
-            while reads < dm_POSIX_RETRY_READS && app.rx_buf.len() < dm_LOCAL_RX_CAP {
-                let status: ui.terminal.PollRead = try {
-                    io_poll_read(mut app.inline_locals[i].local, mut app.rx_buf)?
-                } catch {
-                    err => {
-                        dm_report_io("PTY read failed", err)
-                        ui.terminal.PollRead.Eof
-                    }
-                }
-                match status {
-                    .Ready(_) => { reads += 1u64 }
-                    .Pending => { break }
-                    .Eof => {
-                        app.inline_locals[i].draining = true
-                        io_clear_tx(mut app.inline_locals[i].local)
-                        dm_shrink_tx_out(mut app.inline_locals[i].tx_buf, mut app.inline_locals[i].tx_off)
-                        break
-                    }
-                }
-            }
-            if app.rx_buf.len() > 0u64 {
-                bt_mux_push_output_slice(mut out, slot_id, app.rx_buf.view_of())
-                app.rx_buf.clear()
-            }
-            let role: u8 = io_take_role(mut app.inline_locals[i].local)
-            if role != 0u8 { out.push(BtMuxEvent.Role { mux_id: slot_id, leads: role == HD_LEADS }) }
-            if io_take_copied(mut app.inline_locals[i].local) is .Some(text) { out.push(BtMuxEvent.Copied { mux_id: slot_id, text }) }
-            if !app.inline_locals[i].draining {
-                let last_pw_ns: u64 = app.inline_locals[i].last_pw_check_ns
-                if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= dm_LINE_MODE_CHECK_INTERVAL_NS {
-                    app.inline_locals[i].last_pw_check_ns = now_ns
-                    let pw: bool = io_asks_password(app.inline_locals[i].local)
-                    if pw != app.inline_locals[i].last_pw {
-                        app.inline_locals[i].last_pw = pw
-                        out.push(BtMuxEvent.Password { mux_id: slot_id, enabled: pw })
-                    }
-                }
-            }
-        }
-        if app.inline_locals[i].draining {
-            match io_try_wait(mut app.inline_locals[i].local) {
-                .Some(st) => {
-                    out.push(BtMuxEvent.Exited { mux_id: slot_id, exit_status: st, status: dm_format_exit_status(st) })
-                    match app.inline_locals.try_remove(i) {
-                        .Some(slot) => {
-                            let BtInlineLocal { local, .. } = move slot
-                            io_release(move local)
-                        }
-                        .None => {}
-                    }
-                    removed = true
-                }
-                .None => {
-                    if !app.inline_locals[i].closed_sent {
-                        app.inline_locals[i].closed_sent = true
-                        app.inline_locals[i].last_pw = false
-                        out.push(BtMuxEvent.StreamClosed { mux_id: slot_id })
-                    }
-                }
-            }
-        }
-        if !removed {
-            i += 1u64
-        }
-    }
+    bt_mux_send_cmd(mux, BtMuxCmd.Remove { mux_id })
 }
 
 priv fn bt_apply_mux_events(
@@ -778,7 +557,6 @@ priv fn bt_links_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
 priv fn bt_compute_due_ms(app: BtApp, calm: bool, now_ns: u64) -> (u64, bool) {
     let own: u64 = std.u64.MAX
     for w in app.wins { own = bt_win_due_ms(w, now_ns, own) }
-    if app.inline_locals.len() > 0u64 { return (std.num.min(own, 4u64), false) }
     if app.agent.clearing { return (std.num.min(own, 50u64), false) }
     if app.leader.until_ns != 0u64 { own = dm_clamp_deadline_ms(own, now_ns, .Some(app.leader.until_ns + 1u64)) }
     if bt_links_due_ms(app, now_ns) is .Some(ms) { own = std.num.min(own, ms) }
@@ -975,6 +753,16 @@ priv fn bt_settle_turn(
     whole
 }
 
+/// Nothing is left to do in this turn of the loop: the app quits, or its last window went, which a server survives.
+priv fn bt_turn_over(app: BtApp) -> bool { app.quitting || app.wins.is_empty() }
+
+/// Removes the copies made for sessions of other Macs: their pages, what was pasted into them, and old files opened from them.
+priv fn bt_clear_far(app: BtApp) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    fp_clear(app.agent.state_dir)
+    sp_clear(app.agent.state_dir)
+    ff_clear(app.agent.state_dir)
+}
+
 priv fn bt_run_app_inner(
     mut app: BtApp,
     parsed: DmArgs,
@@ -1014,6 +802,7 @@ priv fn bt_run_app_inner(
     NvSys.menu_keys()
     NvSys.function_keys()
     let pace: BtPace = BtPace {}
+    // A turn that ends early comes back here, where it is decided whether the app goes on without a window.
     while !app.quitting && (app.wins.len() > 0u64 || app.serving) {
         app.quit_prompted_this_tick = false
         if NvSys.term_asked() == 1u64 { break }
@@ -1021,9 +810,6 @@ priv fn bt_run_app_inner(
         if app.wins.len() == 0u64 && (bt_open_window(mut app, mux, false, parsed.cols, parsed.rows, "", "", true, std.sys.Clock.now()) is .None) { break }
         let now_ns: u64 = std.sys.Clock.now()
         let mux_events: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
-        if app.inline_locals.len() > 0u64 {
-            bt_poll_inline_locals(mut app, now_ns, mut mux_events)
-        }
         if mux_events.len() > 0u64 {
             if pace.turn == .Calm { pace.turn = .Text }
             bt_apply_mux_events(mut app, move mux_events, mux, now_ns)
@@ -1049,10 +835,7 @@ priv fn bt_run_app_inner(
         }
         if !app.quitting && rl_step(mut app, mux, now_ns) { pace.turn = .Busy; app.news = true }
         if !app.quitting && mt_step(mut app, mux) { pace.turn = .Busy; app.news = true }
-        if app.quitting || app.wins.len() == 0u64 {
-            if app.serving && !app.quitting { continue }
-            break
-        }
+        if bt_turn_over(app) { continue }
         if pace.turn == .Busy { bt_tell_quiet(mut app, mux) }
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
         if app.serving { NvSys.nap(std.num.min(bt_links_due_ms(app, now_ns) ?? bt_SERVE_NAP_MS, bt_SERVE_NAP_MS)) } else { pace.turn = bt_wait_turn(mut app, mux, pace.turn == .Calm, mut polled) }
@@ -1081,10 +864,7 @@ priv fn bt_run_app_inner(
             }
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, ev_now_ns)
-        if app.quitting || app.wins.len() == 0u64 {
-            if app.serving && !app.quitting { continue }
-            break
-        }
+        if bt_turn_over(app) { continue }
         let post_ns: u64 = std.sys.Clock.now()
         let mux_events2: Vec<BtMuxEvent> = lv_take_events(mut app, mux)
         if mux_events2.len() > 0u64 {
@@ -1092,10 +872,7 @@ priv fn bt_run_app_inner(
             bt_apply_mux_events(mut app, move mux_events2, mux, post_ns)
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
-        if app.quitting || app.wins.len() == 0u64 {
-            if app.serving && !app.quitting { continue }
-            break
-        }
+        if bt_turn_over(app) { continue }
         ld_expire(mut app, post_ns)
         if !app.serving && !app.is_headless && th_follow(mut app, mux, post_ns) { pace.turn = .Busy }
         if !app.serving && !app.is_headless { ik_follow(mut app) }
@@ -1104,10 +881,7 @@ priv fn bt_run_app_inner(
             app.last_cfg_poll_ns = post_ns
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
             bt_reload_config(mut app, target_id, mux, post_ns, false)
-            if app.quitting || app.wins.len() == 0u64 {
-                if app.serving && !app.quitting { continue }
-                break
-            }
+            if bt_turn_over(app) { continue }
         }
         let whole: bool = bt_settle_turn(mut app, mut pace, mux, ctl, post_ns)
         is_expire(mut app, post_ns)
@@ -1132,9 +906,7 @@ priv fn bt_run_app_inner(
     rc_leave(mut app, std.sys.Clock.now())
     if app.agent.docked is .Some(_) { NvSys.badge(0u64, 1u64) }
     bt_close_all(mut app, mux)
-    fp_clear(app.agent.state_dir)
-    sp_clear(app.agent.state_dir)
-    ff_clear(app.agent.state_dir)
+    bt_clear_far(app)
     dm_finish_cmd_exit_code(true, app.initial_cmd_exit_code)
 }
 
@@ -1151,7 +923,7 @@ priv fn bt_run_plain(
 /// Runs the app with its control socket. Refuses to start beside another instance on the same state
 /// directory, before reading or writing anything there.
 priv fn bt_run_with_control(
-    mut app: BtApp, parsed: DmArgs, mux: view BtMux, mux_shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+    mut app: BtApp, parsed: DmArgs, mux: view BtMux, hub: view BtMuxHub,
 ) -> u8
     needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
 {
@@ -1175,9 +947,7 @@ priv fn bt_run_with_control(
     app.agent.hidden = std.sys.Env.var("AGTERM_BLOOD_HIDDEN") == .Some("1")
     if app.agent.hidden { NvSys.own_clipboard(); NvSys.own_layouts() }
     app.agent.jobs.exe = try { std.sys.Process.self_path()? } catch { _ => "" }
-    fp_clear(app.agent.state_dir)
-    sp_clear(app.agent.state_dir)
-    ff_clear(app.agent.state_dir)
+    bt_clear_far(app)
     // A watcher that outlived the last run of the app must not pass for one of this run.
     app.agent.remote.next = bt_wall_ms()
     if !app.serving { for f in SR_FIRST { let _ = sr_write(cd_dir(app.agent), f, app.platform) } }
@@ -1196,7 +966,7 @@ priv fn bt_run_with_control(
         let parent_tid: u64 = std.perf.thread_id()
         scope {
             let server = fork {
-                bt_ctl_worker_main(parent_tid, shared.share(), mux_shared.share())
+                bt_ctl_worker_main(parent_tid, shared.share(), bt_hub_share(hub))
             }
             let ctl: BtCtl = BtCtl.Active { shared: shared.share(), waker: waker.share() }
             rc = bt_run_app_inner(mut app, parsed, mux, ctl)
@@ -1215,8 +985,45 @@ priv fn bt_run_with_control(
     rc
 }
 
+priv fn bt_no_worker(why: str) -> u8 needs { std.sys.Stdio } {
+    dm_write_stderr("agterm-blood: ${why}\n")
+    1u8
+}
+
+/// Runs the app beside the worker that has its terminals. Without that one there is nothing to run.
+priv fn bt_run_with_worker(mut app: BtApp, parsed: DmArgs) -> u8
+    needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll }
+{
+    // The UI thread keeps the only one while it waits in AppKit or in a nap, so the worker would never get to run.
+    if std.tasks.Tasks.width() < 2u64 { return bt_no_worker("the terminals need a second thread, and this system allows one; BLOOD_THREADS=2 asks for it") }
+    let opened: Result<(BtWait, std.sys.Waker), str> = bt_wait_open()
+    let (wait, waker): (BtWait, std.sys.Waker) = match move opened {
+        .Ok(both) => {
+            let (wait, waker) = move both
+            (move wait, move waker)
+        }
+        .Err(why) => return bt_no_worker(why),
+    }
+    defer std.sys.Waker.release(move waker)
+    let hub: BtMuxHub = bt_hub_new(move wait)
+    let parent_tid: u64 = std.perf.thread_id()
+    let rc: u8 = 1u8
+    scope {
+        let worker = fork { bt_mux_worker_main(parent_tid, bt_hub_share(hub)) }
+        if bt_mux_no_thread(hub) { rc = bt_no_worker("cannot start a thread for the terminals") } else {
+            let mux: BtMux = BtMux.Active { shared: bt_hub_share(hub), waker: waker.share() }
+            rc = bt_run_with_control(mut app, parsed, mux, hub)
+            bt_mux_release(move mux)
+            bt_mux_signal_shutdown(hub, waker)
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    bt_hub_release(move hub)
+    rc
+}
+
 priv fn bt_consume_app(move app: BtApp) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
-    let BtApp { wins, inline_locals, meeting, hotkey_win_id, .. } = move app
+    let BtApp { wins, meeting, hotkey_win_id, .. } = move app
     mt_close(move meeting)
     for win in move wins {
         let BtWin { sh, scene, model, .. } = move win
@@ -1230,10 +1037,6 @@ priv fn bt_consume_app(move app: BtApp) needs { ui.WindowHost, pty.PtySys, std.o
         }
         scene.close()
         sh.close()
-    }
-    for slot in move inline_locals {
-        let BtInlineLocal { local, .. } = move slot
-        io_release(move local)
     }
 }
 
@@ -1298,64 +1101,20 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         keymap: move keymap,
         wins: Vec.new<BtWin>(),
         hotkey_raw: "",
-        inline_locals: Vec.new<BtInlineLocal>(),
         quiet: Vec.new<u64>(),
         ev_buf: std.buf.filled<ui.engine.HostEvent>(
             dm_EVENT_BUF_CAP,
             ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 },
         ),
-        rx_buf: std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP),
         agent: bt_agent_new(if is_demo || (is_headless && !serving) { "" } else { ct_state_dir(home) }, parsed.headless_mode is DmHeadlessMode.Sidebar),
     }
-    if !is_demo && (!is_headless || serving) && std.os.target_os() < 2u8 && std.tasks.Tasks.width() > 1u64 {
-        let setup: Option<(std.sys.Poller, std.sys.Waker)> = try {
-            let poller: std.sys.Poller = std.sys.Poll.open()?
-            let waker_res: Result<std.sys.Waker, std.sys.IoError> = try {
-                .Ok(poller.waker(bt_MUX_WAKER_TOKEN)?)
-            } catch {
-                err => .Err(err),
-            }
-            match move waker_res {
-                .Ok(w) => .Some((move poller, move w)),
-                .Err(_) => {
-                    dm_close_poller(mut poller)
-                    .None
-                }
-            }
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        if move setup is .Some((poller, waker)) {
-            let shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>> = bt_mux_new_shared(move poller, 0u64)
-            defer std.sys.Waker.release(move waker)
-            let parent_tid: u64 = std.perf.thread_id()
-            let ran_inline: bool = false
-            let rc: u8 = 0u8
-            scope {
-                let worker = fork {
-                    bt_mux_worker_main(parent_tid, shared.share())
-                }
-                ran_inline = bt_mux_is_inline_fallback(shared)
-                if !ran_inline {
-                    let mux: BtMux = BtMux.Active { shared: shared.share(), waker: waker.share() }
-                    rc = bt_run_with_control(mut app, parsed, mux, shared)
-                    bt_mux_release(move mux)
-                    bt_mux_signal_shutdown(shared, waker)
-                }
-                std.tasks.Task.join_ok(move worker)
-            }
-            bt_mux_release_shared(move shared)
-            if !ran_inline {
-                bt_consume_app(move app)
-                return rc
-            }
-        }
-    }
-    // Without the worker there is no socket and no lock, so this run must not write the saved state.
-    app.agent.state_dir = ""
-    let none_mux: BtMux = BtMux.None
-    let rc: u8 = bt_run_plain(mut app, parsed, none_mux)
-    bt_mux_release(move none_mux)
+    let rc: u8 = if is_demo {
+        // Its panes have no program, so there is nothing to read.
+        let mux: BtMux = BtMux.None
+        let rc: u8 = bt_run_plain(mut app, parsed, mux)
+        bt_mux_release(move mux)
+        rc
+    } else { bt_run_with_worker(mut app, parsed) }
     bt_consume_app(move app)
     rc
 }
@@ -1376,7 +1135,7 @@ priv fn dm_run(parsed: DmArgs) -> u8
     bt_run_app(parsed)
 }
 
-/// Executable entry point (`blood build --dev bterm.main -o /tmp/bterm`).
+/// The entry point of every process of the app: the app itself, and with a word that begins with `__` a helper that it or another Mac starts.
 pub fn main() -> u8 {
     provide {
         std.sys.SystemEnv,
@@ -1403,10 +1162,10 @@ pub fn main() -> u8 {
                 provide { log.Stderr(log.Stderr.Config { format: .Text, min_level: .Warn }) } {
                     std.sys.Process.ignore_sigpipe()
                     let words: Vec<str> = std.os.args()
-                    if words.len() > 0u64 && words[0u64] == "__hold" { return hd_main(words[1u64..words.len()]) }
                     if words.len() > 0u64 {
                         let rest: [str] = words[1u64..words.len()]
                         match words[0u64] {
+                            "__hold" => return hd_main(rest),
                             "__attach" => return fr_attach_main(rest),
                             "__run" => return aw_run_main(rest),
                             "__ctl" => return fr_ctl_main(rest),
@@ -1421,12 +1180,12 @@ pub fn main() -> u8 {
                             "__feed" => return fr_feed_main(rest),
                             "__fetch" => return fr_fetch_main(rest),
                             "__watch" => return fr_watch_main(rest),
+                            "__job" => return jb_main(rest),
+                            "__install" => return is_main(rest),
+                            "__keymap" => return jb_keymap_main(rest),
                             _ => {}
                         }
                     }
-                    if words.len() > 0u64 && words[0u64] == "__job" { return jb_main(words[1u64..words.len()]) }
-                    if words.len() > 0u64 && words[0u64] == "__install" { return is_main(words[1u64..words.len()]) }
-                    if words.len() > 0u64 && words[0u64] == "__keymap" { return jb_keymap_main(words[1u64..words.len()]) }
                     dm_run(dm_parse_args(words))
                 }
             }
