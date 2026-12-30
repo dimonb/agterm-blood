@@ -1,0 +1,235 @@
+/// A reviewed HTML page, marked so that an element drawn from it names its lines in the source. As agterm has it in `ReviewHtml`.
+/// Tags are read the way a browser's tokenizer reads them, and nothing else is changed. What the page may do is limited by the frame
+/// that shows it, `review_html_page.blood`, and by the web view: a tag that is read wrongly here costs a wrong line and no more.
+namespace bterm
+
+/// The lines of one start tag. Its element carries the place of this in `HpPage.anchors` as `HP_ATTRIBUTE`.
+@derive(Copy, Eq, Show)
+priv struct HpAnchor {
+    priv first: u64,
+    /// The line that the start tag itself ends on.
+    priv tag_end: u64,
+    /// The line of the matching end tag, 0 without one. It holds only where the browser closed the element there too: a comment
+    /// marks the spot, and every anchor before `next` has to be inside the element.
+    priv last: u64 = 0u64,
+    /// The first anchor after the end tag.
+    priv next: u64 = 0u64,
+}
+
+priv struct HpPage { priv text: str, priv anchors: Vec<HpAnchor> }
+
+priv const HP_ATTRIBUTE: str = "data-agterm-anchor"
+
+priv const HP_VOID: [str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+/// What these hold is text, up to their own end tag.
+priv const HP_RAW: [str; 8] = ["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]
+/// In these html may stand again within svg and math.
+priv const HP_BACK: [str; 4] = ["foreignobject", "desc", "title", "annotation-xml"]
+
+/// `foreign`: what is in it is read as svg or math.
+priv struct HpOpen { priv name: str, priv anchor: Option<u64>, priv foreign: bool }
+
+priv struct HpScan {
+    priv at: u64 = 0u64,
+    priv line: u64 = 1u64,
+    /// The source is in `out` up to here.
+    priv copied: u64 = 0u64,
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv anchors: Vec<HpAnchor> = Vec.new<HpAnchor>(),
+    priv open: Vec<HpOpen> = Vec.new<HpOpen>(),
+    /// How many of each name are in `open`.
+    priv count: Map<str, u64> = Map.new<str, u64>(),
+}
+
+/// The mark in front of what the attribute has for anchor `i`.
+priv fn hp_mark(i: u64) -> str { " ${HP_ATTRIBUTE}=\"${i}\"" }
+
+/// The comment after the end tag of anchor `i`. The page cannot write one itself, as it does not know `nonce`.
+priv fn hp_end(i: u64, nonce: str) -> str { "<!--${nonce}-${i}-->" }
+
+/// `text`, whose line breaks are line feeds, with its marks.
+priv fn hp_page(text: str, nonce: str) -> HpPage {
+    let s: HpScan = HpScan {}
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let d: [u8] = src.view_of()
+    loop {
+        let start: u64 = std.bytes.find_byte(d, s.at, d.len(), '<')
+        if start == d.len() { break }
+        hp_to(mut s, d, start)
+        hp_step(mut s, d, nonce)
+    }
+    s.out.push_bytes(d[s.copied..])
+    // Only whole ASCII marks went in, between whole characters.
+    HpPage { text: std.text.from_utf8_lossy(s.out.view_of()), anchors: s.anchors.clone() }
+}
+
+priv fn hp_step(mut s: HpScan, d: [u8], nonce: str) {
+    let next: u8 = hp_byte(d, s.at + 1u64)
+    if hp_letter(next) { hp_start_tag(mut s, d); return }
+    if next == '/' {
+        if hp_letter(hp_byte(d, s.at + 2u64)) { hp_end_tag(mut s, d, nonce) } else { hp_past(mut s, d, ">") }
+        return
+    }
+    if next != '!' && next != '?' { hp_to(mut s, d, s.at + 1u64); return }
+    if hp_starts(d, s.at, "<!--") { hp_comment(mut s, d); return }
+    hp_past(mut s, d, if hp_starts(d, s.at, "<![CDATA[") && hp_foreign(s) { "]]>" } else { ">" })
+}
+
+priv fn hp_comment(mut s: HpScan, d: [u8]) {
+    for short in ["<!-->", "<!--->"] { if hp_starts(d, s.at, short) { hp_to(mut s, d, s.at + short.len()); return } }
+    let end: u64 = s.at + 4u64
+    loop {
+        end = std.bytes.find(d, std.num.min(end, d.len()), d.len(), "--")
+        if end == d.len() { break }
+        if hp_starts(d, end, "-->") { hp_to(mut s, d, end + 3u64); return }
+        if hp_starts(d, end, "--!>") { hp_to(mut s, d, end + 4u64); return }
+        end += 1u64
+    }
+    hp_to(mut s, d, d.len())
+}
+
+priv fn hp_start_tag(mut s: HpScan, d: [u8]) {
+    let (first, name): (u64, str) = (s.line, hp_name(d, s.at + 1u64))
+    let named: u64 = s.at + 1u64 + name.len()
+    // A tag that the text ends inside draws nothing.
+    let .Some((end, closed)) = hp_tag_end(d, named) else { hp_to(mut s, d, d.len()); return }
+    let foreign: bool = hp_foreign(s) || name == "svg" || name == "math"
+    // The browser keeps what a template holds out of the page.
+    let anchor: Option<u64> = .None
+    if name != "template" && (s.count.get("template") ?? 0u64) == 0u64 {
+        let i: u64 = s.anchors.len()
+        hp_put(mut s, d, named, hp_mark(i))
+        hp_to(mut s, d, end)
+        s.anchors.push(HpAnchor { first, tag_end: s.line })
+        anchor = .Some(i)
+    } else { hp_to(mut s, d, end) }
+    // Html ignores the slash of `<div/>`, svg does not.
+    if HP_VOID.any(|v| v == name) || (closed && foreign) { return }
+    s.count.insert(name.clone(), (s.count.get(name) ?? 0u64) + 1u64)
+    s.open.push(HpOpen { name: name.clone(), anchor, foreign: foreign && !HP_BACK.any(|b| b == name) })
+    if foreign { return }
+    if name == "plaintext" { hp_to(mut s, d, d.len()) } else if HP_RAW.any(|r| r == name) { hp_raw(mut s, d, name) }
+}
+
+priv fn hp_end_tag(mut s: HpScan, d: [u8], nonce: str) {
+    let name: str = hp_name(d, s.at + 2u64)
+    let .Some((end, _)) = hp_tag_end(d, s.at + 2u64 + name.len()) else { hp_to(mut s, d, d.len()); return }
+    hp_to(mut s, d, end)
+    if (s.count.get(name) ?? 0u64) == 0u64 { return }
+    while s.open.len() > 0u64 {
+        // An end tag inside a template closes nothing outside it.
+        if s.open[s.open.len() - 1u64].name == "template" && name != "template" { return }
+        let .Some(last) = s.open.try_pop() else { return }
+        s.count.insert(last.name.clone(), (s.count.get(last.name) ?? 1u64) - 1u64)
+        if last.name != name { continue }
+        let .Some(i) = last.anchor else { return }
+        s.anchors[i].last = s.line
+        s.anchors[i].next = s.anchors.len()
+        hp_put(mut s, d, s.at, hp_end(i, nonce))
+        return
+    }
+}
+
+/// To the end tag of an element that holds only text.
+priv fn hp_raw(mut s: HpScan, d: [u8], name: str) {
+    let end: u64 = s.at
+    loop {
+        end = std.bytes.find(d, end, d.len(), "</")
+        if end == d.len() { break }
+        if hp_name(d, end + 2u64) == name { break }
+        end += 2u64
+    }
+    hp_to(mut s, d, end)
+}
+
+/// Where the tag ends whose attributes begin at `start`, and whether a slash closed it. Only a quoted value may hold a `>`.
+priv fn hp_tag_end(d: [u8], start: u64) -> Option<(u64, bool)> {
+    let i: u64 = start
+    while i < d.len() {
+        let b: u8 = d[i]
+        if b == '>' { return .Some((i + 1u64, d[i - 1u64] == '/')) }
+        if b == '/' || hp_space(b) { i += 1u64; continue }
+        // The first character of an attribute is a part of its name, even `=` or a quote.
+        i += 1u64
+        while i < d.len() && !hp_space(d[i]) && d[i] != '/' && d[i] != '>' && d[i] != '=' { i += 1u64 }
+        let v: u64 = hp_over(d, i)
+        if hp_byte(d, v) != '=' { continue }
+        v = hp_over(d, v + 1u64)
+        if v >= d.len() { return .None }
+        if d[v] == '"' || d[v] == '\'' {
+            let quote: u64 = std.bytes.find_byte(d, v + 1u64, d.len(), d[v])
+            if quote == d.len() { return .None }
+            i = quote + 1u64
+        } else {
+            while v < d.len() && !hp_space(d[v]) && d[v] != '>' { v += 1u64 }
+            i = v
+            // A slash at the end of a value without quotes belongs to it.
+            if hp_byte(d, i) == '>' { return .Some((i + 1u64, false)) }
+        }
+    }
+    .None
+}
+
+priv fn hp_foreign(s: HpScan) -> bool { s.open.len() > 0u64 && s.open[s.open.len() - 1u64].foreign }
+
+priv fn hp_name(d: [u8], start: u64) -> str {
+    let end: u64 = std.num.min(start, d.len())
+    let from: u64 = end
+    while end < d.len() && !hp_space(d[end]) && d[end] != '/' && d[end] != '>' { end += 1u64 }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(d[from..end]))
+}
+
+priv fn hp_past(mut s: HpScan, d: [u8], text: str) { hp_to(mut s, d, std.num.min(d.len(), std.bytes.find(d, s.at, d.len(), text) + text.len())) }
+
+priv fn hp_to(mut s: HpScan, d: [u8], end: u64) {
+    for i in s.at..end { if d[i] == '\n' { s.line += 1u64 } }
+    s.at = end
+}
+
+priv fn hp_put(mut s: HpScan, d: [u8], at: u64, mark: str) {
+    s.out.push_bytes(d[s.copied..at])
+    s.out.push_str(mark)
+    s.copied = at
+}
+
+/// Past the space from `i` on.
+priv fn hp_over(d: [u8], i: u64) -> u64 {
+    let at: u64 = i
+    while at < d.len() && hp_space(d[at]) { at += 1u64 }
+    at
+}
+/// 0 past the end.
+priv fn hp_byte(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0u8 } }
+priv fn hp_starts(d: [u8], at: u64, text: str) -> bool { at + text.len() <= d.len() && std.bytes.find(d, at, at + text.len(), text) == at }
+priv fn hp_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn hp_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\u{c}' }
+
+/// `text` with every `link` without its `rel`, and every `meta` without its `http-equiv`: of two attributes with one name the first
+/// counts. No policy and no sandbox keeps WebKit from a connection ahead of a request (`preconnect`) or from looking up the name of a site,
+/// and what else they do is blocked anyway. This looks for the letters alone, wherever they are: a page could be written so that it is read
+/// in another way here than in the browser, but no such tag comes from other letters.
+priv fn hp_tamed(text: str) -> str {
+    let (src, out, copied, at): (Vec<u8>, std.bytes.Bytes, u64, u64) = (std.bytes.of_str(text), std.bytes.Bytes.new(), 0u64, 0u64)
+    let d: [u8] = src.view_of()
+    loop {
+        at = std.bytes.find_byte(d, at, d.len(), '<')
+        if at == d.len() { break }
+        at += 1u64
+        let name: str = if at + 4u64 <= d.len() { std.text.ascii_lower_str(std.text.from_utf8_lossy(d[at..at + 4u64])) } else { "" }
+        if (name != "link" && name != "meta") || !(hp_space(hp_byte(d, at + 4u64)) || hp_byte(d, at + 4u64) == '/') { continue }
+        at += 4u64
+        out.push_bytes(d[copied..at])
+        out.push_str(if name == "link" { " rel=\"\"" } else { " http-equiv=\"\"" })
+        copied = at
+    }
+    out.push_bytes(d[copied..])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The reviewed page `text` for its frame, which `HP_SCRIPT` makes. `nonce` is one that the author of the page could not know. Its lines
+/// are beside it: four numbers for each anchor.
+priv fn hp_html(text: str, nonce: str) -> str {
+    let (page, lines): (HpPage, std.text.Builder) = (hp_page(text, nonce), std.text.Builder.new())
+    for a in page.anchors { lines.push_str("${a.first},${a.tag_end},${a.last},${a.next},") }
+    std.text.join(["<div class=agv-stage data-n=\"", pg_quoted(nonce), "\" data-a=\"", std.text.Builder.finish(move lines), "\"><div class=agv-rail></div><div class=agv-pane data-page=\"", pg_quoted(hp_tamed(page.text)), "\"><div class=agv-cap></div><div class=agv-floats></div></div></div>"], "")
+}

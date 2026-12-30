@@ -67,7 +67,8 @@ class Page:
         assert page["script"] and page["html"], "the app made no page"
         self.tab = browser.new_page(viewport={"width": 824, "height": 600})
         self.tab.set_default_timeout(10_000)
-        self.errors = []
+        self.errors, self.asked = [], []
+        self.tab.on("request", lambda r: self.asked.append(r.url))
         self.tab.on("pageerror", lambda e: self.errors.append(str(e)))
         self.tab.add_init_script(BEFORE % json.dumps(page["css"]))
         self.tab.add_init_script(page["script"])
@@ -707,6 +708,156 @@ def cards_of_a_diff_stand_in_their_file(open):
     # A page that is loaded again asks Find before it knows where it was.
     again = "(to => { V.go(to); D.file.el.hidden = true; V.cur = 0; D.start(true, to, 0)(); return D.files.filter(f => !f.el.hidden).map(f => f.path + ' ' + V.cur) })"
     same("one file at a time, with its change", [p.js(f"{again}('{f}')") for f in ("a.c", "b.c")], [["a.c 1"], ["b.c 2"]])
+
+
+def drawn(open, body, cards=None, head="", **more):
+    """A review of an HTML page as it looks. Its first line is the doctype with the head."""
+    return open(f"<!doctype html><html><head>{head}</head><body>\n{body}\n</body></html>\n", "/page.html", cards=cards, kind="html", **more)
+
+
+def inside(p, what):
+    """Something of the document in the frame, as `f`."""
+    return p.js("(f => " + what + ")(document.querySelector('iframe').contentDocument)")
+
+
+def over(p, at, y=None):
+    """The point of the page over an element in the frame."""
+    box = p.js(f"H.rect(document.querySelector('iframe').contentDocument.querySelector({json.dumps(at)}))")
+    x, y = box["left"] + min(box["width"] / 2, 30), box["top"] + (box["height"] / 2 if y is None else y)
+    assert 30 <= y < p.js("innerHeight"), f"{at} is out of view at {y}"
+    return x, y
+
+
+def press(p, at, **how):
+    p.tab.mouse.click(*over(p, at), **how)
+    p.settle()
+
+
+NOW = "[...f.querySelectorAll('[data-agterm-cur]')].map(e => e.id)"
+
+
+@case
+def a_page_takes_notes_on_its_elements(open):
+    p = drawn(open, "<!-- <p> -->\n<div id=box>\n<p id=one>first <b id=bold>word</b>\n<p id=two>second\n</p></div><ul style='margin-top:200px'><li id=a>a</li><li id=b>b\n</li></ul>", head="<style>b::after{content:'<p>'}</style>")
+    same("the page fills the view", p.js("(b => [b.top, b.right, b.bottom])(document.querySelector('iframe').getBoundingClientRect())"), [30, 824, 600])
+    press(p, "#two")
+    same("the open note", (p.editor(), p.js("document.querySelector('textarea').placeholder")), (["", True], "note for this element"))
+    p.type("why?")
+    p.key("Meta+Enter")
+    same("what the page said", p.did(), ["write", "save"])
+    press(p, "#bold")
+    p.type("bold")
+    p.key("Meta+Enter")
+    press(p, "#b")
+    p.type("b")
+    p.key("Meta+Enter")
+    same("the app's notes", [(n["anchor"]["lines"], n["text"]) for n in p.ask("review.show")["review"]["draft"]["notes"]],
+         [({"first": 4, "last": 4}, "bold"), ({"first": 5, "last": 6}, "why?"), ({"first": 6, "last": 7}, "b")])
+    same("the notes say their lines", sorted(p.text(".agv-where")), ["line 4", "lines 5-6", "lines 6-7"])
+    # Each stands under its element, and has a mark at the edge.
+    tops = p.js("[...document.querySelectorAll('.agv-box')].map(s => Math.round(s.getBoundingClientRect().top - H.rect(s.of).bottom))")
+    assert len(tops) == 3 and all(t >= 0 for t in tops), tops
+    same("the marks at the edge", p.js("document.querySelectorAll('.agv-rail i').length"), 3)
+    p.key("A")
+    p.type("all")
+    same("on the whole page", p.js("document.querySelector('textarea').placeholder"), "note for the whole page")
+    p.key("Escape")
+    p.key("s")
+    same("hidden notes", (p.js("[...document.querySelectorAll('.agv-box')].filter(s => s.offsetHeight).length"), inside(p, "f.querySelectorAll('[data-agterm-hidden]').length")), (0, 3))
+
+
+@case
+def keys_go_through_a_page(open):
+    p = drawn(open, "<h1 id=h>Head</h1>\n<p id=one>one</p>\n<div><p id=two>two</p></div>\n<p id=no style='display:none'>no</p>\n<h2 id=far style='margin-top:1500px'>Far</h2>\n<p id=last>last</p>",
+              cards=[{"kind": "question", "text": "Which?", "lines": "3", "options": [{"label": "One"}, {"label": "Two"}]}, {"kind": "remark", "text": "On all of it", "lines": None}, {"kind": "remark", "text": "Nobody sees it", "lines": "5"}])
+    same("a card shows a line until it is in use", p.text(card("A1"))[0].count("\n"), 0)
+    p.click(card("A1"))
+    same("the first click opens it", (p.editor(), p.js(CARD), p.text(card("A1"))[0].count("\n") > 0), (None, "A1", True))
+    p.key("Home")
+    seen = []
+    for _ in range(9):
+        p.key("j")
+        seen.append(p.js(CARD) or inside(p, NOW)[0])
+    same("the way down", seen, ["one", "A1", "A1", "two", "far", "last", "last", "last", "last"])
+    assert inside(p, "f.defaultView.scrollY") > 900, "the page scrolls to the element"
+    p.key("[")
+    same("back to the first heading", (inside(p, NOW), inside(p, "f.defaultView.scrollY < 30")), (["h"], True))
+    p.click("button.agv-parts")
+    same("the headings", p.text(".agv-row"), ["1\nHead", "2\nFar"])
+    p.key("Escape")
+    p.click(card("A1", 1))
+    same("the pick", p.replies(), {"A1": (["Two"], "")})
+    p.key("End")
+    assert inside(p, "f.defaultView.scrollY") > 900, "End"
+    p.key("Home")
+    same("Home", inside(p, "f.defaultView.scrollY"), 0)
+    p.tab.mouse.move(400, 400)
+    p.tab.mouse.wheel(0, 200)
+    p.settle()
+    same("the wheel", inside(p, "f.defaultView.scrollY"), 200)
+
+
+BREAKS = """<a id=top href=http://out.test/top target=_top>top</a> <a id=blank href=http://out.test/blank target=_blank>blank</a> <a id=js href="javascript:top.broke='link'">js</a> <a id=ping href=#x ping=http://out.test/ping>ping</a>
+<form action=http://out.test/form target=_top><input id=field autofocus name=getBoundingClientRect><input name=closest><input name=dataset><button id=send>send</button></form>
+<script>top.broke = 'script'; parent.webkit.messageHandlers.agterm.postMessage({review: {do: 'submit', asks: false}}); fetch('http://out.test/fetch')</script>
+<img id=pic src=x onerror="top.broke='onerror'"><img src=http://out.test/pic><svg onload="top.broke='svg'"><image href=http://out.test/svg /></svg>
+<p id=styled style="background:url(http://out.test/css)">text</p><style>@import url(http://out.test/import);@font-face{font-family:x;src:url(http://out.test/font)}#styled{font-family:x}</style>
+<link rel=stylesheet href=http://out.test/sheet><link rel=preload as=image href=http://out.test/preload><svg><p><![CDATA[><link rel=preconnect href=http://127.0.0.1:%d>]]></svg>
+<iframe src=http://out.test/frame></iframe><iframe id=inner srcdoc="<script>top.broke='srcdoc'</script>"></iframe><object data=http://out.test/object></object><embed src=http://out.test/embed>
+<iframe src="javascript:top.broke='js'"></iframe><video autoplay src=http://out.test/video></video><audio src=http://out.test/audio autoplay></audio>
+<p id=forged data-agterm-anchor=0>forged</p><img name=querySelectorAll><img name=body><form name=documentElement></form>
+<div class="agv agv-item" data-key=A1>not a card</div><div class=agv-stage data-a=1,1,1,1>x</div>"""
+
+
+@case
+def a_page_cannot_break_out(open):
+    with socket.socket() as near:
+        near.bind(("127.0.0.1", 0))
+        near.listen(8)
+        near.settimeout(0.1)
+
+        def calls():
+            n = 0
+            with contextlib.suppress(TimeoutError):
+                while True:
+                    near.accept()[0].close()
+                    n += 1
+            return n
+
+        text, head = BREAKS % near.getsockname()[1], "<meta http-equiv=refresh content='0;url=http://out.test/refresh'><base href=http://out.test/ target=_top>"
+        p, opened = drawn(open, text, head=head), []
+        p.tab.on("dialog", lambda d: opened.append(d.message))
+        # A key can reach what no click does.
+        p.key("Tab", "Enter", "Tab", "Enter", "Space")
+        press(p, "#styled")
+        p.key("Escape")
+        for at in ["#top", "#blank", "#js", "#ping", "#send"]:
+            press(p, at)
+            p.tab.keyboard.down('Meta')
+            press(p, at)
+            p.tab.keyboard.up('Meta')
+            p.key("Escape")
+        p.tab.wait_for_timeout(1200)  # for the refresh
+        # The pictures of WebKit's own media buttons are blobs, which no page makes without a script.
+        out = [u for u in p.asked if u != "http://page.test/" and not u.startswith(("data:", "about:", "blob:"))]
+        same("what it asked for", (out, calls()), ([], 0))
+        same("where the page is", (p.tab.url, p.js("window.broke ?? null"), opened, len(p.tab.context.pages)), ("http://page.test/", None, [], 1))
+        same("what it told the app", {m for m in p.did() + [m["do"] for m in p.first]} - {"write", "undo", "key"}, set())
+        same("the review", p.ask("review.show")["review"]["draft"], {"notes": [], "replies": {}, "revision": 0})
+        assert inside(p, "f.activeElement.tagName") == "BODY", "the frame took the keyboard"
+
+        # The same page with nothing around it does all that, so the silence above says something.
+        tab, asked = p.tab.context.browser.new_page(), []
+        tab.on("request", lambda r: asked.append(r.url))
+        tab.add_init_script("window.webkit = {messageHandlers: {agterm: {postMessage: () => window.told = true}}}")
+        tab.route("**/*", lambda route: route.abort())
+        tab.route("http://page.test/", lambda route: route.fulfill(body=text, content_type="text/html"))
+        tab.goto("http://page.test/", wait_until="commit")
+        tab.wait_for_timeout(1000)
+        loud = {u.rsplit("/", 1)[1] for u in asked if "out.test" in u}
+        assert tab.evaluate("window.broke && window.told") and loud >= {"fetch", "pic", "css", "import", "sheet", "frame", "object", "embed", "video"}, loud
+        assert calls(), "no connection ahead of a request"
+        tab.close()
 
 
 def table(columns, rows):

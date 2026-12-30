@@ -792,7 +792,7 @@ with exit 2. `--no-block` returns an id for `ask result ID` or `ask cancel ID`; 
 match its owner. Tree exposes terminal asks on session nodes as `ask: {id, pane?}` and GUI asks as
 top-level `askPending`. See [reference.md](reference.md#ask) for result formats and command details.
 
-**review**: `review open FILE` or `review open --diff` shows a text or markdown file or a git diff for notes, see [Asking for a review](#asking-for-a-review) ·
+**review**: `review open FILE` or `review open --diff` shows a text or markdown file, a git diff or (`--render`) a drawn HTML file for notes, see [Asking for a review](#asking-for-a-review) ·
 `review show|result ID` · `review note ID ...` · `review answer ID ...` · `review submit|cancel ID`.
 
 **quick** — `quick [show|hide|toggle]` (visibility; read back from the tree's `quickVisible`; a panel YOU open
@@ -983,6 +983,7 @@ text around it, open a review instead of asking in the terminal:
 
 ```bash
 agtermctl review open plan.md --cards cards.json --wait     # exit 0 submitted, 2 cancelled, 1 error
+agtermctl review open page.html --render --wait             # an HTML file as it looks; its scripts and network are off
 agtermctl review open --diff HEAD~1 --wait                  # what git diff says here; --staged, two revisions, -- PATH...
 ```
 
