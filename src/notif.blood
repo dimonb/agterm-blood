@@ -142,6 +142,20 @@ priv fn dm_find_notif(buf: [DmNotifPending], id: str) -> Option<u64> {
     .None
 }
 
+priv fn dm_notif_pending(id: str) -> DmNotifPending {
+    DmNotifPending { id: id.clone(), title: Vec.new<u8>(), title_truncated: false, body: Vec.new<u8>(), body_truncated: false, app_name: "" }
+}
+
+/// Puts what one chunk carries behind what came before it. The first name of a program counts.
+priv fn dm_add_notif_part(mut p: DmNotifPending, n: vt.KittyNotification) {
+    match n.payload_type {
+        "body" => dm_append_notif_payload(mut p.body, mut p.body_truncated, n.payload, n.encoding_base64),
+        "" | "title" => dm_append_notif_payload(mut p.title, mut p.title_truncated, n.payload, n.encoding_base64),
+        _ => {}
+    }
+    if p.app_name.is_empty() { dm_push_str_capped(mut p.app_name, n.app_name, dm_NOTIF_MAX_BYTES) }
+}
+
 /// Folds one `vt.KittyNotification` chunk into `notif_buf` (capped at `dm_NOTIF_MAX_PENDING` IDs
 /// and `dm_NOTIF_MAX_BYTES` bytes per field) and returns `DmNotifAction.Post` when `done`.
 /// Rejects oversized identifiers; buffers raw bytes across chunks so UTF-8 scalars split across
@@ -163,78 +177,27 @@ priv fn dm_notif_ingest(
         }
         return .None
     }
-    let is_body: bool = notification.payload_type == "body"
-    let is_title: bool = notification.payload_type.len() == 0u64 || notification.payload_type == "title"
+    // One with an id may come in parts, which wait until the last one says it is done. That one takes them out, and nobody
+    // else's part has to go for it.
+    let known: Option<u64> = if notification.id.is_empty() { .None } else { dm_find_notif(notif_buf.view_of(), notification.id) }
     if !notification.done {
-        if notification.id.len() == 0u64 {
-            return .None
-        }
-        if dm_find_notif(notif_buf.view_of(), notification.id) is .Some(idx) {
-            if is_body {
-                dm_append_notif_payload(mut notif_buf[idx].body, mut notif_buf[idx].body_truncated, notification.payload, notification.encoding_base64)
-            } else if is_title {
-                dm_append_notif_payload(mut notif_buf[idx].title, mut notif_buf[idx].title_truncated, notification.payload, notification.encoding_base64)
-            }
-            if notif_buf[idx].app_name.len() == 0u64 && notification.app_name.len() > 0u64 {
-                dm_push_str_capped(mut notif_buf[idx].app_name, notification.app_name, dm_NOTIF_MAX_BYTES)
-            }
-        } else {
-            if notif_buf.len() >= dm_NOTIF_MAX_PENDING {
-                notif_buf.drop_front(notif_buf.len() - dm_NOTIF_MAX_PENDING + 1u64)
-            }
-            let title: Vec<u8> = Vec.new<u8>()
-            let title_truncated: bool = false
-            let body: Vec<u8> = Vec.new<u8>()
-            let body_truncated: bool = false
-            let app_name: str = ""
-            if is_body {
-                dm_append_notif_payload(mut body, mut body_truncated, notification.payload, notification.encoding_base64)
-            } else if is_title {
-                dm_append_notif_payload(mut title, mut title_truncated, notification.payload, notification.encoding_base64)
-            }
-            dm_push_str_capped(mut app_name, notification.app_name, dm_NOTIF_MAX_BYTES)
-            notif_buf.push(DmNotifPending {
-                id: notification.id.clone(),
-                title,
-                title_truncated,
-                body,
-                body_truncated,
-                app_name,
-            })
-        }
+        if notification.id.is_empty() { return .None }
+        if known is .Some(i) { dm_add_notif_part(mut notif_buf[i], notification); return .None }
+        if notif_buf.len() >= dm_NOTIF_MAX_PENDING { notif_buf.drop_front(notif_buf.len() - dm_NOTIF_MAX_PENDING + 1u64) }
+        let begun: DmNotifPending = dm_notif_pending(notification.id)
+        dm_add_notif_part(mut begun, notification)
+        notif_buf.push(move begun)
         return .None
     }
-    let title_b: Vec<u8> = Vec.new<u8>()
-    let title_trunc: bool = false
-    let body_b: Vec<u8> = Vec.new<u8>()
-    let body_trunc: bool = false
-    let app_name: str = ""
-    if notification.id.len() > 0u64 {
-        if dm_find_notif(notif_buf.view_of(), notification.id) is .Some(idx) {
-            if notif_buf.try_remove(idx) is .Some(pending) {
-                let DmNotifPending { title: pt, title_truncated: ptt, body: pb, body_truncated: pbt, app_name: pa, .. } = move pending
-                title_b = move pt
-                title_trunc = ptt
-                body_b = move pb
-                body_trunc = pbt
-                app_name = move pa
-            }
-        }
-    }
-    if is_body {
-        dm_append_notif_payload(mut body_b, mut body_trunc, notification.payload, notification.encoding_base64)
-    } else if is_title {
-        dm_append_notif_payload(mut title_b, mut title_trunc, notification.payload, notification.encoding_base64)
-    }
-    if app_name.len() == 0u64 && notification.app_name.len() > 0u64 {
-        dm_push_str_capped(mut app_name, notification.app_name, dm_NOTIF_MAX_BYTES)
-    }
-    let title: str = dm_bytes_to_utf8(title_b.view_of(), title_trunc)
-    let body: str = dm_bytes_to_utf8(body_b.view_of(), body_trunc)
+    let whole: DmNotifPending = dm_notif_pending(notification.id)
+    if known is .Some(i) && notif_buf.try_remove(i) is .Some(parts) { whole = move parts }
+    dm_add_notif_part(mut whole, notification)
+    let title: str = dm_bytes_to_utf8(whole.title.view_of(), whole.title_truncated)
+    let body: str = dm_bytes_to_utf8(whole.body.view_of(), whole.body_truncated)
     if title.len() == 0u64 && body.len() == 0u64 {
         return .None
     }
-    if title.len() == 0u64 { title = move app_name }
+    if title.len() == 0u64 { title = whole.app_name.clone() }
     let identifier: Option<str> = if notification.id.len() > 0u64 { .Some(notification.id.clone()) } else { .None }
     DmNotifAction.Post(DmReadyNotif { title, body, identifier })
 }
