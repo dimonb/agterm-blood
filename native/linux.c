@@ -2,6 +2,7 @@
 // the programs in the panes yet, so `session.restart`, the replay after a reboot and the programs in `tree` need a Mac, as
 // does the commit in `version`, which is in the app's bundle.
 
+#include "agb.h"
 #include <stddef.h>
 #include <limits.h>
 #include <stdint.h>
@@ -70,13 +71,13 @@ static int real_path(const void *path, size_t len, char *out) {
 uint64_t agb_file_check(const void *file, size_t file_len, const void *dir, size_t dir_len) {
     char f[PATH_MAX], d[PATH_MAX], home[PATH_MAX];
     struct stat st;
-    if (!real_path(file, file_len, f) || stat(f, &st) != 0 || !S_ISREG(st.st_mode)) return 1;
-    if (dir_len == 0) return 0;
-    if (!real_path(dir, dir_len, d) || stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return 2;
+    if (!real_path(file, file_len, f) || stat(f, &st) != 0 || !S_ISREG(st.st_mode)) return NV_CHECK_FILE;
+    if (dir_len == 0) return NV_CHECK_FINE;
+    if (!real_path(dir, dir_len, d) || stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return NV_CHECK_FOLDER;
     const char *own = getenv("HOME");
-    if (!strcmp(d, "/") || (own && real_path(own, strlen(own), home) && !strcmp(d, home))) return 3;
+    if (!strcmp(d, "/") || (own && real_path(own, strlen(own), home) && !strcmp(d, home))) return NV_CHECK_WIDE;
     size_t n = strlen(d);
-    return strncmp(f, d, n) == 0 && f[n] == '/' ? 0 : 4;
+    return strncmp(f, d, n) == 0 && f[n] == '/' ? NV_CHECK_FINE : NV_CHECK_OUTSIDE;
 }
 uint64_t agb_picture_load(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, uint64_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
 uint64_t agb_picture_size(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }

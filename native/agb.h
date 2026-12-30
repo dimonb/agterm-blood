@@ -128,6 +128,23 @@ enum : uint64_t {
     NV_DARK_DARK = 2,
 };
 
+/// What `agb_file_check` finds wrong with a file to show or with the folder it may read from: the file is none, the folder
+/// is none, the folder is / or the home folder, the file is outside of it.
+enum : uint64_t {
+    NV_CHECK_FINE = 0,
+    NV_CHECK_FILE = 1,
+    NV_CHECK_FOLDER = 2,
+    NV_CHECK_WIDE = 3,
+    NV_CHECK_OUTSIDE = 4,
+};
+
+/// What came of `agb_window_move`.
+enum : uint64_t {
+    NV_MOVE_NO_WINDOW = 0,
+    NV_MOVE_DONE = 1,
+    NV_MOVE_NO_DISPLAY = 2,
+};
+
 /// The most bytes that a page of another Mac may ask at once.
 enum : uint64_t {
     NV_MOST_ASKED = 65536,

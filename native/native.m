@@ -1089,16 +1089,16 @@ void agb_page_zoom(uint64_t ident, float zoom) {
     p.web.pageZoom = zoom;
 }
 
-/// 0 fine, 1 not a regular file, 2 `dir` is not a folder, 3 `dir` is / or the home folder, 4 `file` is outside `dir`.
+/// One of `NV_CHECK_*`.
 uint64_t agb_file_check(const uint8_t *file, size_t file_len, const uint8_t *dir, size_t dir_len) {
     NSString *f = [NSURL fileURLWithPath:str(file, file_len)].URLByResolvingSymlinksInPath.path;
-    if (![[NSFileManager.defaultManager attributesOfItemAtPath:f error:nil].fileType isEqual:NSFileTypeRegular]) return 1;
-    if (dir_len == 0) return 0;
+    if (![[NSFileManager.defaultManager attributesOfItemAtPath:f error:nil].fileType isEqual:NSFileTypeRegular]) return NV_CHECK_FILE;
+    if (dir_len == 0) return NV_CHECK_FINE;
     NSString *d = [NSURL fileURLWithPath:str(dir, dir_len)].URLByResolvingSymlinksInPath.path;
     BOOL folder = NO;
-    if (![NSFileManager.defaultManager fileExistsAtPath:d isDirectory:&folder] || !folder) return 2;
-    if ([d isEqual:@"/"] || [d isEqual:NSHomeDirectory().stringByResolvingSymlinksInPath]) return 3;
-    return [f hasPrefix:[d stringByAppendingString:@"/"]] ? 0 : 4;
+    if (![NSFileManager.defaultManager fileExistsAtPath:d isDirectory:&folder] || !folder) return NV_CHECK_FOLDER;
+    if ([d isEqual:@"/"] || [d isEqual:NSHomeDirectory().stringByResolvingSymlinksInPath]) return NV_CHECK_WIDE;
+    return [f hasPrefix:[d stringByAppendingString:@"/"]] ? NV_CHECK_FINE : NV_CHECK_OUTSIDE;
 }
 
 /// The kind of picture that the first bytes of a file say it is, nil for any that pages do not show.
@@ -1357,7 +1357,7 @@ static BOOL spin(BOOL *done, NSTimeInterval seconds) {
     return *done;
 }
 
-// 0 idle, 1 removing, 2 removed and not yet told.
+// One of `NV_CLEAR_*`; done is not told yet.
 static uint64_t g_clear = NV_CLEAR_IDLE;
 
 /// Starts removing the saved store, which can take WebKit seconds. Returns how many pages keep the store in
@@ -2022,20 +2022,20 @@ uint64_t agb_window_state(uint64_t win, int64_t *out, size_t cap) {
     return 1;
 }
 
-/// `display` below 0 keeps the window's own. 0 no such window, 1 done, 2 no such display.
+/// `display` below 0 keeps the window's own. Returns one of `NV_MOVE_*`.
 uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
     NSWindow *w = [g_windows objectForKey:@(win)];
-    if (!w) return 0;
+    if (!w) return NV_MOVE_NO_WINDOW;
     NSArray<NSScreen *> *screens = NSScreen.screens;
-    if (display >= (int64_t)screens.count) return 2;
+    if (display >= (int64_t)screens.count) return NV_MOVE_NO_DISPLAY;
     NSScreen *s = display >= 0 ? screens[display] : (w.screen ?: screens.firstObject);
-    if (!s) return 2;
+    if (!s) return NV_MOVE_NO_DISPLAY;
     NSRect v = s.visibleFrame, f = w.frame;
     const CGFloat strip = 80;
     CGFloat left = MIN(MAX(s.frame.origin.x + x, NSMinX(v) - f.size.width + strip), NSMaxX(v) - strip);
     CGFloat top = MIN(MAX(NSMaxY(s.frame) - y, NSMinY(v) + strip), NSMaxY(v));
     [w setFrameTopLeftPoint:NSMakePoint(left, top)];
-    return 1;
+    return NV_MOVE_DONE;
 }
 
 /// AppKit's own text for a window's frame. Nothing for a full-screen window, whose frame is the screen's.
@@ -2064,7 +2064,7 @@ static void title_double(NSWindow *w) {
     else if (![what isEqualToString:@"None"]) [w zoom:nil];
 }
 
-/// `op`: 0 zoom, 1 full screen, 2 minimize, 3 restore, 4 raise, 5 what a double click on the title bar does.
+/// `op` is one of `NV_WIN_*`.
 uint64_t agb_window_do(uint64_t win, uint64_t op) {
     NSWindow *w = [g_windows objectForKey:@(win)];
     if (!w) return 0;
@@ -2290,7 +2290,7 @@ static void drag_hangs(AgbDrops *d, BOOL there, NSPoint at) {
     post(d.host, d.wake, @{ @"kind" : @"hang", @"win" : @(d.win), @"there" : @(there), @"x" : @(at.x), @"y" : @(at.y) });
 }
 
-/// The point of the drag from the view's top left, and what is taken there: 0 nothing, 1 anything, 2 folders.
+/// The point of the drag from the view's top left, and what is taken there, one of `NV_DROP_*`.
 static int drop_at(NSView *view, id<NSDraggingInfo> drag, NSPoint *at) {
     AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
     NSPoint p = [view convertPoint:drag.draggingLocation fromView:nil];
