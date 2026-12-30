@@ -237,6 +237,44 @@ uint64_t agb_in_read(const uint8_t *root, size_t root_len, const uint8_t *named,
     return code;
 }
 
+/// Reads the file at `rel` in the folder `root` from the byte `from` on, as much as `out` takes: `got` bytes, none at its end.
+/// `size` and `mark` are of the whole file, and this mark changes also when only the file's times were put back; an `out` of no length asks for these alone. `rel` is no link and
+/// leads through none. What a system would first fetch from a server is `NV_IN_UNREAD`.
+uint64_t agb_in_part(const uint8_t *root, size_t root_len, const uint8_t *rel, size_t rel_len, uint64_t from, uint8_t *out, size_t cap, uint64_t *got,
+                     uint64_t *size, uint64_t *mark) {
+    char real[PATH_MAX], path[PATH_MAX];
+    struct stat st;
+    *got = *size = *mark = 0;
+    if (from > INT64_MAX || !real_root(root, root_len, real) || !text_of(rel, rel_len, path) || !plain(path)) return NV_IN_NOTHING;
+    int fd = open_in(real, path, O_RDONLY);
+    if (fd < 0) return errno == ENOENT ? NV_IN_NOTHING : NV_IN_UNREAD;
+    uint64_t code = NV_IN_UNREAD;
+    if (fstat(fd, &st) == 0) {
+        code = S_ISREG(st.st_mode) ? NV_IN_FILE : S_ISDIR(st.st_mode) ? NV_IN_FOLDER : NV_IN_OTHER;
+#ifdef SF_DATALESS
+        if (cap && st.st_flags & SF_DATALESS) code = NV_IN_UNREAD;
+#endif
+    }
+    if (code == NV_IN_FILE) {
+        *size = (uint64_t)st.st_size;
+#ifdef __APPLE__
+        const struct timespec *t = &st.st_ctimespec;
+#else
+        const struct timespec *t = &st.st_ctim;
+#endif
+        *mark = (mark_of(&st) * 31 + (uint64_t)t->tv_sec * 1000000000ull + (uint64_t)t->tv_nsec) << 1 | 1;
+        while (*got < cap) {
+            ssize_t n = pread(fd, out + *got, cap - *got, (off_t)(from + *got));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) code = NV_IN_UNREAD;
+            if (n <= 0) break;
+            *got += (uint64_t)n;
+        }
+    }
+    close(fd);
+    return code;
+}
+
 static char kind_of(int dir, const struct dirent *e) {
     struct stat st;
     if (e->d_type == DT_DIR) return 'd';

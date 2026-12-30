@@ -1,0 +1,186 @@
+/// Tells for a Files page which files of git-lfs changed, without git-lfs. The commit has a small text in the place of such a file,
+/// a pointer, with the size and the SHA-256 of what the file holds. Git runs no filter here (`src/folder_read.blood` says why), so
+/// it takes a file for modified as soon as it was touched. This compares the file itself with its pointer.
+///
+/// Nobody trusts the pointer: one that is not written just as git-lfs writes it says nothing about the file. All of this runs on
+/// the thread of `src/folder_hub.blood`, within limits, and the page keeps what was found, so that no file is read again
+/// at each listing.
+namespace bterm
+
+/// What became of a file that git calls modified. `Open` is one that nobody can tell of: too much to read, or a pointer of a kind
+/// that is not read here. It stays so until the file is touched or the page is reloaded.
+@derive(Eq)
+priv enum GlFound { Same, Other, Open }
+
+/// How long one listing may read files, how large a file may be, and how many are looked at for the first time in one listing,
+/// with how many bytes of paths. The next listing goes on with the others.
+priv const GL_NS: u64 = 1_000_000_000u64
+priv const GL_FILE: u64 = 536_870_912u64
+priv const GL_MOST: u64 = 1000u64
+priv const GL_PATHS: u64 = 200_000u64
+
+/// As git-lfs has it: nothing longer is a pointer.
+priv const GL_POINTER: u64 = 1024u64
+priv const GL_PART: u64 = 1_048_576u64
+
+priv struct GlDone {
+    /// The files that are what the commit has.
+    priv same: Vec<str> = Vec.new<str>(),
+    /// Some file is still in doubt.
+    priv open: bool = false,
+    /// What was found, by `gl_key`, for the next listing.
+    priv kept: Map<u64, GlFound> = Map.new<u64, GlFound>(),
+}
+
+/// A file to look at: the pointer's blob in the commit, and the file on disk.
+priv struct GlAsk { priv path: str, priv blob: str, priv key: u64, priv size: u64, priv mark: u64 }
+
+/// Looks at the files `doubt`, which git calls modified and which have a filter. `kept` is of the listing before, and `ns` how long
+/// files may be read. Files with another filter stay in doubt.
+priv fn gl_settle(root: str, commit: str, off: [str], doubt: [str], kept: Map<u64, GlFound>, ns: u64) -> GlDone needs { FgHost } {
+    if doubt.is_empty() { return GlDone {} }
+    // As it is when git does not answer.
+    let done: GlDone = GlDone { open: true, kept: kept.clone() }
+    let args: [str] = ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty", "--relative", commit.clone(), "--", ":(attr:filter=lfs)"]
+    let .Ok(said) = fg_git(root, off, args) else { return done }
+    let made: Result<std.SecureMap<str, bool>, std.sys.IoError> = try { std.SecureMap.new<str, bool>()? }
+    let .Ok(left) = move made else { return done }
+    if said.code != 0u64 { return done }
+    done.kept = Map.new<u64, GlFound>()
+    for path in doubt { left.insert(path.clone(), true) }
+    let (asks, bytes): (Vec<GlAsk>, u64) = (Vec.new<GlAsk>(), 0u64)
+    for (path, blob) in gl_changed(said.out.view_of()) {
+        if !left.contains(path) { continue }
+        if blob.is_empty() { let _ = left.remove(path); continue }
+        let (got, size, mark): (u64, u64, u64) = (0u64, 0u64, 0u64)
+        let none: Vec<u8> = Vec.new<u8>()
+        if FgSys.part(nv(root).view_of(), nv(path).view_of(), 0u64, mut none.view_of_mut(), mut got, mut size, mut mark) != NV_IN_FILE { continue }
+        let key: u64 = fg_sum([], "${blob} ${mark} ${path}")
+        match kept.get_cloned(key) {
+            .Some(found) => gl_note(mut done, mut left, path, key, found),
+            .None => if asks.len() < GL_MOST && bytes + path.len() <= GL_PATHS {
+                bytes += path.len()
+                asks.push(GlAsk { path: path.clone(), blob: blob.clone(), key, size, mark })
+            },
+        }
+    }
+    let texts: Map<str, str> = gl_texts(root, commit, asks.view_of())
+    let from: u64 = std.sys.Clock.now()
+    let (until, room, whole): (u64, Vec<u8>, bool) = (from + ns, Vec.filled<u8>(if asks.is_empty() { 0u64 } else { GL_PART }, 0u8), true)
+    for ask in asks {
+        let .Some(text) = texts.get_cloned(ask.blob) else { continue }
+        let found: Option<GlFound> = match gl_pointer(text) {
+            // Git-lfs would put a pointer in the place of anything else. Another kind of pointer can still be right.
+            .None => .Some(if text.starts_with("version ") { .Open } else { .Other }),
+            .Some((_, size)) if size != ask.size => .Some(.Other),
+            .Some((_, size)) if size > GL_FILE => .Some(.Open),
+            .Some((sum, _)) => {
+                let first: bool = whole
+                match gl_sum(root, ask, until, mut room) {
+                    .Is(own) => { whole = false; .Some(if own == sum { .Same } else { .Other }) }
+                    // It had nearly all the time that there is, and would take it from the others each time.
+                    .Late => { whole = false; if first { .Some(.Open) } else { .None } }
+                    // It can have changed only after a good part of it was read.
+                    .Gone => { if dm_elapsed_ns(from, std.sys.Clock.now()) > GL_NS / 10u64 { whole = false }; .None }
+                }
+            }
+        }
+        if found is .Some(f) { gl_note(mut done, mut left, ask.path, ask.key, f) }
+    }
+    done.open = !left.keys().is_empty()
+    done
+}
+
+priv fn gl_note(mut done: GlDone, mut left: std.SecureMap<str, bool>, path: str, key: u64, found: GlFound) {
+    done.kept.insert(key, found.clone())
+    if found == .Same { done.same.push(path.clone()) }
+    if found != .Open { let _ = left.remove(path) }
+}
+
+/// The modified files of `git diff --raw -z`, each with its blob in the commit, "" when git itself is sure that it changed: it is
+/// in the index with other contents, its mode or type is another, or it is a link, which has no filter. `:100644 100644 blob 0000 M`,
+/// then the path.
+priv fn gl_changed(bytes: [u8]) -> Vec<(str, str)> {
+    let (fields, out, i): (Vec<str>, Vec<(str, str)>, u64) = (fg_fields(bytes), Vec.new<(str, str)>(), 0u64)
+    while i + 1u64 < fields.len() {
+        let head: Vec<str> = fields[i].split(" ")
+        let path: str = fields[i + 1u64].clone()
+        i += 2u64
+        if head.len() != 5u64 || (head[4u64] != "M" && head[4u64] != "T") || !fg_hash(head[2u64]) { continue }
+        let sure: bool = head[0u64] != ":${head[1u64]}" || !head[1u64].starts_with("100") || head[3u64].trim_matches("0") != ""
+        out.push((path, if sure { "" } else { head[2u64].clone() }))
+    }
+    out
+}
+
+/// What the commit has in the place of the files, by blob: "" for one that is too long for a pointer. One that git does not have
+/// is missing.
+///
+/// What a folder calls a blob can be a commit, or be replaced by one, and `show` would print that as a patch: with a second git in a
+/// submodule, whose config names programs. So git is told to refuse all but blobs, and to print no patch either way.
+priv fn gl_texts(root: str, commit: str, asks: [GlAsk]) -> Map<str, str> needs { FgHost } {
+    let out: Map<str, str> = Map.new<str, str>()
+    if asks.is_empty() { return out }
+    let list: Vec<str> = ["--literal-pathspecs", "ls-tree", "-l", "-z", commit.clone(), "--"]
+    for ask in asks { list.push(ask.path.clone()) }
+    let .Ok(said) = fg_git(root, [], list.view_of()) else { return out }
+    if said.code != 0u64 { return out }
+    let show: Vec<str> = ["show", "-s", "--submodule=short", "--no-textconv", "--no-ext-diff", "--no-color", "--format="]
+    let (blobs, sizes): (Vec<str>, Vec<u64>) = (Vec.new<str>(), Vec.new<u64>())
+    for field in fg_fields(said.out.view_of()) {
+        let .Some((blob, size)) = gl_entry(field) else { continue }
+        if out.contains(blob) { continue }
+        out.insert(blob.clone(), "")
+        if size <= GL_POINTER { show.push("${blob}^{blob}"); blobs.push(blob); sizes.push(size) }
+    }
+    if sizes.is_empty() { return out }
+    let given: Result<FgSaid, str> = fg_git(root, [], show.view_of())
+    let whole: u64 = 0u64
+    for size in sizes { whole += size }
+    let (good, at): (bool, u64) = (given is .Ok(g) && g.code == 0u64 && g.out.len() == whole, 0u64)
+    for i in 0u64..sizes.len() {
+        let blob: str = blobs[i].clone()
+        if good && given is .Ok(g) { out.insert(blob, fg_text(g.out.view_of()[at..at + sizes[i]])) } else { let _ = out.remove(blob) }
+        at += sizes[i]
+    }
+    out
+}
+
+/// The blob and its size in an entry of `git ls-tree -l`: `100644 blob hash    size<tab>path`.
+priv fn gl_entry(text: str) -> Option<(str, u64)> {
+    let words: Vec<str> = Vec.new<str>()
+    let head: str = text[0u64..text.find("\t") ?? 0u64].clone()
+    for w in head.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    if words.len() != 4u64 || words[1u64] != "blob" || !fg_hash(words[2u64]) { return .None }
+    let .Some(size) = li_number(words[3u64]) else { return .None }
+    .Some((words[2u64].clone(), size))
+}
+
+/// The SHA-256 and the size in a pointer of git-lfs, https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md. Only one that is to
+/// the byte what git-lfs writes for a file: from any other it would make this one, and that is a change. An empty
+/// file has no pointer, but is an empty blob.
+priv fn gl_pointer(text: str) -> Option<(str, u64)> {
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() != 4u64 || !lines[1u64].starts_with("oid sha256:") || !lines[2u64].starts_with("size ") { return .None }
+    let sum: str = lines[1u64][11u64..].clone()
+    let .Some(size) = li_number(lines[2u64][5u64..]) else { return .None }
+    if size == 0u64 || sum.len() != 64u64 || !fg_hash(sum) || text != "version https://git-lfs.github.com/spec/v1\noid sha256:${sum}\nsize ${size}\n" { return .None }
+    .Some((sum, size))
+}
+
+/// `Gone` is a file that cannot be read, or that became another meanwhile.
+priv enum GlSum { Is(str), Late, Gone }
+
+/// The SHA-256 of a file, unless it takes longer than `until`. It is read by parts into `room`.
+priv fn gl_sum(root: str, ask: GlAsk, until: u64, mut room: Vec<u8>) -> GlSum needs { FgSys, std.sys.Clock } {
+    let (h, at): (std.crypto.Sha256, u64) = (std.crypto.Sha256.new(), 0u64)
+    while at < ask.size {
+        if std.sys.Clock.now() >= until { return .Late }
+        let (got, size, mark): (u64, u64, u64) = (0u64, 0u64, 0u64)
+        let code: u64 = FgSys.part(nv(root).view_of(), nv(ask.path).view_of(), at, mut room.view_of_mut(), mut got, mut size, mut mark)
+        if code != NV_IN_FILE || mark != ask.mark || got == 0u64 { return .Gone }
+        h.update(room.view_of()[0u64..got])
+        at += got
+    }
+    .Is(std.enc.hex_32(h.finish()))
+}
