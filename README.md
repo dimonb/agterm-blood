@@ -811,7 +811,8 @@ plain files, also of a script. `session.paste` answers once the paths are in the
   and has no other meaning.
 - A file of this Mac opens as a page over the session: text and source at the line of `path:line`, the end of a `.log` or
   `.out`, markdown, HTML, a picture or a PDF, by the ending of its name. Any other file, a folder, and all with ⌘⌥-click
-  are selected in Finder. Nothing that is clicked is ever started.
+  are selected in Finder. Nothing that is clicked is ever started, but an `open` line of `keymap.conf` gives a file of any kind
+  to a command of your own.
 - In a HUD ⌘-click opens an address in the browser and selects a file in Finder, and with the key held the address shows
   at the bottom of the pane. A link that is cut off, and one to a session, opens nothing.
 - `agterm://session/<id>` goes to that session, from the terminal and from any other app: the app registers the scheme
@@ -821,18 +822,19 @@ A program in the terminal picks the text of a link, so the app does not trust it
 mount a disk of another machine, as in `/net` or on a Mac `/home`, is not looked at, not even behind a symbolic link; neither is
 a file on a network disk, or one of iCloud that is not on this Mac. The contents must be what the name says: a picture
 or a PDF by its first bytes, text without binary data, up to 4 MB, or 64 MB for a picture or a PDF; of a log clicked
-without a line only the end is read, so it may have any length. Any other file is only selected in Finder. A clicked
-HTML file shows only what is in it: no scripts, no other files, no network.
+without a line only the end is read, so it may have any length. Any other file is only selected in Finder, or given to your
+`open` line. A clicked HTML file shows only what is in it: no scripts, no other files, no network.
 
 A path in plain text ends at a space; one with spaces can be linked with OSC 8. A link under the find bar cannot be
 clicked, nor a plain path right beside a narrow one. Links in an overlay's program or in the quick terminal only select a file
 in Finder or go to the browser.
 
 In a session of another Mac a file is looked for there, as a click in that pane would there, and copied here for the page: a
-picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once more,
-in a folder that only you can read, and goes with its page. ⌘R fetches the file again; a log shows its end as it was then and does
-not follow, and links between markdown files do nothing. No other file opens, and none is selected in Finder. When there is no
-page, a message says why, in this Mac's words; when the connection fails, with the last line of what ssh wrote.
+picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once
+more, in a folder that only you can read, and goes with its page. ⌘R fetches the file again; a log shows its end as it was
+then and does not follow, and links between markdown files do nothing. Any other file comes only for an `open` line, and none
+is selected in Finder. When there is no page, a message says why, in this Mac's words; when the connection fails, with the
+last line of what ssh wrote.
 
 An address with `localhost`, a name under it, `127.0.0.1` or `[::1]` means that other Mac when it is clicked in one of its
 sessions: ssh forwards a free port of this Mac to it, and the address opens with that port. All rows from one Mac share a forward,
@@ -1019,16 +1021,23 @@ the second pane, and the other one turns it. Over the scratch terminal both only
 session stops them, with a message; `session.split` acts under either. A double click on the divider makes both panes the same size. `session.swap` and
 **Swap Panes** leave the divider where it is and, while one pane is hidden, the other one on screen.
 
-`open *.md,Makefile [--error-hud …] <shell line>` runs a command of your own on ⌘-click in place of the page that the app
-would show for the file: an image, markdown, HTML, a PDF or text. A selector is an extension, in any case, or a whole file name,
-which goes first; one that a later line repeats moves to that line. The line runs as written with `/bin/sh -c` in the home folder,
-with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for
-a path or a `file://` link in the plain text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an
-overlay or the quick terminal, ⌘⇧ and ⌘⌥ do what they do without the line. So does a symbolic link to a file whose own name none of
-the line's selectors takes: `notes.md` that leads to `run.command` runs no `*.md` line. A file on another Mac is copied here whole, whatever is
-in it, and the line gets the copy, with that Mac in `$AGT_SESSION_HOST`; a change to the copy stays here. Copies over an hour old are
-removed at the next such click and when the app starts or quits. A log over 4 MB shows its end as a page instead.
-Each run is the event `opener.run`, also for hooks, with the `host` of such a copy, and `keymap list` has the lines.
+`open *.md,Makefile [--error-hud …] <shell line>` runs a command of your own when you ⌘-click a file, in place of the
+page that the app would show or, for a kind that no page shows, of Finder, as with
+`open *.xlsx,*.docx /usr/bin/open "$AGT_PATH"`. It takes regular files only, so never a folder or an app. A selector is an extension, in any case, or a
+whole file name, which goes first; one that a later line repeats moves to that line. The line runs as written with
+`/bin/sh -c` in the home folder, with the file in `$AGT_PATH`, the line that `path:line` names in `$AGT_LINE`, and the
+variables of the clicked pane, with nothing in `$AGT_SELECTION`. It runs for a path or a `file://` link in the plain
+text of a session's pane or scratch terminal. A link that a program made (OSC 8), one in a HUD, an overlay or the quick
+terminal, ⌘⇧ and ⌘⌥ do what they do without the line. So does a symbolic link to a file whose own name none of the
+line's selectors takes: `notes.md` that leads to `run.command` runs no `*.md` line.
+
+A file on another Mac is copied here whole, whatever is in it, and the line gets the copy, with that Mac in
+`$AGT_SESSION_HOST`. A change to the copy stays here, and copies over an hour old are removed at the next such click and
+when the app starts or quits, so save what you want to keep somewhere else. The copy may be as large as the page of such
+a file, or 64 MB when no page shows its kind. A larger one is not copied: of a log you get the page with its end, of any
+other file a message. A copy that no page shows is marked as downloaded, so macOS may ask before it opens it or runs
+anything in it; one that cannot be marked is given to no line. Each run is the event `opener.run`, also for hooks, with
+the `host` of such a copy, and `keymap list` has the lines.
 
 Settings ▸ Key Mapping ▸ Keyboard Layout, or `keyboard_layout` in `config.toml` with the id of a layout, such as
 `com.apple.keylayout.US`, selects that layout whenever a window of the app has the keyboard. The one from before returns in other

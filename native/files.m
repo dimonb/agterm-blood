@@ -2,6 +2,7 @@
 // they may be looked at, and what is in them. It needs nothing of AppKit, and of the other native files only the answers and
 // `agb_dirs_of`.
 #import "agb.h"
+#import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -453,6 +454,14 @@ uint64_t agb_file_mark(const uint8_t *path, size_t path_len) {
     struct stat st;
     if (stat(str(path, path_len).fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
     return mark_of(&st);
+}
+
+/// Marks a copy from another Mac as a browser marks what it downloads.
+uint64_t agb_file_quarantine(const uint8_t *path, size_t path_len) {
+    @autoreleasepool {
+        NSDictionary *from = @{ (id)kLSQuarantineAgentNameKey : @"AgtermBlood", (id)kLSQuarantineTypeKey : (id)kLSQuarantineTypeOtherDownload };
+        return [[NSURL fileURLWithPath:str(path, path_len) isDirectory:NO] setResourceValue:from forKey:NSURLQuarantinePropertiesKey error:nil];
+    }
 }
 
 /// The end of a log that a script named, of which the page shows `lines` lines. Answers as `agb_path_open` does.
