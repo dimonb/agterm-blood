@@ -1,6 +1,7 @@
 // The menu bar, the Dock's menu, what Finder and other apps give the app to open, and dialogs.
 #import "agb.h"
 #import <AppKit/AppKit.h>
+#include <sys/stat.h>
 
 /// The window through which a choice wakes the app.
 static uint64_t g_menu_host, g_menu_wake;
@@ -315,6 +316,44 @@ void agb_folder(uint64_t win, const uint8_t *from, size_t from_len, const uint8_
         NSString *path = panel.URL.path;
         if (pressed == NSModalResponseOK && path) agb_post(g_menu_host, g_menu_wake, @{ @"kind" : @"folder", @"win" : @(win), @"place" : to, @"path" : path });
     }];
+}
+
+/// Asks where the copy `job` of a file of another Mac goes. The answer comes back as an event, with no path for Cancel and with
+/// whether something was there: then the dialog has asked about replacing it. Returns 1 for a sheet on the window, 0 for a
+/// dialog of its own, for a window that is gone or not on screen.
+uint64_t agb_save_ask(uint64_t win, uint64_t job, const uint8_t *name, size_t name_len, const uint8_t *message, size_t message_len) {
+    AGB_POOL;
+    NSSavePanel *panel = NSSavePanel.savePanel;
+    panel.message = str(message, message_len);
+    panel.nameFieldStringValue = str(name, name_len);
+    panel.directoryURL = [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+    panel.canCreateDirectories = YES;
+    panel.extensionHidden = NO;
+    void (^done)(NSModalResponse) = ^(NSModalResponse pressed) {
+        NSString *to = pressed == NSModalResponseOK ? panel.URL.path : nil;
+        struct stat st;
+        BOOL there = to && lstat(to.fileSystemRepresentation, &st) == 0;
+        agb_post(g_menu_host, g_menu_wake, @{ @"kind" : @"save", @"job" : @(job), @"path" : to ?: @"", @"replaces" : @(there) });
+    };
+    NSWindow *w = agb_window(win);
+    if (w.isVisible) {
+        [panel beginSheetModalForWindow:w completionHandler:done];
+        return 1;
+    }
+    [panel beginWithCompletionHandler:done];
+    return 0;
+}
+
+/// `agb_file_save` on a thread of its own: the disk may be a slow one. What came of it comes back as an event.
+void agb_save_start(uint64_t job, const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t replaces) {
+    AGB_POOL;
+    NSData *file = [NSData dataWithBytes:from length:from_len], *place = [NSData dataWithBytes:to length:to_len];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint64_t said = agb_file_save(file.bytes, file.length, place.bytes, place.length, replaces);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            agb_post(g_menu_host, g_menu_wake, @{ @"kind" : @"saved", @"job" : @(job), @"said" : @(said) });
+        });
+    });
 }
 
 uint64_t agb_sheet(uint64_t win) {
