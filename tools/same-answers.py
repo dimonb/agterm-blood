@@ -21,6 +21,8 @@ import time
 from collections import Counter
 
 WAIT_S = 30
+# Some answers wait for the user: a request that has none by now counts as one without, if the app still answers others.
+LATE_S = 5
 ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 TIMES = re.compile(r'"(\w+At|\w+Since|\w*Until|idleMs|ts|now|pid)":-?[0-9.eE+]+')
 # What a shell or the clock may still change is asked again until both say the same, SETTLE_S at most.
@@ -52,13 +54,18 @@ class App:
         self.known = {}
         self.last = self.gone = "none"
 
-    def ask(self, line):
+    def ask(self, line, late=False):
         """The answer as it came, and with its ids, times and folder replaced."""
         with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(WAIT_S)
+            s.settimeout(LATE_S if late else WAIT_S)
             s.connect(self.home + "/state/agterm.sock")
             s.sendall(line.encode() + b"\n")
-            raw = s.makefile("rb").readline().decode()
+            try:
+                raw = s.makefile("rb").readline().decode()
+            except TimeoutError:
+                assert late, f"{self.process.args[0]} (process {self.process.pid}) hangs: no answer to {line}"
+                self.ask('{"cmd":"version"}')
+                return "", "no answer yet"
         if re.search(r'"cmd": "(ask|pick)\.open"', line) and (made := ID.search(raw)):
             self.last = made.group()
         if '"cmd": "session.close"' in line and '"ok":true' in raw and (closed := ID.search(line)):
@@ -202,13 +209,13 @@ def main():
     if len(sys.argv) not in (3, 4):
         sys.exit(__doc__.splitlines()[0])
     rng = random.Random(int(sys.argv[3]) if len(sys.argv) == 4 else 1)
-    apps, differ, good, refusals = [], [], Counter(), set()
+    apps, differ, waits, good, refusals = [], [], [], Counter(), set()
 
     def both(cmd, target, args):
         lines = [a.request(cmd, target, args) for a in apps]
         end = time.monotonic() + SETTLE_S
         while True:
-            said = [a.ask(line)[1] for a, line in zip(apps, lines)]
+            said = [a.ask(line, late=True)[1] for a, line in zip(apps, lines)]
             again = cmd in ("tree", "session.text", "surface.cursor", "events.read", "session.overlay.text", "session.overlay.page", "zmx.tree")
             if said[0] == said[1] or not again or time.monotonic() > end:
                 break
@@ -217,7 +224,9 @@ def main():
         if said[0] != said[1]:
             differ.append(asked)
             tell(asked, said)
-        if said[0].startswith('{"ok":true'):
+        if said[0] == "no answer yet":
+            waits.append(asked)
+        elif said[0].startswith('{"ok":true'):
             good[cmd] += 1
         else:
             refusals.add(said[0])
@@ -278,6 +287,7 @@ def main():
     finally:
         for a in apps:
             a.stop()
+    print("no answer yet from either:", "; ".join(waits) or "none")
     print("never answered with a yes:", ", ".join(c for c in commands() if not good[c]))
     print(f"{asked} requests, {len(good)} commands with a good answer, {len(refusals)} different refusals, {len(differ)} answers differ")
     sys.exit(1 if differ else 0)
