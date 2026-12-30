@@ -845,7 +845,8 @@ in Settings, or `right_click_paste = false`, turns that off.
 
 The pointer on a link in the terminal shows where it leads, at the bottom of the pane, and a ⌘-click opens it. A program
 that follows every move of the mouse, as Claude Code does, shows links in its own way: there this comes only with ⌘ or
-Shift held. A path without a line number and a link to a session are links too, and show it only with ⌘.
+Shift held. A path without a line number, a link to a session and the number of an issue are links too, and show it only
+with ⌘.
 
 Files, folders and pictures for a session of another Mac are copied there first, with a panel over the session meanwhile, and
 the pane gets the paths of the copies. Those are in the same folder of that Mac and go a day later too. One paste takes up to
@@ -863,6 +864,7 @@ plain files, also of a script. `session.paste` answers once the paths are in the
   to a command of your own.
 - In a HUD ⌘-click opens an address in the browser and selects a file in Finder, and with the key held the address shows
   at the bottom of the pane. A link that is cut off, and one to a session, opens nothing.
+- `#123` opens that issue of the project whose folder the terminal is in, and in a GitLab project `!45` the merge request.
 - `agterm://session/<id>` goes to that session, from the terminal and from any other app: the app registers the scheme
   `agterm`. With agterm itself installed macOS chooses one of the two for links from outside.
 
@@ -876,6 +878,14 @@ without a line only the end is read, so it may have any length. Any other file i
 A path in plain text ends at a space; one with spaces can be linked with OSC 8. A link under the find bar cannot be
 clicked, nor a plain path right beside a narrow one. Links in an overlay's program or in the quick terminal only select a file
 in Finder or go to the browser.
+
+The project of `#123` is that of the git remote `origin` of the folder, or of the only remote when none has that name; a
+subfolder and a worktree do as well. It must be on `github.com` or on a host with `gitlab` in its name, else the text stays
+text, as it does outside git, on a disk of another machine and in a session of another Mac. GitHub leads from the number of an
+issue to a pull request by itself. The remote only gives the web address, without a user or a password in it, and ⌘ shows that
+before you click. `abc#12`, `#12ab` and `#fff` are no numbers, and a number inside an address or a path belongs to that. Git is
+asked with ⌘ held over a number, in the background, and once a minute at most for a folder, so the first time the link may
+come a moment later (`src/project.blood`).
 
 In a session of another Mac a file is looked for there, as a click in that pane would there, and copied here for the page: a
 picture, markdown with the pictures beside it, text, HTML or a PDF, within the same limits. The copy is checked here once
