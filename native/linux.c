@@ -11,7 +11,6 @@
 #include <sys/stat.h>
 
 uint64_t agb_rest(uint64_t a0) { (void)a0; return 0; }
-uint64_t agb_text(void) { return 0; }
 void agb_term_wakes(void) {}
 void agb_taken_mark(void) {}
 uint64_t agb_taken_more(void) { return 0; }

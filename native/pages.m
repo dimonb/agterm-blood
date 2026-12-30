@@ -386,6 +386,8 @@ static void set_arrow(NSView *shell) {
 @property BOOL ended;
 /// Whether it ended because the page went where it may not. The page can still go somewhere else then.
 @property BOOL refused;
+/// Of a review: its frame has loaded, in which it shows an HTML page. Nothing in there goes anywhere after that.
+@property BOOL framed;
 /// The request that the next files answer, and which one it is. While `saving`, the app saves a picture for it.
 @property(copy) void (^files)(id, NSString *);
 @property uint64_t turn;
@@ -530,6 +532,8 @@ static uint64_t host_kind(NSURL *url) {
 /// script can press a link too, so only the user's own press in a page on screen gets it, and Return does not open
 /// the link. One that leads `astray` is only named.
 - (BOOL)offer:(WKNavigationAction *)a astray:(BOOL)astray {
+    // What is in the frame of a review was written by nobody we know.
+    if ((self.flags & NV_REVIEW) && !a.sourceFrame.isMainFrame) return NO;
     NSURL *url = a.request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     NSWindow *window = self.box.window;
@@ -550,12 +554,21 @@ static uint64_t host_kind(NSURL *url) {
     return YES;
 }
 
+/// What a review loads: the document of the app, and once in it the frame that is a part of that document.
+- (BOOL)admits:(WKNavigationAction *)a {
+    if (!a.targetFrame) return NO;
+    NSString *to = a.request.URL.absoluteString;
+    if (a.targetFrame.isMainFrame) return [to isEqual:@"about:blank"] || [to hasPrefix:@"about:blank#"];
+    if (self.framed || ![to isEqual:@"about:srcdoc"]) return NO;
+    return self.framed = YES;
+}
+
 - (void)webView:(WKWebView *)w decidePolicyForNavigationAction:(WKNavigationAction *)a
     preferences:(WKWebpagePreferences *)p decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))done {
     p.allowsContentJavaScript = (self.flags & NV_SCRIPT) != 0;
     BOOL frame = a.targetFrame && !a.targetFrame.isMainFrame;
     // A frame may show what an image could: any web page, but only files inside the grant.
-    BOOL ok = a.targetFrame && ([self allows:a.request.URL] || (frame && !a.request.URL.isFileURL));
+    BOOL ok = (self.flags & NV_REVIEW) ? [self admits:a] : a.targetFrame && ([self allows:a.request.URL] || (frame && !a.request.URL.isFileURL));
     BOOL exposed = ok && [self exposed:a.request.URL];
     BOOL astray = [self astray:a.request.URL];
     if (exposed || astray) ok = NO;
@@ -1005,7 +1018,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     p.load = number;
-    p.ended = NO;
+    p.ended = p.framed = NO;
     __weak AgbPage *page = p;
     p.web.onSwitch = (p.flags & NV_FILES) && kind == NV_LOAD_READ ? ^{ if (page) emit(page, @"diff", nil); } : nil;
     NSString *text = str(source, source_len);
@@ -1110,7 +1123,7 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     AgbPage *p = g_pages[@(ident)];
     if (!p.web.backForwardList.currentItem) return 0;
     p.load = number;
-    p.ended = NO;
+    p.ended = p.framed = NO;
     if (p.given) give_load([p.web reload], number); else number_load([p.web reload], number);
     return 1;
 }
