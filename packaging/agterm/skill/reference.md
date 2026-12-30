@@ -1479,7 +1479,7 @@ error keeps those names for compatibility.
   - show a folder as a tree with the picked file beside it, read-only. DIR is shown exactly as named, a worktree or the main
   checkout. Refused: `/`, the home folder, a missing or unreadable one, the page flags, `--block`, `--page`, `--companion`, a
   session of another Mac, and any request from a page. Wire `folder`. Read back `htmlOverlays[].fileTree`: `{root, path?, kind?,
-  ignored?, diff?, base?, error?}`, `path` and `kind` (`file`, `folder`, `repository`) the selected row, `diff` while the Diff switch
+  narrowed?, ignored?, diff?, base?, error?}`, `narrowed` the folder that the user shows alone, `path` and `kind` (`file`, `folder`, `repository`) the selected row, `diff` while the Diff switch
   is on, for a file without changes too, `base` the branch the marks and the diff compare with or `HEAD`, `error` why the picked file is not shown; the shown file is the page's `page`, with `text` or
   `markdownView`. `search`, `wrap`, `files`, `changes` and `expand` act on that file. The user opens the same page with File ▸
   Files (`open_files`, no default key).
