@@ -910,10 +910,13 @@ error keeps those names for compatibility.
   that runs LINE using that login shell's syntax (zsh or fish) and stays interactive. Without `--command` it runs the pane's current foreground program
   again: the argv `tree` reports as `foreground`/`splitForeground`, in the directory that program is running in, and
   the reply carries the requested argv as `restart.replayedArgv`. That is the program as it runs now, not the line that
-  started it, so environment assignments, redirections and the rest of a pipeline are not reconstructed.
+  started it, so redirections and the rest of a pipeline are not reconstructed, and of its environment only the
+  variables named in `restore-envlist.conf` (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file).
   A replay is refused with nothing changed when a shell holds the pane (the pane's own shell running a
   builtin or a loop included), when the program cannot be read (`sudo`, `top`), when its directory is
-  unavailable or when it is in `restore-denylist.conf`; pass `--command` then. An empty `--command`
+  unavailable or when it is in `restore-denylist.conf`; pass `--command` then. In fish and tcsh it is refused too, as is
+  another copy, for a pane that Duplicate as Companion made with variables of that list: the shell stays in front there
+  (`the pane's own line is in front, not its program`). An empty `--command`
   is an error, never a replay. The pane keeps its place, stable id and `AGTERM_*` environment and
   starts blank; nothing is typed. Works on a hidden split and in a background window, except that a split still
   hidden since a Live relaunch on the Mac running it answers `session not realized` until its surface exists. Reply after the new
@@ -3349,6 +3352,12 @@ name or any argument: the restored line is typed, so the line editor reads that 
 rather than as text. A byte sequence that was not valid UTF-8: it is captured lossily, so replaying it
 would run an argument the process never had. A `!` anywhere in a command re-run mode types into a csh or
 tcsh pane: those shells expand it as history even inside quotes.
+
+A captured program runs again with the variables named in `restore-envlist.conf` in the config directory (one name per
+line, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file; read at launch), as
+`/bin/sh -c 'export NAME="${AGTERM_KEPT_NAME?}"; exec "$0" "$@"' program ...` in a shell that has the values under those names. They are saved as plain text in a file that only the user can read, so name
+none that holds a secret. A program is not run again when these variables are over 4096 bytes together or not valid UTF-8. macOS does not tell the variables of its own programs, a script's
+shell included: those run again without them.
 
 For a PER-SESSION, per-pane override that pins (or suppresses) what a pane restores, use
 `session restore` (in the session section above): it wins over the captured foreground, bypasses the
