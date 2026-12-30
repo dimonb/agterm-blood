@@ -8,7 +8,6 @@ tools/try-calls.py starts that. Every wait has a limit, and a run in which a cas
 import contextlib
 import json
 import os
-import re
 import shutil
 import signal
 import socket
@@ -463,7 +462,7 @@ def main():
                 wire.shutdown(socket.SHUT_RDWR)
             same("the end of the app", test.wait(60), 0)
             log.seek(0)
-            assert re.search(r"\b1 passed", log.read()), "the app's test did not run"
+            assert "passed=1 failed=0 skipped=0" in log.read(), "the app's test did not run"
         except Exception:
             ran = 0
             log.seek(0)
