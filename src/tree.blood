@@ -67,6 +67,10 @@ priv struct TrMark {
     priv stray: bool = false,
 }
 
+/// When a status was last set, and when it last became another one, by the wall clock. 0 for never.
+@derive(Copy, Eq, Show)
+priv struct TrTimes { priv changed_ms: u64 = 0u64, priv since_ms: u64 = 0u64 }
+
 /// What typing in a terminal means to a status.
 @derive(Copy, Eq, Show)
 priv enum TrTyped { Interrupt, Submit, Other }
@@ -118,11 +122,15 @@ priv struct TrAgain {
     /// `pin` replaces everything else, also when it is empty.
     priv pinned: bool = false,
     priv pin: str = "",
-    /// The program seen last, and its directory.
+    /// The program seen last, its directory, and the variables it gets back, each `NAME=value`: only the shell that runs it
+    /// is told those (see `rp_env`).
     priv ran: str = "",
     priv ran_cwd: str = "",
-    /// The command the pane was created with, and whether the pane stays when that ends (see `BtPaneEntry.plain`).
+    priv ran_env: Vec<str> = Vec.new<str>(),
+    /// The command the pane was created with, its variables like those of `ran_env`, and whether the pane stays when that ends
+    /// (see `BtPaneEntry.plain`).
     priv made: str = "",
+    priv made_env: Vec<str> = Vec.new<str>(),
     priv wait: bool = false,
     /// The directories `pin` and `made` belong to, while those cannot be used and the shell is at home instead.
     priv pin_from: str = "",
@@ -210,6 +218,8 @@ priv struct TrFar {
     /// Since when the host has that status, in its own seconds; 0 for idle. Saved as `SsSession.far_waits` while
     /// a quiet wait goes on.
     priv said_since: f64 = 0.0f64,
+    /// Since when its panes there reported a wait or an end under an open review, the last one known; 0 without one.
+    priv under_since: f64 = 0.0f64,
     /// The directory the host lists for the session. Saved as `SsSession.far_cwd`.
     priv cwd: str = "",
     /// The host has reported on the row since the link came up.
@@ -439,13 +449,21 @@ priv struct TrSession {
     /// The user's own name; empty shows the terminal title.
     priv name: str,
     priv context: str,
-    /// What the row shows of all its panes.
-    priv mark: TrMark,
+    /// What its panes report together. What rules a status reads and writes this one; what the session shows is `tr_mark`.
+    priv reported: TrMark,
+    priv reported_times: TrTimes = TrTimes {},
+    /// The panes that its open reviews lie over, by id and "" for the whole session, the oldest review first. Never saved:
+    /// `rw_mark` and `rw_hold` bring them here from the store of reviews.
+    priv reviews: Vec<str> = Vec.new<str>(),
+    /// Of the block that they put on the session.
+    priv review_times: TrTimes = TrTimes {},
+    /// What it shows came back with a restart and is no news, also to another Mac, until anything is reported or opened.
+    priv restored: bool = false,
+    /// The block it shows is the one from before a restart, though by its time it is another one, which counts for the
+    /// snoozes of another Mac. So it is until the session shows another status.
+    priv resumed: bool = false,
     /// The panes at work, shown again when the pane on the row is done.
     priv working: Vec<TrMark>,
-    /// When a status was last reported, and when it last became another one.
-    priv status_changed_ms: u64,
-    priv status_since_ms: u64,
     /// The shell a `completed` belongs to, once it is known: the status is saved only with it.
     priv done_by: Option<TrShell> = .None,
     /// A saved `completed` whose shell has not been looked for yet.
@@ -896,7 +914,7 @@ priv fn tr_adopt(mut t: TrTree, tab: TabId, id: str, place: TrPlace) -> u64 {
     }
     let made: TrSession = TrSession {
         id: id.clone(), tab, workspace, parent, name: place.name.clone(), context: "",
-        mark: TrMark {}, working: Vec.new<TrMark>(), status_changed_ms: 0u64, status_since_ms: 0u64, selected_ms: 0u64,
+        reported: TrMark {}, working: Vec.new<TrMark>(), selected_ms: 0u64,
         flagged: false, unseen: 0u64, collapsed: false, panes: Vec.new<TrPane>(),
         covers: Vec.new<TrCover>(), overlay_exit: .None, hud: .None, ask: .None, label: "", announced: false,
     }
@@ -1385,13 +1403,13 @@ priv fn tr_recent_of(t: TrTree, among: Vec<u64>) -> Vec<u64> {
 /// and in each group the one that changed last.
 priv fn tr_waiting(t: TrTree) -> Vec<u64> {
     let out: Vec<u64> = Vec.new<u64>()
-    for i in 0..t.sessions.len() { if !tr_snoozed(t, i) && !(t.sessions[i].mark.status is .Idle) { out.push(i) } }
+    for i in 0..t.sessions.len() { if !tr_snoozed(t, i) && !(tr_mark(t.sessions[i]).status is .Idle) { out.push(i) } }
     out.sort_by(|a, b| tr_wait_order(t.sessions[a], t.sessions[b]).then(a.cmp(b)))
     out
 }
 
 priv fn tr_wait_order(a: TrSession, b: TrSession) -> Ordering {
-    tr_status_rank(a.mark.status).cmp(tr_status_rank(b.mark.status)).then(b.status_changed_ms.cmp(a.status_changed_ms))
+    tr_status_rank(tr_mark(a).status).cmp(tr_status_rank(tr_mark(b).status)).then(tr_times(b).changed_ms.cmp(tr_times(a).changed_ms))
 }
 
 /// Notes that the window went to session `i`, which is the most recent one even when the clock was set back.
@@ -1578,6 +1596,24 @@ priv fn tr_rows(t: TrTree) -> Vec<TrRow> {
     rows
 }
 
+/// The status that a session shows, and the only one that anybody is told: as in agterm a session with an open review is
+/// blocked, in the pane under the oldest one, whatever its panes report meanwhile.
+priv fn tr_mark(s: TrSession) -> TrMark {
+    if s.reviews.is_empty() { return s.reported }
+    TrMark { status: .Blocked, blink: true, pane: wk_pane(s, s.reviews[0u64]) }
+}
+
+/// The pane to go to for that status, and that another Mac is told: as in agterm a review over the whole session counts as
+/// one of the main pane.
+priv fn tr_mark_pane(t: TrTree, ws: LyWorkspace, i: u64) -> Option<PaneId> {
+    if tr_mark(t.sessions[i]).pane is .Some(p) { return .Some(p) }
+    if t.sessions[i].reviews.is_empty() { return .None }
+    match tr_tab_index(ws, t.sessions[i].tab) { .Some(ti) => .Some(ly_tab_panes(ws.tabs[ti])[0u64]), .None => .None }
+}
+
+/// The times of that status.
+priv fn tr_times(s: TrSession) -> TrTimes { if s.reviews.is_empty() { s.reported_times } else { s.review_times } }
+
 /// The pane is not at work any more. Whether it was.
 priv fn tr_rest(mut s: TrSession, pane: Option<PaneId>) -> bool {
     for i in 0..s.working.len() {
@@ -1589,12 +1625,12 @@ priv fn tr_rest(mut s: TrSession, pane: Option<PaneId>) -> bool {
 /// The mark of a pane still at work, else none.
 priv fn tr_remaining(s: TrSession) -> TrMark { if s.working.is_empty() { TrMark {} } else { s.working[0u64] } }
 
-/// Takes a pane's report. Returns what the row shows now: a blocked pane keeps the row until it moves on
+/// Takes a pane's report. Returns what the panes report together now: a blocked pane keeps the row until it moves on
 /// itself, and a pane that is done gives it to one still at work.
 priv fn tr_report(mut s: TrSession, mark: TrMark) -> TrMark {
     let _ = tr_rest(mut s, mark.pane)
     if mark.status is .Active { s.working.push(mark) }
-    if (s.mark.status is .Blocked) && !(mark.status is .Blocked) && s.mark.pane != mark.pane { return s.mark }
+    if (s.reported.status is .Blocked) && !(mark.status is .Blocked) && s.reported.pane != mark.pane { return s.reported }
     let done: bool = (mark.status is .Completed) || (mark.status is .Idle)
     if done && !s.working.is_empty() { tr_remaining(s) } else { mark }
 }
@@ -1612,9 +1648,9 @@ priv fn tr_folded_marks(t: TrTree, idx: u64) -> Vec<u64> {
     if !tr_stacked(t, idx) || !t.sessions[idx].parent.is_empty() { return out }
     for i in idx + 1u64..tr_family_end(t, idx) {
         let away: bool = if tr_flags(t) { t.sessions[i].flagged } else { !tr_listed(t, i) }
-        if !(t.sessions[i].mark.status is .Idle) && !away && !tr_snoozed(t, i) { out.push(i) }
+        if !(tr_mark(t.sessions[i]).status is .Idle) && !away && !tr_snoozed(t, i) { out.push(i) }
     }
-    out.sort_by(|a, b| tr_status_rank(t.sessions[a].mark.status).cmp(tr_status_rank(t.sessions[b].mark.status)))
+    out.sort_by(|a, b| tr_status_rank(tr_mark(t.sessions[a]).status).cmp(tr_status_rank(tr_mark(t.sessions[b]).status)))
     out
 }
 
@@ -1630,13 +1666,13 @@ priv fn tr_unseen(t: TrTree, i: u64) -> u64 { if t.sessions[i].unseen > 0u64 && 
 
 priv fn tr_badge_add(mut b: TrBadge, t: TrTree, i: u64) {
     b.unseen = b.unseen.saturating_add(tr_unseen(t, i))
-    if tr_status_rank(t.sessions[i].mark.status) < tr_status_rank(b.mark.status) { b.mark = t.sessions[i].mark }
+    if tr_status_rank(tr_mark(t.sessions[i]).status) < tr_status_rank(b.mark.status) { b.mark = tr_mark(t.sessions[i]) }
 }
 
 /// A session's own status, and its unseen count with those of the companions folded into it.
 priv fn tr_session_badge(t: TrTree, idx: u64) -> TrBadge {
     let s: view TrSession = t.sessions[idx]
-    let b: TrBadge = TrBadge { mark: s.mark, unseen: tr_unseen(t, idx) }
+    let b: TrBadge = TrBadge { mark: tr_mark(s), unseen: tr_unseen(t, idx) }
     if tr_stacked(t, idx) && s.parent.is_empty() {
         for i in idx + 1u64..tr_family_end(t, idx) { b.unseen = b.unseen.saturating_add(tr_unseen(t, i)) }
     }
@@ -1666,7 +1702,7 @@ priv fn tr_neighbor(t: TrTree, from: u64, delta: i64) -> Option<u64> {
 /// `active` at one at work too. A notification alone is no reason to.
 priv fn tr_attends(t: TrTree, i: u64, active: bool) -> bool {
     if tr_snoozed(t, i) { return false }
-    match t.sessions[i].mark.status { .Blocked | .Completed => true, .Active => active, .Idle => false }
+    match tr_mark(t.sessions[i]).status { .Blocked | .Completed => true, .Active => active, .Idle => false }
 }
 
 /// The nearest session wanting attention below `from` in the sidebar, or above it, wrapping. Hidden and snoozed

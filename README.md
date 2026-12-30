@@ -47,8 +47,8 @@ State and the socket live in `~/Library/Application Support/agterm-blood`; setti
 socket paths stop at 104 bytes), and the settings with it, to `config/config.toml` inside; `--config <file>` names
 another file. A second instance on the same directory refuses to start.
 
-`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf` and `restore-denylist.conf` are read from the directory of
-`config.toml` named above, whatever `--config` says. When `XDG_CONFIG_HOME` is set and its directory has none of them, but `~/.config/agterm-blood` has,
+`keymap.conf`, `hooks.conf`, `ghostty.conf`, `remotes.conf`, `restore-denylist.conf` and `restore-envlist.conf` are read from
+the directory of `config.toml` named above, whatever `--config` says. When `XDG_CONFIG_HOME` is set and its directory has none of them, but `~/.config/agterm-blood` has,
 they are read there. Settings ▸ Key Mapping ▸ Config Directory, or `config_directory` in `config.toml`, names
 another directory for them; `config.toml` itself stays. A directory chosen in Settings gets a copy of each of these files that
 it does not have, and nothing in either place is replaced or removed. While the directory is not there, such as on a disk that
@@ -142,7 +142,7 @@ paste or submit something, each argument that the command would pass over. Neith
 | Text | `session.type` `.text` `.copy` `.paste` `.paste.text` `.selectall` `.search` |
 | Panes | `session.split` `.split.close` `.split.close.pane` `.focus` `.resize` `.swap` `.scratch` `surface.cursor` `surface.zoom` |
 | Overlays | `session.overlay.open` `.close` `.result` `.resize` `.hide` `.show` `.toggle` `.text` `.copy`, over the session or with `--pane` over one pane |
-| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.call` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
+| Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image` `--pdf` `--folder`, then `.open.file` on a folder, `.page` `.reload` `.navigate` `.submit` `.call` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
 | [Reviews](#reviews) | `review.open` `.show` `.note` `.submit` `.cancel` `.result` |
@@ -496,7 +496,8 @@ blocked, else the last report, and goes back to a pane still at work when anothe
 the focus into the pane that waits.
 
 Typing in a pane ends its `blocked` or `completed`; Esc and Ctrl+C also end its `active`. `session status idle` without
-`--pane` clears the whole session. A status set again with nothing new sends no event.
+`--pane` clears the whole session. A status set again with nothing new sends no event. A session with an open
+[review](#reviews) is `blocked` until that ends, whatever its panes report.
 
 Settings ▸ Status, or `config.toml`, changes how all this looks and works:
 
@@ -542,10 +543,12 @@ goes on showing it and alerting there, and needs no connection for it.
 ## Shells outlive the app
 
 Every session's shell runs under a small process of this same program (`agterm-blood __hold`), so it goes on
-when the app quits, crashes or is replaced, and the next start finds it again with its history.
+when the app quits, crashes or is replaced, and the next start finds it again with its history: as many lines as
+`scrollback_lines` says, however wide the window is, up to 1 GiB for a terminal. A holder packs old history a few seconds after it was written.
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
-A `completed` status comes back too, if the shell it was reported from still runs; `active` and `blocked` do not.
+A `completed` status comes back too, if the shell it was reported from still runs; `active` and
+`blocked` do not, but for the block of an open [review](#reviews).
 Closing a session ends its shell. A scratch terminal outlives the app too: after a start it is hidden, and shown again it
 has its history. Overlays and the quick terminal end with the app. `AGTERM_BLOOD_HOLD=0` turns this off, for scratch
 terminals as well: then a start brings none back.
@@ -590,8 +593,16 @@ ones no pane belongs to. There is no server to restart, so `zmx.reset` is refuse
 After a reboot the shells are gone. A pane shown again then gets a new shell, which runs the line pinned with
 `session.restore`, else the program that was in front when the app last looked: every five minutes and at quit.
 Programs named in `restore-denylist.conf`, one a line, never run again by themselves; without the file these are
-`tmux`, `screen` and `zellij`. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no
-shells and starts the programs again, `none` does neither.
+`tmux`, `screen` and `zellij`. A program gets back the variables named in `restore-envlist.conf`, one a line, with the
+values it was started with; without the file these are `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, so that Claude Code and Codex
+come back with the account they had, also when `session.restart` or the copy of a companion runs them again. The new shell has the
+values in its environment, and its line has only the names: `/bin/sh -c 'export CODEX_HOME="${AGTERM_KEPT_CODEX_HOME?}"; exec "$0" "$@"' codex`. Taken from
+the history into another shell, that stops with an error. The values are not in `tree`, in replies or in errors, but in the state file as plain text, which only you can read, so name no
+variable that has a token. A program is not started again, rather than with another account, when its variables are over 4096
+bytes together or no UTF-8. macOS does not tell the variables of its
+own programs, such as `/usr/bin/vim` and the shell that runs a script, so these come back without them. Names that a shell
+or the loader uses itself, such as `UID`, `PATH` or those with `DYLD_` in front, are left out. Both files are read when the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
+again, `none` does neither.
 
 ## Sessions on other Macs
 
@@ -984,6 +995,31 @@ A link in a markdown page opened with `--navigation`, or by a click in a termina
 Forward are in the strip, and in `session overlay navigate`. `session overlay reload` goes back to the first file;
 `--current` reads the one on screen again. From a file right in `/` or the home folder no link opens another.
 
+### Files
+
+**File ▸ Files**, also in the palette and as `open_files` for `keymap.conf`, shows the folder of a session: a tree on the left, and
+beside it the picked file in the viewer that its kind has. It opens the whole checkout with the folder of the pane unfolded, or that
+folder where there is no git. `session overlay open --folder DIR` shows just DIR, and `session overlay open-file PATH` picks a file in it.
+
+| Key | In the tree |
+|---|---|
+| ↑ ↓, `k` `j` | go through the rows; the file shows at once |
+| → ←, `l` `h` | open a folder, close it or go to the one it is in |
+| Return, Tab | to the file; Tab comes back |
+| `/`, ⌘F | filter by name |
+| `.` | show what git ignores, or hide it |
+| Esc | clear the filter, else close the page |
+
+In a git repository a changed file has a mark: `M` modified, `A` added, `U` untracked, `R` renamed, `D` deleted, `!` in conflict; a folder
+with one in it has a dot. They compare with the point where the branch left the main one (`refs/remotes/origin/HEAD`), else with the last
+commit. Without git only the folders you opened are read, so the filter knows only those and says so.
+
+A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page of a
+web view cannot open a folder. A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the
+window nor the quit; the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without
+the filters that the repository's own config names; those of your own config, such as git-lfs, stay. The list ends after 20,000 entries,
+or 100,000 files in a git repository, and the page says so.
+
 ## Reviews
 
 `agbloodctl review open FILE` shows the user a text or markdown file to write notes on, over a session or with `--pane` over
@@ -998,10 +1034,10 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 |---|---|
 | `j`, `k`, arrows | next and previous line, or the one under the mouse; Space and the page keys go by a screen |
 | Return, a click | write a note on the line, or change the note |
-| `a` | write a note on the line under the mouse, else on the current one |
+| `a` | write a note on the marked line: the one under the mouse, else the current one, or that of the current note |
 | `A` | write a note on the whole file |
 | `n`, `p` | next and previous note |
-| `m`, `s` | the list of the notes; hide or show them |
+| `m`, `s` | the list of the notes, where a pick saves and closes the open note first; hide or show them |
 | ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
 | Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
 
@@ -1015,6 +1051,12 @@ read. A review waits while its page is hidden, its window closed or the app not 
 place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
 pane, with its window when that is deleted, and by `session overlay close`. When the disk refuses the last change, the page
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
+
+An open review keeps its session `blocked`, also while its page is hidden: in the sidebar, in the attention list, for
+auto-follow, for a [snoozed](#snoozed-sessions) session and on another Mac that shows it. Typing, Clear Status and
+`session status` change nothing of that until the last review ends. Then the session has the status that it would have
+without the review, which `tree` gives meanwhile as `reportedStatus` and `reportedStatusPane`. After a restart it is
+blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
 note that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
@@ -1202,6 +1244,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
   other files do nothing.
+- On a Files page: what changed in a file, places to choose from, notes on the files, and a folder of a session of another Mac.
 - `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a

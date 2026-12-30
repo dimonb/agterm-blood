@@ -40,7 +40,9 @@ The event kinds and payloads are:
   boolean, and optional `pane`, `color` and `shape` (the last two being the per-call `--color`/`--shape`
   overrides). An event fires whenever the whole indicator changes, not just the state name — so a
   change to `blink`, `pane`, `color` or `shape` alone is a real event you can watch, while re-asserting
-  an identical indicator emits nothing. Clearing emits `idle`.
+  an identical indicator emits nothing. Clearing emits `idle`. A review that opens over a session emits `blocked`
+  before its `review.opened`, and one that ends emits the status that shows from then on; what is set in between emits
+  nothing.
 - `notify`: `name`, effective `title`, and `body`. It is emitted after target and foreground-focus
   suppression checks, including when desktop banners are disabled.
 - `session.created` / `session.closed`: session `name`, emitted when the session enters or leaves a
@@ -235,7 +237,7 @@ session not laid out yet),
 `paneOverlays` (the panes covered by their own pane-scoped overlay — `["left"]`, `["right"]` or
 `["left","right"]`, omitted when neither is; the read side of `session overlay open --pane`, reported
 independently of the session-wide `overlay` flag, which a pane overlay never sets),
-`htmlOverlays` (the pages in the overlay slots, see `session overlay open --html`, `--url`, `--image`, `--markdown`, `--text` and `--pdf`, plus `document` for a ⌘-clicked `.html` file; `overlay` and
+`htmlOverlays` (the pages in the overlay slots, see `session overlay open --html`, `--url`, `--image`, `--markdown`, `--text`, `--pdf` and `--folder`, plus `document` for a ⌘-clicked `.html` file; `overlay` and
 `paneOverlays` count them as covers too),
 `hud` (the message panel occupying the session-wide overlay slot — the read side of `session hud`; omitted
 when none is up. A
@@ -285,6 +287,9 @@ A restored or promoted completion keeps this timestamp),
 the same status leaves it, so `now - statusSince` is how long the row has been in that state. A row from another
 host carries that host's time when it sends one (agterm 0.49.0 or later, on a Mac or agterm-server), and this Mac's
 otherwise; retained for a restored completion),
+`reportedStatus` and `reportedStatusPane` (only while a review of the session is open: the status under the `blocked` that
+the review causes, `idle` included, and the pane that set it; `session status` changes these then, and the fields above,
+the times among them, are those of the review's block),
 `lastSelectedAt` (when the session last became or stopped being its window's selected session, in epoch
 seconds on the same clock; persisted, omitted when no selection has been recorded, which includes a
 session restored from a build that did not record it, so absence is not proof of never being used.
@@ -910,10 +915,13 @@ error keeps those names for compatibility.
   that runs LINE using that login shell's syntax (zsh or fish) and stays interactive. Without `--command` it runs the pane's current foreground program
   again: the argv `tree` reports as `foreground`/`splitForeground`, in the directory that program is running in, and
   the reply carries the requested argv as `restart.replayedArgv`. That is the program as it runs now, not the line that
-  started it, so environment assignments, redirections and the rest of a pipeline are not reconstructed.
+  started it, so redirections and the rest of a pipeline are not reconstructed, and of its environment only the
+  variables named in `restore-envlist.conf` (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file).
   A replay is refused with nothing changed when a shell holds the pane (the pane's own shell running a
   builtin or a loop included), when the program cannot be read (`sudo`, `top`), when its directory is
-  unavailable or when it is in `restore-denylist.conf`; pass `--command` then. An empty `--command`
+  unavailable or when it is in `restore-denylist.conf`; pass `--command` then. In fish and tcsh it is refused too, as is
+  another copy, for a pane that Duplicate as Companion made with variables of that list: the shell stays in front there
+  (`the pane's own line is in front, not its program`). An empty `--command`
   is an error, never a replay. The pane keeps its place, stable id and `AGTERM_*` environment and
   starts blank; nothing is typed. Works on a hidden split and in a background window, except that a split still
   hidden since a Live relaunch on the Mac running it answers `session not realized` until its surface exists. Reply after the new
@@ -976,12 +984,14 @@ error keeps those names for compatibility.
   Every APPLIED write stamps the session node's
   `statusChangedAt`, including idle and one that re-pushes the same status, so a poller can read the last
   set time without keeping state of its own; a call another pane's status keeps off the row
-  leaves the stamp alone. `--blink` requests an attention pulse; macOS Reduce Motion
+  leaves the stamp alone. While a review is open the session reads `blocked` whatever is written, and its stamps are those
+  of the block; what was written counts, by the usual pane rules, once it ends. `--blink` requests an attention pulse; macOS Reduce Motion
   suppresses the repeating sidebar and dashboard animation while keeping the status visible, and the
   pulse resumes when Reduce Motion is disabled. `--auto-reset` clears it back to idle once the session
   is visited (use for a one-shot completion flash). `--if-idle` applies the status only while the
   session is idle; on any other status it changes nothing, stamp and sound included, and still answers
-  ok, so a background worker's `active` cannot overwrite the main agent's status. `--sound` plays a
+  ok, so a background worker's `active` cannot overwrite the main agent's status. Under an open review it goes by
+  `reportedStatus`. `--sound` plays a
   one-shot sound when the status is set: `default` (the system alert sound) or a system sound name
   (`Basso`, `Blow`, `Bottle`, `Frog`, `Funk`, `Glass`, `Hero`, `Morse`, `Ping`, `Pop`, `Purr`,
   `Sosumi`, `Submarine`, `Tink`; also any custom sound in `~/Library/Sounds`) — an unknown name errors.
@@ -1461,6 +1471,18 @@ error keeps those names for compatibility.
   picture over 100 megapixels (`image too large`). The file is read synchronously, so one on slow or network
   storage stalls the app until it is read. On a session another Mac presents it opens there (Remote
   sessions). Read back `image` in `htmlOverlays`.
+- `session overlay open --folder DIR [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
+  - show a folder as a tree with the picked file beside it, read-only. DIR is shown exactly as named, a worktree or the main
+  checkout. Refused: `/`, the home folder, a missing or unreadable one, the page flags, `--block`, `--page`, `--companion`, a
+  session of another Mac, and any request from a page. Wire `folder`. Read back `htmlOverlays[].fileTree`: `{root, path?, kind?,
+  ignored?, base?, error?}`, `path` and `kind` (`file`, `folder`, `repository`) the selected row, `base` the branch the marks
+  compare with or `HEAD`, `error` why the picked file is not shown; the shown file is the page's `page`, with `text` or
+  `markdownView`. `search`, `wrap`, `files`, `changes` and `expand` act on that file. The user opens the same page with File ▸
+  Files (`open_files`, no default key).
+- `session overlay open-file PATH [--pane left|right] [--target] [--window W]`
+  - show a file of the folder page, or select a folder in it; PATH is relative to the folder shown. Returns the path in
+  `result.text` once the file shows. Refused `the overlay is not a folder page`, `no such file in the folder shown: PATH`,
+  `the page was changed meanwhile` when the user picked something else first, and `the folder does not answer`.
 - `session overlay open --pdf FILE [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
   - show a `.pdf` file in macOS's PDF view, the page a user's ⌘-click on its path opens. The document runs no
   script, reads no other file, loads nothing from the network and gets no bridge; a web link in it opens in the
@@ -2265,7 +2287,9 @@ A cancelled review prints nothing; with `--json`, the object with empty lists. `
 for a command or for a review that ended with its session, pane or window; it is the route, no proof. A submit is feedback
 on the text; it approves no push, post or merge.
 
-Read-back: `reviews` on the session node, `{id, title, kind, pane?, open, notes, hidden?, waiting?, tag?}`. `waiting` is true
+Read-back: `reviews` on the session node, `{id, title, kind, pane?, open, notes, hidden?, waiting?, tag?}`; the session reads
+`blocked` while one is open, hidden or not, and `reportedStatus` and `reportedStatusPane` hold the status under it, `idle`
+included. `session status` succeeds meanwhile and shows once the last review has ended. `waiting` is true
 while no window shows it. `overlay close` cancels it at once, `overlay submit` is refused.
 
 Errors: `no such review`; `the review was already submitted` or `cancelled`; a file over 4 MB or not UTF-8; a note over 64 KB
@@ -2840,7 +2864,7 @@ For a selection as several words use `$AGT_SELECTION` without quotes. The tokens
 - Plus the other `$AGT_*` context vars the runner exports.
 
 Built-in action names for `map` include: `new_window`, `new_workspace`, `new_session`,
-`open_directory`, `rename_session`, `duplicate_session`, `new_companion`, `duplicate_companion`, `convert_companion`, `close_session`, `reopen_recent`, `undo_close`, `clear_status`, `snooze_1h` … `snooze_1w` (`1h`, `4h`, `8h`, `1d`, `2d`, `1w`), `go_to_snoozed`, `increase_font_size`,
+`open_directory`, `open_files`, `rename_session`, `duplicate_session`, `new_companion`, `duplicate_companion`, `convert_companion`, `close_session`, `reopen_recent`, `undo_close`, `clear_status`, `snooze_1h` … `snooze_1w` (`1h`, `4h`, `8h`, `1d`, `2d`, `1w`), `go_to_snoozed`, `increase_font_size`,
 `decrease_font_size`, `reset_font_size`, `toggle_split`, `toggle_horizontal_split`, `toggle_scratch`, `reload_page`, `toggle_sidebar`,
 `focus_workspace`, `toggle_workspace_filter`, `edit_flagged_sessions`, `edit_focused_workspaces`, `quick_terminal`,
 `session_palette`, `command_palette`, `custom_command_palette`, `dashboard`, `attach_remote`, `attach_remote_attention`, `new_remote_session`, and the navigation actions (`previous_session`, `next_session`,
@@ -3349,6 +3373,12 @@ name or any argument: the restored line is typed, so the line editor reads that 
 rather than as text. A byte sequence that was not valid UTF-8: it is captured lossily, so replaying it
 would run an argument the process never had. A `!` anywhere in a command re-run mode types into a csh or
 tcsh pane: those shells expand it as history even inside quotes.
+
+A captured program runs again with the variables named in `restore-envlist.conf` in the config directory (one name per
+line, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file; read at launch), as
+`/bin/sh -c 'export NAME="${AGTERM_KEPT_NAME?}"; exec "$0" "$@"' program ...` in a shell that has the values under those names. They are saved as plain text in a file that only the user can read, so name
+none that holds a secret. A program is not run again when these variables are over 4096 bytes together or not valid UTF-8. macOS does not tell the variables of its own programs, a script's
+shell included: those run again without them.
 
 For a PER-SESSION, per-pane override that pins (or suppresses) what a pane restores, use
 `session restore` (in the session section above): it wins over the captured foreground, bypasses the

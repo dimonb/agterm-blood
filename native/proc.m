@@ -49,35 +49,63 @@ uint64_t agb_proc_alive(uint64_t pid, uint64_t start, uint64_t end) {
 }
 
 uint64_t agb_args_in(const uint8_t *raw, size_t size, uint64_t *out, size_t n);
+uint64_t agb_env_in(const uint8_t *raw, size_t size, const uint8_t *names, size_t named, uint8_t *out, size_t room);
 
-/// The arguments of `pid`, each ended by a NUL, nil when they are not ours to read. `cut` says that some may be missing
-/// (see `agb_args_in`).
-static NSData *args_of(pid_t pid, bool *cut) {
+/// What KERN_PROCARGS2 says of `pid`, good until the next call on this thread. NULL when it is not ours to read.
+static const uint8_t *raw_of(pid_t pid, size_t *size) {
     // As large as arguments get, since asking for their size first takes longer than reading them. An answer that fills
     // it has lost its start without a word. Only the pages in use take memory.
     enum { ROOM = 1 << 20 };
     static _Thread_local uint8_t *room;
-    if (!room && !(room = malloc(ROOM))) return nil;
+    if (!room && !(room = malloc(ROOM))) return NULL;
     int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
-    size_t size = ROOM;
-    if (sysctl(mib, 3, room, &size, NULL, 0) != 0 || size >= ROOM) return nil;
+    *size = ROOM;
+    return sysctl(mib, 3, room, size, NULL, 0) == 0 && *size < ROOM ? room : NULL;
+}
+
+/// The arguments in what `raw_of` said, each ended by a NUL, nil without any. `cut` says that some may be missing (see
+/// `agb_args_in`).
+static NSData *args_at(const uint8_t *room, size_t size, bool *cut) {
     uint64_t at[2] = {0};
-    uint64_t length = agb_args_in(room, size, at, 2);
+    uint64_t length = room ? agb_args_in(room, size, at, 2) : 0;
     if (cut) *cut = at[1] != 0;
     return length ? [NSData dataWithBytes:room + at[0] length:length] : nil;
 }
 
-static NSArray<NSString *> *argv_of(pid_t pid, bool *cut) {
-    NSData *args = args_of(pid, cut);
-    if (!args) return nil;
+/// The arguments of `pid`, nil when they are not ours to read.
+static NSData *args_of(pid_t pid, bool *cut) {
+    size_t size = 0;
+    const uint8_t *room = raw_of(pid, &size);
+    return args_at(room, size, cut);
+}
+
+/// The texts in `data`, each ended by a NUL.
+static NSArray<NSString *> *texts_in(NSData *data) {
     NSMutableArray *out = [NSMutableArray array];
-    for (const char *p = args.bytes, *end = p + args.length; p < end;) {
+    for (const char *p = data.bytes, *end = p + data.length; p < end;) {
         size_t n = strlen(p);
-        // An argument that is not UTF-8 cannot be typed back, and U+FFFD says so.
+        // A text that is not UTF-8 cannot be typed back, and U+FFFD says so.
         [out addObject:[[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"\uFFFD"];
         p += n + 1;
     }
     return out;
+}
+
+/// The arguments of `pid`, and in `env` those of the variables it was started with that `names` has, each name ended by a NUL,
+/// as `NAME=value`. Both are of one moment, since a program can become another. No other variable leaves this function: there
+/// are tokens among them. macOS tells none for its own programs.
+static NSArray<NSString *> *argv_of(pid_t pid, const uint8_t *names, size_t named, bool *cut, NSArray<NSString *> **env) {
+    size_t size = 0;
+    const uint8_t *room = raw_of(pid, &size);
+    NSData *args = args_at(room, size, cut);
+    if (!args) return nil;
+    *env = @[];
+    if (named) {
+        NSMutableData *out = [NSMutableData dataWithLength:size];
+        out.length = agb_env_in(room, size, names, named, out.mutableBytes, size);
+        *env = texts_in(out);
+    }
+    return texts_in(args);
 }
 
 /// What the system knows of the processes that `what` and `which` name, nil when it does not say.
@@ -219,14 +247,15 @@ uint64_t agb_build(void) {
 }
 
 /// The program in the foreground of `shell`'s terminal, as JSON: pid, start, argv, whether some of those may be missing
-/// (`cut`), exe, cwd. Nothing when it cannot be read.
-uint64_t agb_front(uint64_t shell) {
+/// (`cut`), exe, cwd, and in `env` those of its variables that `names` has, each name ended by a NUL. Nothing when it cannot
+/// be read.
+uint64_t agb_front(uint64_t shell, const uint8_t *names, size_t named) {
     @autoreleasepool {
         struct proc_bsdinfo b;
         if (shell < 2 || !info_of((pid_t)shell, &b) || b.e_tpgid < 2) return agb_answer(nil);
         pid_t pid = (pid_t)b.e_tpgid;
         bool cut = false;
-        NSArray *argv = argv_of(pid, &cut);
+        NSArray *env = @[], *argv = argv_of(pid, names, named, &cut, &env);
         if (!argv) {
             // The group's leader ended, or its arguments are not ours to read: its oldest member stands in. `tree` is stricter
             // (see `args_of_group`), as agterm is; what is run again there is checked against the list of programs first.
@@ -235,14 +264,14 @@ uint64_t agb_front(uint64_t shell) {
             pid_t leader = pid;
             pid = 0;
             for (int i = 0; i < n && i < 256; i++)
-                if (group[i] > 1 && group[i] != leader && (!pid || group[i] < pid) && argv_of(group[i], NULL)) pid = group[i];
-            argv = pid ? argv_of(pid, &cut) : nil;
+                if (group[i] > 1 && group[i] != leader && (!pid || group[i] < pid) && args_of(group[i], NULL)) pid = group[i];
+            argv = pid ? argv_of(pid, names, named, &cut, &env) : nil;
         }
         if (!argv || !info_of(pid, &b)) return agb_answer(nil);
         char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
         proc_pidpath(pid, exe, sizeof exe);
         NSString *cwd = cwd_of(pid);
-        NSDictionary *said = @{ @"pid" : @(pid), @"start" : @(started(&b)), @"argv" : argv, @"exe" : @(exe) ?: @"", @"cut" : @(cut), @"cwd" : cwd ?: @"" };
+        NSDictionary *said = @{ @"pid" : @(pid), @"start" : @(started(&b)), @"argv" : argv, @"exe" : @(exe) ?: @"", @"cut" : @(cut), @"cwd" : cwd ?: @"", @"env" : env };
         return agb_answer([NSJSONSerialization dataWithJSONObject:said options:0 error:nil]);
     }
 }
