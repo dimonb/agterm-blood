@@ -2247,36 +2247,58 @@ hiding under covers, and cancellation rules.
 
 ## review
 
-`agtermctl review open FILE` asks the user to review a text or markdown file and prints the review id. Options: `--title T`,
-`--tag TEXT`, `--pane left|right`, `--size-percent N` or `--fit`, `--target T`, `--window W`, `--wait`. The target defaults to
+`agtermctl review open FILE` asks the user to review a text or markdown file and prints the review id. Options: `--cards FILE`,
+`--title T`, `--tag TEXT`, `--pane left|right`, `--size-percent N` or `--fit`, `--target T`, `--window W`, `--wait`. The target defaults to
 the calling pane's session; with `--window` alone, to that window's active one. `--size-percent` is 1-100; `--pane` takes no
 size. The review keeps a copy of what it shows, so editing the file moves no note.
 
-agterm-blood has no `--cards`, `--diff`, `--folder` or `--render` yet, no `review answer`, `review move` or `review later`, and
-no `--revision`.
+agterm-blood has no `--diff`, `--folder` or `--render` yet, and no `review move` or `review later`.
 
 - `--wait` prints the id on stderr, waits, prints the answer. Exit 0 submitted, 2 cancelled, 1 error, 64 a wrong
   command line. It waits while agterm restarts if its own shell lives; after 10 minutes without agterm it exits 1.
   `review result ID --wait` goes on with it.
-- `review show ID`: the notes so far, readable before the user submits. With `--json`, an open one has `draft.notes` as
-  `[{anchor, text}]`; an anchor is `{lines?: {first, last}}`. This is not the shape of the answer below.
+- `review show ID`: cards, notes and answers so far, readable before the user submits. With `--json`, an open one has
+  `draft.notes` as `[{anchor, text}]` and `draft.replies` keyed by card id as `{picks, text, none, seeded}`; an anchor is
+  `{lines?: {first, last}}`, on each card too. This is not the shape of the answer below.
   `review result ID [--wait]`: the answer of an ended one. agterm keeps the newest 32.
 - `review show ID --content`: the text under review instead, as opened. With `--json` it is `content`, and `pictures: true`
-  says that the review holds picture files its markdown names. Refused after the end.
+  says that the review holds picture files its markdown or cards name. Refused after the end.
 - `review note ID (--file | --lines N[-M]) TEXT`: writes a note; empty text removes it. Exits 1 with
   `the review could not be saved` when the disk refuses it; the note is then in the review, but only in memory.
+- `review answer ID CARD [--pick LABEL]... [--none] [--text T] | --clear`: answers a card.
+- `review answer ID --answers '{"A1": {"picks": ["sqlite"]}, "A2": {"text": "later"}}'`: several cards, all or none; `{}` for a
+  card takes its answer back, an unknown name is an error.
+- `--revision N` on `answer` and `submit` refuses when the review has changed since `review show` gave that `revision`; a submit
+  counts text still being typed, an answer only what is saved.
+  `review submit ID --revision N --answers JSON` answers and submits in one step; refused, it leaves none of these answers behind.
 - `--tag TEXT` is the opener's own word for the review, given back as `tag` by `review show` and `tree`.
 - `review submit ID`, `review cancel ID`: end it. The user ends their own review: submit one only when they asked.
 
-The answer: records `## PATH:N-M ( )` with the note under it, `## PATH (file-level)` for a note on the whole file. The path
-is absolute. A line of a note that looks like the head of a record begins with a space. With `--json`, one object:
+Cards file, a JSON array; the cards get the ids `A1`, `A2`...:
+
+```json
+[{"kind": "question", "lines": "12", "text": "Where should the cache live?",
+  "options": [{"label": "sqlite", "description": "one more file to back up", "recommended": true}, {"label": "memory"}]},
+ {"kind": "remark", "lines": "20-24", "text": "Counted from the prototype."},
+ {"kind": "change", "lines": null, "text": "The storage part is new."}]
+```
+
+`kind` is `question`, `remark` or `change`; `text` is markdown; `lines` is a string or `null` for the top. `options` belong to
+questions only, with unique labels and at most one `recommended`. `multi: true` takes several picks; `checked` preselects one of
+those and counts as an answer. A card's picture is a PNG, JPEG, GIF or WebP inside the cards file's folder.
+
+Answer without cards: records `## PATH:N-M ( )` with the note under it, `## PATH (file-level)` for a note on the whole file. The
+path is absolute. A line of a note that looks like the head of a record begins with a space. With cards, or `--json`, one object:
 
 ```json
 {"id": "...", "path": "/x/plan.md", "outcome": "submitted", "by": "user",
- "notes": [{"lines": "3-5", "text": "Say when this runs"}], "replies": []}
+ "notes": [{"lines": "3-5", "text": "Say when this runs"}],
+ "replies": [{"id": "A1", "lines": "12", "picks": ["sqlite"], "text": ""}]}
 ```
 
-A cancelled review prints nothing; with `--json`, the object with empty lists. `by` is `user` for the screen and `control`
+A cancelled review prints nothing; with `--json`, the object with empty lists. A reply has `none: true` when the user picked none of
+several choices, and `deferred: true` when a note on the whole file says why the question stayed open; `text` is then a fixed
+sentence from agterm. `by` is `user` for the screen and `control`
 for a command or for a review that ended with its session, pane or window; it is the route, no proof. A submit is feedback
 on the text; it approves no push, post or merge.
 
@@ -2285,7 +2307,8 @@ Read-back: `reviews` on the session node, `{id, title, kind, pane?, open, notes,
 included. `session status` succeeds meanwhile and shows once the last review has ended. `waiting` is true
 while no window shows it. `overlay close` cancels it at once, `overlay submit` is refused.
 
-Errors: `no such review`; `the review was already submitted` or `cancelled`; a file over 4 MB or not UTF-8; a note over 64 KB
+Errors: `cannot read` the cards file; a card that names a line or picture the review does not have; cards over 256 KB;
+`no such review`; `the review was already submitted` or `cancelled`; a file over 4 MB or not UTF-8; one text over 64 KB
 or at lines that the file does not have; an occupied overlay slot, where a HUD gives way; a session of another Mac.
 
 ## quick
@@ -2537,7 +2560,7 @@ a server pane cannot message each other yet: a Mac send to a server row is rejec
 ## insert
 
 `agtermctl insert --window W (--page ID [--submit] | --ask ID) (TEXT | --stdin)` (`insert`, `insert.submit` with `--submit`, args `window`, `page` or `ask`,
-`text`) types text into the focused text field of an HTML page, the open note of a review (`--page` with its
+`text`) types text into the focused text field of an HTML page, the open note or reply of a review (`--page` with its
 page id) or a question dialog through the native typing path:
 it replaces the selection and the page gets `beforeinput` and `input`, so a page that keeps a draft keeps it.
 

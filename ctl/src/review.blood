@@ -1,4 +1,4 @@
-/// `review`: a file the user looks through and writes notes on, and the answer that comes of it. As agterm has it in
+/// `review`: a file the user looks through, answers questions about and writes notes on, and the answer that comes of it. As agterm has it in
 /// `ReviewCommands` and `ReviewAnswer`.
 namespace agbloodctl
 
@@ -29,8 +29,45 @@ priv fn re_check(l: CtLine) fails { CtFail } {
             ck_need(has(l, "file") != has(l, "lines"), "use either --file or --lines")?
             if val(l, "lines") is .Some(text) { ck_need(re_lines(text) is .Some(_), "--lines must be N or N-M")? }
         }
+        "review answer" | "review submit" => {
+            if ck_int(l, "revision")? is .Some(n) { ck_need(n >= 0i64, "--revision must not be negative")? }
+            let given: str = if val(l, "answers") is .Some(text) { re_answers(text)? } else { "" }
+            if l.row.path == "review submit" { return }
+            let one: bool = has(l, "pick") || has(l, "none") || has(l, "text")
+            if has(l, "answers") {
+                ck_need(!has(l, "card") && !one && !has(l, "clear"), "--answers takes no CARD and no other answer")?
+                ck_need(given != "{}", "--answers names no card")?
+                return
+            }
+            ck_need(has(l, "card"), "name a card, or use --answers")?
+            ck_need(one != has(l, "clear"), "use --pick, --none or --text to answer, or --clear alone")?
+        }
         _ => {}
     }
+}
+
+/// `text`, the value of `--answers`, as an object on one line. What it names wrongly would else be passed over.
+priv fn re_answers(text: str) -> str fails { CtFail } {
+    let no: str = "--answers is not a JSON object of cards and their answers"
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+    let .Ok(doc) = move parsed else { fail .Usage(no) }
+    let cards: std.json.DocNode = doc.root()
+    if !cards.is_object() { fail .Usage(no) }
+    let (all, seen): (std.json.DocFields, Set<str>) = (cards.fields(), Set.new<str>())
+    while all.next(cards) is .Some(f) {
+        let a: std.json.DocNode = f.value
+        if !a.is_object() { fail .Usage(no) }
+        ck_need(seen.insert(f.key_str()), "--answers: ${fm_one_line(f.key_str())} is answered twice")?
+        let names: std.json.DocFields = a.fields()
+        while names.next(a) is .Some(x) {
+            let (name, v): (str, std.json.DocNode) = (x.key_str(), x.value)
+            ck_need(name == "picks" || name == "text" || name == "none", "--answers: an answer has picks, text and none, not ${fm_one_line(name)}")?
+            let texts: bool = v.is_array()
+            if texts { for i in 0..v.len() { if !(v.at(i) is .Some(p) && p.is_str()) { texts = false } } }
+            if !v.is_null() && !(if name == "picks" { texts } else if name == "text" { v.is_str() } else { v.is_bool() }) { fail .Usage(no) }
+        }
+    }
+    cards.encode()
 }
 
 /// The arguments of these commands are in an object of their own, `args.review`.
@@ -40,6 +77,7 @@ priv fn re_request(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Env } {
         let open: Vec<str> = ["\"kind\":\"document\"", "\"file\":${js(file)}", "\"path\":${js(file)}"]
         if val(l, "title") is .Some(title) { open.push("\"title\":${js(title)}") }
         if val(l, "tag") is .Some(tag) { open.push("\"tag\":${js(tag)}") }
+        if val(l, "cards") is .Some(cards) { open.push("\"cards\":${js(rq_absolute(cards))}") }
         if has(l, "fit") { open.push("\"fit\":true") }
         rq_put(mut r, "review", "{\"open\":{${std.text.join(open, ",")}}}")
         // An agent in the background asks over its own session, never the one the user is looking at.
@@ -53,6 +91,23 @@ priv fn re_request(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Env } {
         let lines: Option<(u64, u64)> = match val(l, "lines") { .Some(text) => re_lines(text), .None => .None }
         said.push(match lines { .Some((first, last)) => "\"anchor\":{\"lines\":{\"first\":${first},\"last\":${last}}}", .None => "\"anchor\":{}" })
         said.push("\"text\":${js(val(l, "text") ?? "")}")
+    }
+    if l.row.path == "review answer" || l.row.path == "review submit" {
+        let cards: str = match val(l, "answers") {
+            // It was read once already.
+            .Some(text) => match try re_answers(text) { .Ok(c) => c.clone(), .Err(_) => "{}" },
+            .None => match val(l, "card") {
+                .Some(card) => {
+                    let parts: Vec<str> = ["\"picks\":${js_list(vals(l, "pick"))}"]
+                    if val(l, "text") is .Some(text) { parts.push("\"text\":${js(text)}") }
+                    if has(l, "none") { parts.push("\"none\":true") }
+                    "{${js(card)}:{${std.text.join(parts, ",")}}}"
+                }
+                .None => "{}",
+            },
+        }
+        let revision: Option<str> = val(l, "revision")
+        if cards != "{}" || revision is .Some(_) { said.push("\"answers\":{${match revision { .Some(n) => "\"revision\":${n},", .None => "" }}\"cards\":${cards}}") }
     }
     rq_put(mut r, "review", "{${std.text.join(said, ",")}}")
 }
@@ -104,7 +159,7 @@ priv fn re_ended(l: CtLine, a: CtReply) -> Option<u8> needs { std.sys.Stdio } fa
     let .Some(review) = nd(a.result, "review") else { complain("error: review.result missing the review"); return .Some(1u8) }
     let .Some(answer) = nd(review, "answer") else { return .None }
     let submitted: bool = nd_str(answer, "outcome") == .Some("submitted")
-    if has(l, "json") { say(answer.encode())? } else if submitted { re_out(re_records(answer))? }
+    if has(l, "json") || (submitted && nd_bool(review, "hasCards")) { say(answer.encode())? } else if submitted { re_out(re_records(answer))? }
     .Some(if submitted { 0u8 } else { 2u8 })
 }
 
@@ -147,7 +202,38 @@ priv fn re_records(answer: std.json.Value) -> str {
     }), "\n")
 }
 
-/// A review for reading: its state, then the notes.
+/// The place of a card or a note, "" for the whole document.
+priv fn re_place(n: std.json.Value) -> str {
+    let .Some(a) = nd(n, "anchor") else { return "" }
+    let parts: Vec<str> = Vec.new<str>()
+    for name in ["path", "side"] { if nd_str(a, name) is .Some(v) { parts.push(fm_one_line(v)) } }
+    if nd(a, "lines") is .Some(at) {
+        let (first, last): (i64, i64) = (nd_int(at, "first") ?? 0i64, nd_int(at, "last") ?? 0i64)
+        parts.push(if first == last { "${first}" } else { "${first}-${last}" })
+    }
+    std.text.join(parts, ":")
+}
+
+/// Text that a program or the user wrote, further in than anything said of it. So no line of it passes for an answer or for the
+/// head of the next card, whatever the reader takes for the end of a line.
+priv fn re_block(text: str, lead: str) -> str { std.text.join(text.split("\n").map(|line| "${lead}${fm_one_line(line.replace("\t", "    "))}"), "\n") }
+
+/// A card with the reply it has so far.
+priv fn re_card(c: std.json.Value, replies: std.json.Value) -> str {
+    let (id, place): (str, str) = (fm_one_line(nd_or(c, "id", "")), re_place(c))
+    let lines: Vec<str> = ["", "${id} ${fm_one_line(nd_or(c, "kind", ""))}${if place.is_empty() { "" } else { " at ${place}" }}", re_block(nd_or(c, "text", ""), "    ")]
+    for o in nd_map(c, "options", |o| "  - ${fm_one_line(nd_or(o, "label", ""))}${if nd_bool(o, "recommended") { " (recommended)" } else { "" }}") { lines.push(o.clone()) }
+    if nd(replies, nd_or(c, "id", "")) is .Some(r) {
+        let picks: Vec<str> = nd_strs(r, "picks").map(|p| fm_one_line(p))
+        if !picks.is_empty() { lines.push("  picked: ${std.text.join(picks, ", ")}") }
+        if nd_bool(r, "none") { lines.push("  picked: none of these") }
+        let text: str = nd_or(r, "text", "")
+        if !text.is_empty() { lines.push("  reply:"); lines.push(re_block(text, "    ")) }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// A review for reading: its state, each card with its answer, then the notes.
 priv fn re_shown(review: std.json.Value) -> str {
     let lines: Vec<str> = [
         fm_one_line("${nd_or(review, "title", "")} [${nd_or(review, "state", "")}]"), "id: ${fm_one_line(nd_or(review, "id", ""))}",
@@ -155,14 +241,13 @@ priv fn re_shown(review: std.json.Value) -> str {
     ]
     if nd_str(review, "tag") is .Some(tag) { lines.push("tag: ${fm_one_line(tag)}") }
     if nd_bool(review, "unsaved") { lines.push("not saved: the last change is only in memory") }
-    if nd(review, "answer") is .Some(answer) { lines.push(""); lines.push(re_records(answer)); return std.text.join(lines, "\n") }
+    if nd(review, "answer") is .Some(answer) { lines.push(""); lines.push(if nd_bool(review, "hasCards") { answer.encode() } else { re_records(answer) }); return std.text.join(lines, "\n") }
     if nd(review, "draft") is .Some(draft) {
+        let replies: std.json.Value = nd_copy(draft, "replies")
+        for card in nd_map(review, "cards", |c| re_card(c, replies)) { lines.push(card.clone()) }
         for note in nd_map(draft, "notes", |n| {
-            let place: str = match nd(n, "anchor") { .Some(a) => match nd(a, "lines") { .Some(at) => {
-                let (first, last): (i64, i64) = (nd_int(at, "first") ?? 0i64, nd_int(at, "last") ?? 0i64)
-                if first == last { "${first}" } else { "${first}-${last}" }
-            }, .None => "the whole document" }, .None => "the whole document" }
-            "\nnote on ${place}\n${std.text.join(nd_or(n, "text", "").split("\n").map(|line| "  ${line}"), "\n")}"
+            let place: str = re_place(n)
+            "\nnote on ${if place.is_empty() { "the whole document" } else { place }}\n${re_block(nd_or(n, "text", ""), "    ")}"
         }) { lines.push(note.clone()) }
     }
     std.text.join(lines, "\n")
