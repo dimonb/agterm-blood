@@ -1135,7 +1135,12 @@ Esc, `Q` and ⌘W, also as Close Session in the menu, ask for a second press wit
 and an Esc meant for the terminal could end the review. Once there is a note or an answer, Cancel and the keys that submit ask as well.
 In its first half second a review takes no answer: the key may have been meant for the terminal under it. While a note or reply is open, the
 keys of a review only bring the keyboard back to it. The other keys are those of the [viewer](#pages), with `t` for the list
-of headings; records and tables are reviewed as the plain lines of their file, without `e`.
+of headings.
+
+A review of a CSV or TSV file opens in columns and one of JSON Lines as written, as in the viewer, and `e` or the button in the bar
+changes that. A note is on the line of the file in both forms, under the whole of its record, and stays there when the form changes.
+The first row stays in view; it takes a click only while it stands above its lines. After a restart a review has the form that its
+file opens in.
 
 With `--cards FILE` the program asks and remarks beside the lines. The file, at most 256 KB, is a JSON array of cards, which get
 the ids `A1`, `A2` and on:

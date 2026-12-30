@@ -1241,6 +1241,96 @@ def a_file_without_a_review(open):
     same("as it was written", (p.text("pre.agv > i")[1], p.text(".agv-count"), p.js("document.body.className")), ('ab,"x, y"', ["1 of 2"], "wrap"))
 
 
+TABLE = "id,name\n" + "".join(f'{n},"name, {n}"\n' for n in range(2, 201))
+RECORDS = "".join(json.dumps({"id": n, "of": [n]}) + "\n" for n in range(1, 101))
+UNDER = "[...document.querySelectorAll('pre.agv>.agv-item')].map(e => { const l = e.previousElementSibling, i = [...document.querySelectorAll('pre.agv>i')].indexOf(l) + 1; return [i, Math.round(e.getBoundingClientRect().top) >= Math.round(l.getBoundingClientRect().bottom)] })"
+
+
+@case
+def a_note_keeps_its_line_in_columns_and_as_written(open):
+    p = open(TABLE, "/try.csv")
+    same("it opens in columns", (p.text(line(3)), p.text(".agv-bar button[aria-pressed=true]:not([hidden])")), (["3    name, 3"], ["Wrap", "Columns"]))
+    p.click(line(3))
+    p.type("in columns")
+    p.key("Meta+Enter")
+    same("the note", (p.notes(), p.js(UNDER)), ({3: "in columns"}, [[3, True]]))
+    p.key("e")
+    same("as written", (p.text(line(3)), p.notes(), p.js(UNDER)), (['3,"name, 3"'], {3: "in columns"}, [[3, True]]))
+    p.click(line(5))
+    p.type("as wri")
+    # The button changes the form under the open note, which goes on.
+    p.click(".agv-bar button[title^='Line up']")
+    p.type("tten")
+    same("while it is open", (p.text(line(5)), p.editor(), p.js(UNDER)), (["5    name, 5"], ["as written", True], [[3, True], [5, True]]))
+    p.key("Meta+Enter")
+    same("both", p.notes(), {3: "in columns", 5: "as written"})
+    p.note(200, "the last")
+    p.note(1, "the first")
+    same("by a command", p.js(UNDER), [[1, True], [3, True], [5, True], [200, True]])
+
+
+@case
+def a_note_stands_under_the_whole_record(open):
+    p = open(RECORDS, "/try.jsonl", cards=[{"kind": "remark", "text": "Why?", "lines": "4"}])
+    same("it opens as written", (p.text(line(2)), p.js(UNDER)), (['{"id": 2, "of": [2]}'], [[4, True]]))
+    p.key("e")
+    same("a record laid out", (p.js(f"document.querySelector('{line(2)}').textContent"), p.js(UNDER)), ('{\n  "id": 2,\n  "of": [\n    2\n  ]\n}', [[4, True]]))
+    # A click on any of its rows is on the record.
+    x, y = p.spot(line(2))
+    low = p.js(f"document.querySelector('{line(2)}').getBoundingClientRect().bottom - 5")
+    p.tab.mouse.click(x, low)
+    p.settle()
+    p.type("two")
+    p.key("Meta+Enter")
+    same("its note", (p.notes(), p.js(UNDER)), ({2: "two"}, [[2, True], [4, True]]))
+    p.key("e")
+    same("as written again", (p.text(line(2)), p.js(UNDER)), (['{"id": 2, "of": [2]}'], [[2, True], [4, True]]))
+    p.key("e")
+    p.js("scrollTo(0, 0)")
+    p.tab.mouse.move(5, 5)
+    p.settle()
+    p.key("Home", "j", "j")
+    same("the keys go from record to record", p.js("[...document.querySelectorAll('pre.agv>i')].indexOf(document.querySelector('pre.agv>i.agv-cur')) + 1"), 3)
+    p.key("j", "j")
+    same("and into a card", p.js(CARD), "A1")
+
+
+NOW = "[...document.querySelectorAll('pre.agv>i')].indexOf(document.querySelector('pre.agv>i.agv-cur')) + 1"
+CLEAR = "(() => { const b = document.querySelector('pre.agv>i.agv-cur').getBoundingClientRect(); return b.top >= V.head.getBoundingClientRect().bottom && b.bottom <= innerHeight })()"
+
+
+@case
+def keys_go_under_the_first_row_of_a_table(open):
+    p = open(TABLE, "/try.csv")
+    p.js("scrollTo(0, 1000)")
+    p.settle()
+    same("the first row stays", (p.js("V.stuck()"), p.js("V.head.getBoundingClientRect().top")), (True, 30))
+    p.key("j")
+    first = p.js(NOW)
+    assert first > 40, first
+    same("the row the header covers least", p.js(f"[{first - 1}, {first}].map(n => document.querySelectorAll('pre.agv>i')[n - 1].getBoundingClientRect().bottom > V.head.getBoundingClientRect().bottom + 1)"), [False, True])
+    p.key("k", "k", "k")
+    same("up", (p.js(NOW), p.js(CLEAR)), (first - 3, True))
+    p.did()
+    p.click("pre.agv>i.agv-head")
+    same("a click on the header while it stays", (p.did(), p.editor(), p.js(NOW)), ([], None, first - 3))
+    p.key("PageDown")
+    assert p.js(NOW) > first, p.js(NOW)
+    p.key("Home")
+    same("the top", (p.js(NOW), p.js("scrollY")), (1, 0))
+    p.click("pre.agv>i.agv-head")
+    p.type("the names")
+    p.key("Meta+Enter")
+    same("a note on the first row", (p.notes(), p.js(UNDER)), ({1: "the names"}, [[1, True]]))
+    p.key("s")
+    same("a hidden note does not move the header", p.js("V.stuck()"), False)
+    p.key("s")
+    p.js("scrollTo(0, 1500)")
+    p.settle()
+    p.key("p")
+    same("back to that note", p.js("(() => { const b = document.querySelector('.agv-item').getBoundingClientRect(); return b.top >= 30 && b.bottom <= innerHeight })()"), True)
+
+
 CHANGE = "[...document.querySelectorAll('i[data-on]')].map(e => e.textContent)"
 
 
