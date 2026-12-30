@@ -233,6 +233,7 @@ static __weak NSWindow *g_used;
 @property(nonatomic, strong) NSData *holes;
 /// Dims a page that lies behind a floating overlay and leaves every click and drop to the app's own view.
 @property(nonatomic, strong) NSView *lid;
+@property(nonatomic, weak) NSView *shell;
 @end
 
 /// A button of a page's strip, with the hand over it, or the arrow while it is dimmed. AppKit asks a view for its pointer also
@@ -252,6 +253,12 @@ static __weak NSWindow *g_used;
 @end
 
 static const size_t kHole = 6;
+
+/// The arrow for a pointer that leaves a page. The app may want another one there, and sets it only when that changes.
+static void set_arrow(NSView *shell) {
+    [NSCursor.arrowCursor set];
+    [shell.window invalidateCursorRectsForView:shell];
+}
 
 @implementation AgbBox
 - (const float *)at:(size_t)i { return (const float *)self.holes.bytes + i * kHole; }
@@ -277,14 +284,17 @@ static const size_t kHole = 6;
     for (size_t i = 0; i < self.count; i++) if (NSIntersectsRect(part, [self hole:i])) return YES;
     return self.lid != nil;
 }
-/// The pointer left the web view, where WebKit would leave it as it was. A button of the strip has set its own by now, and so has
-/// the app behind a floating overlay and in the hole of a message or a HUD: this comes also where something covers the edge.
+/// The pointer left the web view, where WebKit would leave it as it was. A button of the strip has set its own by now, unless
+/// something covers a part of it, and so has the app behind a floating overlay and in the hole of a message or a HUD: this comes
+/// also where something covers the edge.
 - (void)mouseExited:(NSEvent *)event {
     // `leave_pointer` has seen to a page that is gone or covered.
     if (self.lid || self.hidden || !self.window) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     for (size_t i = 0; i < self.count; i++) if ([self at:i][5] == 0 && NSPointInRect(p, [self hole:i])) return;
-    if (![[self hitTest:[self.superview convertPoint:event.locationInWindow fromView:nil]] isKindOfClass:AgbStripButton.class]) [NSCursor.arrowCursor set];
+    NSView *hit = [self hitTest:[self.superview convertPoint:event.locationInWindow fromView:nil]];
+    // Over the strip the app wants no pointer, though a field of its own may lie below.
+    if (![hit isKindOfClass:AgbStripButton.class] || [self covers:[self convertRect:hit.bounds fromView:hit]]) set_arrow(hit ? nil : self.shell);
 }
 /// Cuts the holes out of what is drawn.
 - (void)cut {
@@ -700,7 +710,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.box.layer.masksToBounds = YES;
         p.box.hidden = YES;
         p.web = [[AgbWebView alloc] initWithFrame:p.box.bounds configuration:cfg];
-        p.web.shell = agb_shell_view(window);
+        p.box.shell = p.web.shell = agb_shell_view(window);
         p.web.host = host;
         __weak AgbPage *page = p;
         p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
@@ -894,9 +904,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
 static void leave_pointer(AgbPage *p) {
     NSWindow *w = p.box.window;
     if (!w.isKeyWindow || agb_page_over(w, w.mouseLocationOutsideOfEventStream) != p.web) return;
-    [NSCursor.arrowCursor set];
-    // The app may want another one there, and sets it only when that changes.
-    if (p.web.shell) [w invalidateCursorRectsForView:p.web.shell];
+    set_arrow(p.web.shell);
 }
 
 /// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one.
