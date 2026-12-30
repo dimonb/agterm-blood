@@ -367,6 +367,11 @@ static void set_arrow(NSView *shell) {
 /// Of a Files page: between a file and its changes, and what they are compared with.
 @property(strong) NSButton *changes;
 @property(strong) NSTextField *compared;
+/// The branch on show: alone, or as the way to the other worktrees `trees`.
+@property(strong) NSTextField *alone;
+@property(strong) NSButton *branch;
+@property(copy) NSString *branchName;
+@property(copy) NSArray<NSDictionary *> *trees;
 @property(strong) AgbWebView *web;
 // `file` is the one the page was opened with, none for a web address.
 @property(strong) NSURL *home, *grant, *file;
@@ -657,6 +662,21 @@ static uint64_t host_kind(NSURL *url) {
 // The app keeps the history of a viewer's page itself.
 - (void)backTapped { if (self.flags & NV_VIEWER) emit(self, @"go", @{ @"to" : @"back" }); else [self.web goBack]; }
 - (void)forwardTapped { if (self.flags & NV_VIEWER) emit(self, @"go", @{ @"to" : @"forward" }); else [self.web goForward]; }
+- (void)treesTapped {
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    for (NSDictionary *tree in self.trees) {
+        NSString *title = tree[@"title"], *sub = tree[@"sub"];
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(treePicked:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = tree[@"path"];
+        item.state = [tree[@"on"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        if (@available(macOS 14.4, *)) item.subtitle = sub;
+        else item.title = [NSString stringWithFormat:@"%@ — %@", title, sub];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, self.branch.isFlipped ? NSHeight(self.branch.bounds) + 4 : -4) inView:self.branch];
+}
+- (void)treePicked:(NSMenuItem *)item { emit(self, @"worktree", @{ @"path" : item.representedObject }); }
 - (void)changesTapped { emit(self, @"diff", nil); }
 - (void)reloadTapped { emit(self, @"reload", nil); }
 - (void)browserTapped { if (!agb_hidden()) agb_page_do(self.ident, NV_DO_BROWSER); }
@@ -796,7 +816,16 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
                 p.changes.imagePosition = NSImageLeading;
                 p.changes.refusesFirstResponder = YES;
                 p.compared.hidden = p.changes.hidden = YES;
-                [views addObjectsFromArray:@[ p.compared, p.changes ]];
+                p.branch = [AgbStripButton buttonWithTitle:@"" target:p action:@selector(treesTapped)];
+                p.branch.bordered = NO;
+                p.branch.refusesFirstResponder = YES;
+                p.branch.lineBreakMode = NSLineBreakByTruncatingMiddle;
+                [p.branch setContentCompressionResistancePriority:4 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                p.alone = strip_label(p.compared.textColor, NSLineBreakByTruncatingMiddle, 4);
+                // A long name leaves room for the title and for what is compared.
+                for (NSView *v in @[ p.branch, p.alone ]) [v.widthAnchor constraintLessThanOrEqualToConstant:240].active = YES;
+                p.branch.hidden = p.alone.hidden = YES;
+                [views addObjectsFromArray:@[ p.compared, p.branch, p.alone, p.changes ]];
             }
             // Only a file's or a site's own page can do without the app, not one made here of markdown.
             if ((flags & NV_NAVIGATION) && !(flags & (NV_VIEWER | NV_FAR))) {
@@ -856,6 +885,47 @@ void agb_page_switch(uint64_t ident, uint64_t state, const uint8_t *help, size_t
     p.compared.stringValue = str(text, text_len);
     p.compared.hidden = text_len == 0;
     p.compared.toolTip = str(tip, tip_len);
+}
+
+/// A symbol as a part of a text.
+static NSAttributedString *symbol_text(NSString *symbol, CGFloat size, NSFontWeight weight, NSColor *ink) {
+    NSImageSymbolConfiguration *look = [[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]
+        configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ ink ]]];
+    NSTextAttachment *part = [NSTextAttachment new];
+    part.image = [[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] imageWithSymbolConfiguration:look];
+    return [NSAttributedString attributedStringWithAttachment:part];
+}
+
+/// Puts the branch into the strip as it fits: a narrow one has no name, only the way to the other worktrees.
+static void show_branch(AgbPage *p) {
+    BOOL narrow = NSWidth(p.strip.frame) - 20 <= 480, some = p.trees.count > 0;
+    p.branch.hidden = !some;
+    p.alone.hidden = some || narrow || !p.branchName.length;
+    NSColor *ink = p.compared.textColor;
+    NSMutableParagraphStyle *line = [NSMutableParagraphStyle new];
+    line.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    NSDictionary *plain = @{ NSFontAttributeName : [NSFont systemFontOfSize:12], NSForegroundColorAttributeName : ink ?: NSColor.labelColor };
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithAttributedString:symbol_text(@"arrow.triangle.branch", 11, NSFontWeightRegular, ink ?: NSColor.labelColor)];
+    if (!some || !narrow) [text appendAttributedString:[[NSAttributedString alloc] initWithString:[@" " stringByAppendingString:p.branchName ?: @""] attributes:plain]];
+    if (some) {
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" " attributes:plain]];
+        [text appendAttributedString:symbol_text(@"chevron.down", 8, NSFontWeightSemibold, ink ?: NSColor.labelColor)];
+    }
+    [text addAttribute:NSParagraphStyleAttributeName value:line range:NSMakeRange(0, text.length)];
+    if (some) p.branch.attributedTitle = text; else p.alone.attributedStringValue = text;
+}
+
+/// The branch in the strip of a Files page, "" for none, with its tooltip, and the worktrees to choose from, see `native.blood`.
+void agb_page_branch(uint64_t ident, const uint8_t *name, size_t name_len, const uint8_t *tip, size_t tip_len, const uint8_t *trees, size_t trees_len) {
+    AGB_POOL;
+    AgbPage *p = g_pages[@(ident)];
+    if (!p.branch) return;
+    p.branchName = str(name, name_len);
+    NSArray *list = trees_len ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:trees length:trees_len] options:0 error:nil] : nil;
+    p.trees = [list isKindOfClass:NSArray.class] ? list : nil;
+    p.branch.toolTip = p.alone.toolTip = str(tip, tip_len);
+    p.branch.accessibilityLabel = p.alone.accessibilityLabel = str(tip, tip_len);
+    show_branch(p);
 }
 
 void agb_page_zoom(uint64_t ident, float zoom) {
@@ -991,7 +1061,9 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.box.frame = NSMakeRect(x, top, w, h);
     p.box.layer.cornerRadius = radius;
     p.web.frame = NSMakeRect(left, 0, MAX(0, w - left), MAX(0, h - strip));
+    BOOL other = NSWidth(p.strip.frame) != w;
     p.strip.frame = NSMakeRect(0, h - strip, w, strip);
+    if (other && p.branch) show_branch(p);
     BOOL had = agb_holds_keys(p.box);
     if ((!shown || focus == NV_KEYS_TAKE) && had) [root.window makeFirstResponder:p.web.shell];
     if (!shown) leave_pointer(p);

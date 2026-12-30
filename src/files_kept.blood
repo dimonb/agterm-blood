@@ -1,0 +1,119 @@
+/// Where the Files page of each repository was left: the open folders, the selected row and whether ignored files show. After
+/// agterm's `FilePlaces`. One place serves all worktrees of a repository, with paths from the top of the checkout, and only what
+/// the user did is in it: `src/files_page.blood` says which acts those are.
+///
+/// The file may be damaged, huge or written by somebody else. Then it counts as none, the next save replaces it, and nothing
+/// else of the app hangs on it.
+namespace bterm
+
+priv const FK_NAME: str = "files.json"
+/// How many repositories are remembered, and how many open folders of each. Nobody opens so many by hand.
+priv const FK_MOST: u64 = 100u64
+priv const FK_OPEN_MOST: u64 = 5_000u64
+/// A longer file is not read, and none is written.
+priv const FK_BYTES: u64 = 4_194_304u64
+/// How long after the last change they are saved.
+priv const FK_SAVE_NS: u64 = 1_000_000_000u64
+
+@derive(Eq, std.Json)
+priv struct FkPlace {
+    priv open: Vec<str> = Vec.new<str>(),
+    /// "" for no row.
+    priv selected: str = "",
+    priv ignored: bool = false,
+}
+
+/// `root` is the folder that all worktrees of the repository share, or outside git the folder itself.
+@derive(std.Json)
+priv struct FkEntry { priv root: str, priv place: FkPlace }
+
+/// One thing the user did, with paths as the page has them. Two pages may show one repository, so each hands over only what
+/// changed, and never all that it shows.
+priv struct FkChange {
+    priv opened: Vec<str> = Vec.new<str>(),
+    priv closed: Vec<str> = Vec.new<str>(),
+    priv selected: str = "",
+    priv ignored: Option<bool> = .None,
+}
+
+priv struct FkStore {
+    /// The one that changed last comes first.
+    priv entries: Vec<FkEntry> = Vec.new<FkEntry>(),
+    /// When they are to be saved, 0 when all is.
+    priv save_ns: u64 = 0u64,
+}
+
+priv fn fk_place(s: FkStore, key: str) -> FkPlace { match s.entries.find_index(|e| e.root == key) { .Some(at) => s.entries[at].place.clone(), .None => FkPlace {} } }
+
+/// The place as a page of the folder `prefix` of the checkout has it: `prefix` ends in a slash, and is "" for the whole one.
+priv fn fk_below(move p: FkPlace, prefix: str) -> FkPlace {
+    if prefix.is_empty() { return p }
+    let open: Vec<str> = Vec.new<str>()
+    for folder in p.open { let path: str = fk_inside(folder, prefix); if !path.is_empty() { open.push(path) } }
+    FkPlace { open: move open, selected: fk_inside(p.selected, prefix), ignored: p.ignored }
+}
+
+priv fn fk_inside(path: str, prefix: str) -> str { if path.starts_with(prefix) { path[prefix.len()..].clone() } else { "" } }
+
+/// Takes in what the user changed on a page of the folder `prefix`.
+priv fn fk_take(mut s: FkStore, change: FkChange, key: str, prefix: str, now_ns: u64) {
+    let was: FkPlace = fk_place(s, key)
+    let next: FkPlace = was.clone()
+    for folder in change.closed { let path: str = "${prefix}${folder}"; next.open.retain(|f| f != path) }
+    for folder in change.opened {
+        let path: str = "${prefix}${folder}"
+        if next.open.len() < FK_OPEN_MOST && !next.open.contains(path) { next.open.push(path) }
+    }
+    if !change.selected.is_empty() { next.selected = "${prefix}${change.selected}" }
+    if change.ignored is .Some(on) { next.ignored = on }
+    if next == was { return }
+    let entries: Vec<FkEntry> = [FkEntry { root: key.clone(), place: move next }]
+    for e in s.entries { if e.root != key && entries.len() < FK_MOST { entries.push(e.clone()) } }
+    s.entries = move entries
+    s.save_ns = now_ns + FK_SAVE_NS
+}
+
+/// What a file says, with nothing in it that a page could not have written.
+priv fn fk_parse(text: str) -> Vec<FkEntry> {
+    let out: Vec<FkEntry> = Vec.new<FkEntry>()
+    let read: Result<Vec<FkEntry>, std.json.Bad> = try std.json.decode<Vec<FkEntry>>(text)
+    let .Ok(all) = move read else { return out }
+    for e in all {
+        if out.len() == FK_MOST { break }
+        if !e.root.starts_with("/") || e.root.contains("\u{0}") || out.any(|o| o.root == e.root) { continue }
+        let open: Vec<str> = Vec.new<str>()
+        for folder in e.place.open { if open.len() < FK_OPEN_MOST && ft_plain(folder) { open.push(folder.clone()) } }
+        out.push(FkEntry { root: e.root.clone(), place: FkPlace { open: move open, selected: if ft_plain(e.place.selected) { e.place.selected.clone() } else { "" }, ignored: e.place.ignored } })
+    }
+    out
+}
+
+/// The file for these places, of which the oldest go when it would be too long to be read again.
+priv fn fk_text(entries: [FkEntry]) -> str {
+    let n: u64 = entries.len
+    loop {
+        let text: str = std.json.encode<Vec<FkEntry>>(entries[0u64..n].to_vec())
+        if text.len() <= FK_BYTES || n == 0u64 { return text }
+        n /= 2u64
+    }
+}
+
+priv fn fk_load(state_dir: str) -> FkStore needs { std.sys.Fs, std.Log } {
+    if state_dir.is_empty() { return FkStore {} }
+    let path: str = "${state_dir}/${FK_NAME}"
+    let text: str = try { std.sys.Fs.read_regular_bounded(path, FK_BYTES)?.into_str_lossy() } catch {
+        std.sys.IoError { kind: .NotFound, .. } => "",
+        err => { dm_report_io("cannot read where the Files pages were left", err); "" }
+    }
+    let entries: Vec<FkEntry> = fk_parse(text)
+    if entries.is_empty() && !text.is_empty() && text != "[]" { std.Log.log(.Warn, "agterm", "where the Files pages were left makes no sense and is forgotten", [.Str("path", path)]) }
+    FkStore { entries: move entries }
+}
+
+/// Saves the places when they are due at `now_ns`.
+priv fn fk_save(mut agent: BtAgent, now_ns: u64) needs { std.sys.Fs, std.Log } {
+    if agent.places.save_ns == 0u64 || now_ns < agent.places.save_ns { return }
+    agent.places.save_ns = 0u64
+    if agent.state_dir.is_empty() { return }
+    try { dm_write_own("${agent.state_dir}/${FK_NAME}", fk_text(agent.places.entries.view_of()))? } catch { err => dm_report_io("cannot save where the Files pages were left", err) }
+}

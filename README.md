@@ -1050,6 +1050,20 @@ folder where there is no git. When a program in the pane works in another worktr
 | `.` | show what git ignores, or hide it |
 | Esc | clear the filter, else close the page |
 
+The page comes back as you left it, also after a restart: the open folders, the selected row and whether ignored files show. That is
+kept in `files.json` beside the other state, for the last 100 repositories or folders, and one place serves all worktrees of a
+repository. Only what you do yourself is kept, not what a script opens. A selected file that is gone does no harm, nor does a
+damaged `files.json`: it counts as empty.
+
+A right click on a folder has **Show Only This Folder**: the tree and its filter then have what is in it alone. The line over the rows,
+or **Show the Whole Folder** in the same menu, leads back, and so does `h` on a top row. Drag the edge of the tree to make it wider or
+narrower, on every page at once: at least 140 points and at most half of the page. `file_list_width` in `config.toml` keeps that.
+Rest the pointer on a row to see its whole path.
+
+The strip of the page names the branch. Where the repository has other worktrees it is a menu of them: pick one, and the page shows that
+one, with the same folders open. A worktree that is gone is not in the menu, nor is a bare repository, and a page of a folder inside a
+checkout has no menu. A page less than 500 points wide leaves the name out.
+
 In a git repository a changed file has a mark: `M` modified, `A` added, `U` untracked, `R` renamed, `D` deleted, `!` in conflict;
 a folder with one in it has a dot. They compare with the point where the branch left the main one (`refs/remotes/origin/HEAD`),
 else with the last commit. **Diff** in the strip of the page, `d` or `session overlay diff on|off|toggle` shows what changed in
@@ -1340,7 +1354,6 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
   other files do nothing.
 - On a Files page: places to choose from, notes on the files, and a folder of a session of another Mac.
-  The tree has a fixed width.
 - Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a

@@ -834,6 +834,20 @@ def keys_step_through_the_changes_of_a_file(open):
 
 
 @case
+def the_place_of_a_file_stays_while_the_edge_of_the_tree_is_dragged(open):
+    p = changes(open, "a.c", 200, [90, 150])
+    p.key("]")
+    before = p.js("scrollY")
+    for width in (640, 420, 700, 824):  # the web view as the tree beside it leaves it
+        p.tab.set_viewport_size({"width": width, "height": 600})
+        p.settle()
+        p.spot(at_row("a.c 150 old"))
+    same("where it was", (p.js("scrollY"), p.js(CHANGE)), (before, ["a.c 150 old", "a.c 150 new"]))
+    p.key("[")
+    same("the keys go on", p.js(CHANGE), ["a.c 90 old", "a.c 90 new"])
+
+
+@case
 def d_goes_back_to_the_file(open):
     p = changes(open, "a.c", 40, [20])
     p.key("Shift+D", "Meta+d", "Control+d")

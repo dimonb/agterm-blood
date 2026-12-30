@@ -24,6 +24,7 @@ priv const FG_UNREAD: str = "the folder cannot be read"
 priv const FG_WIDE: str = "the folder must not be / or the home directory"
 priv const FG_DEEP: str = "more folders than can be shown"
 priv const FG_DOUBT: str = "files with a git filter (git-lfs) may be marked M without a change"
+priv const FG_STRAY: str = "the folder is no worktree of this repository"
 priv const FG_SLOW: str = "git did not answer in time"
 
 /// What a root is, looked up once for a page and again when it is reloaded.
@@ -31,7 +32,17 @@ priv struct FgPlace {
     priv git: bool,
     /// Why a folder is read without git.
     priv note: str = "",
+    /// By what the page is remembered, see `FkEntry.root`; and the path of the folder from the top of its checkout, with a slash at
+    /// its end.
+    priv key: str = "",
+    priv prefix: str = "",
+    /// The checkouts of the repository, the main one first, when the folder is one of them.
+    priv trees: Vec<FgTree> = Vec.new<FgTree>(),
 }
+
+/// A checkout of a repository, by where it really is. `branch` is "" when it is on none.
+@derive(Eq)
+priv struct FgTree { priv path: str, priv branch: str = "", priv main: bool = false }
 
 priv struct FgAsk {
     /// Where the folder really is.
@@ -43,6 +54,8 @@ priv struct FgAsk {
     priv known: u64 = 0u64,
     /// As the last listing had it.
     priv kept: Map<u64, GlFound> = Map.new<u64, GlFound>(),
+    /// The key of the repository that the folder has to be a worktree of, "" for any folder.
+    priv of: str = "",
 }
 
 priv struct FgListing {
@@ -55,13 +68,15 @@ priv struct FgListing {
     priv base: str = "",
     /// The commit itself, "" in a repository without one, `.None` when nothing was compared.
     priv commit: Option<str> = .None,
+    /// The branch, "" on none and outside git.
+    priv branch: str = "",
     priv note: str = "",
     /// What became of the files of git-lfs, for the next listing.
     priv kept: Map<u64, GlFound> = Map.new<u64, GlFound>(),
 }
 
 /// What a folder was found to hold, before it is arranged.
-priv struct FgMade { priv entries: Vec<FtEntry>, priv base: str = "", priv commit: Option<str> = .None, priv notes: Vec<str> }
+priv struct FgMade { priv entries: Vec<FtEntry>, priv base: str = "", priv commit: Option<str> = .None, priv branch: str = "", priv notes: Vec<str> }
 
 priv struct FgSaid { priv code: u64, priv out: Vec<u8>, priv err: str }
 
@@ -197,9 +212,43 @@ priv fn fg_real(path: str) -> (u64, str) needs { FgSys } {
 
 priv fn fg_place(root: str) -> Result<FgPlace, str> needs { FgHost } {
     match fg_checkout(root) {
-        .Ok(top) => .Ok(FgPlace { git: top is .Some(_) }),
-        .Err(why) => if why == FG_NO_GIT { .Ok(FgPlace { git: false, note: why.clone() }) } else { .Err(why.clone()) },
+        .Ok(.Some(prefix)) => .Ok(FgPlace { git: true, key: fg_common(root), trees: if prefix.is_empty() { fg_trees(root) } else { [] }, prefix }),
+        .Ok(.None) => .Ok(FgPlace { git: false, key: root.clone() }),
+        .Err(why) => if why == FG_NO_GIT { .Ok(FgPlace { git: false, note: why.clone(), key: root.clone() }) } else { .Err(why.clone()) },
     }
+}
+
+/// The folder that all worktrees of a repository share, or `root` when git does not say.
+priv fn fg_common(root: str) -> str needs { FgHost } {
+    let .Ok(said) = fg_git(root, [], ["rev-parse", "--git-common-dir"]) else { return root.clone() }
+    let text: str = fg_text(said.out.view_of())
+    if said.code != 0u64 || !text.ends_with("\n") { return root.clone() }
+    let path: str = text[0u64..text.len() - 1u64].clone()
+    // An old git knows no way to ask for the whole path.
+    let real: str = fg_real(if path.starts_with("/") { path } else { "${root}/${path}" }).1
+    if real.is_empty() { root.clone() } else { real }
+}
+
+/// How many checkouts a page offers.
+priv const FG_TREES_MOST: u64 = 100u64
+
+/// The checkouts of the repository that a page can go to: none that is bare or gone, `/` or the home directory. `root` is one of
+/// them, whatever git calls it: of a submodule it names git's own folder. A repository can name any folder of the Mac here, so
+/// `fg_list` looks whether the one that the user picks is one of its worktrees at all.
+priv fn fg_trees(root: str) -> Vec<FgTree> needs { FgHost } {
+    let out: Vec<FgTree> = Vec.new<FgTree>()
+    let .Ok(said) = fg_git(root, [], ["worktree", "list", "--porcelain"]) else { return out }
+    if said.code != 0u64 { return out }
+    for t in fg_records(fg_text(said.out.view_of())) {
+        if out.len() == FG_TREES_MOST { break }
+        let path: str = fg_real(t.path).1
+        // Git does not call one gone that is locked.
+        if fg_refusal(t.path).is_empty() && fg_is_top(path) && !out.any(|o| o.path == path) { out.push(FgTree { path, ..t.clone() }) }
+    }
+    if out.any(|o| o.path == root) { return out }
+    let all: Vec<FgTree> = [FgTree { path: root.clone() }]
+    for t in out { all.push(t.clone()) }
+    all
 }
 
 priv const FG_NO_GIT: str = "git is not installed"
@@ -224,14 +273,15 @@ priv fn fg_list(ask: FgAsk) -> Result<FgListing, str> needs { FgHost } {
     let (kind, real): (u64, str) = fg_real(ask.root)
     if kind != NV_IN_FOLDER || real != ask.root { return .Err(FG_UNREAD.clone()) }
     let place: FgPlace = match ask.place { .Some(p) => p.clone(), .None => match fg_place(ask.root) { .Ok(p) => p, .Err(why) => return .Err(why) } }
+    if !ask.of.is_empty() && (!place.git || place.key != ask.of) { return .Err(FG_STRAY.clone()) }
     let kept: Map<u64, GlFound> = ask.kept.clone()
     let made: Result<FgMade, str> = if place.git { fg_listed(ask, mut kept) } else { fg_plain(ask, place.note) }
     match move made {
         .Err(why) => .Err(why),
-        .Ok(FgMade { entries, base, commit, notes }) => {
+        .Ok(FgMade { entries, base, commit, branch, notes }) => {
             let sum: u64 = fg_sum(entries.view_of(), "${base}\n${std.text.join(notes, ", ")}")
             let nodes: Option<FtNodes> = if sum == ask.known { .None } else { .Some(ft_nodes(move entries)) }
-            .Ok(FgListing { nodes, sum, place, base, commit, note: std.text.join(notes, ", "), kept })
+            .Ok(FgListing { nodes, sum, place, base, commit, branch, note: std.text.join(notes, ", "), kept })
         }
     }
 }
@@ -343,23 +393,29 @@ priv fn fg_changes(bytes: [u8], mut out: std.SecureMap<str, FgChange>) {
     }
 }
 
-/// The commit that the marks compare with: where the branch left the remote's main branch, by that one's name, else the last
-/// commit. "" twice for a repository without commits, `.None` when git does not say. Asked for each time, since a fetch can add,
-/// move or remove the remote's branch.
-priv fn fg_head(root: str) -> Option<(str, str)> needs { FgHost } {
+/// The commit that the marks compare with, and `base`, what to call it: where the branch left the remote's main branch, by that
+/// one's name, else the last commit. Both are "" in a repository without commits, and `branch` is "" on none.
+priv struct FgHead { priv commit: str = "", priv base: str = "", priv branch: str = "" }
+
+/// `.None` when git does not say. Asked for each time, since a fetch can add, move or remove the remote's branch.
+priv fn fg_head(root: str) -> Option<FgHead> needs { FgHost } {
     let main: str = "refs/remotes/origin/HEAD"
     let .Ok(both) = fg_git(root, [], ["rev-parse", "HEAD...${main}", "--symbolic-full-name", "HEAD", main]) else { return .None }
     let lines: Vec<str> = fg_lines(both)
     if both.code == 0u64 && lines.len() > 3u64 {
-        for l in lines { if l.starts_with("^") && fg_hash(l[1u64..]) { return .Some((l[1u64..].clone(), lines[lines.len() - 1u64].replace("refs/remotes/origin/", ""))) } }
-        return if fg_hash(lines[0u64]) { .Some((lines[0u64].clone(), "HEAD")) } else { .None }
+        let branch: str = fg_branch(lines[lines.len() - 2u64])
+        for l in lines { if l.starts_with("^") && fg_hash(l[1u64..]) { return .Some(FgHead { commit: l[1u64..].clone(), base: lines[lines.len() - 1u64].replace("refs/remotes/origin/", ""), branch }) } }
+        return if fg_hash(lines[0u64]) { .Some(FgHead { commit: lines[0u64].clone(), base: "HEAD", branch }) } else { .None }
     }
     let .Ok(own) = fg_git(root, [], ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]) else { return .None }
     let last: Vec<str> = fg_lines(own)
-    if own.code == 0u64 && last.len() == 2u64 && fg_hash(last[0u64]) { return .Some((last[0u64].clone(), "HEAD")) }
+    if own.code == 0u64 && last.len() == 2u64 && fg_hash(last[0u64]) { return .Some(FgHead { commit: last[0u64].clone(), base: "HEAD", branch: fg_branch(last[1u64]) }) }
     let .Ok(unborn) = fg_git(root, [], ["symbolic-ref", "HEAD"]) else { return .None }
-    if unborn.code == 0u64 { .Some(("", "")) } else { .None }
+    if unborn.code == 0u64 { .Some(FgHead { branch: fg_branch(fg_text(unborn.out.view_of()).trim()) }) } else { .None }
 }
+
+/// The branch by its whole name, "" for what is none, as `HEAD` for a commit that was checked out by itself.
+priv fn fg_branch(name: str) -> str { if name.starts_with("refs/heads/") { name[11u64..].clone() } else { "" } }
 
 priv fn fg_lines(said: FgSaid) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
@@ -420,8 +476,8 @@ priv fn fg_listed(ask: FgAsk, mut kept: Map<u64, GlFound>) -> Result<FgMade, str
     if said.out.is_empty() && fg_git(ask.root, [], ["check-ignore", "-q", "."]) is .Ok(s) && s.code == 0u64 { return fg_plain(ask, "") }
     let maps: Result<(std.SecureMap<str, FgChange>, std.SecureMap<str, bool>), std.sys.IoError> = try { (std.SecureMap.new<str, FgChange>()?, std.SecureMap.new<str, bool>()?) }
     let .Ok((changes, seen)) = move maps else { return .Err("git failed") }
-    let head: Option<(str, str)> = fg_head(ask.root)
-    let (commit, base): (str, str) = match head { .Some(h) => h.clone(), .None => ("", "") }
+    let head: Option<FgHead> = fg_head(ask.root)
+    let FgHead { commit, base, branch }: FgHead = match head { .Some(h) => h.clone(), .None => FgHead {} }
     let notes: Vec<str> = Vec.new<str>()
     let compared: bool = head is .Some(_) && fg_compare(ask.root, commit, mut changes, mut kept, mut notes)
     let fields: Vec<FgField> = Vec.new<FgField>()
@@ -466,7 +522,7 @@ priv fn fg_listed(ask: FgAsk, mut kept: Map<u64, GlFound>) -> Result<FgMade, str
         }
         for e in found { if e.kind == .Folder || !seen.contains(e.path) { out.push(e.clone()) } }
     }
-    .Ok(FgMade { entries: move out, base: if compared { base } else { "" }, commit: if compared { .Some(commit) } else { .None }, notes: move notes })
+    .Ok(FgMade { entries: move out, base: if compared { base } else { "" }, commit: if compared { .Some(commit) } else { .None }, branch, notes: move notes })
 }
 
 /// Whether there is a file or a link at `path`.
@@ -496,8 +552,14 @@ priv fn fg_ignored(ask: FgAsk, mut out: Vec<FtEntry>) -> Option<bool> needs { Fg
 // ---- Where a page opens
 
 /// The folder that a page opens: where it really is, the one in it to show open, "" for none, and the path that it was named by,
-/// "" when that is not known.
-priv struct FgSpot { priv root: str, priv inside: str = "", priv named: str = "" }
+/// "" when that is not known. `place` is what the folder is, `.None` when git does not say: the first listing then says why.
+priv struct FgSpot { priv root: str, priv inside: str = "", priv named: str = "", priv place: Option<FgPlace> = .None }
+
+/// The spot with what its folder is.
+priv fn fg_seen(move spot: FgSpot) -> FgSpot needs { FgHost } {
+    let place: Option<FgPlace> = match fg_place(spot.root) { .Ok(p) => .Some(p), .Err(_) => .None }
+    FgSpot { place, ..spot }
+}
 
 /// Where a page for a pane opens: the checkout that `folder`, the shell's, is in, or `folder` itself outside git. A program that
 /// works in another worktree of the repository wins, since an agent that moved to one leaves its shell behind. `programs` are the
@@ -519,7 +581,7 @@ priv fn fg_start(folder: str, programs: [str]) -> Result<FgSpot, str> needs { Fg
         }
     }
     let why: str = fg_refusal(spot.root)
-    if why.is_empty() { .Ok(FgSpot { root: fg_real(spot.root).1, ..spot }) } else { .Err(why) }
+    if why.is_empty() { .Ok(fg_seen(FgSpot { root: fg_real(spot.root).1, ..spot })) } else { .Err(why) }
 }
 
 priv fn fg_is_top(folder: str) -> bool needs { FgSys } { fg_real("${folder}/.git").0 != NV_IN_NOTHING }
@@ -530,7 +592,7 @@ priv fn fg_moved(top: str, programs: [str]) -> Option<(str, str)> needs { FgHost
     let .Ok(said) = fg_git(top, [], ["worktree", "list", "--porcelain"]) else { return .None }
     if said.code != 0u64 { return .None }
     let others: Vec<str> = Vec.new<str>()
-    for path in fg_worktrees(fg_text(said.out.view_of())) { let real: str = fg_real(path).1; if !real.is_empty() && real != "/" && real != top { others.push(real) } }
+    for t in fg_records(fg_text(said.out.view_of())) { let real: str = if t.main { "" } else { fg_real(t.path).1 }; if !real.is_empty() && real != "/" && real != top { others.push(real) } }
     for p in programs {
         let (at, best): (str, str) = (fg_real(p).1, "")
         for tree in others { if (at == tree || ft_in(at, tree)) && tree.len() > best.len() { best = tree.clone() } }
@@ -543,17 +605,18 @@ priv fn fg_moved(top: str, programs: [str]) -> Option<(str, str)> needs { FgHost
     .None
 }
 
-/// The checkouts besides the main one, which comes first, that are there.
-priv fn fg_worktrees(text: str) -> Vec<str> {
-    let (out, main): (Vec<str>, bool) = (Vec.new<str>(), true)
+/// The checkouts in git's list, the main one first: none that is bare, or gone by what git says.
+priv fn fg_records(text: str) -> Vec<FgTree> {
+    let (out, main): (Vec<FgTree>, bool) = (Vec.new<FgTree>(), true)
     for record in text.split("\n\n") {
-        let (path, there): (str, bool) = ("", !main)
+        let (tree, there): (FgTree, bool) = (FgTree { path: "", main }, true)
         main = false
         for line in record.split("\n") {
-            if line.starts_with("worktree ") { path = line[9u64..].clone() }
+            if line.starts_with("worktree ") { tree.path = line[9u64..].clone() }
+            if line.starts_with("branch ") { tree.branch = if line.starts_with("branch refs/heads/") { line[18u64..].clone() } else { line[7u64..].clone() } }
             if line == "bare" || line == "prunable" || line.starts_with("prunable ") { there = false }
         }
-        if there && !path.is_empty() { out.push(path) }
+        if there && !tree.path.is_empty() { out.push(tree) }
     }
     out
 }
