@@ -914,7 +914,9 @@ error keeps those names for compatibility.
   variables named in `restore-envlist.conf` (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` without the file).
   A replay is refused with nothing changed when a shell holds the pane (the pane's own shell running a
   builtin or a loop included), when the program cannot be read (`sudo`, `top`), when its directory is
-  unavailable or when it is in `restore-denylist.conf`; pass `--command` then. An empty `--command`
+  unavailable or when it is in `restore-denylist.conf`; pass `--command` then. In fish and tcsh it is refused too, as is
+  another copy, for a pane that Duplicate as Companion made with variables of that list: the shell stays in front there
+  (`the pane's own line is in front, not its program`). An empty `--command`
   is an error, never a replay. The pane keeps its place, stable id and `AGTERM_*` environment and
   starts blank; nothing is typed. Works on a hidden split and in a background window, except that a split still
   hidden since a Live relaunch on the Mac running it answers `session not realized` until its surface exists. Reply after the new

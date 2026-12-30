@@ -597,8 +597,8 @@ values in its environment, and its line has only the names: `/bin/sh -c 'export 
 the history into another shell, that stops with an error. The values are not in `tree`, in replies or in errors, but in the state file as plain text, which only you can read, so name no
 variable that has a token. A program is not started again, rather than with another account, when its variables are over 4096
 bytes together or no UTF-8. macOS does not tell the variables of its
-own programs, such as `/usr/bin/vim` and the shell that runs a script, so these come back without them. A name that a shell
-has for itself, such as `UID`, is left out. Both files are read when the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
+own programs, such as `/usr/bin/vim` and the shell that runs a script, so these come back without them. Names that a shell
+or the loader uses itself, such as `UID`, `PATH` or those with `DYLD_` in front, are left out. Both files are read when the app starts. `restore.mode` picks what the next launch does: `live` as above, `rerun` keeps no shells and starts the programs
 again, `none` does neither.
 
 ## Sessions on other Macs
