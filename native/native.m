@@ -655,6 +655,11 @@ static const NSUInteger kMostAsked = 65536;
     if (why) emit(self, @"failed", @{ @"load" : number, @"error" : why });
     else emit(self, @"loaded", @{ @"load" : number });
 }
+/// The last load ends because the page went where it may not.
+- (void)barred:(NSString *)why {
+    [self end:@(self.load) why:why];
+    self.refused = YES;
+}
 /// Where the page is. One that may go to other sites counts as there once their document shows.
 - (NSURL *)at { return (self.flags & AgbBrowse) ? (self.shown ?: self.home) : self.web.URL; }
 - (void)report {
@@ -796,15 +801,13 @@ static const NSUInteger kMostAsked = 65536;
     BOOL astray = [self astray:a.request.URL];
     if (exposed || astray) ok = NO;
     BOOL asked = !ok && [self offer:a astray:astray];
-    if (astray && a.targetFrame && !frame && !asked) [self end:@(self.load) why:@"a page of another Mac cannot open this Mac's loopback"];
-    if (exposed && !frame && !asked) [self end:@(self.load) why:[NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host]];
+    if (astray && a.targetFrame && !frame && !asked) [self barred:@"a page of another Mac cannot open this Mac's loopback"];
+    if (exposed && !frame && !asked) [self barred:[NSString stringWithFormat:@"%@: plain http is only for this Mac and its network", a.request.URL.host]];
     // Sent elsewhere by a redirect or a script while it loads: that load fails, also when an earlier document is still on show.
     // One whose document goes on loading ends once more, as loaded.
     // Only the site is named: the rest can hold a login, and the reason goes to the Mac that the page is from.
-    if (!ok && !exposed && !astray && !asked && a.targetFrame && !frame && !self.ended && a.navigationType != WKNavigationTypeLinkActivated) {
-        [self end:@(self.load) why:[NSString stringWithFormat:@"the page may not go to %@", a.request.URL.host ?: a.request.URL.scheme]];
-        self.refused = YES;
-    }
+    if (!ok && !exposed && !astray && !asked && a.targetFrame && !frame && !self.ended && a.navigationType != WKNavigationTypeLinkActivated)
+        [self barred:[NSString stringWithFormat:@"the page may not go to %@", a.request.URL.host ?: a.request.URL.scheme]];
     done(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, p);
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r
