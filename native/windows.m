@@ -50,6 +50,7 @@ static void stand_in(void) {
 /// Ends a hidden instance whose state directory is taken away: the test that started it is over. It saves nothing, for
 /// another one may have the same place by now.
 void agb_end_with(const uint8_t *dir, size_t dir_len) {
+    AGB_POOL;
     static dispatch_source_t gone;
     if (gone || !agb_hidden()) return;
     int fd = open(str(dir, dir_len).fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
@@ -61,6 +62,7 @@ void agb_end_with(const uint8_t *dir, size_t dir_len) {
 }
 
 uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
+    AGB_POOL;
     stand_in();
     if (!g_windows) g_windows = [NSMapTable strongToWeakObjectsMapTable];
     NSString *want = str(title, title_len);
@@ -76,6 +78,7 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
 
 /// 1 when any part of the window can be seen, 0 when none, 2 for one that is not known. The first call begins to end the wait for events when that changes.
 uint64_t agb_window_seen(uint64_t win) {
+    AGB_POOL;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         agb_wait_hears(NSNotificationCenter.defaultCenter, NSWindowDidChangeOcclusionStateNotification, nil);
@@ -95,12 +98,14 @@ NSView *agb_shell_view(NSWindow *w) {
 }
 
 void agb_activate(void) {
+    AGB_POOL;
     [NSApp unhide:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
 
 /// x, y from the display's top left, width, height, display, zoomed, full screen, minimized.
 uint64_t agb_window_state(uint64_t win, int64_t *out, size_t cap) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w || cap < 8) return 0;
     NSArray<NSScreen *> *screens = NSScreen.screens;
@@ -119,6 +124,7 @@ uint64_t agb_window_state(uint64_t win, int64_t *out, size_t cap) {
 
 /// `display` below 0 keeps the window's own. Returns one of `NV_MOVE_*`.
 uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w) return NV_MOVE_NO_WINDOW;
     NSArray<NSScreen *> *screens = NSScreen.screens;
@@ -135,6 +141,7 @@ uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
 
 /// AppKit's own text for a window's frame. Nothing for a full-screen window, whose frame is the screen's.
 uint64_t agb_window_frame(uint64_t win) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     BOOL none = !w || (w.styleMask & NSWindowStyleMaskFullScreen);
     return agb_answer(none ? nil : [w.stringWithSavedFrame dataUsingEncoding:NSUTF8StringEncoding]);
@@ -143,6 +150,7 @@ uint64_t agb_window_frame(uint64_t win) {
 /// Puts a window where `agb_window_frame` found it. When that display is gone or changed AppKit picks the nearest
 /// place, which may have the title bar off the screen, so the limits of a move apply too.
 uint64_t agb_window_reframe(uint64_t win, const uint8_t *frame, size_t frame_len) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w || frame_len == 0) return 0;
     [w setFrameFromString:str(frame, frame_len)];
@@ -161,6 +169,7 @@ static void title_double(NSWindow *w) {
 
 /// `op` is one of `NV_WIN_*`.
 uint64_t agb_window_do(uint64_t win, uint64_t op) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w) return 0;
     switch (op) {
@@ -266,6 +275,7 @@ static const CGFloat kBarStrip = 3;
 
 /// `mode` is one of `NV_BAR_*`: that of a window with a toolbar, the lower one without, or that one with no buttons. 0 no such window.
 uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
+    AGB_POOL;
     static const char key;
     NSWindow *w = agb_window(win);
     if (!w) return 0;
@@ -302,6 +312,7 @@ uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
 
 /// `blur`: how much the desktop is blurred, below 0 for a window as the library made it. 0 no such window.
 uint64_t agb_window_blur(uint64_t win, int64_t blur) {
+    AGB_POOL;
     static const char key;
     NSWindow *w = agb_window(win);
     if (!w || w.windowNumber <= 0) return 0;
@@ -320,6 +331,7 @@ uint64_t agb_window_blur(uint64_t win, int64_t blur) {
 
 /// 1 when the user asked macOS for less transparency. The app asks at every turn, so it is read anew only on a change.
 uint64_t agb_reduced(void) {
+    AGB_POOL;
     static dispatch_once_t once;
     static BOOL reduced;
     dispatch_once(&once, ^{
@@ -350,6 +362,7 @@ static BOOL g_dark = YES;
 /// 1 while the system's appearance is dark: only the windows have an appearance of their own here, never the app. Asked at
 /// every turn, read anew on a change.
 uint64_t agb_dark(void) {
+    AGB_POOL;
     static dispatch_once_t once;
     static AgbLook *look;
     dispatch_once(&once, ^{
@@ -361,12 +374,14 @@ uint64_t agb_dark(void) {
 }
 
 void agb_dark_test(uint64_t want) {
+    AGB_POOL;
     NSApp.appearance = want ? [NSAppearance appearanceNamed:want == NV_DARK_LIGHT ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua] : nil;
 }
 
 /// The installed font families whose regular face has letters of one width, by name, one to a line. Reading the traits of
 /// a descriptor loads no font.
 uint64_t agb_fonts(void) {
+    AGB_POOL;
     static NSData *list;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -388,4 +403,7 @@ uint64_t agb_fonts(void) {
     return agb_answer(list);
 }
 
-uint64_t agb_still(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+uint64_t agb_still(void) {
+    AGB_POOL;
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}

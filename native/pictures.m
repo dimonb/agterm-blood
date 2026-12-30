@@ -43,6 +43,7 @@ static CGImageRef picture_of_text(NSString *text, NSColor *ink) CF_RETURNS_RETAI
 /// odd number of times in one, which leaves the middle and every edge where they were.
 uint64_t agb_picture_load(uint64_t kind, const uint8_t *source, size_t source_len, const uint8_t *color, size_t color_len,
                           uint64_t tile, uint64_t *out, size_t cap) {
+    AGB_POOL;
     agb_answer(nil);
     if (cap < 4) return 0;
     CGImageRef image = NULL;

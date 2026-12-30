@@ -79,6 +79,7 @@ static NSDictionary *dragged(NSPasteboard *board) {
 }
 
 uint64_t agb_drop_picture(void) {
+    AGB_POOL;
     uint64_t n = agb_answer(g_dropped);
     g_dropped = nil;
     return n;
@@ -175,6 +176,7 @@ static void watch_double_clicks(void) {
 }
 
 void agb_drops(uint64_t win, uint64_t host, uint64_t wake, const float *areas, size_t count) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w) return;
     NSView *view = agb_shell_view(w);
@@ -242,6 +244,7 @@ static NSPasteboard *g_board;
 static void drop_board(void) { [g_board releaseGlobally]; }
 
 void agb_own_clipboard(void) {
+    AGB_POOL;
     if (g_board) return;
     g_board = [NSPasteboard pasteboardWithUniqueName];
     atexit(drop_board);
@@ -250,6 +253,7 @@ void agb_own_clipboard(void) {
 }
 
 uint64_t agb_clip_test(const uint8_t *things, size_t things_len) {
+    AGB_POOL;
     agb_answer(nil);
     if (!g_board) return 0;
     if (things_len) {
@@ -260,6 +264,7 @@ uint64_t agb_clip_test(const uint8_t *things, size_t things_len) {
 }
 
 uint64_t agb_drop_test(uint64_t win, double x, double y, uint64_t hold, const uint8_t *things, size_t things_len) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     if (!w) return 0;
     NSView<NSDraggingDestination> *view = (id)agb_shell_view(w);

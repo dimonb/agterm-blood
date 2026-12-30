@@ -35,7 +35,10 @@ static size_t copy_out(NSData *data, uint8_t *out, size_t cap) {
 }
 
 /// Hands the answer over and returns its size. It is gone afterwards, also when it did not fit and nothing was copied.
-uint64_t agb_take(uint8_t *out, size_t cap) { return copy_out(agb_take_answer(), out, cap); }
+uint64_t agb_take(uint8_t *out, size_t cap) {
+    AGB_POOL;
+    return copy_out(agb_take_answer(), out, cap);
+}
 
 // MARK: - events
 
@@ -54,6 +57,7 @@ uint64_t agb_events(void) { return g_events.count; }
 
 /// Copies the oldest event out. Returns its size, 0 when there is none; one larger than `out` stays queued.
 size_t agb_event(uint8_t *out, size_t cap) {
+    AGB_POOL;
     NSData *e = g_events.firstObject;
     if (!e) return 0;
     size_t n = copy_out(e, out, cap);
@@ -97,9 +101,15 @@ void agb_term_wakes(void) {
 
 /// The last event taken from AppKit's queue. Kept, so that no later one gets its address.
 static NSEvent *g_taken;
-void agb_taken_mark(void) { g_taken = NSApp.currentEvent; }
+void agb_taken_mark(void) {
+    AGB_POOL;
+    g_taken = NSApp.currentEvent;
+}
 /// Whether an event was taken since `agb_taken_mark`. Polling one window takes the events of all.
-uint64_t agb_taken_more(void) { return NSApp.currentEvent != g_taken; }
+uint64_t agb_taken_more(void) {
+    AGB_POOL;
+    return NSApp.currentEvent != g_taken;
+}
 
 BOOL agb_spin(BOOL *done, NSTimeInterval seconds) {
     NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];

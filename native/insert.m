@@ -48,6 +48,7 @@ static NSString *ask_page(WKWebView *web, NSString *script, NSDictionary *args) 
 }
 
 uint64_t agb_window_key(uint64_t win) {
+    AGB_POOL;
     NSWindow *w = agb_window(win);
     return w && NSApp.keyWindow == w;
 }
