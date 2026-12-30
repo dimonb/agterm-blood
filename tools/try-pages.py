@@ -609,6 +609,11 @@ def a_diff_leaves_out_what_did_not_change(open):
     # A line with a note comes back, and never hides.
     p.ask("review.note", anchor={"path": "a.c", "side": "new", "lines": {"first": 30, "last": 30}}, text="here")
     same("around a note", p.js(STRIPS), [6, 16, 10])
+    # The line was not changed, so its row stands for the new side.
+    WHERE = "[...document.querySelectorAll('.agv-where')].map(e => e.textContent)"
+    p.ask("review.note", anchor={"path": "a.c", "side": "old", "lines": {"first": 30, "last": 30}}, text="there")
+    same("which side is meant", p.js(WHERE), ["old line 30", ""])
+    p.ask("review.note", anchor={"path": "a.c", "side": "old", "lines": {"first": 30, "last": 30}}, text="")
     p.spot(at_row("a.c 30"))
     p.click("s[data-own]")
     same("a strip that was opened", p.js(STRIPS), [16, 10])
@@ -638,6 +643,7 @@ def a_note_is_on_the_run_of_changed_lines(open):
     p.key("Shift+A")
     p.type("all")
     p.key("Meta+Enter")
+    same("marks beside all lines of a note", p.js("[...document.querySelectorAll('i[data-noted]')].map(e => e.dataset.l.trim() + e.className[0])"), ["5a", "6a", "12d"])
     same("the notes", places(p), [("a.c", None, None, None, "all"), ("a.c", "new", 5, 6, "one note"), ("a.c", "old", 12, 12, "a lineby key")])
 
 
@@ -656,6 +662,12 @@ def going_to_another_file_saves_the_open_note(open):
     same("the list", [t.split() for t in p.text(".agv-row")], [["M", "a.c", "1"], ["M", "b.c"]])
     p.click(".agv-row")
     same("the picked file", p.js(FILE), "a.c")
+    # A note picked from the list takes the change along.
+    p.ask("review.note", anchor={"path": "b.c", "side": "new", "lines": {"first": 8, "last": 8}}, text="far")
+    p.key("m")
+    p.click(".agv-row:nth-of-type(2)")
+    same("its file and change", (p.js(FILE), p.js("V.cur")), ("b.c", 2))
+    p.key("K")
     # Refused text stays, and so does the file.
     p.click(at_row("a.c 7"))
     p.js("document.querySelector('.agv-editor textarea').value = 'x'.repeat(70000)")
@@ -676,6 +688,9 @@ def cards_of_a_diff_stand_in_their_file(open):
     p.type("a.c 29")
     p.key("Enter")
     same("found in the other file", p.js(FILE), "a.c")
+    # A page that is loaded again asks Find before it knows where it was.
+    again = "(to => { V.go(to); D.file.el.hidden = true; V.cur = 0; D.start(true, to, 0)(); return D.files.filter(f => !f.el.hidden).map(f => f.path + ' ' + V.cur) })"
+    same("one file at a time, with its change", [p.js(f"{again}('{f}')") for f in ("a.c", "b.c")], [["a.c 1"], ["b.c 2"]])
 
 
 def table(columns, rows):

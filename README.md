@@ -1327,7 +1327,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   other files do nothing.
 - On a Files page: what changed in a file, places to choose from, notes on the files, and a folder of a session of another Mac.
   The tree has a fixed width.
-- `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
+- Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
   `command` with arguments.
