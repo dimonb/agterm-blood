@@ -114,6 +114,23 @@ agterm commands with nothing behind them here are missing: `phone` `question` `s
 internal `paste`, `zmx present`, `session overlay run-job`, `page-serve` and `page-attach`, and `sidebar panel attach`,
 which hands a page of the sidebar to the iPhone app.
 
+What has a name can be asked for by it:
+
+    agbloodctl act toggle_split        # an action, as its key, its menu row or the palette does it
+    agbloodctl call session.page --args '{"html":"/tmp/report.html","follow":true}'
+
+`act --list` has every action name that `keymap.conf` takes, and those of the actions that only the palette has, such as
+`closeSplit`. The answer says that the action is accepted, and it is done right after that, on what is selected then. So an action
+that asks something holds nobody up. It is refused when the menu bar shows its row dimmed, when a dialog of the app or of macOS or a
+context menu is open, and while an edge or a row of the sidebar is dragged. An open list of the app, such as the palette, dims most
+rows too. Over nothing but such a list, the actions for the palettes and the lists of sessions and workspaces still put their own in
+its place, or close it, as their keys do. While a menu of the menu bar is open the
+app answers no command at all, and this one is done after it closes. On a host with `--serve` there is no `act`.
+
+`call` sends the command as it is, prints the JSON answer, a refusal too, and exits 1 for that one; `call --list` has the names. It
+refuses an argument that it does not know, a value of another type, and, for the twelve commands that close, delete, restart, reload,
+paste or submit something, each argument that the command would pass over. Neither `act` nor its `action.run` can be asked for by a page.
+
 | Area | Commands |
 |---|---|
 | Read | `version`, with the `commit` of the build and what is `installed` by now; `tree`, see below; `window.list` `events.read` |
@@ -132,7 +149,7 @@ which hands a page of the sidebar to the iPhone app.
 | Window | `window.new` `.select` `.go` `.close` `.delete` `.rename` `.resize` `.move` `.zoom` `.fullscreen` `.minimize` `sidebar` `sidebar.width` `.mode` `.expand` `.collapse` `.density` `.workspace-weight` `.flagged-layout` `.projection.set` `.projection.show` `.projection.delete` |
 | Shell holders | `zmx.list` `.screen` `.prune` `.kill` `.kill.pane` `restore.mode` `.capture` `.clear` |
 | Clipboard | `clipboard.set` with `text`; there is no command that reads the clipboard |
-| App | `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
+| App | `action.run` `quick` `quick.type` `.text` `font.inc` `.dec` `.reset` `theme.set` `.list` `config.reload` `keymap.reload` `.list` `.run` `hooks.reload` `.list` |
 
 `tree` names its fields as agterm does. What is worth knowing about them here:
 
@@ -1130,6 +1147,7 @@ remote window takes no folders, as its sessions run on the other Mac.
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
   `command` with arguments.
+- `agbloodctl call` calls no functions of a page, `PAGE_UUID:group.method`.
 - `agbloodctl` refuses `--op-id`, `--epoch`, `--expect-panes`, `--expect-scratch` and `--attach-pending`.
 - On Linux an é typed as one character does not find one written as e and an accent, and such an accent counts towards the
   length of the text of a HUD.
