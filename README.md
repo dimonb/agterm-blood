@@ -327,7 +327,7 @@ Settings ▸ Appearance, or `config.toml`:
 | Key | Values | |
 |---|---|---|
 | `theme` | a name, `light:NAME,dark:NAME`, or `""` | One theme, or one for each appearance of the system: the terminals change with it. `""` is for the default colors, those of Blood Dark |
-| `cursor_shape` | `default`, `block`, `bar`, `underline` | The cursor until a program picks a shape of its own, and again after it takes that back. `default` is a block. `cursor_blink` says whether it blinks; while a program writes it stays |
+| `cursor_shape` | `default`, `block`, `bar`, `underline` | The cursor until a program picks a shape of its own, and again after it takes that back. `default` is a block. `cursor_blink` says whether it blinks |
 | `background_opacity` | `0.1` to `1.0` | How much of the desktop the terminal covers. The desktop itself shows only with `glass` or `background_blur` |
 | `glass` | `false`, `true` | "Translucent window": the glass of macOS behind the terminal |
 | `background_blur` | `0` to `100` | Shows the desktop blurred this much, in place of the glass. It needs a `background_opacity` below `1.0` or `glass`, and has no effect in full screen |
