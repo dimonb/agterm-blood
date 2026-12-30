@@ -1389,6 +1389,209 @@ def a_file_without_a_review(open):
     same("as it was written", (p.text("pre.agv > i")[1], p.text(".agv-count"), p.js("document.body.className")), ('ab,"x, y"', ["1 of 2"], "wrap"))
 
 
+TABLE = "id,name\n" + "".join(f'{n},"name, {n}"\n' for n in range(2, 201))
+RECORDS = "".join(json.dumps({"id": n, "of": [n]}) + "\n" for n in range(1, 101))
+UNDER = "[...document.querySelectorAll('pre.agv>.agv-item')].map(e => { const l = e.previousElementSibling, i = [...document.querySelectorAll('pre.agv>i')].indexOf(l) + 1; return [i, Math.round(e.getBoundingClientRect().top) >= Math.round(l.getBoundingClientRect().bottom)] })"
+ROWS = "[...document.querySelectorAll('pre.agv>i')]"
+ROW = ROWS + ".indexOf(document.querySelector('pre.agv>i.agv-cur')) + 1"
+CLEAR = "(at => { const b = document.querySelector(at).getBoundingClientRect(); return b.top >= V.head.getBoundingClientRect().bottom && b.bottom <= innerHeight })"
+CUR = "('pre.agv>i.agv-cur')"
+
+
+@case
+def a_note_keeps_its_line_in_columns_and_as_written(open):
+    p = open(TABLE, "/try.csv")
+    same("it opens in columns", (p.text(line(3)), p.text(".agv-bar button[aria-pressed=true]:not([hidden])")), (["3    name, 3"], ["Wrap", "Columns"]))
+    p.click(line(3))
+    p.type("in columns")
+    p.key("Meta+Enter")
+    same("the note", (p.notes(), p.js(UNDER)), ({3: "in columns"}, [[3, True]]))
+    p.key("e")
+    same("as written", (p.text(line(3)), p.notes(), p.js(UNDER)), (['3,"name, 3"'], {3: "in columns"}, [[3, True]]))
+    p.click(line(5))
+    p.type("as wri")
+    # The button changes the form under the open note, which goes on.
+    p.click(".agv-bar button[title^='Line up']")
+    p.type("tten")
+    same("while it is open", (p.text(line(5)), p.editor(), p.js(UNDER)), (["5    name, 5"], ["as written", True], [[3, True], [5, True]]))
+    p.key("Meta+Enter")
+    same("both", p.notes(), {3: "in columns", 5: "as written"})
+    p.note(200, "the last")
+    p.note(1, "the first")
+    same("by a command", p.js(UNDER), [[1, True], [3, True], [5, True], [200, True]])
+
+
+@case
+def a_note_stands_under_the_whole_record(open):
+    p = open(RECORDS, "/try.jsonl", cards=[{"kind": "remark", "text": "Why?", "lines": "4"}])
+    same("it opens as written", (p.text(line(2)), p.js(UNDER)), (['{"id": 2, "of": [2]}'], [[4, True]]))
+    p.key("e")
+    same("a record laid out", (p.js(f"document.querySelector('{line(2)}').textContent"), p.js(UNDER)), ('{\n  "id": 2,\n  "of": [\n    2\n  ]\n}', [[4, True]]))
+    # A click on any of its rows is on the record.
+    x, y = p.spot(line(2))
+    low = p.js(f"document.querySelector('{line(2)}').getBoundingClientRect().bottom - 5")
+    p.tab.mouse.click(x, low)
+    p.settle()
+    p.type("two")
+    p.key("Meta+Enter")
+    same("its note", (p.notes(), p.js(UNDER)), ({2: "two"}, [[2, True], [4, True]]))
+    p.key("e")
+    same("as written again", (p.text(line(2)), p.js(UNDER)), (['{"id": 2, "of": [2]}'], [[2, True], [4, True]]))
+    p.key("e")
+    p.js("scrollTo(0, 0)")
+    p.tab.mouse.move(5, 5)
+    p.settle()
+    p.key("Home", "j", "j")
+    same("the keys go from record to record", p.js(ROW), 3)
+    p.key("j", "j")
+    same("and into a card", p.js(CARD), "A1")
+
+
+@case
+def keys_go_under_the_first_row_of_a_table(open):
+    p = open(TABLE, "/try.csv")
+    p.js("scrollTo(0, 1000)")
+    p.settle()
+    same("the first row stays", (p.js("V.stuck()"), p.js("V.head.getBoundingClientRect().top")), (True, 30))
+    under = p.js(ROWS + ".findIndex((e, n) => n && e.getBoundingClientRect().bottom > V.head.getBoundingClientRect().bottom) + 1")
+    p.key("j")
+    first = p.js(ROW)
+    same("the first row in view", (first, first > 40, p.js(CLEAR + CUR)), (under, True, True))
+    p.key("k", "k", "k")
+    same("up", (p.js(ROW), p.js(CLEAR + CUR)), (first - 3, True))
+    p.did()
+    p.click("pre.agv>i.agv-head")
+    same("a click on the header while it stays", (p.did(), p.editor(), p.js(ROW)), ([], None, first - 3))
+    p.key("PageDown")
+    assert p.js(ROW) > first, p.js(ROW)
+    p.key("Home")
+    same("the top", (p.js(ROW), p.js("scrollY")), (1, 0))
+    p.js("scrollTo(0, 1500)")
+    p.settle()
+    same("the header is not marked as the current line", p.js("getComputedStyle(V.head).background === (() => { const e = document.createElement('i'); e.className = 'agv-head'; V.head.after(e); const b = getComputedStyle(e).background; e.remove(); return b })()"), True)
+    p.js("scrollTo(0, 0)")
+    p.settle()
+    p.click("pre.agv>i.agv-head")
+    p.type("the names")
+    p.key("Meta+Enter")
+    same("a note on the first row", (p.notes(), p.js(UNDER)), ({1: "the names"}, [[1, True]]))
+    p.key("s")
+    same("a hidden note does not move the header", p.js("V.stuck()"), False)
+    p.key("s")
+    p.js("scrollTo(0, 1500)")
+    p.settle()
+    p.key("p")
+    same("back to that note", p.js(CLEAR + "('.agv-item')"), True)
+    # What the app refuses is said in a strip of its own, and the header stands under that.
+    p.note(100, "far")
+    p.key("n")
+    p.click(".agv-item.agv-cur")
+    p.tab.locator(".agv-editor textarea").evaluate("a => { a.setRangeText('é'.repeat(33000)); a.style.maxHeight = '80px' }")
+    p.type("!")
+    p.key("Meta+Enter")
+    same("the strip", (p.js("!R.problem.hidden"), p.js("V.head.getBoundingClientRect().top")), (True, 57))
+    p.key("Escape")
+    p.js("R.state({items: [], notes: 0, cards: 0, unanswered: 0, open: 0, ask: '', label: '', problem: 'No'})")
+    p.js("scrollTo(0, 1000)")
+    p.settle()
+    p.key("j", "k", "k", "k")
+    same("a row under the strip and the header", (p.js("!R.problem.hidden"), p.js(CLEAR + CUR)), (True, True))
+
+
+@case
+def a_high_first_row_is_not_cut(open):
+    names = ",".join(f"name{n}" + "x" * 50 for n in range(40)) + "\n"
+    p = open(names + "1,2\n" * 200, "/try.csv")
+    whole = "(e => e.scrollHeight <= e.clientHeight + 1 && e.getBoundingClientRect().height > innerHeight / 3)(document.querySelector('pre.agv>i'))"
+    same("it is whole, and goes with the page", (p.js(whole), p.js("V.head")), (True, None))
+    p.js("scrollTo(0, 600)")
+    p.settle()
+    p.key("w")
+    same("in one row it stays in view", (p.js("V.stuck()"), p.js("scrollY < 30")), (False, True))
+    p.js("scrollTo(0, 600)")
+    p.settle()
+    same("over the others", p.js("V.stuck()"), True)
+    p.key("w")
+    same("and wraps again", p.js("V.head"), None)
+
+
+@case
+def the_first_row_follows_the_size_of_the_window(open):
+    p = open(TABLE, "/try.csv")
+    size = p.tab.viewport_size
+    p.tab.set_viewport_size({"width": size["width"], "height": 48})
+    p.settle()
+    same("a low window", p.js("V.head"), None)
+    p.tab.set_viewport_size(size)
+    p.settle()
+    same("the window as it was", p.js("V.head === document.querySelector('pre.agv>i')"), True)
+
+
+@case
+def a_record_over_several_lines_stays_as_written(open):
+    p = open('id,comment,more\n1,"Hello, Anna,\nplease pay 1,500 now, not later"\n2,"a\n""b"", x","c,\nd",e\n3,"open, x\n44,"Smith, J",y\n5,"q"z,"w"\n', "/try.csv")
+    same("the rows", p.text("pre.agv > i"), ["id  comment   more", '1,"Hello, Anna,', 'please pay 1,500 now, not later"', '2,"a', '""b"", x","c,', 'd",e', '3   "open      x', "44  Smith, J  y", '5   "q"z      w'])
+    p.note(3, "why now?")
+    same("a note on a line of it", p.js(UNDER), [[3, True]])
+
+
+@case
+def a_table_keeps_its_rows_with_any_line_ends(open):
+    p = open('id,name\r\n1,Anna\r\n2,"B, b"\r\n3,"a\r\nb, c"\r\n4,d\re\r\n5,Gleb\r\n', "try.csv", page=File)
+    same("the rows", [t.rstrip("\n") for t in p.js(ROWS + ".map(e => e.textContent)")], ["id  name", "1   Anna", "2   B, b", '3,"a', 'b, c"', "4   d\ne", "5   Gleb"])
+
+
+@case
+def cells_are_read_and_lined_up_as_in_agterm(open):
+    p = open("# what this is and where it comes from\n" + "n" * 90 + ',a\n1,"say ""hi""",x\n22,b,y\n', "/try.csv")
+    same("the rows", p.text("pre.agv > i"), ["# what this is and where it comes from", "n" * 90 + "  a", '1   say "hi"  x', "22  b         y"])
+
+
+@case
+def a_column_is_at_most_80_wide(open):
+    p = open("n" * 80 + ",a\n" + "m" * 81 + ",b\nx,c\n", "/try.csv")
+    same("the rows", p.text("pre.agv > i"), ["n" * 80 + "  a", "m" * 81 + "  b", "x" + " " * 81 + "c"])
+
+
+@case
+def tabs_part_the_cells_of_a_tsv(open):
+    p = open('a\tb\n1,5\t"x\ty"\n', "/try.tsv")
+    same("the rows", p.js(ROWS + ".map(e => e.textContent)"), ["a    b", "1,5  x\ty"])
+
+
+@case
+def semicolons_part_the_cells_too(open):
+    p = open("a;b\n1,5;2\n", "/try.csv")
+    same("semicolons, with a comma for the decimals", p.text("pre.agv > i"), ["a    b", "1,5  2"])
+
+
+@case
+def a_laid_out_text_has_a_limit(open):
+    size = "document.querySelector('pre.agv').textContent.length"
+    wide = ",".join("n" * 60 for _ in range(1000)) + "\n" + ("," * 999 + "\n") * 1000 + "a,b\n"
+    p = open(wide, "/try.csv")
+    same("a wide table", (2**23 < p.js(size) <= 2**24, p.text(line(1001)), p.text(line(1002))), (True, ["," * 999], ["a" + " " * 61 + "b"]))
+
+
+@case
+def a_laid_out_record_has_a_limit(open):
+    deep = "[" * 100 + ",".join(["1"] * 30000) + "]" * 100 + "\n"
+    p = open(deep + '{"a":1}\n', "/try.jsonl")
+    p.key("e")
+    same("a deep record", (p.text(line(1)) == [deep[:-1]], p.js(f"document.querySelector('{line(2)}').textContent")), (True, '{\n  "a": 1\n}'))
+
+
+@case
+def the_cards_of_the_last_record_stay_in_view(open):
+    p = open(RECORDS, "/try.jsonl", cards=[{"kind": "remark", "text": "Why?\n\n" * 60, "lines": "100"}])
+    p.js("scrollTo(0, document.documentElement.scrollHeight)")
+    p.settle()
+    at = "document.querySelector('.agv-card').getBoundingClientRect().bottom"
+    was = p.js(at)
+    p.key("e")
+    same("where the card ends", (p.js("V.exp"), abs(p.js(at) - was) < 2), (True, True))
+
+
 CHANGE = "[...document.querySelectorAll('i[data-on]')].map(e => e.textContent)"
 
 
