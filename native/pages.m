@@ -72,6 +72,8 @@ static NSString *const kFilesScript = @"(()=>{const h=webkit.messageHandlers.agt
 @property(nonatomic, copy) BOOL (^onFiles)(NSPasteboard *board, BOOL drop, NSPoint at);
 /// Files dragged over the page are the page's own affair, as in a browser.
 @property(nonatomic) BOOL leavesDrops;
+/// Command-Return is the page's own key.
+@property(nonatomic) BOOL submits;
 @property(nonatomic) BOOL draggedIn;
 @property(nonatomic, strong) AgbMenuPaste *menuPaste;
 @property(nonatomic, weak) NSView *shell;
@@ -194,7 +196,9 @@ static __weak NSWindow *g_used;
     if (cancel && ![key isEqualToString:@"."])
         event = [NSEvent keyEventWithType:event.type location:event.locationInWindow modifierFlags:event.modifierFlags timestamp:event.timestamp
                              windowNumber:event.windowNumber context:nil characters:@"." charactersIgnoringModifiers:@"." isARepeat:NO keyCode:event.keyCode];
-    if ((mods & NSEventModifierFlagCommand) && !line && !edit && !cancel) {
+    BOOL submit = self.submits && (mods & ~(NSEventModifierFlagCapsLock | NSEventModifierFlagNumericPad)) == NSEventModifierFlagCommand &&
+        (code == NSCarriageReturnCharacter || code == NSEnterCharacter) && agb_holds_keys(self);
+    if ((mods & NSEventModifierFlagCommand) && !line && !edit && !cancel && !submit) {
         if (!agb_holds_keys(self)) return NO;
         if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
         // The library reads its keys before AppKit does, so one that comes back from a page is put in its queue.
@@ -716,6 +720,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
         p.web.quiet = (flags & NV_PANEL) != 0;
         p.web.leavesDrops = (flags & NV_DROPS) != 0;
+        p.web.submits = (flags & NV_REVIEW) != 0;
         if ((flags & NV_ACCEPT) && (flags & NV_SCRIPT)) p.web.onFiles = ^BOOL(NSPasteboard *board, BOOL drop, NSPoint at) { return [page takeFiles:board drop:drop at:at]; };
         p.web.cancels = (flags & (NV_ESC | NV_VIEWER)) != 0;
         p.web.onCancel = ^{
@@ -753,7 +758,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
                                                      : strip_button(p, @"link", @"Copy Link", @selector(linkTapped))];
             }
             if (!(flags & NV_ROW)) [views addObject:strip_button(p, @"eye.slash", @"Hide", @selector(hideTapped))];
-            [views addObject:strip_button(p, @"xmark", @"Close", @selector(closeTapped))];
+            if (!(flags & NV_REVIEW)) [views addObject:strip_button(p, @"xmark", @"Close", @selector(closeTapped))];
             NSStackView *row = [NSStackView stackViewWithViews:views];
             row.translatesAutoresizingMaskIntoConstraints = YES;
             row.edgeInsets = NSEdgeInsetsMake(0, 10, 0, 8);
