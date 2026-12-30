@@ -822,7 +822,15 @@ def the_mouse_between_blocks_leaves_the_keys(open):
     same("from a block with a note", p.text(".agv-item.agv-cur .agv-mine"), ["two"])
     p.key("n")
     same("and then", p.text(".agv-item.agv-cur .agv-mine"), ["all"])
+    # And back from the next block it is the nearest too, not the one at the end.
+    p.key("End", "a")
+    p.type("last")
+    p.key("Meta+Enter", "Home", "j", "j", "p")
+    same("back from the next block", p.text(".agv-item.agv-cur .agv-mine"), ["two"])
+    p.key("Home", "p")
+    same("around the end", p.text(".agv-item.agv-cur .agv-mine"), ["last"])
     # A script's note further up leaves the open one alone.
+    p.key("Home")
     press(p, "#p7")
     p.type("abc")
     p.key("ArrowLeft")
@@ -864,13 +872,13 @@ def cards_of_a_page_stand_where_they_can(open):
     p.key("Escape")
 
 
-def sections(open, before, after, steps):
-    """The heading in the bar after `]`, after so many steps down, after `]` again and at the end."""
+def sections(open, before, after, move):
+    """The heading in the bar after `]`, after `move`, after `]` again and at the end."""
     text = "".join(f"<h2 id=h{n}>H{n}</h2>\n" + "<p>text</p>\n" * 12 for n in range(1, 5))
-    p = drawn(open, before + text + after, head="<style>body{margin:0}</style>")
+    p = drawn(open, before + text + after, head="<style>body{margin:0}h2,p{font:16px/18px sans-serif;margin:16px 0}</style>")
     seen = []
-    for keys in [["]"], ["j"] * steps, ["]"], ["End"]]:
-        p.key(*keys)
+    for do in [lambda: p.key("]"), lambda: move(p), lambda: p.key("]"), lambda: p.key("End")]:
+        do()
         seen.append(p.text("button.agv-parts")[0].split("\n")[0])
     return seen
 
@@ -878,13 +886,24 @@ def sections(open, before, after, steps):
 @case
 def headings_of_a_page_that_scrolls_in_a_box(open):
     # By the steps down the page has left the first heading behind, and `]` goes on from there.
-    same("the headings", sections(open, "<main style='height:560px;overflow:auto'>", "</main>", 34), ["H1", "H2", "H3", "H3"])
+    same("the headings", sections(open, "<main style='height:560px;overflow:auto'>", "</main>", lambda p: p.key(*["j"] * 34)), ["H1", "H2", "H3", "H3"])
 
 
 @case
 def headings_of_a_page_under_a_bar(open):
-    # The page has moved by a line or two, and the first heading is under the bar.
-    same("the headings", sections(open, "<header style='position:fixed;top:0;left:0;right:0;height:60px;background:#eee'>bar</header><div style='padding-top:70px'>", "</div>", 16), ["H1", "H1", "H2", "H3"])
+    def move(p):
+        p.tab.mouse.move(400, 400)
+        p.tab.mouse.wheel(0, 30)
+        p.settle()
+        assert 7 < inside(p, "f.getElementById('h1').getBoundingClientRect().top") < 60, "the first heading is not under the bar"
+
+    same("the headings", sections(open, "<header style='position:fixed;top:0;left:0;right:0;height:60px;background:#eee'>bar</header><div style='padding-top:70px'>", "</div>", move), ["H1", "H1", "H2", "H3"])
+
+
+@case
+def headings_of_a_page_over_a_backdrop(open):
+    # What fills the page is no bar, and shows at the top of this one.
+    same("the headings", sections(open, "<div style='position:fixed;inset:0;background:#eee;z-index:-1'></div><div style='margin-top:70px'>", "</div>", lambda p: None), ["H1", "H1", "H2", "H3"])
 
 
 @case
@@ -932,22 +951,25 @@ BREAKS = """<a id=top href=http://out.test/top target=_top>top</a> <a id=blank h
 
 @case
 def a_page_cannot_break_out(open):
-    with socket.socket() as near:
-        near.bind(("127.0.0.1", 0))
-        near.listen(8)
-        near.settimeout(0.1)
+    with socket.socket() as near, socket.socket() as nested:
+        for s in (near, nested):
+            s.bind(("127.0.0.1", 0))
+            s.listen(8)
+            s.settimeout(0.1)
 
         def calls():
-            n = 0
-            with contextlib.suppress(TimeoutError):
-                while True:
-                    near.accept()[0].close()
-                    n += 1
-            return n
+            """Who was connected to: by the tags of the page, and by those of a frame in it."""
+            who = set()
+            for name, s in (("near", near), ("nested", nested)):
+                with contextlib.suppress(TimeoutError):
+                    while True:
+                        s.accept()[0].close()
+                        who.add(name)
+            return who
 
         # What a browser takes out of the `svg` has no mark of ours, and claims the numbers of all that follows.
         claims = "".join(f"<p class=claims data-agterm-anchor={n}>" for n in range(99))
-        text = f"<svg width=0 height=0><template></svg><div style='height:0;overflow:hidden'>{claims}</div></template></svg>" + BREAKS % (near.getsockname()[1:] * 3)
+        text = f"<svg width=0 height=0><template></svg><div style='height:0;overflow:hidden'>{claims}</div></template></svg>" + BREAKS % (near.getsockname()[1], near.getsockname()[1], nested.getsockname()[1])
         head = "<meta http-equiv=refresh content='0;url=http://out.test/refresh'><base href=http://out.test/ target=_top>"
         p, opened = drawn(open, text, head=head), []
         p.tab.on("dialog", lambda d: opened.append(d.message))
@@ -967,7 +989,7 @@ def a_page_cannot_break_out(open):
         p.tab.wait_for_timeout(1200)  # for the refresh
         # The pictures of WebKit's own media buttons are blobs, which no page makes without a script.
         out = [u for u in p.asked if u != "http://page.test/" and not u.startswith(("data:", "about:", "blob:"))]
-        same("what it asked for", (out, calls()), ([], 0))
+        same("what it asked for", (out, calls()), ([], set()))
         same("where the page is", (p.tab.url, p.js("window.broke ?? null"), opened, len(p.tab.context.pages)), ("http://page.test/", None, [], 1))
         same("what it told the app", {m for m in p.did() + [m["do"] for m in p.first]} - {"write", "undo", "key"}, set())
         same("the review", p.ask("review.show")["review"]["draft"], {"notes": [], "replies": {}, "revision": 0})
@@ -980,13 +1002,13 @@ def a_page_cannot_break_out(open):
         tab.route("**/*", lambda route: route.abort())
         tab.route("http://page.test/", lambda route: route.fulfill(body=text, content_type="text/html"))
         tab.goto("http://page.test/", wait_until="commit")
-        want, loud, near_by = {"fetch", "pic", "css", "import", "sheet", "frame", "object", "embed", "video"}, set(), 0
+        want, loud, near_by = {"fetch", "pic", "css", "import", "sheet", "frame", "object", "embed", "video"}, set(), set()
         for _ in range(100):
-            loud, near_by = {u.rsplit("/", 1)[1] for u in asked if "out.test" in u}, near_by + calls()
-            if loud >= want and near_by and tab.evaluate("window.broke && window.told"):
+            loud, near_by = {u.rsplit("/", 1)[1] for u in asked if "out.test" in u}, near_by | calls()
+            if loud >= want and len(near_by) == 2 and tab.evaluate("window.broke && window.told"):
                 break
             tab.wait_for_timeout(100)
-        assert loud >= want and near_by and tab.evaluate("window.broke && window.told"), (loud, near_by)
+        assert loud >= want and len(near_by) == 2 and tab.evaluate("window.broke && window.told"), (loud, near_by)
         tab.close()
 
 
