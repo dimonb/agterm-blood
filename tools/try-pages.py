@@ -355,7 +355,7 @@ def a_note_being_typed_moves_with_its_review(open):
     p.move("b")
     # The key is text while a note is open, and the button takes the review home with that.
     p.type("L")
-    p.tab.mouse.click(*p.spot(later))
+    p.click(later)
     p.goes()
     same("the note after Later", (p.editor(), p.notes()), (["half and more!L", True], {3: "half and more!L"}))
     same("Later at home", p.js(f"document.querySelector({json.dumps(later)}).hidden"), True)

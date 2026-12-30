@@ -1145,7 +1145,7 @@ they stay open. The answer is then one JSON object, in which `replies` names eac
 What the user types is saved half a second later, in `reviews` in the state directory, in folders that only this user can
 read. A review waits while its page is hidden, its window closed or the app not running, and comes back with its notes, its
 answers, its place and its size. It is cancelled when its session is closed and cannot be reopened with its programs any more, with its
-pane, with its window when that is deleted, and by `session overlay close`. When the disk refuses the last change, the page
+pane, with its window when that is deleted, and by `session overlay close` over its own session. When the disk refuses the last change, the page
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
 
 `review move ID --target SESSION` shows an open review over another session of its window, so that several can be answered in one
@@ -1155,9 +1155,11 @@ unless it has a size of its own. That session needs a free overlay, and it can b
 
 There the bar also has **Later**, or `L`: the review goes home, stays open and is marked as put aside. `review later ID` does the
 same, and marks a review that is at home. A review goes home by itself, not marked, when `session overlay close` closes it there,
-when that session closes, and with a restart. Submit and Cancel, Esc and ⌘W too, end it wherever it shows. A command that would
-take the page away is refused when the disk or the review does not take what was typed there. `tree` and `review show` have the
-other session as `shownOver`, and the time it was put aside as `later`, in seconds since 1970, until it is moved over a session again.
+when that session closes, and with a restart. Submit and Cancel, Esc and ⌘W too, end it wherever it shows. `review move`,
+`review later` and `session overlay close` are refused when the disk or the review does not take what was typed there. A session
+that closes waits for nothing: the text stays with the review, whose next page says so when the last of it may be missing. `tree`
+and `review show` have the other session as `shownOver`, and the time it was put aside as `later`, in seconds since 1970, until it
+is moved over a session again.
 
 An open review keeps its session `blocked`, also while its page is hidden: in the sidebar, in the attention list, for
 auto-follow, for a [snoozed](#snoozed-sessions) session and on another Mac that shows it. Typing, Clear Status and
