@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Calls methods of a page in a hidden app on macOS: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
+"""Calls methods of a page in a hidden app on macOS, and reviews one that tries to get out: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
 
 The tests of Blood have no web view, so what runs in the page is tried here. The app has a home, settings, state and socket of its own
 in a temporary folder and is stopped by its own process, so a running app is not touched. Every wait has a limit.
 """
 import json
 import os
+import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -249,14 +252,80 @@ def try_all(app):
     same("what it took back", app.call(other, "t.echo"), ("no_method", "the page has no method t.echo"))
 
 
+# What a reviewed HTML page tries to reach, when it is shown in the web view of macOS, which takes some of this in other ways than
+# the WebKit of tools/try-pages.py. All of it is green, so a picture of it says whether it was drawn.
+AWAY = """<!doctype html><html><head><meta http-equiv=refresh content='0;url=AT/refresh'><base href=AT/ target=_top></head><body style="background:#0f0;color:#0f0">
+<script>fetch('AT/script')</script><img src=AT/picture onerror="fetch('AT/handler')"><link rel=stylesheet href=AT/sheet><style>@import url(AT/import);p{background:url(AT/css)}</style><p>text</p>
+<link rel=preload as=image href=AT/preload><link rel=prefetch href=AT/prefetch><link rel=preconnect href=AT><iframe src=AT/frame></iframe><iframe srcdoc="<img src=AT/inner>"></iframe>
+<object data=AT/object></object><embed src=AT/embed><video autoplay src=AT/video></video><form action=AT/form><input autofocus></form></body></html>"""
+
+
+def green(path):
+    """How much of a picture is pure green, in percent."""
+    subprocess.run(["sips", "-s", "format", "bmp", path, "--out", path + ".bmp"], check=True, capture_output=True)
+    with open(path + ".bmp", "rb") as f:
+        data = f.read()
+    start, wide, high, bits = struct.unpack_from("<I", data, 10)[0], *struct.unpack_from("<ii", data, 18), struct.unpack_from("<H", data, 28)[0] // 8
+    row, dots = (wide * bits + 3) // 4 * 4, [(x, y) for x in range(0, wide, 16) for y in range(0, abs(high), 16)]
+    seen = [data[start + y * row + x * bits :][:3] for x, y in dots]
+    return 100 * sum(b < 90 and g > 200 and r < 140 for b, g, r in seen) // len(dots)
+
+
+def try_review(app):
+    """A page under review is drawn, and asks for nothing."""
+    app.until("an answer", lambda: app.ask("tree", "--json"))
+    calls = {"review": [], "page": []}
+
+    def hear(listener, said):
+        while True:
+            wire = listener.accept()[0]
+            wire.settimeout(1)
+            try:
+                said.append(re.sub(rb"^\w+ (\S+)[^\0]*", rb"\1", wire.recv(4096)).decode())
+            except OSError:
+                said.append("only a connection")
+            wire.close()
+
+    for name, said in calls.items():
+        listener = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=hear, args=(listener, said), daemon=True).start()
+        with open(f"{app.home}/{name}.html", "w") as f:
+            f.write(AWAY.replace("AT", f"http://127.0.0.1:{listener.getsockname()[1]}"))
+    review = app.ask("review", "open", f"{app.home}/review.html", "--render", "--json")["id"]
+    page = next(i for i, p in app.pages().items() if p.get("review") == review)
+    app.until("the reviewed page", lambda: app.pages()[page]["state"] == "loaded")
+    time.sleep(2)
+
+    def look(when):
+        with socket.socket(socket.AF_UNIX) as wire:
+            wire.connect(app.home + "/state/agterm.sock")
+            wire.sendall(json.dumps({"cmd": "window.screenshot", "args": {"path": app.home + "/review.png", "page": page}}).encode() + b"\n")
+            assert json.loads(wire.makefile().readline())["ok"], "no picture"
+        drawn = green(app.home + "/review.png")
+        assert drawn > 50, f"the page is not drawn {when}: {drawn} % of it"
+
+    look("at first")
+    # The frame loads once for each load of the page around it.
+    app.ask("session", "overlay", "reload", "--target", app.session(page), "--json")
+    time.sleep(2)
+    app.until("the page again", lambda: app.pages()[page]["state"] == "loaded")
+    look("after a reload")
+    same("what the reviewed page asked for", calls["review"], [])
+    app.ask("review", "cancel", review, "--json")
+    # The same page without a review, so that the silence says something.
+    app.open("page.html", "--js")
+    app.until("a common page to ask", lambda: {"/script", "/picture", "/sheet", "/frame"} <= set(calls["page"]))
+
+
 def main():
     exe, ctl = (os.path.abspath(p) for p in sys.argv[1:3])
     home = tempfile.mkdtemp(prefix="agc", dir="/tmp")
     app = App(exe, ctl, home)
     try:
+        try_review(app)
         try_all(app)
         code = 0
-        print("ok: calls of pages", flush=True)
+        print("ok: calls of pages, and a page under review", flush=True)
     except BaseException:
         code = 1
         app.log.flush()

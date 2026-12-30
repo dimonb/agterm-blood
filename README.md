@@ -1025,7 +1025,7 @@ LESS, HTML, XML and property lists, Lua, Perl, Visual Basic, WebAssembly text, D
 256 KB, one with a great many colored pieces, and one with colors of its own from a program.
 
 A character that changes the direction of the text around it, all that Unicode calls `Bidi_Control`, has a red mark with its number,
-`\u{202e}`, in the lines of text, diff, markdown and review pages, and turns nothing around: the line reads in the order of the file. Copying and
+`\u{202e}`, in the lines of text, diff, markdown and review pages (a reviewed HTML page looks as in a browser), and turns nothing around: the line reads in the order of the file. Copying and
 Find have the text of the file, without the mark. After 20,000 of them in a page a `\u{fffd}` sign stands for each. agterm shows
 them without a mark, and leaves most of them out of the columns of csv and tsv files.
 
@@ -1094,8 +1094,9 @@ variables of the shell do not count. So a file with a filter, as git-lfs has it,
 show changes that are none; the command says so then. What changed only inside a submodule is left out. A patch may have 32 MB with its whole files. A page takes 4 MB of
 it: above that it has only the changes, with three lines around each, and when these are more, the command asks for paths.
 
-In a narrow page the buttons at the right of the strip lose their words first, then those at the left, before the name of the open
-file is cut; its folder has the room that is left, and the tooltip has the whole path.
+In a narrow page the buttons at the right of the strip lose their words first, then those at the left, then the place
+among the changes goes, before the name of the open file is cut. Its folder has the room that is left. The tooltips have the whole path
+and the place.
 
 In a diff `J` and `K` go to the next and previous file, `]` and `[` through the changes of all of them, and Tab, `t` and `f` open
 the list of the files with their state (A, D, M or R) and the number of notes. `v` leaves out what did not change, but for three
@@ -1104,6 +1105,13 @@ line, writes one note on the whole run of added or removed lines, and `A` one on
 A note is on a side: `review note ID --path P --side old|new --lines N[-M] TEXT`, and the answer has it as `## P:N (-)`, `(+)`, or
 `( )` when not all of its lines are new. A card names `path`, and `side` when it has lines. A question stays open on purpose with
 a note on its own file.
+
+`review open FILE.html --render` shows an HTML file as the page it makes, not its source. A click writes a note on the element under
+the mouse, `j` and `k` go through the elements, and the notes and cards lie over the page beside theirs. Notes and cards name lines
+of the source, from the start tag of the element to its end: `review note ID --lines 12 TEXT` is for the innermost element there.
+The page need not be trusted. It is shown in a frame without scripts, forms and frames of its own, nothing is loaded for it, and none of
+its links lead anywhere, so only styles in the file and pictures, fonts and media embedded as `data:` show. If the network cannot be
+blocked, it is not shown at all, and the page says why. It has no Find.
 
 The review keeps a copy of the text and of its pictures, so a later change of the file moves no note. The file may have up
 to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the start; `w` turns that off.
@@ -1341,7 +1349,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: a folder or a rendered page to review, moving a review over
+- In a review: a folder to review, moving a review over
   another session, putting one aside for later, and a review over a session of another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
