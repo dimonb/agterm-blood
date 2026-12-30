@@ -547,6 +547,7 @@ when the app quits, crashes or is replaced, and the next start finds it again wi
 `scrollback_lines` says, however wide the window is, up to 1 GiB for a terminal. A holder packs old history a few seconds after it was written.
 A pane that was narrow when it got its history, and so has fewer lines, asks for all of it again half a second after it
 was made wider; if you are scrolled up, select text, search or run a full-screen program then, it waits until you are done.
+Pictures and prompt marks in the old history are gone then, as after a restart of the app.
 The app connects to these shells by itself after a start, a few at a time, so a session can be read and typed into
 before it was ever shown; one whose shell is gone starts a new one when it is shown, and is `not realized` until then.
 A `completed` status comes back too, if the shell it was reported from still runs; `active` and
