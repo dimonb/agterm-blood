@@ -221,7 +221,7 @@ static __weak NSWindow *g_used;
     else if ((event.keyCode == kVK_Tab || event.keyCode == kVK_Escape) && self.pressed != event.keyCode) return;
     if (self.cancels && event.isARepeat && event.keyCode == kVK_Escape) return;
     self.refused = NO;
-    // Nothing in such a page is typed into but Find, and Tab has no place to go in it.
+    // Only Find and the filter of a list are typed into in such a page, and Tab has no place to go from either.
     if (self.onTab && event.keyCode == kVK_Tab && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) {
         if (!event.isARepeat) self.onTab();
         return;

@@ -1481,7 +1481,7 @@ error keeps those names for compatibility.
   Files (`open_files`, no default key).
 - `session overlay open-file PATH [--pane left|right] [--target] [--window W]`
   - show a file of the folder page, or select a folder in it; PATH is relative to the folder shown. Returns the path in
-  `result.text` once the file shows. Refused `the overlay is not a folder page`, `no such file in the folder shown: PATH`,
+  `result.text` once the file shows. A page cannot send it. Refused `the overlay is not a folder page`, `no such file in the folder shown: PATH`,
   `the page was changed meanwhile` when the user picked something else first, and `the folder does not answer`.
 - `session overlay open --pdf FILE [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
   - show a `.pdf` file in macOS's PDF view, the page a user's ⌘-click on its path opens. The document runs no

@@ -17,6 +17,7 @@ priv const FV_CALL_NS: u64 = 20_000_000_000u64
 
 priv const FV_PICK: str = "Pick a file"
 priv const FV_NOT_HERE: str = "the overlay is not a folder page"
+priv const FV_OWN: str = "the files of a folder page are read by the page alone"
 priv const FV_CHANGED: str = "the page was changed meanwhile"
 /// Without git only what is in the open folders is known, so that no folder is read that the user did not open.
 priv const FV_SHALLOW: str = "only open folders are searched"
@@ -27,13 +28,26 @@ priv const FV_RULE: TfRule = TfRule { most: 1024u64 }
 @derive(Copy, Eq, Show)
 priv enum FvKeys { Tree, Filter, File }
 
-/// A file that a script opened and waits for, or, with no `conn`, one that a link led to, and the heading in it. `looked` counts the
-/// listings asked for it.
-priv struct FvCall { priv conn: u64, priv session: str, priv path: str, priv to: Option<str> = .None, priv until_ns: u64, priv looked: u64 = 0u64, priv found: bool = false }
+/// A file that a script opened and waits for, or, with no `conn`, one that a link led to, and the heading in it.
+priv struct FvCall {
+    priv conn: u64,
+    priv session: str,
+    priv path: str,
+    priv to: Option<str> = .None,
+    priv until_ns: u64,
+    /// How many listings were asked for it.
+    priv looked: u64 = 0u64,
+    /// The question whether it is in the folder, and that it is.
+    priv turn: u64 = 0u64,
+    priv inside: bool = false,
+    priv found: bool = false,
+}
 
 /// A page that opens once its folder was looked at.
 priv struct FvOpening {
     priv no: u64,
+    /// The folder as the caller named it, "" for the action.
+    priv named: str = "",
     /// The caller, 0 for the user.
     priv conn: u64,
     priv win_id: u64,
@@ -51,6 +65,7 @@ priv struct FvPage {
     /// The page by its number for the reader, and by the id of its cover.
     priv no: u64,
     priv id: str,
+    /// Where the folder really was when the page opened. The page itself has the path that it was given.
     priv root: str,
     /// The folder in the root to show open at first.
     priv inside: str = "",
@@ -180,7 +195,7 @@ priv fn fv_host(app: BtApp, win_id: u64) -> u64 {
 priv fn fv_open(mut app: BtApp, at: CaAt, slot: TrSlot, page: PgPage, args: std.json.DocNode, percent: u64, points: TrPoints, now_ns: u64) -> CaRes fails { CaNo } {
     ca_none(fv_barred(app, at.wi))?
     let o: FvOpening = FvOpening {
-        no: fh_number(mut app.agent.folders), conn: app.agent.asking, win_id: app.wins[at.wi].model.win_id,
+        no: fh_number(mut app.agent.folders), named: page.source.clone(), conn: app.agent.asking, win_id: app.wins[at.wi].model.win_id,
         session: app.wins[at.wi].model.tree.sessions[at.i].id.clone(), slot, follow: ca_bool(args, "follow"), percent, points, color: page.color.clone(),
         until_ns: now_ns + FH_WAIT_NS,
     }
@@ -188,9 +203,17 @@ priv fn fv_open(mut app: BtApp, at: CaAt, slot: TrSlot, page: PgPage, args: std.
     .Later
 }
 
-/// The action: the checkout that the pane in focus works in, or its folder outside git, over the session on screen.
-priv fn fv_open_here(mut app: BtApp, wi: u64, now_ns: u64) needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+/// The action: the checkout that the pane in focus works in, or its folder outside git, over the session on screen. An overlay
+/// that was hidden there comes back instead.
+priv fn fv_open_here(mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let win_id: u64 = app.wins[wi].model.win_id
+    if tr_active_session(app.wins[wi].model.tree, app.wins[wi].model.ws) is .Some(i) && tr_cover_of(app.wins[wi].model.tree.sessions[i], .Overlay) is .Some(k)
+        && app.wins[wi].model.tree.sessions[i].covers[k].hidden && !tr_overlay_held(app.wins[wi].model.tree.sessions[i]) {
+        bt_hide_cover(mut app.wins[wi].model, i, k, false)
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        bt_set_toast(mut app, win_id, "the session has an overlay already", now_ns)
+        return
+    }
     let why: str = fv_refused(mut app, wi, now_ns)
     if !why.is_empty() { bt_set_toast(mut app, win_id, "Files: ${why}", now_ns) }
 }
@@ -233,7 +256,7 @@ priv fn fv_opened(mut app: BtApp, no: u64, move got: Result<(str, str), str>, mu
         // As in agterm the user, who has opened something else since, is told nothing.
         if !taken.is_empty() { if o.conn != 0u64 { fv_unopened(mut app, o, taken, now_ns) }; return }
         let aside: Option<TrHud> = if o.slot is .Session { ec_yield(mut app.wins[wi].model.tree.sessions[i]) } else { .None }
-        let page: PgPage = fv_page(root, o.color)
+        let page: PgPage = fv_page(if o.named.is_empty() { root } else { o.named }, o.color)
         let res: CaRes = ca_answer(try pg_open(mut app, CaAt { wi, i }, o.slot, page, o.follow, o.percent, mux, now_ns, 0u64, o.points))
         if res is .Fail(why) {
             if aside is .Some(_) && i < app.wins[wi].model.tree.sessions.len() { app.wins[wi].model.tree.sessions[i].hud = aside.clone() }
@@ -242,7 +265,10 @@ priv fn fv_opened(mut app: BtApp, no: u64, move got: Result<(str, str), str>, mu
         }
         if tr_find_session(app.wins[wi].model.tree, o.session) is .Some(at) && tr_cover_in(app.wins[wi].model.tree.sessions[at], o.slot) is .Some(k) {
             let n: u64 = fv_made(mut app, wi, at, k, root)
-            app.wins[wi].model.files[n].inside = inside
+            fv_on(mut app, wi, n, |mut f| {
+                f.root = root.clone()
+                f.inside = inside.clone()
+            })
         }
         if o.conn != 0u64 { app.agent.remote.replies.push((o.conn, ca_line(res))) }
         app.news = true
@@ -282,7 +308,7 @@ priv fn fv_reload(mut app: BtApp, at: PgAt) needs { NvSys } {
 /// Puts a line in the place of the file.
 priv fn fv_note(mut app: BtApp, at: PgAt, text: str) needs { NvSys } {
     let .Some(p) = pg_get(app, at) else { return }
-    let next: PgPage = PgPage { kind: .Folder, look: VwState {}, load: p.load + 1u64, state: .Loaded, note: true, url: "", ..p }
+    let next: PgPage = PgPage { kind: .Folder, look: VwState { wrap: p.look.wrap }, trail: .None, load: p.load + 1u64, state: .Loaded, note: true, url: "", ..p }
     pg_say(next, text)
     pg_set(mut app, at, move next)
     pg_relabel(app, at)
@@ -298,8 +324,7 @@ priv fn fv_clear(mut app: BtApp, wi: u64, n: u64) needs { NvSys } {
         f.shown = ""
         f.mark = 0u64
         f.said = ""
-        f.coming = ""
-        f.due_ns = 0u64
+        fv_stay(mut f)
     })
     let .Some(at) = fv_at(app, wi, n) else { return }
     if pg_get(app, at) is .Some(p) { pg_set(mut app, at, PgPage { source: p.folder.clone(), ..p }) }
@@ -329,7 +354,8 @@ priv fn fv_show(mut app: BtApp, wi: u64, n: u64, path: str, move doc: FhDoc) nee
     let again: bool = app.wins[wi].model.files[n].shown == path && !p.note
     let next: PgPage = PgPage { kind: doc.kind, source: "${p.folder}/${path}", note: false, url: "", load: p.load + 1u64, state: .Loading(""), ..p.clone() }
     if !again {
-        next.look = vw_first(next, false)
+        // Wrapping stays as it was set.
+        next.look = VwState { wrap: p.look.wrap, ..vw_first(next, false) }
         // Where the viewer starts, see `vw_start`.
         next.trail = match std.mem.replace(mut app.wins[wi].model.files[n].heading, .None) {
             .Some(led) if led.0 == path => .Some(TlTrail { stops: [TlStop { path: next.source.clone(), to: .Some(led.1.clone()) }], at: 0u64 }),
@@ -352,10 +378,17 @@ priv fn fv_show(mut app: BtApp, wi: u64, n: u64, path: str, move doc: FhDoc) nee
 /// The file to be beside the tree: the selected one, or beside a selected folder the last one shown.
 priv fn fv_target(f: FvPage) -> str { if ft_on_file(f.tree) { f.tree.picked.clone() } else { f.shown.clone() } }
 
+/// No file is on its way any more: an answer that is still to come is of no use.
+priv fn fv_stay(mut f: FvPage) {
+    f.coming = ""
+    f.due_ns = 0u64
+    f.file_ns = 0u64
+}
+
 /// Sends for that file, `after_ns` from now, unless it shows or is on its way.
 priv fn fv_bring(mut f: FvPage, after_ns: u64, now_ns: u64) {
     let want: str = fv_target(f)
-    if want == f.shown { f.coming = ""; f.due_ns = 0u64; return }
+    if want == f.shown { fv_stay(mut f); return }
     if want == f.coming && f.due_ns == 0u64 { return }
     f.coming = want
     f.due_ns = now_ns + std.num.max(after_ns, 1u64)
@@ -436,6 +469,14 @@ priv fn fv_answer(mut app: BtApp, move got: FhAnswer, mux: view BtMux, now_ns: u
             fv_show(mut app, wi, n, path, move doc)
             app.wins[wi].model.dirty = true
         }
+        .Inside(is_in) => {
+            let .Some((wi, n)) = fv_numbered(app, page) else { return }
+            let .Some(c) = app.wins[wi].model.files[n].call.clone() else { return }
+            if c.turn != turn || c.found { return }
+            if !is_in { fv_reply(mut app, wi, n, .Fail(fv_missing(c.path))); return }
+            app.wins[wi].model.files[n].call = .Some(FvCall { inside: true, ..c })
+            fv_found(mut app, wi, n, now_ns)
+        }
     }
 }
 
@@ -446,6 +487,7 @@ priv fn fv_listed(mut app: BtApp, wi: u64, n: u64, move list: Result<FgListing, 
             app.wins[wi].model.files[n].trouble = why.clone()
             app.wins[wi].model.files[n].sum = 0u64
             app.wins[wi].model.files[n].place = .None
+            if app.wins[wi].model.files[n].call is .Some(c) && !c.found { fv_reply(mut app, wi, n, .Fail(why.clone())) }
             // Until there is a tree the page says it where the file would be.
             if !app.wins[wi].model.files[n].listed && fv_at(app, wi, n) is .Some(at) {
                 fv_note(mut app, at, why)
@@ -569,11 +611,11 @@ priv fn fv_filtered(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
     if text.is_empty() { app.wins[wi].model.files[n].reveal = true } else { fv_go(mut app, wi, n, FV_TYPED_NS, now_ns) }
 }
 
-/// Shows the whole tree again and gives it the keys.
+/// Shows the whole tree again, which gets the keys when its filter had them.
 priv fn fv_unfilter(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
     app.wins[wi].model.files[n].field.set("")
     fv_filtered(mut app, wi, n, now_ns)
-    fv_keep_keys(mut app, wi, n, .Tree)
+    if app.wins[wi].model.files[n].keys == .Filter { fv_keep_keys(mut app, wi, n, .Tree) }
 }
 
 priv fn fv_git(f: FvPage) -> bool { f.place is .Some(p) && p.git }
@@ -660,17 +702,24 @@ priv fn fv_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, ime_text:
         return true
     }
     let typed: str = if ev.kind == ui.engine.EV_COMMIT { ime_text.clone() } else if bt_is_typed(ev.b) { std.text.from_scalar(ev.b.to_u32()) } else { "" }
-    match typed {
+    // As in agterm "." goes by what is typed, and the letters by the key where the layout has no Latin ones.
+    if typed == "." { fv_flip_ignored(mut app, wi, n); return true }
+    let scalar: i32 = fv_scalar(typed)
+    match fv_letter(typed, mods.shift, if km_beyond_latin(scalar) { NvSys.typed_key(scalar.to_u64()) } else { 0u64 }) {
         "j" => fv_step(mut app, wi, n, 1i64, ev.mods & ui.engine.MOD_REPEAT != 0u32, now_ns),
         "k" => fv_step(mut app, wi, n, -1i64, ev.mods & ui.engine.MOD_REPEAT != 0u32, now_ns),
         "h" => fv_fold(mut app, wi, n, |mut t| ft_step_out(mut t), now_ns),
         "l" => fv_fold(mut app, wi, n, |mut t| ft_step_in(mut t), now_ns),
         "/" => fv_keep_keys(mut app, wi, n, .Filter),
-        "." => fv_flip_ignored(mut app, wi, n),
         _ => {}
     }
     true
 }
+
+priv fn fv_scalar(typed: str) -> i32 { for c in typed.chars() { return c.to_i32() } else { 0i32 } }
+
+/// The letter that a typed text stands for in the tree. `key` types it, as `ak_hotkey` has it.
+priv fn fv_letter(typed: str, shift: bool, key: u64) -> str { if shift { typed.clone() } else { ak_hotkey(typed, fv_scalar(typed), key) } }
 
 priv fn fv_field_event(mut app: BtApp, wi: u64, n: u64, ev: ui.engine.HostEvent, ime_text: str, held: bool, now_ns: u64) -> bool needs { BtHost } {
     let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
@@ -718,7 +767,7 @@ priv fn fv_action(mut app: BtApp, win_id: u64, action: BtAction, now_ns: u64) ->
     if !types && !(keys is .Tree(_)) { return false }
     let .Some(n) = fv_front(app.wins[wi].model) else { return false }
     match action {
-        .OpenFind => fv_keep_keys(mut app, wi, n, .Filter),
+        .OpenFind => if types { fv_unfilter(mut app, wi, n, now_ns) } else { fv_keep_keys(mut app, wi, n, .Filter) },
         // Nothing of the tree can be copied, and nothing goes to the terminal that holds the page's place.
         .Copy => if types { let _ = tf_copy(app.wins[wi].model.files[n].field, FV_RULE, mut app.wins[wi].sh) },
         .Paste => if types { let _ = fv_did(mut app, wi, n, tf_paste(mut app.wins[wi].model.files[n].field, FV_RULE, mut app.wins[wi].sh, now_ns), now_ns) },
@@ -806,6 +855,15 @@ priv fn fv_found(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys } {
         app.wins[wi].model.files[n].sum = 0u64
         return
     }
+    // One that leads out of the folder is refused, and the page stays as it is.
+    if !c.inside {
+        if c.turn != 0u64 { return }
+        let (turn, host): (u64, u64) = (fh_number(mut app.agent.folders), app.wins[wi].sh.host_handle())
+        app.wins[wi].model.files[n].call = .Some(FvCall { turn, ..c.clone() })
+        let f: view FvPage = app.wins[wi].model.files[n]
+        app.agent.folders.asks.push(FhAsk { page: f.no, turn, host, what: .Inside { root: f.root.clone(), path: c.path.clone() } })
+        return
+    }
     fv_on(mut app, wi, n, |mut f| {
         if c.looked > 1u64 { f.ignored = true }
         f.call = .Some(FvCall { found: true, ..c.clone() })
@@ -832,8 +890,7 @@ priv fn fv_call_step(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
 
 // ---- With time
 
-/// What is due for every page: called in each turn of the loop. Pages that are gone are let go here, and one whose session went to
-/// another window goes there too.
+/// What is due for every page: called in each turn of the loop. Pages that are gone are let go here.
 priv fn fv_tick(mut app: BtApp, now_ns: u64) needs { NvSys } {
     let i: u64 = 0u64
     while i < app.agent.folders.opening.len() {
@@ -848,15 +905,14 @@ priv fn fv_tick(mut app: BtApp, now_ns: u64) needs { NvSys } {
     }
 }
 
-/// The page of this tree is not in the window any more.
+/// The page of this tree is not there any more.
 priv fn fv_leave(mut app: BtApp, wi: u64, n: u64) {
-    let id: str = app.wins[wi].model.files[n].id.clone()
-    let to: Option<u64> = .None
-    for w in 0..app.wins.len() { if w != wi && app.wins[w].model.tree.sessions.any(|s| s.covers.any(|c| c.id == id)) { to = .Some(w) } }
-    if to is .None { fv_reply(mut app, wi, n, .Fail(FV_CHANGED.clone())) }
-    let .Some(f) = app.wins[wi].model.files.try_remove(n) else { return }
-    if to is .Some(w) { app.wins[w].model.files.push(move f); app.wins[w].model.dirty = true }
+    fv_reply(mut app, wi, n, .Fail(FV_CHANGED.clone()))
+    let _ = app.wins[wi].model.files.try_remove(n)
 }
+
+/// The window closes with its pages.
+priv fn fv_lose(mut app: BtApp, wi: u64) { while !app.wins[wi].model.files.is_empty() { fv_leave(mut app, wi, 0u64) } }
 
 /// Whether anybody can see the page.
 priv fn fv_in_sight(app: BtApp, wi: u64, n: u64) -> bool {
@@ -865,13 +921,18 @@ priv fn fv_in_sight(app: BtApp, wi: u64, n: u64) -> bool {
     pg_get(app, at) is .Some(p) && p.view != 0u64 && pg_look(app, at, p).shown
 }
 
+/// Since when the oldest question is out that nobody has answered, 0 for none.
+priv fn fv_since(f: FvPage) -> u64 {
+    if f.list_ns == 0u64 || f.file_ns == 0u64 { std.num.max(f.list_ns, f.file_ns) } else { std.num.min(f.list_ns, f.file_ns) }
+}
+
 priv fn fv_look(mut app: BtApp, wi: u64, n: u64, now_ns: u64) needs { NvSys } {
     let seen: bool = fv_in_sight(app, wi, n)
     let late: bool = false
     fv_on(mut app, wi, n, |mut f| {
         if seen && !f.seen { f.next_ns = 0u64 }
         f.seen = seen
-        let since: u64 = if f.list_ns != 0u64 { f.list_ns } else { f.file_ns }
+        let since: u64 = fv_since(f)
         if since != 0u64 && !f.silent && dm_elapsed_ns(since, now_ns) >= FH_WAIT_NS { f.silent = true; late = true }
     })
     if late { app.wins[wi].model.dirty = true }
@@ -902,7 +963,8 @@ priv fn fv_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
         for f in w.model.files {
             if f.call is .Some(c) { due = .Some(std.num.min(due ?? std.u64.MAX, c.until_ns)) }
             if !f.seen && f.call is .None { continue }
-            for at in [if f.list_ns == 0u64 { std.num.max(f.next_ns, 1u64) } else { 0u64 }, f.due_ns, if (f.list_ns != 0u64 || f.file_ns != 0u64) && !f.silent { std.num.min(if f.list_ns != 0u64 { f.list_ns } else { std.u64.MAX - FH_WAIT_NS }, if f.file_ns != 0u64 { f.file_ns } else { std.u64.MAX - FH_WAIT_NS }) + FH_WAIT_NS } else { 0u64 }] {
+            let since: u64 = fv_since(f)
+            for at in [if f.list_ns == 0u64 { std.num.max(f.next_ns, 1u64) } else { 0u64 }, f.due_ns, if since != 0u64 && !f.silent { since + FH_WAIT_NS } else { 0u64 }] {
                 if at != 0u64 { due = .Some(std.num.min(due ?? std.u64.MAX, at)) }
             }
         }
@@ -915,7 +977,7 @@ priv fn fv_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
 /// The page as the tree of the app shows it, with its `fileTree`.
 priv fn fv_seen(m: BtWinModel, id: str, p: PgPage) -> (PgPage, str) {
     match m.files.find_index(|f| f.id == id) {
-        .Some(n) => (PgPage { state: fv_state(m.files[n]), ..p.clone() }, fv_node(m.files[n])),
+        .Some(n) => (PgPage { state: fv_state(m.files[n]), ..p.clone() }, fv_node(m.files[n], p.folder)),
         .None => (PgPage { state: .Loading(""), ..p.clone() }, ca_texts([("root", p.folder.clone())])),
     }
 }
@@ -924,9 +986,9 @@ priv fn fv_seen(m: BtWinModel, id: str, p: PgPage) -> (PgPage, str) {
 priv fn fv_state(f: FvPage) -> PgState { if f.listed { .Loaded } else if f.trouble.is_empty() { .Loading("") } else { .Failed(f.trouble.clone()) } }
 
 /// `fileTree` of the page's node, as JSON.
-priv fn fv_node(f: FvPage) -> str {
+priv fn fv_node(f: FvPage, root: str) -> str {
     ca_object(|mut w| {
-        w.field_str("root", f.root)
+        w.field_str("root", root)
         if !f.tree.picked.is_empty() { w.field_str("path", f.tree.picked) }
         if ft_picked(f.tree) is .Some(row) { w.field_str("kind", ft_word(row.kind)) }
         if f.ignored { w.field_bool("ignored", true) }

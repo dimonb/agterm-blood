@@ -3,7 +3,8 @@
 /// `src/folder_hub.blood` and never on the main one, and nothing of the app is in reach.
 ///
 /// Neither the folder nor what git says of it is trusted. A repository's own config can name programs that git would run while
-/// it lists or compares: `fg_git` and `fg_filters` switch all of them off. And no path leaves `native/folder.c`, which opens
+/// it lists or compares: `fg_git` and `fg_filters` switch all of them off, but for a filter that somebody writes into the config
+/// between the two calls that name the filters and compare. Git has no option for that. And no path leaves `native/folder.c`, which opens
 /// nothing outside the folder.
 namespace bterm
 
@@ -21,6 +22,7 @@ priv const FG_GIT_BYTES: u64 = 67_108_864u64
 
 priv const FG_UNREAD: str = "the folder cannot be read"
 priv const FG_WIDE: str = "the folder must not be / or the home directory"
+priv const FG_DEEP: str = "more folders than can be shown"
 priv const FG_SLOW: str = "git did not answer in time"
 
 /// What a root is, looked up once for a page and again when it is reloaded.
@@ -31,7 +33,7 @@ priv struct FgPlace {
 }
 
 priv struct FgAsk {
-    /// The path as the page has it.
+    /// Where the folder really is.
     priv root: str,
     priv open: Vec<str> = Vec.new<str>(),
     priv ignored: bool = false,
@@ -59,11 +61,12 @@ priv struct FgSaid { priv code: u64, priv out: Vec<u8>, priv err: str }
 /// in time, or a longer one than any list of files that a page could show.
 ///
 /// Nothing that the folder's own config names is run: no watcher of files, no hook, no pager, no program for comparing (these
-/// are said with `diff`), and nothing is fetched where a clone has only a part. Git writes nothing either, not even its index.
+/// are said with `diff`), and nothing is fetched where a clone has only a part. Git writes nothing but its index, and that only as each `git diff`
+/// does: when files were touched and are what they were.
 priv fn fg_git(root: str, set: [str], args: [str]) -> Result<FgSaid, str> needs { FgHost } {
     let cmd: std.sys.Command = std.sys.command(fg_program())
     for a in ["-C", root.clone(), "--no-optional-locks", "--no-pager"] { cmd.args.push(a.clone()) }
-    for s in ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat", "protocol.allow=never", "submodule.recurse=false", "diff.orderFile=/dev/null", "log.showSignature=false"] {
+    for s in ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat", "submodule.recurse=false", "diff.orderFile=/dev/null", "log.showSignature=false"] {
         cmd.args.push("-c")
         cmd.args.push(s.clone())
     }
@@ -94,7 +97,8 @@ priv fn fg_env(all: [(str, str)]) -> Vec<str> {
         if name.is_empty() || name.starts_with("GIT_") || name == "LC_ALL" || name == "LANGUAGE" { continue }
         out.push("${name}=${value}")
     }
-    for own in ["LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0"] { out.push(own.clone()) }
+    // Nothing is fetched: a git too old for the first of the two obeys the second, to which no config can add.
+    for own in ["LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0"] { out.push(own.clone()) }
     out
 }
 
@@ -119,6 +123,8 @@ priv fn fg_why(said: FgSaid) -> str {
     "git failed"
 }
 
+priv fn fg_strict(bytes: [u8]) -> Option<str> { try { .Some(std.text.from_utf8_slice(bytes)?.clone()) } catch { std.Malformed { .. } => .None } }
+
 priv fn fg_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes).clone() }
 
 /// The texts that each end with a NUL.
@@ -140,13 +146,15 @@ priv fn fg_filters(root: str) -> Option<Vec<str>> needs { FgHost } {
     // 1 says that nothing matched.
     if said.code == 1u64 && said.out.is_empty() { return .Some(Vec.new<str>()) }
     if said.code != 0u64 { return .None }
+    // A name with other bytes in it would come out as another one, and the program stay on.
+    if fg_strict(said.out.view_of()) is .None { return .None }
     let fields: Vec<str> = fg_fields(said.out.view_of())
     if fields.len() % 2u64 != 0u64 { return .None }
     let off: Vec<str> = Vec.new<str>()
     for i in 0..fields.len() / 2u64 {
         let (scope, key): (str, str) = (fields[i * 2u64].clone(), fields[i * 2u64 + 1u64].clone())
         if scope == "system" || scope == "global" || scope == "command" { continue }
-        let name: str = if key.starts_with("filter.") { let end: u64 = key.rfind(".") ?? 0u64; if end <= 7u64 { continue }; key[7u64..end].clone() } else { "lfs" }
+        let name: str = if key.starts_with("filter.") { let end: u64 = key.rfind(".") ?? 0u64; if end < 7u64 { continue }; key[7u64..end].clone() } else { "lfs" }
         // `-c` takes what is before the first sign for the name.
         if name.contains("=") || name.contains("\n") { return .None }
         if !off.any(|n| n == name) { off.push(name) }
@@ -198,16 +206,18 @@ priv fn fg_checkout(folder: str) -> Result<Option<str>, str> needs { FgHost } {
 
 /// Reads the folder of a page.
 priv fn fg_list(ask: FgAsk) -> Result<FgListing, str> needs { FgHost } {
-    // Git would say so in words of its own.
-    if fg_real(ask.root).0 != NV_IN_FOLDER { return .Err(FG_UNREAD.clone()) }
+    // Git would say so in words of its own, or go where a link leads that stands in the folder's place by now.
+    let (kind, real): (u64, str) = fg_real(ask.root)
+    if kind != NV_IN_FOLDER || real != ask.root { return .Err(FG_UNREAD.clone()) }
     let place: FgPlace = match ask.place { .Some(p) => p.clone(), .None => match fg_place(ask.root) { .Ok(p) => p, .Err(why) => return .Err(why) } }
     let made: Result<(Vec<FtEntry>, str, Vec<str>), str> = if place.git { fg_listed(ask) } else { fg_plain(ask, place.note) }
     match move made {
         .Err(why) => .Err(why),
         .Ok((entries, base, notes)) => {
-            let note: str = std.text.join(notes, ", ")
-            let sum: u64 = fg_sum(entries.view_of(), "${base}\n${note}")
-            .Ok(FgListing { nodes: if sum == ask.known { .None } else { .Some(ft_nodes(move entries)) }, sum, place, base, note })
+            let sum: u64 = fg_sum(entries.view_of(), "${base}\n${std.text.join(notes, ", ")}")
+            let nodes: Option<FtNodes> = if sum == ask.known { .None } else { .Some(ft_nodes(move entries)) }
+            if nodes is .Some(made) && made.cut { notes.push(FG_DEEP.clone()) }
+            .Ok(FgListing { nodes, sum, place, base, note: std.text.join(notes, ", ") })
         }
     }
 }
@@ -461,7 +471,7 @@ priv fn fg_start(folder: str, programs: [str]) -> Result<(str, str), str> needs 
         }
     }
     let why: str = fg_refusal(root)
-    if why.is_empty() { .Ok((root, inside)) } else { .Err(why) }
+    if why.is_empty() { .Ok((fg_real(root).1, inside)) } else { .Err(why) }
 }
 
 priv fn fg_is_top(folder: str) -> bool needs { FgSys } { fg_real("${folder}/.git").0 != NV_IN_NOTHING }

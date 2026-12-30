@@ -57,18 +57,17 @@ static bool plain(const char *rel) {
     }
 }
 
-/// Where the folder `root` really is, in `real`. / is none: everything is in it.
-static bool real_root(const uint8_t *root, size_t len, char *given, char *real) {
-    if (!len || !text_of(root, len, given) || given[0] != '/' || !realpath(given, real) || !real[1]) return false;
-    size_t n = strlen(given);
-    while (n > 1 && given[n - 1] == '/') given[--n] = 0;
-    return true;
+/// The folder `root` in `real`, when it is where its path says: one that a link has taken the place of since the page opened, or
+/// one above it, is another folder. / is none: everything is in it.
+static bool real_root(const uint8_t *root, size_t len, char *real) {
+    char given[PATH_MAX];
+    return len > 1 && text_of(root, len, given) && given[0] == '/' && realpath(given, real) && !strcmp(given, real);
 }
 
 /// Where `rel` in the folder leads, as a path from the folder with no link left in it. Links are followed by hand, and one that
 /// leads out of the folder is not even looked at: a disk of another machine could be there. Without `last` the last name is
 /// taken as it is, a link too.
-static int lead(const char *given, const char *real, const char *rel, bool last, char *out) {
+static int lead(const char *real, const char *rel, bool last, char *out) {
     char at[PATH_MAX], rest[2 * PATH_MAX], next[2 * PATH_MAX], link[PATH_MAX];
     const size_t top = strlen(real);
     int links = 0;
@@ -112,10 +111,9 @@ static int lead(const char *given, const char *real, const char *rel, bool last,
                     link[got] = 0;
                     const char *to = link;
                     if (*link == '/') {
-                        // The folder can have been opened by a path with a link in it.
-                        bool own = within(link, given);
+                        bool own = within(link, real);
                         strcpy(at, own ? real : "");
-                        to = own ? link + strlen(given) : link;
+                        to = own ? link + top : link;
                     }
                     size_t a = strlen(to), b = strlen(rest);
                     if (a + b + 2 > sizeof rest) return NV_IN_NOTHING;
@@ -180,11 +178,11 @@ uint64_t agb_in_real(const uint8_t *path, size_t path_len, uint8_t *out, size_t 
 
 /// What is at `rel` in the folder `root`, a link as such. With `follow` 1 what the link leads to, and `mark` for a file.
 uint64_t agb_in_look(const uint8_t *root, size_t root_len, const uint8_t *rel, size_t rel_len, uint64_t follow, uint64_t *mark) {
-    char given[PATH_MAX], real[PATH_MAX], path[PATH_MAX], at[PATH_MAX];
+    char real[PATH_MAX], path[PATH_MAX], at[PATH_MAX];
     struct stat st;
     *mark = 0;
-    if (!real_root(root, root_len, given, real) || !text_of(rel, rel_len, path)) return NV_IN_NOTHING;
-    int why = lead(given, real, path, follow != 0, at);
+    if (!real_root(root, root_len, real) || !text_of(rel, rel_len, path)) return NV_IN_NOTHING;
+    int why = lead(real, path, follow != 0, at);
     if (why != NV_IN_FILE) return (uint64_t)why;
     if (strlen(real) + strlen(at) + 1 >= PATH_MAX) return NV_IN_NOTHING;
     size_t n = strlen(real);
@@ -201,11 +199,11 @@ uint64_t agb_in_look(const uint8_t *root, size_t root_len, const uint8_t *rel, s
 /// `mark` as in `agb_in_look`. `NV_IN_ROOM` when `out` is too short for it, and `NV_IN_LARGE` when it is longer than `most`.
 uint64_t agb_in_read(const uint8_t *root, size_t root_len, const uint8_t *rel, size_t rel_len, uint64_t most,
                      uint8_t *out, size_t cap, uint64_t *size, uint64_t *mark) {
-    char given[PATH_MAX], real[PATH_MAX], path[PATH_MAX], at[PATH_MAX];
+    char real[PATH_MAX], path[PATH_MAX], at[PATH_MAX];
     struct stat st;
     *size = *mark = 0;
-    if (!real_root(root, root_len, given, real) || !text_of(rel, rel_len, path)) return NV_IN_NOTHING;
-    int why = lead(given, real, path, true, at);
+    if (!real_root(root, root_len, real) || !text_of(rel, rel_len, path)) return NV_IN_NOTHING;
+    int why = lead(real, path, true, at);
     if (why != NV_IN_FILE) return (uint64_t)why;
     int fd = open_in(real, at, O_RDONLY);
     if (fd < 0) return errno == ENOENT ? NV_IN_NOTHING : NV_IN_UNREAD;
@@ -247,9 +245,9 @@ static char kind_of(int dir, const struct dirent *e) {
 /// fits is in `out`. After `most` names it stops, and `cut` is 1. `NV_IN_FOLDER` when it was read.
 uint64_t agb_in_list(const uint8_t *root, size_t root_len, const uint8_t *rel, size_t rel_len, uint64_t most,
                      uint8_t *out, size_t cap, uint64_t *size, uint64_t *cut) {
-    char given[PATH_MAX], real[PATH_MAX], path[PATH_MAX];
+    char real[PATH_MAX], path[PATH_MAX];
     *size = *cut = 0;
-    if (!real_root(root, root_len, given, real) || !text_of(rel, rel_len, path) || !plain(path)) return NV_IN_NOTHING;
+    if (!real_root(root, root_len, real) || !text_of(rel, rel_len, path) || !plain(path)) return NV_IN_NOTHING;
     int fd = open_in(real, path, O_RDONLY | O_DIRECTORY);
     DIR *dir = fd < 0 ? NULL : fdopendir(fd);
     if (!dir) {

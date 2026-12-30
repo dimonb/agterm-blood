@@ -1015,7 +1015,7 @@ folder where there is no git. `session overlay open --folder DIR` shows just DIR
 | ↑ ↓, `k` `j` | go through the rows; the file shows at once |
 | → ←, `l` `h` | open a folder, close it or go to the one it is in |
 | Return, Tab | to the file; Tab comes back |
-| `/`, ⌘F | filter by name |
+| `/`, ⌘F | filter by name; ⌘F again ends it |
 | `.` | show what git ignores, or hide it |
 | Esc | clear the filter, else close the page |
 
@@ -1024,7 +1024,7 @@ with one in it has a dot. They compare with the point where the branch left the 
 commit. Without git only the folders you opened are read, so the filter knows only those and says so.
 
 A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page of a
-web view cannot open a folder. A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the
+web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read. A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the
 window nor the quit; the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without
 the filters that the repository's own config names; those of your own config, such as git-lfs, stay. The list ends after 20,000 entries,
 or 100,000 files in a git repository, and the page says so.
@@ -1254,6 +1254,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
   other files do nothing.
 - On a Files page: what changed in a file, places to choose from, notes on the files, and a folder of a session of another Mac.
+  The tree has a fixed width.
 - `--diff` (a `.diff` or `.patch` file opens with `--text`). Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a
