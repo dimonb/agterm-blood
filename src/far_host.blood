@@ -1,0 +1,219 @@
+/// The connection to another Mac: whether it is up, trying again or refused, when it is tried, and who hears of it.
+namespace bterm
+
+priv struct RmHost {
+    priv host: str,
+    /// Names the watcher whose reports count; an older one is refused and ends itself.
+    priv watch: u64,
+    priv conn: TrConn = TrConn {},
+    /// The last report of the watcher came from the host.
+    priv heard: bool = false,
+    priv trying: RhTry = .No,
+    /// When its watcher last said anything, see `rh_silent`.
+    priv said_ns: Option<u64> = .None,
+    /// Another number each time the host answers after it did not, 0 before the first.
+    priv link: u64 = 0u64,
+    /// The run of its app, by its last listing.
+    priv run: str = "",
+    /// Its questions that this Mac is to show, see `offer_ask_here.blood`.
+    priv tasks: Vec<WoTask> = Vec.new<WoTask>(),
+    /// When the last of its overlays opened here, and how many in a row did not come up.
+    priv view_ns: u64 = 0u64,
+    priv view_fails: u64 = 0u64,
+    /// The connection of the helper that feeds the link, 0 while none waits, and what it was given last.
+    priv feed: u64 = 0u64,
+    priv fed: str = "",
+    /// The requests of pages that went there in this second.
+    priv pace: AyPace = AyPace {},
+    /// The sessions there that this Mac is the first to show, and those whose sounds are for another one.
+    priv presents: Vec<str> = Vec.new<str>(),
+    priv elsewhere: Vec<str> = Vec.new<str>(),
+    /// It has no windows, so a question it has for this Mac waits here for its place.
+    priv holds: bool = false,
+}
+
+/// The host's place among those with a link.
+priv fn rm_host(agent: BtAgent, host: str) -> Option<u64> { agent.remote.hosts.find_index(|h| h.host == host) }
+
+/// The answer to a watcher that is not the host's any more, which ends it.
+priv const RM_UNWATCHED: str = "not watched"
+
+/// Forgets a host. The feed that waits for its next line is told so: nobody else could, and its connection would stay for good.
+priv fn rm_drop_host(mut agent: BtAgent, k: u64) {
+    let feed: u64 = agent.remote.hosts[k].feed
+    if feed != 0u64 { agent.remote.replies.push((feed, ct_error_line(RM_UNWATCHED))) }
+    let _ = agent.remote.hosts.try_remove(k)
+}
+
+priv fn rh_link(agent: BtAgent, host: str) -> Option<TrLink> { match rm_host(agent, host) { .Some(h) => .Some(agent.remote.hosts[h].conn.link), .None => .None } }
+
+/// The next `rm_tick` starts a new watcher, and the old one ends at its next report.
+priv fn rh_forget_host(mut agent: BtAgent, host: str) { while rm_host(agent, host) is .Some(k) { rm_drop_host(mut agent, k) } }
+
+/// Gives the state of each host's connection to the rows and the windows attached from it: what they say is never another one.
+priv fn rh_share(mut app: BtApp) {
+    for h in 0..app.agent.remote.hosts.len() {
+        let host: str = app.agent.remote.hosts[h].host.clone()
+        let now: TrConn = TrConn { quiet: rh_quiet(app, host), ..app.agent.remote.hosts[h].conn.clone() }
+        for w in mut app.wins {
+            if !(w.model.tree.mirror is .Some(m) && m.host == host) || w.model.tree.conn == now { continue }
+            w.model.tree.conn = now.clone()
+            w.model.dirty = true
+            tr_touch(mut w.model.tree)
+        }
+        for at in rm_rows(app, host, .None) {
+            if app.wins[at.0].model.tree.sessions[at.1].far is .Some(f) && f.conn == now { continue }
+            rm_know(mut app.wins[at.0].model.tree.sessions[at.1], |mut far| { far.conn = now.clone() })
+            app.wins[at.0].model.dirty = true
+            tr_touch(mut app.wins[at.0].model.tree)
+        }
+    }
+}
+
+/// What is wrong with a row's connection, "" when nothing is.
+priv fn rh_notice(s: TrSession) -> str {
+    let .Some(f) = s.far else { return "" }
+    match f.conn.link {
+        .Connected => "",
+        .Connecting => "Connecting to ${f.host}",
+        .Failed => "Connection lost, retrying: ${f.conn.why}",
+        .Paused => "SSH agent refused; Retry Connection tries again",
+    }
+}
+
+/// The link as `tree` tells it, in agterm's words.
+priv fn rh_node(mut w: std.json.Writer, f: TrFar, presents: bool) {
+    w.key("presentation")
+    w.begin_object()
+    w.field_str("state", match f.conn.link { .Connecting => "connecting", .Connected => "connected", .Failed | .Paused => "failed" })
+    w.field_str("mode", if presents { "presenter" } else { "mirror" })
+    if !f.conn.why.is_empty() { w.field_str("error", f.conn.why) }
+    if f.conn.link == .Paused { w.field_bool("paused", true) }
+    w.end_object()
+}
+
+/// How long a watcher can take for one try: ssh connects, and the login waits for an answer. A longer one has ended
+/// without a word.
+priv const RH_TRY_NS: u64 = FR_LOGIN_NS + 60_000_000_000u64
+
+/// The watcher's try to connect that is under way, and since when. `Again`: the Mac woke or the user asked meanwhile, so the
+/// next one comes at once should this one fail.
+@derive(Copy, Eq, Show)
+priv enum RhTry { No, Since(u64), Again(u64) }
+
+priv fn rh_trying(h: RmHost, now_ns: u64) -> bool {
+    match h.trying { .No => false, .Since(at) | .Again(at) => now_ns.saturating_sub(at) < RH_TRY_NS }
+}
+
+/// Whether the try under way, if there is one, will be followed by the next at once.
+priv fn rh_again(mut h: RmHost, now_ns: u64) -> bool {
+    if !rh_trying(h, now_ns) { return false }
+    if h.trying is .Since(at) { h.trying = .Again(at) }
+    true
+}
+
+/// The longest silence of a watcher that lives. While the host reports, a line comes every ten seconds and the watcher gives up
+/// after four of them; an app that is slow to take one holds the next one up. Else it may be in the middle of a login.
+priv const RH_QUIET_NS: u64 = FR_BEAT_NS * 4u64 + FR_REPLY_NS * 2u64
+
+/// A pause between two looks that says more of this app than of its watchers.
+priv const RH_STILL_NS: u64 = 30_000_000_000u64
+
+/// Whether the watcher must have ended without a word. One that the ssh agent refused did so on purpose.
+priv fn rh_silent(h: RmHost, now_ns: u64) -> bool {
+    let .Some(since) = h.said_ns else { return false }
+    h.conn.link != .Paused && dm_elapsed_ns(since, now_ns) >= (if h.conn.link == .Connected { RH_QUIET_NS } else { RH_TRY_NS })
+}
+
+/// Drops the hosts whose watcher is silent, and the next one starts at once. After a time in which the app itself did nothing,
+/// as when the Mac slept, every watcher gets its time anew.
+priv fn rh_silence(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    let still: bool = dm_elapsed_ns(app.agent.remote.looked_ns, now_ns) >= RH_STILL_NS
+    app.agent.remote.looked_ns = now_ns
+    let gone: Vec<(u64, str)> = Vec.new<(u64, str)>()
+    for k in 0..app.agent.remote.hosts.len() {
+        if still && app.agent.remote.hosts[k].said_ns is .Some(_) { app.agent.remote.hosts[k].said_ns = .Some(now_ns) }
+        if rh_silent(app.agent.remote.hosts[k], now_ns) { gone.push((app.agent.remote.hosts[k].watch, app.agent.remote.hosts[k].host.clone())) }
+    }
+    for (watch, host) in gone {
+        rh_lost(mut app, watch, FR_LATE, mux, now_ns)
+        rh_forget_host(mut app.agent, host)
+    }
+}
+
+/// What hangs on the link of a watcher that is gone without a word, or never came, ends as when it reports a lost one: the
+/// dialogs of that Mac, and what its rows and its window say.
+priv fn rh_lost(mut app: BtApp, watch: u64, why: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    rm_silent(mut app, false, watch, why, mux, now_ns)
+}
+
+/// The Mac woke or its network changed: every link that waits for its next try has it now, and the schedule starts over.
+/// One the ssh agent refused goes on waiting for the user.
+priv fn rh_wake(mut app: BtApp, now_ns: u64) {
+    let waits: Vec<str> = Vec.new<str>()
+    for i in 0..app.agent.remote.hosts.len() {
+        if app.agent.remote.hosts[i].conn.link != .Failed { continue }
+        // A try under way is not started twice: it may have a question of the ssh agent on the screen.
+        if !rh_again(mut app.agent.remote.hosts[i], now_ns) { waits.push(app.agent.remote.hosts[i].host.clone()) }
+    }
+    for host in waits { rh_forget_host(mut app.agent, host) }
+    rh_due_now(mut app, "")
+}
+
+/// Whether the ssh agent refused a request to `host` or the login of a pane from there. Until the user asks or the
+/// link is made anew, no word about a status or a badge may bring the agent's question back.
+priv fn rh_quiet(app: BtApp, host: str) -> bool {
+    if rm_host(app.agent, host) is .Some(h) && app.agent.remote.hosts[h].conn.quiet { return true }
+    for w in app.wins {
+        for p in w.model.panes { if p.far_refused && (rm_pane(w.model.tree, p.id) is .Some((h, _))) && h == host { return true } }
+    }
+    false
+}
+
+/// The host is out of reach, or the user tries again: all its panes come back with it.
+priv fn rh_reset_refused(mut app: BtApp, host: str) {
+    for wi in 0..app.wins.len() {
+        for pi in 0..app.wins[wi].model.panes.len() {
+            if !app.wins[wi].model.panes[pi].far_refused { continue }
+            if rm_pane(app.wins[wi].model.tree, app.wins[wi].model.panes[pi].id) is .Some((h, _)) && h == host { app.wins[wi].model.panes[pi].far_refused = false }
+        }
+    }
+}
+
+/// The user tries again, or a login works: the quiet is over, and what the host was not told meanwhile can go to it.
+priv fn rh_rearm(mut app: BtApp, host: str) {
+    if rm_host(app.agent, host) is .Some(h) { app.agent.remote.hosts[h].conn.quiet = false }
+    rm_edit(mut app, host, .None, |mut far| {
+        far.typed_told = false
+        far.submit_told = false
+        far.cut_told = false
+        far.seen_told = 0u64
+        // Nor was it told of a split, which goes back to what the host has.
+        if far.conn.quiet { far.layout = "" }
+    })
+}
+
+/// A login works again, so the panes that were held back without one of their own can connect.
+priv fn rh_release(mut app: BtApp, host: str) {
+    for wi in 0..app.wins.len() {
+        for pi in 0..app.wins[wi].model.panes.len() {
+            if !app.wins[wi].model.panes[pi].far_refused || app.wins[wi].model.panes[pi].mux_id != 0u64 { continue }
+            if rm_pane(app.wins[wi].model.tree, app.wins[wi].model.panes[pi].id) is .Some((h, _)) && h == host { app.wins[wi].model.panes[pi].far_refused = false }
+        }
+    }
+}
+
+/// The user wants the connection to `host` now. As in agterm a login under way is not started twice: it may have a question on
+/// the screen. Should a repeated one fail, the next one comes at once.
+priv fn rh_try_now(mut app: BtApp, host: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    rh_reset_refused(mut app, host)
+    rh_due_now(mut app, host)
+    match rh_link(app.agent, host) {
+        .Some(.Connecting) => {}
+        .Some(.Connected) => rm_revive(mut app, host, true, mux, now_ns),
+        _ => {
+            if rm_host(app.agent, host) is .Some(k) && rh_again(mut app.agent.remote.hosts[k], now_ns) { return }
+            rh_forget_host(mut app.agent, host)
+        }
+    }
+}

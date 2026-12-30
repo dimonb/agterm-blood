@@ -16,7 +16,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - `python3 tools/same-answers.py <old build> <new build> [seed]` (~1 min) asks two built apps the same 3000 requests and compares the answers: run it after a change to commands that must not alter any; one run at a time, it opens many web views
 - Property tests use `pkg/verify`; `ctt_app` and `ctt_broken` in `src/control_tests.blood` give a whole app without processes and check that it is consistent
 - `make lint` fails on `master` too (~90 old findings): compare with the base commit, only new findings matter
-- New tests start from `src/kit_tests.blood`: `provide { TsApp }`, `ts_app`, `ts_split`, `ts_window`, `ts_attach` for a row of another Mac, `ts_end` checks the whole app at the end. A test that cannot run on this system says `std.r#test.skip("why")`, never `return`: skipped tests are counted
+- New tests start from `src/kit_tests.blood`: `provide { TsApp }`, `ts_app`, `ts_split`, `ts_window`, `ts_attach` for a row of another Mac, `ts_end` checks the whole app at the end. What a user or a script does is there too: `ts_run`, `ts_do`, `ts_key`, `ts_type`, `ts_click`. A test that cannot run on this system says `std.r#test.skip("why")`, never `return`: skipped tests are counted
 - Render tests: `cht_model()` + `cht_render_a11y(m)` in `src/chrome_tests.blood`; key and mouse tests: `bt_handle_overlay_event` in `src/main_tests.blood`
 
 ## See a change without touching the running app
@@ -28,6 +28,7 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 ## Gotchas
 - `src/chrome.blood` draws the window; the palette is in `src/palette_view.blood`, Settings in `src/settings_view.blood`, the confirm dialog in `src/confirm.blood`, what each sheet and popup is drawn on in `src/sheet.blood`, shared helpers in `src/draw.blood`, the model and messages in `src/win_model.blood`. The input of overlays is `bt_handle_overlay_event` in `src/input.blood`
 - Who has the keys, who gets typed text, what lies over a pane and why something may not open now: ask `src/front.blood`, and add no order of your own. `src/front_tests.blood` has the table of two things open at once; a new thing that takes keys gets its rows there
+- Everything about another Mac is in `src/far*.blood`, and what a session here lets one show in `src/offer*.blood`. The head of `src/far.blood` says which prefix stands for what
 - What lies over a window is `BtOverlay`, with all it needs in it. Put it there with `ov_open` and take it away with `ov_close` (`src/overlay.blood`), never by setting `overlay`: a script that waits for a picker is told there. What takes Return or Escape and comes up without the user is named in `fr_new` and asks `fr_early` first (`src/front.blood`)
 - What an action may do is its row in `ac_rule` (`src/actions.blood`): what may lie over the window while its menu row works, whether it opens a list, repeats, and what it changes. Whoever needs to know asks there and keeps no list of its own. An action that is a control request has its command and its word for `keymap.conf` in `ac_row`, any other its word in `KF_NAMED` (`src/conf.blood`)
 - A request that the app writes for itself is made by `rq` (`src/request.blood`), never as JSON by hand

@@ -1,673 +1,211 @@
-/// The small processes behind sessions attached from another Mac. They are this same binary.
+/// Sessions attached from another Mac that runs agterm-blood too. Each pane is `ssh -t HOST agterm-blood __attach NAME`, a window
+/// onto the shell holder there; closing it here ends nothing there. One watcher per host reports that host's sessions, from which
+/// names, statuses, contexts, badges and new splits are mirrored, and whose return after a lost connection brings the panes back.
 ///
-/// On the host, started by ssh: `__attach` shows a kept shell in ssh's terminal, and `__run` (`away.blood`) the program of
-/// an overlay. `__ctl` passes one request to the app there. `__follow` prints what the app offers whenever it changes, and
-/// passes on what it is told.
-/// On this Mac: `__fetch` runs one request over ssh and hands the answer to the app, `__watch` keeps a
-/// `__follow` running and connects again when it drops, and `__feed` writes to it what the app here has to say.
+/// All of it is in `far_*.blood`, and what a session here lets another Mac show in `offer*.blood`. The prefixes are older than the
+/// files, and some are in several of them:
+/// - `fr_` the helper processes on both Macs and what they say: `far_ssh`, `far_helpers`, `far_attach`. The `fr_` of
+///   `front.blood` is something else.
+/// - `rh_` the connection to a host, its panes, what was seen here, requests about a row: `far_host`, `far_panes`, `far_seen`, `far_asks`
+/// - `rm_` requests to a host, its listing and the rows made of it: here, `far_jobs`, `far_pick`, `far_listing`, `far_rows`
+/// - `ec_` how a row looks and how its split lies: `far_looks`, `far_split`, `far_rows`
+/// - `og_` what only the host can do to a session: `far_asks`
+/// - `mi_` remote windows: `far_window`
+/// - `mk_` the strips, and the actions without an answer: `far_marks`
+/// - `ff_`, `fl_`, `fp_`, `sp_` clicked files, links, pages, pasted files: `far_files`, `far_links`, `far_pages`, `far_paste`
+/// - `of_` what all offers have in common: `offers`
+/// - `wk_`, `wo_`, `wv_` questions and pickers: `offer_ask`, `offer_ask_here`, `offer_ask_page`
+/// - `aw_`, `ah_`, `ay_` overlays and their pages: `offer_run`, `offer_run_here`, `offer_page`
+///
+/// Here are the state, the `remote.*` commands and what is done in every turn of the app.
 namespace bterm
 
-priv const FR_POLL_MS: u64 = 1_000u64
-/// How often the host's state goes out unchanged, so a dead connection or a closed app shows.
-priv const FR_BEAT_NS: u64 = 10_000_000_000u64
-priv const FR_REPLY_NS: u64 = 20_000_000_000u64
-/// How long a login may wait for an answer, as for Touch ID. The same as sshd gives it.
-priv const FR_LOGIN_NS: u64 = 120_000_000_000u64
-
-/// How long an ssh that carries files may take: as long as any login, and a second for each megabyte.
-priv fn fr_time_ns(bytes: u64) -> u64 { FR_LOGIN_NS + (bytes / BU_MEGABYTE) * 1_000_000_000u64 }
-
-/// How long one request may take: the login, and then the app there. And how much longer the app here waits for a helper, which
-/// may have to stop its ssh first and to say so.
-priv const FR_FETCH_NS: u64 = FR_LOGIN_NS + 30_000_000_000u64
-priv const FR_SPARE_NS: u64 = 60_000_000_000u64
-
-/// Why nothing came of a helper, for all of them: `mk_unsent` tells by the first that the other Mac never got a request.
-priv const FR_NO_SSH: str = "cannot start ssh"
-priv const FR_LATE: str = "no answer"
-
-/// Why no helper can start for `host`, "" when one can.
-priv fn fr_why_not(agent: BtAgent, host: str) -> str {
-    if !fr_host_ok(host) { "invalid host: ${host}" } else if agent.jobs.exe.is_empty() { "remote sessions are not available" } else { "" }
+priv struct RmState {
+    priv next: u64,
+    priv jobs: Vec<RmJob>,
+    priv hosts: Vec<RmHost>,
+    /// Answers for connections whose request finished later.
+    priv replies: Vec<(u64, str)>,
+    /// Who asked for a remote window that is there but has no link yet: the connection, the window, and how long it waits.
+    priv opens: Vec<(u64, str, u64)> = Vec.new<(u64, str, u64)>(),
+    /// Names of what was detached, for the menu.
+    priv names: Vec<(str, str)> = Vec.new<(str, str)>(),
+    priv endings: Vec<RmEnding> = Vec.new<RmEnding>(),
+    /// The actions of other Macs' windows and what came of them, the last one at the end.
+    priv ops: Vec<(str, str)> = Vec.new<(str, str)>(),
+    /// The Macs that show sessions of this one, the questions they have, and what numbers their rows and leads.
+    priv viewers: Vec<WkViewer> = Vec.new<WkViewer>(),
+    priv work: Vec<WkItem> = Vec.new<WkItem>(),
+    priv turns: u64 = 0u64,
+    /// When `rh_silence` looked last.
+    priv looked_ns: u64 = 0u64,
+    /// The overlays here that other Macs show, and how those ended that have no exit code, by session and pane.
+    priv away: Vec<AwItem> = Vec.new<AwItem>(),
+    /// The pages here that a Mac could not show, by id, and the lead it had then.
+    priv barred: Map<str, u64> = Map.new<str, u64>(),
+    priv failed: Map<str, str> = Map.new<str, str>(),
+    /// The overlays of other Macs that this one is to show, see `offer_run_here.blood`. A new link to their host finds them here.
+    priv views: Vec<AhView> = Vec.new<AhView>(),
+    /// Which attached Mac the sound of a blocked session was for when it began to wait, "" for this one.
+    priv rung: Map<str, str> = Map.new<str, str>(),
+    /// When the user last heard that something of a host waits.
+    priv told: Map<str, u64> = Map.new<str, u64>(),
+    /// The window in front has closed, whether a page had the keyboard in it, and when a page last lost it in such a window.
+    priv front_gone: bool = false,
+    priv page_lost: bool = false,
+    priv lost_ns: u64 = 0u64,
 }
 
-/// Starts the helper `word` for `host`. It gets the socket of this app and `id`, by which it reports, and then `more`. Returns
-/// why it could not.
-priv fn fr_helper(agent: BtAgent, host: str, word: str, id: u64, more: [str]) -> str needs { std.sys.Env, std.sys.Process } {
-    let why: str = fr_why_not(agent, host)
-    if !why.is_empty() { return why }
-    let words: Vec<str> = [agent.jobs.exe.clone(), word.clone(), ct_socket_path(agent.state_dir), "${id}"]
-    for m in more { words.push(m.clone()) }
-    if kp_detach([], words.view_of(), "") { "" } else { FR_NO_SSH.clone() }
+priv fn rm_new() -> RmState {
+    RmState { next: 1u64, jobs: Vec.new<RmJob>(), hosts: Vec.new<RmHost>(), replies: Vec.new<(u64, str)>() }
 }
 
-/// `s` as one word of a shell command.
-priv fn fr_quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
-
-/// An ssh destination that can't be read as an option or split into words.
-priv fn fr_host_ok(host: str) -> bool {
-    if host.is_empty() || host.starts_with("-") { return false }
-    for i in 0..host.len() { if host.byte(i) <= 0x20u8 || host.byte(i) == 0x7Fu8 { return false } }
-    true
-}
-
-/// The command that runs this program on `host` with `words`. `AGTERM_BLOOD_SSH` replaces `ssh`. It never asks anything, also
-/// in a pane, as in agterm: the cover of a pane that connects again would hide the question (see `LeRole.Awaited`). The
-/// options do not reach the ssh that a jump host in `~/.ssh/config` needs, which would ask in the pane's terminal. So that
-/// one has to ask with the program in the app's own `SSH_ASKPASS`, and fails without one. Only its word that a security key
-/// waits for a touch still goes to the terminal.
-priv fn fr_ssh(host: str, terminal: bool, words: [str]) -> str needs { std.sys.Env } {
-    // The app was agterm-blood.app once, and a host may still have that one.
-    let far: str = "PATH=\"$$HOME/.local/bin:$$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/AgtermBlood.app/Contents/MacOS:$$HOME/Applications/AgtermBlood.app/Contents/MacOS:/Applications/agterm-blood.app/Contents/MacOS:$$HOME/Applications/agterm-blood.app/Contents/MacOS\" exec agterm-blood"
-    for w in words { far.push(" ${fr_quote(w)}") }
-    // This goes to the user's own shell, which may be fish, so nothing is left for it to fill in.
-    let asks: str = fr_quote("SSH_ASKPASS=${std.sys.Env.var_non_empty("SSH_ASKPASS") ?? "false"}")
-    let (env, how): (str, str) = if terminal { ("env ${asks} SSH_ASKPASS_REQUIRE=force ", "-t") } else { ("", "-T") }
-    "exec ${env}${fr_ssh_words(how, "-o ConnectTimeout=10", host)} ${fr_quote(far)}"
-}
-
-/// The start of every ssh command here, up to its host. `more` is what this one needs besides.
-priv fn fr_ssh_words(how: str, more: str, host: str) -> str needs { std.sys.Env } {
-    let ssh: str = std.sys.Env.var_non_empty("AGTERM_BLOOD_SSH") ?? "ssh"
-    "${fr_quote(ssh)} ${how} -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 ${more} -- ${fr_quote(host)}"
-}
-
-priv fn fr_state_dir() -> str needs { std.sys.Env } { ct_state_dir(std.sys.Env.var("HOME") ?? "") }
-
-/// Where the next line of a connection's buffer begins, and how far its end was looked for already: a long line comes in many
-/// pieces.
-@derive(Copy)
-priv struct FrAt { priv from: u64 = 0u64, priv seen: u64 = 0u64 }
-
-/// The next whole line of `rx`, as its two ends without the line break.
-priv fn fr_line_at(rx: [u8], mut at: FrAt) -> Option<(u64, u64)> {
-    let (from, end): (u64, u64) = (at.from, std.bytes.find_byte(rx, at.seen, rx.len(), 0x0Au8))
-    at.seen = end
-    if end == rx.len() { return .None }
-    at = FrAt { from: end + 1u64, seen: end + 1u64 }
-    .Some((from, end))
-}
-
-/// Takes the next whole line out of `rx`. Without one, only the start of a line is left there.
-priv fn fr_line(mut rx: std.bytes.Bytes, mut at: FrAt) -> Option<str> {
-    if fr_line_at(rx.view_of(), mut at) is .Some((from, end)) { return .Some(std.text.from_utf8_lossy(rx.view_of()[from..end])) }
-    if at.from > 0u64 {
-        let rem: u64 = rx.len() - at.from
-        rx.copy_within(0u64, at.from, rem)
-        rx.truncate(rem)
-        at = FrAt { seen: rem }
-    }
-    .None
-}
-
-/// Sends one request to the app at `path` and waits for its answer.
-priv fn fr_ask(path: str, line: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let .Some(fd) = kp_connect(path) else { return .None }
-    let wire: HdWire = hd_wire(move fd)
-    wire.tx.push_str("${line}\n")
-    let since: u64 = std.sys.Clock.now()
-    let (out, at): (Option<str>, FrAt) = (.None, FrAt {})
-    while out is .None && !wire.gone && dm_elapsed_ns(since, std.sys.Clock.now()) < FR_REPLY_NS {
-        hd_flush(mut wire)
-        if !hd_recv(mut wire) && !wire.gone { dm_sleep_backoff_ms(2u64) }
-        out = fr_line(mut wire.rx, mut at)
-    }
-    let HdWire { fd: open, .. } = move wire
-    std.os.close_quiet(move open)
-    out
-}
-
-priv fn fr_print(text: str) -> bool needs { std.os.Libc, std.sys.Clock } {
-    let all: std.bytes.Bytes = std.bytes.Bytes.new()
-    all.push_str(text)
-    fr_write(1i32, all.view_of())
-}
-
-priv fn fr_write(fd: i32, data: [u8]) -> bool needs { std.os.Libc, std.sys.Clock } {
-    let at: u64 = 0u64
-    while at < data.len() {
-        let sent: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, data[at..data.len()])
-        match sent {
-            .Ok(n) => { if n <= 0i64 { return false } else { at += n.to_u64() } }
-            .Err(e) => {
-                if e.code == std.os.EINTR { continue }
-                if e.code != std.os.EAGAIN { return false }
-                dm_sleep_backoff_ms(2u64)
-            }
+priv fn rm_command(
+    mut app: BtApp, cmd: str, target: Option<str>, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
+) -> CaRes needs { BtHost } fails { CaNo } {
+    let host: str = ca_str(args, "host") ?? ""
+    match cmd {
+        "remote.list" => {
+            if target is .Some(_) || ca_str(args, "window") is .Some(_) { fail .Why("remote.list takes no target or window") }
+            let own: str = bt_local_hostname()
+            return .Result(ca_object(|mut w| {
+                w.key("remotes")
+                w.begin_object()
+                w.key("entries")
+                w.begin_array()
+                for h in rm_hosts(app.agent) {
+                    w.begin_object()
+                    w.field_str("destination", h.0)
+                    w.field_str("label", h.1)
+                    if rm_is_self(h.0, own) { w.field_bool("self", true) }
+                    w.end_object()
+                }
+                w.end_array()
+                w.end_object()
+            }))
         }
-    }
-    true
-}
-
-/// `__ctl JSON`: one request to the app here, its answer on stdout.
-priv fn fr_ctl_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    if words.is_empty() { return 2u8 }
-    let path: str = ct_socket_path(fr_state_dir())
-    // A Linux host has no app to open by hand.
-    if std.os.target_os() == 0u8 {
-        match kp_connect(path) {
-            .Some(fd) => std.os.close_quiet(move fd),
-            .None => {
-                let exe: str = try { std.sys.Process.self_path()? } catch { _ => "" }
-                if !exe.is_empty() && kp_detach([], [exe, "--serve"], "") && kp_await(path) is .Some(fd) { std.os.close_quiet(move fd) }
-            }
+        "remote.forward" => return fl_report(mut app, args, mux, now_ns)?,
+        "remote.file" => return ff_command(app, target ?? "", args)?,
+        "remote.done" | "remote.state" => {
+            let had: Vec<(u64, PaneId)> = wv_all_paged(mut app, now_ns)
+            let said: Result<CaRes, CaNo> = try rm_report(mut app, cmd == "remote.done", args, mux, now_ns)
+            wv_rob(mut app, had.view_of(), now_ns)
+            return said?
         }
-    }
-    let line: str = fr_ask(path, words[0u64]) ?? ct_error_line("agterm-blood is not running on this host")
-    if fr_print("${fr_dated(line)}\n") { 0u8 } else { 1u8 }
-}
-
-/// An answer of the app with the time here, against which the other Mac reads the times in it. The app leaves it out:
-/// `__follow` could not tell a changed answer then.
-priv fn fr_dated(line: str) -> str needs { std.sys.Clock } {
-    let whole: str = line.trim().clone()
-    if !whole.starts_with("{\"") { return whole }
-    "{\"now\":${std.sys.Clock.now()},${whole[1u64..whole.len()]}"
-}
-
-/// The longest line of the other Mac that is read, and how often `__feed` writes one to show that the link lives.
-priv const FR_MAX_SAYS: u64 = 600_000u64
-priv const FR_PULSE_MS: i32 = 5_000i32
-
-/// Takes the whole lines out of what came from the other Mac. The last one that says something is the state there; `{}` is
-/// only a sign of life.
-priv fn fr_said(mut rx: std.bytes.Bytes, mut at: FrAt, mut says: str) {
-    while fr_line(mut rx, mut at) is .Some(line) { if line.trim().starts_with("{\"") { says = line.trim().clone() } }
-}
-
-/// `__follow`: a `zmx.tree` answer per line, and the way for what the other Mac says of itself, a line of JSON each time. It
-/// ends with stdout or stdin, or when nothing came for `WK_SILENT_NS`. The app here knows that Mac by the name made here.
-priv fn fr_follow_main() -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } {
-    let path: str = ct_socket_path(fr_state_dir())
-    let viewer: str = bt_fresh_id()
-    let last: str = ""
-    let told: u64 = 0u64
-    let says: str = ""
-    let (rx, at): (std.bytes.Bytes, FrAt) = (std.bytes.Bytes.new(), FrAt {})
-    let heard: u64 = std.sys.Clock.now()
-    let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
-    let open: bool = true
-    while open {
-        // Said again each time: the app may have been started anew.
-        let ask: str = if says.is_empty() { mn_request("zmx.tree", "", [("viewer", viewer.clone())]) } else { mn_request("zmx.tree", "", [("viewer", viewer.clone()), ("says", says.clone())]) }
-        let line: str = fr_ask(path, ask) ?? ct_error_line("agterm-blood is not running on this host")
-        let now: u64 = std.sys.Clock.now()
-        if line != last || dm_elapsed_ns(told, now) > FR_BEAT_NS {
-            if !fr_print("${fr_dated(line)}\n") { break }
-            last = line
-            told = now
+        "remote.clear" => return rh_clear(mut app, target ?? "", args)?,
+        "remote.feed" => return wo_feed(mut app, args)?,
+        "remote.page" => return ay_files(app, target ?? "", args)?,
+        "remote.run" => return aw_run(mut app, target ?? "", args, now_ns)?,
+        "zmx.tree" if host.is_empty() => {
+            if ca_str(args, "viewer") is .Some(viewer) { return wk_serve(mut app, viewer, args, mux, now_ns)? }
+            return .Result(rm_own_tree(mut app, rp_base(std.sys.Env.var("SHELL") ?? "")))
         }
-        if NvSys.wait_two(-1i32, 0u64, FR_POLL_MS.to_i32()) & 1u64 == 0u64 {
-            if dm_elapsed_ns(heard, std.sys.Clock.now()) >= WK_SILENT_NS { open = false }
-            continue
-        }
-        let got: Result<i64, std.os.Errno> = try std.os.Libc.read(0i32, mut std.buf.slice_u8_mut(mut chunk, 0u64, HD_CHUNK))
-        match got {
-            .Ok(n) => { if n <= 0i64 { open = false } else { rx.push_bytes(std.buf.slice_u8(chunk, 0u64, n.to_u64())) } }
-            .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { open = false } }
-        }
-        heard = std.sys.Clock.now()
-        fr_said(mut rx, mut at, mut says)
-        if rx.len() > FR_MAX_SAYS { open = false }
-    }
-    let _ = fr_ask(path, rq("zmx.tree", .None, |mut w| { w.field_str("viewer", viewer); w.field_bool("gone", true) }))
-    0u8
-}
-
-/// The line for the host in an answer to `remote.feed`, "" for a refusal.
-priv fn fr_say(answer: str) -> str {
-    match try std.json.Doc.parse(answer) {
-        .Ok(doc) => if doc.root().get("result") is .Some(r) && r.get("say") is .Some(s) { s.encode() } else { "" },
-        .Err(_) => "",
-    }
-}
-
-/// `__feed SOCKET ID`: writes what the app has to say to the host of the watcher `ID`, a line each time. The app answers when
-/// there is something. Ends with the app, with the watcher, and with ssh, which reads this.
-priv fn fr_feed_main(words: [str]) -> u8 needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    if words.len() < 2u64 { return 2u8 }
-    let first: bool = true
-    loop {
-        let .Some(fd) = kp_connect(words[0u64]) else { return 0u8 }
-        let wire: HdWire = hd_wire(move fd)
-        let ask: str = if first { mn_request("remote.feed", "", [("id", words[1u64].clone()), ("first", "1")]) } else { mn_request("remote.feed", "", [("id", words[1u64].clone())]) }
-        wire.tx.push_str("${ask}\n")
-        let (answer, at): (Option<str>, FrAt) = (.None, FrAt {})
-        let read: bool = true
-        let told: u64 = std.sys.Clock.now()
-        while read && answer is .None && !wire.gone {
-            hd_flush(mut wire)
-            let ready: u64 = NvSys.wait_out(wire.raw, if hd_backlog(wire) > 0u64 { 20i32 } else { FR_PULSE_MS })
-            if ready & 1u64 != 0u64 { read = false }
-            if ready & 2u64 != 0u64 { let _ = hd_recv(mut wire) }
-            let now: u64 = std.sys.Clock.now()
-            if dm_elapsed_ns(told, now) >= FR_PULSE_MS.to_u64() * 1_000_000u64 {
-                told = now
-                if !fr_print("{}\n") { read = false }
-            }
-            answer = fr_line(mut wire.rx, mut at)
-        }
-        let HdWire { fd: open, .. } = move wire
-        std.os.close_quiet(move open)
-        let say: str = fr_say(answer ?? "")
-        if say.is_empty() || !fr_print("${say}\n") { return 0u8 }
-        first = false
-    }
-}
-
-priv fn fr_size() -> Option<std.bytes.Bytes> needs { NvSys } {
-    let raw: u64 = NvSys.tty_size()
-    let (cols, rows) = (raw & 0xFFFFu64, (raw >> 16u64) & 0xFFFFu64)
-    if cols == 0u64 || rows == 0u64 { return .None }
-    let pixels: vt.PixelSize = vt.PixelSize { width: ((raw >> 32u64) & 0xFFFFu64).to_u32(), height: ((raw >> 48u64) & 0xFFFFu64).to_u32() }
-    .Some(hd_size_payload(vt.GridSize { rows, cols }, .Some(pixels)))
-}
-
-/// How the pane is attached to the shell `name`: it takes the lead when somebody here just asked for it, and else wants
-/// back only what it had. The program of an overlay is not there yet.
-priv fn fr_attach_words(t: TrTree, pane: PaneId, name: str) -> Vec<str> {
-    if rm_run(t, pane) is .Some(r) { return ["__run", r.id.clone(), "${r.offer}", tr_holder(t, pane)] }
-    ["__attach", name.clone(), if rh_retry_of(t, pane).lead { "claim" } else { "back" }, tr_holder(t, pane)]
-}
-
-/// Input on its way to a holder, with the start of a claim that has not ended (see `le_claim`).
-priv struct FrTyped {
-    priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
-    priv since_ns: u64 = 0u64,
-    /// The terminal here was told that it follows, and may send a claim until then even if it leads again.
-    priv follows: bool = false,
-    priv until_ns: u64 = 0u64,
-}
-
-/// How long the start of a claim waits for its rest, where it may be a key.
-priv const FR_CLAIM_NS: u64 = 100_000_000u64
-/// For how long after it got the lead a claim of this terminal can still come.
-priv const FR_LATE_NS: u64 = 10_000_000_000u64
-
-/// Passes on what was typed, and `claim` as what it means: the program must never see it. It may come in pieces. Three bytes
-/// are enough to wait for more; fewer can be a key, and wait only where a claim is to be expected.
-priv fn fr_typed(mut t: FrTyped, mut tx: std.bytes.Bytes, data: [u8], claim: str, now_ns: u64) {
-    let all: std.bytes.Bytes = std.mem.replace(mut t.tail, std.bytes.Bytes.new())
-    all.push_bytes(data)
-    let (mark, n): ([u8], u64) = (std.bytes.of_str(claim), all.len())
-    let from: u64 = 0u64
-    let at: u64 = 0u64
-    while !claim.is_empty() && at < n {
-        if all.view_of()[at] != mark[0u64] { at += 1u64; continue }
-        let len: u64 = std.num.min(mark.len(), n - at)
-        if !std.bytes.eq(all.view_of()[at..at + len], mark[0u64..len]) { at += 1u64; continue }
-        if len < mark.len() {
-            if len < 3u64 && !t.follows && now_ns >= t.until_ns { break }
-            t.tail.push_bytes(all.view_of()[at..n])
-            t.since_ns = now_ns
-            n = at
-            break
-        }
-        if at > from { hd_put(mut tx, HD_INPUT, all.view_of()[from..at]) }
-        hd_put(mut tx, HD_CLAIM, [])
-        at += len
-        from = at
-    }
-    if n > from { hd_put(mut tx, HD_INPUT, all.view_of()[from..n]) }
-}
-
-/// What waited in vain for the rest of a claim was typed. While this terminal follows, nobody types here, and while a claim
-/// can still come, three bytes of one are taken for one.
-priv fn fr_typed_late(mut t: FrTyped, mut tx: std.bytes.Bytes, now_ns: u64) {
-    if t.tail.len() == 0u64 || t.follows || (t.tail.len() >= 3u64 && now_ns < t.until_ns) || dm_elapsed_ns(t.since_ns, now_ns) < FR_CLAIM_NS { return }
-    hd_put(mut tx, HD_INPUT, t.tail.view_of())
-    t.tail.clear()
-}
-
-/// Where the program's output stands: outside, after an ESC, or in an OSC, with how much of each private mark was just read.
-@derive(Copy)
-priv struct FrHeard {
-    priv state: u8 = 0u8,
-    priv role: u64 = 0u64,
-    priv noted: u64 = 0u64,
-}
-
-/// Where to break the marks that only `__attach` may write, for the program printed one: its last letter goes. The bytes
-/// before may be on the screen already, so a mark that comes in pieces is broken as well. Counts what the terminal's parser
-/// counts: it skips control characters in an OSC.
-priv fn fr_heard(mut h: FrHeard, data: [u8]) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new<u64>()
-    let (role, noted): ([u8], [u8]) = (std.bytes.of_str(LE_MARK), std.bytes.of_str(TA_MARK))
-    let at: u64 = 0u64
-    while at < data.len() {
-        if h.state == 0u8 {
-            at = std.bytes.find_byte(data, at, data.len(), 0x1Bu8)
-            if at < data.len() { h.state = 1u8 }
-            at += 1u64
-            continue
-        }
-        let c: u8 = data[at]
-        if c == 0x1Bu8 { h.state = 1u8 }
-        else if c == 0x18u8 || c == 0x1Au8 || (c == 0x07u8 && h.state == 2u8) { h.state = 0u8 }
-        else if c < 0x20u8 || c == 0x7Fu8 {}
-        else if h.state == 1u8 { h = FrHeard { state: if c == ']' { 2u8 } else { 0u8 } } }
-        else {
-            // The start of either mark comes only once in it, so no other one can hide in a broken one.
-            let now: FrHeard = FrHeard {
-                role: if c == role[h.role] { h.role + 1u64 } else if c == role[0u64] { 1u64 } else { 0u64 },
-                noted: if c == noted[h.noted] { h.noted + 1u64 } else if c == noted[0u64] { 1u64 } else { 0u64 }, ..h
-            }
-            // The terminal still has the letters before this one, so a second last letter would complete the mark as well.
-            if now.role == role.len() || now.noted == noted.len() { out.push(at) } else { h = now }
-        }
-        at += 1u64
-    }
-    out
-}
-
-/// One `__attach`: what it knows of the shell and of the terminal it runs in.
-priv struct FrAttach {
-    /// The pane it is there for.
-    priv who: str,
-    priv typed: FrTyped = FrTyped {},
-    priv heard: FrHeard = FrHeard {},
-    /// The program ended.
-    priv ended: bool = false,
-    /// Another holder takes the place of this one.
-    priv again: bool = false,
-    priv numbered: bool = false,
-    /// It asked only for what it had, and has heard no role: what is pressed meanwhile becomes a claim after the first.
-    priv back: bool = false,
-    /// How the program ended.
-    priv exit: Option<pty.ExitStatus> = .None,
-}
-
-/// What a frame of the holder puts on the terminal here. The program's output has no private mark in it, those are ours.
-priv fn fr_frame(mut a: FrAttach, kind: u8, data: [u8], now_ns: u64) -> std.bytes.Bytes {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    match kind {
-        HD_OUTPUT => {
-            let from: u64 = 0u64
-            for at in fr_heard(mut a.heard, data) { out.push_bytes(data[from..at]); from = at + 1u64 }
-            out.push_bytes(data[from..data.len()])
-        }
-        HD_COPIED => out.push_str(cp_osc("c", data, "\x07")),
-        HD_NOTED => {
-            a.numbered = true
-            if ta_parse(std.text.from_utf8_lossy(data)) is .Some((born, last)) { out.push_str(ta_mark(born, last)) }
-        }
-        HD_ROLE => if data.len() > 0u64 {
-            let leads: bool = data[0u64] == HD_LEADS
-            // Only a terminal that followed, or was covered until now, can send a claim that comes late.
-            if leads && (a.typed.follows || a.back) { a.typed.until_ns = now_ns + FR_LATE_NS }
-            a.typed.follows = !leads
-            a.back = false
-            out.push_str(le_mark(a.who, leads))
-        },
-        HD_EXIT => { a.ended = true; a.exit = .Some(hd_parse_exit(data)) }
-        HD_AGAIN => { a.again = true }
         _ => {}
     }
-    out
-}
-
-/// `__attach NAME back|claim WHO`: this terminal becomes a window onto the kept shell, as the pane `WHO`. 0 when the shell
-/// ended, 3 when there is none by that name, and 4 when the holder let it go and the shell may live, or another takes its
-/// place.
-priv fn fr_attach_main(words: [str]) -> u8 needs { NvSys, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    if words.len() < 3u64 || !kp_is_name(words[0u64]) { return 2u8 }
-    let path: str = kp_socket(fr_state_dir(), words[0u64])
-    let .Some(fd) = kp_connect(path) else { return RM_EXIT_GONE.to_u8() }
-    let wire: HdWire = hd_wire(move fd)
-    let holder: KpHolder = kp_holder(wire.raw)
-    let claims: bool = words[1u64] == "claim"
-    let a: FrAttach = FrAttach { who: words[2u64].clone(), back: !claims }
-    let done: bool = fr_show(mut wire, mut a, if claims { HD_CLAIMS } else { HD_BACK }, if claims { 0u8 } else { HD_LIVING })
-    let HdWire { fd: open, .. } = move wire
-    std.os.close_quiet(move open)
-    let _ = NvSys.tty_raw(0u64)
-    // A holder from before the numbers cannot say that another one takes its place: the next try finds out.
-    if !done && (a.again || !a.numbered || kp_outlives(path, holder)) { RM_EXIT_LET_GO.to_u8() } else { 0u8 }
-}
-
-/// Makes this terminal a window onto the holder at `wire` until one of them ends, with the wish and the `how` of its hello.
-/// `false` when the holder went without a word. The terminal stays raw.
-priv fn fr_show(mut wire: HdWire, mut a: FrAttach, wish: u8, how: u8) -> bool needs { NvSys, std.os.Libc, std.sys.Clock } {
-    let _ = NvSys.tty_raw(1u64)
-    let seen: u64 = NvSys.tty_size()
-    let hello: std.bytes.Bytes = fr_size() ?? hd_size_payload(vt.GridSize { rows: 24u64, cols: 80u64 }, .None)
-    let first: std.bytes.Bytes = hd_hello_payload(move hello, HD_TAKES_OSC, how)
-    hd_put(mut wire.tx, HD_HELLO, hd_wish_payload(move first, wish, a.who).view_of())
-    let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
-    let done: bool = false
-    while !done && !wire.gone {
-        hd_flush(mut wire)
-        // A holder that takes no more keys may have left its last words, so only the reading says that it is gone.
-        if wire.gone {
-            wire.gone = false
-            wire.tx.clear()
-            wire.tx_off = 0u64
-        }
-        let ready: u64 = NvSys.wait_two(wire.raw, if hd_backlog(wire) > 0u64 { 1u64 } else { 0u64 }, if a.typed.tail.len() > 0u64 && !a.typed.follows { 50i32 } else { 1_000i32 })
-        fr_typed_late(mut a.typed, mut wire.tx, std.sys.Clock.now())
-        let size: u64 = NvSys.tty_size()
-        if size != seen {
-            seen = size
-            if fr_size() is .Some(p) { hd_put(mut wire.tx, HD_SIZE, p.view_of()) }
-        }
-        if ready & 1u64 != 0u64 {
-            let got: Result<i64, std.os.Errno> = try std.os.Libc.read(0i32, mut std.buf.slice_u8_mut(mut chunk, 0u64, HD_CHUNK))
-            match got {
-                .Ok(n) => { if n <= 0i64 { done = true } else { fr_typed(mut a.typed, mut wire.tx, std.buf.slice_u8(chunk, 0u64, n.to_u64()), le_claim(a.who), std.sys.Clock.now()) } }
-                .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { done = true } }
-            }
-        }
-        if ready & 2u64 != 0u64 { let _ = hd_recv(mut wire) }
-        while hd_frame(wire.rx.view_of(), wire.rx_off) is .Some(f) {
-            if f.kind == 0u8 { wire.gone = true }
-            let out: std.bytes.Bytes = fr_frame(mut a, f.kind, wire.rx.view_of()[f.start..f.end], std.sys.Clock.now())
-            if out.len() > 0u64 && !fr_write(1i32, out.view_of()) { done = true }
-            hd_take(mut wire, f.end)
-            if wire.gone { break }
-        }
-        // Only `__run` watches for the end of its connection; that of an `__attach` ends it at once.
-        if a.ended || NvSys.term_asked() != 0u64 { done = true }
+    let wi: u64 = ca_window(app, ca_str(args, "window"))?
+    let win_id: u64 = app.wins[wi].model.win_id
+    if cmd == "remote.menu" { return rm_menu(mut app, win_id, ca_str(args, "mode") ?? "attach", host, mux, now_ns)? }
+    if cmd == "zmx.tree" {
+        let job: RmJob = rm_job(mut app.agent, .List, win_id, host, "")
+        return rm_send(mut app.agent, move job, RM_LIST)?
     }
-    done
-}
-
-/// `grouped`: the command has helpers, which end with it.
-priv fn fr_shell(command: str, grouped: bool = false) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh")
-    cmd.args = ["-c", command.clone()]
-    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: grouped, reset_sigpipe: true, detached: false,
-    })?
-}
-
-priv const FR_REFUSED: str = "the SSH agent refused to sign the login"
-
-/// How long and how much of what ssh complained is read.
-priv const FR_COMPLAINT_NS: u64 = 2_000_000_000u64
-priv const FR_COMPLAINT: u64 = 65_536u64
-
-/// ssh's own complaint, its last line. For a login that failed because the ssh agent would not sign it: that.
-priv fn fr_reason(stderr: str) -> str {
-    if fr_refused(stderr) { return FR_REFUSED.clone() }
-    let last: str = ""
-    for l in stderr.split("\n") {
-        let line: str = ch_sanitize_title(l)
-        if !line.is_empty() { last = line }
-    }
-    if last.is_empty() { "the connection closed" } else { ch_truncate_utf8(last, 200u64) }
-}
-
-/// Whether the agent refused, as after a declined Touch ID prompt, and no other key got in.
-priv fn fr_refused(stderr: str) -> bool { stderr.contains("agent refused operation") && stderr.contains("Permission denied (") }
-
-@derive(Copy, Eq, Show)
-priv enum FrSays {
-    Ok,
-    Failed,
-    /// The ssh agent refused, and the watcher ends here.
-    Paused,
-    /// Between two tries.
-    Waiting,
-    /// About to connect again.
-    Trying,
-}
-
-/// What became of a report.
-@derive(Copy, Eq, Show)
-priv enum FrTaken {
-    Wanted,
-    /// The app is gone, or no longer waits for this.
-    Unwanted,
-    /// The app could not take it, as one that is too long.
-    Refused,
-    /// The app is there and gave no answer in time. It may be busy.
-    Silent,
-}
-
-priv fn fr_taken(answer: Option<str>, runs: bool) -> FrTaken {
-    let .Some(line) = answer else { return if runs { .Silent } else { .Unwanted } }
-    if line.starts_with("{\"ok\":true") { return .Wanted }
-    let why: str = match try std.json.Doc.parse(line) { .Ok(doc) => ca_str(doc.root(), "error") ?? "", .Err(_) => "" }
-    if why == RM_UNWATCHED { .Unwanted } else { .Refused }
-}
-
-priv fn fr_tell(socket: str, cmd: str, id: str, says: FrSays, text: str) -> FrTaken needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let state: str = match says { .Ok => "ok", .Failed => "failed", .Paused => "paused", .Waiting => "waiting", .Trying => "trying" }
-    let answer: Option<str> = fr_ask(socket, mn_request(cmd, "", [("id", id.clone()), ("state", state), ("text", text.clone())]))
-    let runs: bool = if answer is .Some(_) { true } else if kp_connect(socket) is .Some(fd) { std.os.close_quiet(move fd); true } else { false }
-    fr_taken(answer, runs)
-}
-
-/// Whether the app took it, and still waits for this.
-priv fn fr_report(socket: str, cmd: str, id: str, says: FrSays, text: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    fr_tell(socket, cmd, id, says, text) == .Wanted
-}
-
-/// What a wait for the output of an ssh came to.
-@derive(Copy, Eq, Show)
-priv enum FrRead {
-    More,
-    /// It closed its output.
-    End,
-    Late,
-}
-
-/// Puts what an ssh writes next at the end of `room`, and waits for that until `until`.
-priv fn fr_read(mut child: std.sys.IoChild, mut room: std.bytes.Bytes, until: u64) -> FrRead needs { std.sys.Clock } {
-    let now: u64 = std.sys.Clock.now()
-    if now >= until { return .Late }
-    let n: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut room, until - now)
-    match n { .Ok(count) => if count == 0u64 { .End } else { .More }, .Err(_) => .Late }
-}
-
-/// Runs an ssh command whose answer is one line of JSON. `.Err` says why there is none: also after `most_ns`, or when it writes
-/// more than `most` bytes.
-priv fn fr_answer(command: str, most_ns: u64, most: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
-    try {
-        let child: std.sys.IoChild = fr_shell(command)?
-        let (room, until): (std.bytes.Bytes, u64) = (std.bytes.Bytes.new(), std.sys.Clock.now() + most_ns)
-        let last: FrRead = .More
-        while last == .More && room.len() <= most { last = fr_read(mut child, mut room, until) }
-        if last != .End { child.abort(); return .Err(FR_LATE.clone()) }
-        let line: str = std.text.from_utf8_lossy(room.view_of()).trim().clone()
-        let stderr: str = bu_stderr(move child)
-        if line.starts_with("{") { .Ok(line) } else { .Err(fr_reason(stderr)) }
-    } catch { std.sys.IoError { .. } => .Err(FR_NO_SSH.clone()) }
-}
-
-/// Hands the app what became of a request. Whether it still waited for that.
-priv fn fr_done(socket: str, id: str, said: Result<str, str>) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    match said { .Ok(line) => fr_report(socket, "remote.done", id, .Ok, line), .Err(why) => fr_report(socket, "remote.done", id, .Failed, why) }
-}
-
-/// `__fetch SOCKET ID COMMAND`: runs the ssh command and reports what it printed, or after `FR_FETCH_NS` that nothing came.
-priv fn fr_fetch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    if words.len() < 3u64 { return 2u8 }
-    if fr_done(words[0u64], words[1u64], fr_answer(words[2u64], FR_FETCH_NS, std.u64.MAX)) { 0u8 } else { 1u8 }
-}
-
-/// agterm's schedule: how long to wait after so many failures in a row. The limit is 30 seconds, and five minutes after
-/// the eighth, so that a Mac out of reach for the night is not asked all the time, and never given up either.
-priv fn fr_delay_ms(failures: u64) -> u64 {
-    let most: u64 = if failures > 8u64 { 300u64 } else { 30u64 }
-    std.num.min(1u64 << std.num.min(failures.saturating_sub(1u64), 30u64), most) * 1_000u64
-}
-
-/// How often a waiting watcher asks whether it is still wanted.
-priv const FR_ASK_MS: u64 = 10_000u64
-
-/// How long a watcher waits for the next line of the host: for the first one the user may have to answer a question.
-priv fn fr_patience(said: bool) -> u64 { if said { FR_BEAT_NS * 4u64 } else { FR_LOGIN_NS } }
-
-/// `__watch SOCKET ID COMMAND`: reports each line of the host's `__follow`, and connects again when it
-/// drops. Ends when the app is gone or no longer wants this watcher, and when the ssh agent refused the login:
-/// each try could put the same question on the screen again. An agent that gives up on a question nobody answered
-/// refuses too. A question still open after two minutes is a lost link like any other, as in agterm.
-priv fn fr_watch_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    if words.len() < 3u64 { return 2u8 }
-    let .Ok(exe) = (try std.sys.Process.self_path()) else { return 1u8 }
-    fr_watch(words[0u64], words[1u64], "${fr_quote(exe)} __feed ${fr_quote(words[0u64])} ${fr_quote(words[1u64])} | ${words[2u64]}")
-}
-
-priv fn fr_watch(socket: str, id: str, command: str) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
-    let failures: u64 = 0u64
-    loop {
-        let why: str = FR_NO_SSH.clone()
-        let wanted: bool = true
-        let refused: bool = false
-        try {
-            let child: std.sys.IoChild = fr_shell(command, true)?
-            let (got, at): (std.bytes.Bytes, FrAt) = (std.bytes.Bytes.new(), FrAt {})
-            let open: bool = true
-            let said: bool = false
-            let silent: u64 = 0u64
-            let refuses: bool = false
-            // What is no report does not count as one: a watcher that the app has given up would never hear of it.
-            let until: u64 = std.sys.Clock.now() + fr_patience(said)
-            while open && wanted {
-                match fr_read(mut child, mut got, until) {
-                    .More => {}
-                    .End => { open = false }
-                    .Late => {
-                        open = false
-                        silent = fr_patience(said)
-                    }
-                }
-                while fr_line(mut got, mut at) is .Some(line) {
-                    if !line.starts_with("{") || !wanted || refuses { continue }
-                    said = true
-                    // What the app was too busy to take, the next line says again.
-                    match fr_tell(socket, "remote.state", id, .Ok, line) {
-                        .Wanted => { failures = 0u64 }
-                        .Unwanted => { wanted = false }
-                        .Refused => { refuses = true; open = false }
-                        .Silent => {}
-                    }
-                    until = std.sys.Clock.now() + fr_patience(said)
-                }
-            }
-            let err: std.bytes.Bytes = std.bytes.Bytes.new()
-            // A command that never stops complaining must not hold this up.
-            let end: u64 = std.sys.Clock.now() + FR_COMPLAINT_NS
-            while std.sys.Clock.now() < end && err.len() < FR_COMPLAINT {
-                let more: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut err, 200_000_000u64)
-                match more { .Ok(n) => { if n == 0u64 { break } }, .Err(_) => break }
-            }
-            let heard: str = std.text.from_utf8_lossy(err.view_of())
-            why = if refuses { "the report of the host cannot be read" } else if silent > 0u64 && heard.trim().is_empty() { "no answer for ${silent / 1_000_000_000u64} seconds" } else { fr_reason(heard) }
-            refused = !said && fr_refused(heard)
-            child.abort()
-        } catch { _ => {} }
-        if !wanted || fr_tell(socket, "remote.state", id, if refused { .Paused } else { .Failed }, why) == .Unwanted || refused { return 0u8 }
-        failures += 1u64
-        let left: u64 = fr_delay_ms(failures)
-        while left > FR_ASK_MS {
-            dm_sleep_backoff_ms(FR_ASK_MS)
-            left -= FR_ASK_MS
-            if fr_tell(socket, "remote.state", id, .Waiting, "") == .Unwanted { return 0u8 }
+    if host.is_empty() { fail .Why("${cmd} requires a host") }
+    let place: str = app.wins[wi].model.tree.active_workspace.clone()
+    if cmd == "session.remote.new" {
+        ca_none(rh_new_refusal(target, args))?
+        let job: RmJob = rm_job(mut app.agent, .New, win_id, host, "")
+        job.select = !ca_bool(args, "noSelect")
+        job.paged_ns = app.wins[wi].model.follow.paged_ns
+        job.workspace = place.clone()
+        // From among the top-level sessions here it goes among those there.
+        let (name, root): (str, bool) = if ca_str(args, "workspaceName") is .Some(n) { (rn_clean(n), false) } else {
+            match tr_find_workspace(app.wins[wi].model.tree, place) { .Some(k) => (app.wins[wi].model.tree.workspaces[k].name.clone(), app.wins[wi].model.tree.workspaces[k].root), .None => ("", false) }
         }
-        dm_sleep_backoff_ms(left)
-        // Another watcher may have taken over meanwhile.
-        if fr_tell(socket, "remote.state", id, .Trying, "") == .Unwanted { return 0u8 }
+        let more: Vec<(str, str)> = Vec.new<(str, str)>()
+        for (key, there) in [("cwd", "cwd"), ("command", "command"), ("originWindow", "window"), ("workspace", "workspace")] {
+            if ca_str(args, key) is .Some(v) { more.push((there.clone(), v)) }
+        }
+        let named: bool = ca_str(args, "workspace") is .None && !root && !name.is_empty()
+        if named { more.push(("workspaceName", name)) } else if ca_str(args, "workspace") is .None && root { more.push(("workspace", TR_ROOT)) }
+        let line: str = rq("session.new", .None, |mut w| {
+            for f in more { w.field_str(f.0, f.1) }
+            if named { w.field_bool("createWorkspace", true) }
+            w.field_bool("noSelect", true)
+        })
+        return rm_send(mut app.agent, move job, line)?
     }
+    let .Some(session) = target else { fail .Why("${cmd} requires a session") }
+    if ca_str(args, "workspace") is .Some(want) {
+        let at: CaAt = ca_resolve(app, true, want, .Some(app.wins[wi].model.uuid.clone()))?
+        place = app.wins[wi].model.tree.workspaces[at.i].id.clone()
+    } else if ca_str(args, "workspaceName") is .Some(name) {
+        name = rn_clean(name)
+        if name.is_empty() { fail .Why("workspace name must not be blank") }
+        let found: str = match tr_workspace_named(app.wins[wi].model.tree, name) { .Some(k) => app.wins[wi].model.tree.workspaces[k].id.clone(), .None => "" }
+        if found.is_empty() {
+            if !ca_bool(args, "createWorkspace") { fail .Why("workspace not found: ${name}") }
+            found = bt_fresh_id()
+            let _ = tr_add_workspace(mut app.wins[wi].model.tree, found, name, false)
+            if !ca_bool(args, "noSelect") { tr_join_focus(mut app.wins[wi].model.tree, found) }
+        }
+        place = found
+    }
+    let job: RmJob = rm_job(mut app.agent, .Attach, win_id, host, session)
+    job.workspace = place
+    job.paged_ns = app.wins[wi].model.follow.paged_ns
+    job.group = cmd == "zmx.attach.group"
+    rm_send(mut app.agent, move job, RM_LIST)?
+}
+
+/// Runs what the UI left to do.
+priv fn rm_todo(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    // This may be the pass after a script's request.
+    let scripted: bool = app.agent.scripted
+    // It may also run inside one. The caller there waits for its own answer: what the host refuses here is told to the user.
+    let asking: u64 = app.agent.asking
+    app.agent.scripted = false
+    app.agent.asking = 0u64
+    // What was typed in a page before one of them was asked for comes before it.
+    if !app.agent.todo.is_empty() { fw_pages(mut app, now_ns) }
+    while app.agent.todo.try_remove(0u64) is .Some(next) { bt_run_request(mut app, next.0, next.1, mux, now_ns) }
+    app.agent.scripted = scripted
+    app.agent.asking = asking
+}
+
+/// Runs what the UI left to do and keeps one watcher per host that has rows here, or one whose close can be undone.
+priv fn rm_tick(
+    mut app: BtApp, mux: view BtMux, now_ns: u64,
+) needs { BtHost } {
+    rm_todo(mut app, mux, now_ns)
+    fp_tick(mut app, now_ns)
+    wk_tick(mut app, mux, now_ns)
+    ah_tick(mut app, mux, now_ns)
+    wo_tick(mut app, mux, now_ns)
+    wo_push(mut app)
+    fl_tick(mut app, now_ns)
+    sp_tick(mut app, now_ns)
+    rm_expire(mut app, mux, now_ns)
+    if app.agent.jobs.exe.is_empty() { return }
+    let used: Vec<str> = Vec.new<str>()
+    for w in app.wins { if w.model.tree.mirror is .Some(m) && !used.contains(m.host) { used.push(m.host.clone()) } }
+    for w in app.wins { for s in w.model.tree.sessions { if s.far is .Some(f) && !used.contains(f.host) { used.push(f.host.clone()) } } }
+    let k: u64 = 0u64
+    while k < app.agent.remote.hosts.len() {
+        if used.contains(app.agent.remote.hosts[k].host) || rc_waits(app.agent, app.agent.remote.hosts[k].host, now_ns) { k += 1u64; continue }
+        rm_drop_host(mut app.agent, k)
+    }
+    rh_silence(mut app, mux, now_ns)
+    for host in used {
+        if (rm_host(app.agent, host) is .Some(_)) || !fr_host_ok(host) { continue }
+        // A watcher of the last run can be asleep still, and must not be taken for one of this.
+        app.agent.remote.next = std.num.max(app.agent.remote.next, bt_wall_ms())
+        let id: u64 = app.agent.remote.next
+        app.agent.remote.next += 1u64
+        app.agent.remote.hosts.push(RmHost { host: host.clone(), watch: id, said_ns: .Some(now_ns) })
+        // Without a watcher it counts as silent after a while, and gets another.
+        let why: str = fr_helper(app.agent, host, "__watch", id, [fr_ssh(host, false, ["__follow"])])
+        if !why.is_empty() { rh_lost(mut app, id, why, mux, now_ns) }
+    }
+    rh_share(mut app)
+    mi_settle(mut app, now_ns)
 }
