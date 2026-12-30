@@ -1157,7 +1157,7 @@ A review of a CSV or TSV file opens in columns and one of JSON Lines as written,
 changes that. A note is on the line of the file in both forms, under the whole of its record, and stays there when the form changes.
 In columns the first row takes a click only while no lines have gone under it. A CSV record over several lines stays as written, so
 that a note can be on each of them, and so does a record that would take the laid-out text over 16 MB, or 4 MB of JSON Lines. After a
-restart a review has the form that its file opens in.
+restart, or over another session, a review has the form that its file opens in.
 
 With `--cards FILE` the program asks and remarks beside the lines. The file, at most 256 KB, is a JSON array of cards, which get
 the ids `A1`, `A2` and on:
