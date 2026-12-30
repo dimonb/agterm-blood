@@ -2266,7 +2266,7 @@ hiding under covers, and cancellation rules.
 
 ## review
 
-`agtermctl review open FILE` asks the user to review a text or markdown file, and
+`agtermctl review open FILE` asks the user to review a text or markdown file, or with `--render` an HTML file as it looks, and
 `agtermctl review open --diff [--staged] [REV [REV]] [-- PATH...]` what `git diff` says in the current directory. Both print the
 review id. Options: `--cards FILE`,
 `--title T`, `--tag TEXT`, `--pane left|right`, `--size-percent N` or `--fit`, `--target T`, `--window W`, `--wait`. The target defaults to
@@ -2277,7 +2277,11 @@ A diff shows one file at a time. No hook, filter, text converter or diff tool ru
 lies on the disk; the command says on stderr when that matters. A file in a merge conflict shows no lines in a diff review;
 `--diff HEAD` compares it with HEAD instead. No changes, no repository and a bad revision are errors, and nothing opens.
 
-agterm-blood has no `--folder` or `--render` yet.
+`--render` shows an .html or .htm file as the page it makes; notes and cards still name lines of its source, each going to the
+innermost element there. No script of the page runs, nothing is loaded for it and no link works: only styles in the file and
+`data:` pictures, fonts and media show. Not with `--diff` or `--fit`. The `kind` of such a review is `html`.
+
+agterm-blood has no `--folder` yet.
 
 - `--wait` prints the id on stderr, waits, prints the answer. Exit 0 submitted, 2 cancelled, 1 error, 64 a wrong
   command line. It waits while agterm restarts if its own shell lives; after 10 minutes without agterm it exits 1.

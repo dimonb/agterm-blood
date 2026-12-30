@@ -1097,6 +1097,13 @@ A note is on a side: `review note ID --path P --side old|new --lines N[-M] TEXT`
 `( )` when not all of its lines are new. A card names `path`, and `side` when it has lines. A question stays open on purpose with
 a note on its own file.
 
+`review open FILE.html --render` shows an HTML file as the page it makes, not its source. A click writes a note on the element under
+the mouse, `j` and `k` go through the elements, and the notes and cards lie over the page beside theirs. Notes and cards name lines
+of the source, from the start tag of the element to its end: `review note ID --lines 12 TEXT` is for the innermost element there.
+The page need not be trusted. It is shown in a frame without scripts, forms and frames of its own, nothing is loaded for it, and none of
+its links lead anywhere, so only styles in the file and pictures, fonts and media embedded as `data:` show. If the network cannot be
+blocked, it is not shown at all, and the page says why. It has no Find.
+
 The review keeps a copy of the text and of its pictures, so a later change of the file moves no note. The file may have up
 to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the start; `w` turns that off.
 
@@ -1347,7 +1354,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: a folder or a rendered page to review, and a review over a session of another Mac.
+- In a review: a folder to review, and a review over a session of another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
