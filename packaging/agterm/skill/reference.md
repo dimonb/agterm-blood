@@ -2247,23 +2247,30 @@ hiding under covers, and cancellation rules.
 
 ## review
 
-`agtermctl review open FILE` asks the user to review a text or markdown file and prints the review id. Options: `--cards FILE`,
+`agtermctl review open FILE` asks the user to review a text or markdown file, and
+`agtermctl review open --diff [--staged] [REV [REV]] [-- PATH...]` what `git diff` says in the current directory. Both print the
+review id. Options: `--cards FILE`,
 `--title T`, `--tag TEXT`, `--pane left|right`, `--size-percent N` or `--fit`, `--target T`, `--window W`, `--wait`. The target defaults to
 the calling pane's session; with `--window` alone, to that window's active one. `--size-percent` is 1-100; `--pane` takes no
 size. The review keeps a copy of what it shows, so editing the file moves no note.
 
-agterm-blood has no `--diff`, `--folder` or `--render` yet, and no `review move` or `review later`.
+A diff shows one file at a time. No hook, filter, text converter or diff tool runs for it, so a git-lfs file is compared as it
+lies on the disk; the command says on stderr when that matters. A file in a merge conflict shows no lines in a diff review;
+`--diff HEAD` compares it with HEAD instead. No changes, no repository and a bad revision are errors, and nothing opens.
+
+agterm-blood has no `--folder` or `--render` yet, and no `review move` or `review later`.
 
 - `--wait` prints the id on stderr, waits, prints the answer. Exit 0 submitted, 2 cancelled, 1 error, 64 a wrong
   command line. It waits while agterm restarts if its own shell lives; after 10 minutes without agterm it exits 1.
   `review result ID --wait` goes on with it.
 - `review show ID`: cards, notes and answers so far, readable before the user submits. With `--json`, an open one has
   `draft.notes` as `[{anchor, text}]` and `draft.replies` keyed by card id as `{picks, text, none, seeded}`; an anchor is
-  `{lines?: {first, last}}`, on each card too. This is not the shape of the answer below.
+  `{path?, side?, lines?: {first, last}}`, on each card too. This is not the shape of the answer below.
   `review result ID [--wait]`: the answer of an ended one. agterm keeps the newest 32.
-- `review show ID --content`: the text under review instead, as opened. With `--json` it is `content`, and `pictures: true`
+- `review show ID --content`: the text under review instead, as opened, a diff with three lines around each change. With `--json` it is `content`, and `pictures: true`
   says that the review holds picture files its markdown or cards name. Refused after the end.
-- `review note ID (--file | --lines N[-M]) TEXT`: writes a note; empty text removes it. Exits 1 with
+- `review note ID [--path P] (--file | --lines N[-M]) [--side old|new] TEXT`: writes a note; empty text removes it. In a diff
+  `--path` names the file and `--side` whose line numbers count, `new` by itself. Exits 1 with
   `the review could not be saved` when the disk refuses it; the note is then in the review, but only in memory.
 - `review answer ID CARD [--pick LABEL]... [--none] [--text T] | --clear`: answers a card.
 - `review answer ID --answers '{"A1": {"picks": ["sqlite"]}, "A2": {"text": "later"}}'`: several cards, all or none; `{}` for a
@@ -2283,12 +2290,13 @@ Cards file, a JSON array; the cards get the ids `A1`, `A2`...:
  {"kind": "change", "lines": null, "text": "The storage part is new."}]
 ```
 
-`kind` is `question`, `remark` or `change`; `text` is markdown; `lines` is a string or `null` for the top. `options` belong to
+`kind` is `question`, `remark` or `change`; `text` is markdown; `lines` is a string or `null` for the top. In a diff a card also
+has `path`, and `side` (`old` or `new`) when it has lines. `options` belong to
 questions only, with unique labels and at most one `recommended`. `multi: true` takes several picks; `checked` preselects one of
 those and counts as an answer. A card's picture is a PNG, JPEG, GIF or WebP inside the cards file's folder.
 
 Answer without cards: records `## PATH:N-M ( )` with the note under it, `## PATH (file-level)` for a note on the whole file. The
-path is absolute. A line of a note that looks like the head of a record begins with a space. With cards, or `--json`, one object:
+path is absolute; in a diff it is that of the file in the repository, with `(-)` for the old side and `(+)` for added lines. A line of a note that looks like the head of a record begins with a space. With cards, or `--json`, one object:
 
 ```json
 {"id": "...", "path": "/x/plan.md", "outcome": "submitted", "by": "user",
@@ -2296,8 +2304,9 @@ path is absolute. A line of a note that looks like the head of a record begins w
  "replies": [{"id": "A1", "lines": "12", "picks": ["sqlite"], "text": ""}]}
 ```
 
+In a diff `path` is the git command, and each note and reply has its own `path`, and `side` when it has lines.
 A cancelled review prints nothing; with `--json`, the object with empty lists. A reply has `none: true` when the user picked none of
-several choices, and `deferred: true` when a note on the whole file says why the question stayed open; `text` is then a fixed
+several choices, and `deferred: true` when a note on the whole file, in a diff on the card's own, says why the question stayed open; `text` is then a fixed
 sentence from agterm. `by` is `user` for the screen and `control`
 for a command or for a review that ended with its session, pane or window; it is the route, no proof. A submit is feedback
 on the text; it approves no push, post or merge.
@@ -2308,7 +2317,7 @@ included. `session status` succeeds meanwhile and shows once the last review has
 while no window shows it. `overlay close` cancels it at once, `overlay submit` is refused.
 
 Errors: `cannot read` the cards file; a card that names a line or picture the review does not have; cards over 256 KB;
-`no such review`; `the review was already submitted` or `cancelled`; a file over 4 MB or not UTF-8; one text over 64 KB
+`no such review`; `the review was already submitted` or `cancelled`; a file over 4 MB or not UTF-8; a diff over 4 MB as shown or 32 MB with its whole files (name paths); one text over 64 KB
 or at lines that the file does not have; an occupied overlay slot, where a HUD gives way; a session of another Mac.
 
 ## quick

@@ -1,0 +1,155 @@
+namespace agbloodctl
+
+/// Runs `script` in a folder of its own with a git that knows no config of this Mac's, and gives the folder.
+priv fn gdt_dir(script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let dir: str = t_dir()?
+    assert gdt_run(dir, script)
+    dir
+}
+
+/// `$1` is the folder.
+priv fn gdt_run(dir: str, script: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    cmd.args = ["-euc", "cd \"$1\"; ${script}", "sh", dir.clone()]
+    cmd.env = .Some([
+        "PATH=${std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"}", "HOME=/nowhere", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@b", "GIT_COMMITTER_NAME=a",
+        "GIT_COMMITTER_EMAIL=a@b",
+    ])
+    cmd.timeout_ns = 60_000_000_000u64
+    let got: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move got { .Ok(o) => o.status is .Code(0u8), .Err(_) => false }
+}
+
+/// The patch, or why there is none.
+priv fn gdt_patch(dir: str, staged: bool, revisions: Vec<str>, paths: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let got: Result<std.bytes.Bytes, CtFail> = try gd_patch(dir, staged, revisions, paths)
+    match move got { .Ok(b) => std.text.from_utf8_lossy(b.view_of()), .Err(.Usage(why)) => why.clone(), .Err(.Failed(why)) => why.clone(), .Err(_) => "stopped" }
+}
+
+test "the forms of --diff, and what each refuses" {
+    provide { std.sys.Host } {
+        for (words, want) in [
+            ("--diff", "||"), ("--diff --staged", "||"), ("--diff HEAD~1", "HEAD~1||"), ("--diff a b -- src -odd --json", "a,b||src,-odd,--json"), ("--diff -- src", "||src"), ("HEAD~2 HEAD --diff --fit -- src", "HEAD~2,HEAD||src"),
+        ] {
+            let all: Vec<str> = "review open ${words}".split(" ").map(|w| w.clone())
+            let .Some(l) = t_line(all) else { assert false; return }
+            ck_line(l)?
+            let revisions: Vec<str> = Vec.new<str>()
+            for name in ["file", "revision"] { if val(l, name) is .Some(v) { revisions.push(v) } }
+            assert "${words}: ${std.text.join(revisions, ",")}||${std.text.join(l.tail, ",")}" == "${words}: ${want}"
+        }
+        for (words, why) in [
+            ("/a --staged", "--staged requires --diff"), ("/a /b", "name one file to review, or use --diff"), ("/a -- b", "name one file to review, or use --diff"), ("-- b", "name one file to review, or use --diff"),
+        ] { assert t_wire("review open ${words}".split(" ").map(|w| w.clone())).contains(why) }
+        assert t_line(["review", "open", "--diff", "a", "b", "c"]) is .None
+        for (words, why) in [
+            ("--side old --lines 2", "--side needs --path and --lines"), ("--path a --side old --file", "--side needs --path and --lines"), ("--path a --side up --lines 2", "--side must be old or new"), ("--path a", "use either --file or --lines"),
+        ] { assert t_wire("review note R x ${words}".split(" ").map(|w| w.clone())).contains(why) }
+        let sent: str = "{\"cmd\":\"review.note\",\"args\":{\"review\":{\"id\":\"R\",\"anchor\":{\"path\":\"a b\""
+        assert t_wire(["review", "note", "R", "x", "--path", "a b", "--lines", "2-4"]) == "${sent},\"side\":\"new\",\"lines\":{\"first\":2,\"last\":4}},\"text\":\"x\"}}}"
+        assert t_wire(["review", "note", "R", "x", "--path", "a b", "--side", "old", "--lines", "2"]).contains("\"side\":\"old\",\"lines\":{\"first\":2,\"last\":2}")
+        assert t_wire(["review", "note", "R", "x", "--path", "a b", "--file"]) == "${sent}},\"text\":\"x\"}}}"
+    }
+}
+
+test "a review of a diff goes by the command that made it, as a shell takes it" {
+    assert gd_label("/a/b", false, [], []) == "git -C /a/b diff"
+    assert gd_label("/it's here", true, ["HEAD~1", "a..b"], ["src", "-odd", "", "é"]) == "git -C '/it'\"'\"'s here' diff --staged 'HEAD~1' a..b -- src -odd '' 'é'"
+}
+
+test "the answer names the file and the sign of each note" {
+    let review: std.json.Value = std.json.Value.parse("{\"signs\":[\" \",\"-\",\"+\",\" \"],\"answer\":{\"path\":\"git diff\",\"notes\":[{\"path\":\"a.c\",\"lines\":null,\"text\":\"all\"},{\"path\":\"a.c\",\"side\":\"old\",\"lines\":\"2\",\"text\":\"## x\"},{\"path\":\"a.c\",\"side\":\"new\",\"lines\":\"2-3\",\"text\":\"n\"},{\"path\":\"b\\nc\",\"side\":\"new\",\"lines\":\"9\",\"text\":\"s\"}]}}")?
+    assert re_shown(review).ends_with("## a.c (file-level)\nall\n\n## a.c:2 (-)\n ## x\n\n## a.c:2-3 (+)\nn\n\n## b c:9 ( )\ns\n")
+}
+
+test "a patch is the same whatever the config says" {
+    provide { std.sys.Host } {
+        if !gd_has_git() { std.r#test.skip("there is no git") }
+        let dir: str = gdt_dir(r#"mkdir r; cd r; git init -q -b main; seq 30 > a; printf x > end; mkdir sub; echo s > sub/s; printf '\000\001' > bin; echo é > 'n é'; git add .; git commit -qm one
+            sed -i.bak s/15/fifteen/ a; rm a.bak; echo y > end; printf '\000\002' > bin; git mv sub/s sub/t; echo f >> 'n é'"#)?
+        let plain: str = gdt_patch("${dir}/r", false, ["HEAD"], [])
+        for one in [" 1\n", " 30\n", "-15\n+fifteen\n", "diff --git a/n é b/n é\n", "rename from sub/s\n", "Binary files a/bin and b/bin differ\n", "\\ No newline at end of file\n"] { assert "${one}${plain.contains(one)}" == "${one}true" }
+        assert gdt_run("${dir}/r", r#"git config color.ui always; git config color.diff always; git config diff.noprefix true; git config diff.mnemonicPrefix true; git config diff.external /bin/false; git config diff.context 1
+            git config diff.relative true; git config core.pager /bin/false; git config diff.suppressBlankEmpty true; git config core.quotePath true; git config diff.x.textconv /bin/false; echo '* diff=x' > .git/info/attributes; echo bin > order; git config diff.orderFile order; git config diff.submodule log"#)
+        assert gdt_patch("${dir}/r", false, ["HEAD"], []) == plain
+        assert gdt_patch("${dir}/r/sub", false, ["HEAD"], []) == plain
+        // What is staged, what is not, two commits, and paths as they are named from here.
+        assert gdt_patch("${dir}/r", true, [], []).contains("rename from sub/s") && !gdt_patch("${dir}/r", true, [], []).contains("fifteen")
+        assert gdt_patch("${dir}/r", false, [], ["a"]).contains("fifteen") && !gdt_patch("${dir}/r", false, [], ["a"]).contains("n é")
+        assert gdt_patch("${dir}/r/sub", false, ["HEAD"], ["../a"]).contains("fifteen") && gdt_patch("${dir}/r", false, ["HEAD", "HEAD"], []) == ""
+        // Each reason there is none.
+        assert gdt_patch("${dir}/r", false, ["nope"], []).starts_with("git diff failed: bad revision 'nope'")
+        assert gdt_patch("${dir}/r", false, ["-x"], []) == "not a revision: -x"
+        assert gdt_patch(dir, false, [], []).starts_with("git diff failed: not a git repository")
+        assert gdt_patch(dir, false, [], ["r/a", "r/end"]).starts_with("git diff failed: not a git repository")
+    }
+}
+
+test "nothing that a repository names runs while its changes are read" {
+    provide { std.sys.Host } {
+        // Each of these would leave a file behind.
+        if !gd_has_git() { std.r#test.skip("there is no git") }
+        let dir: str = gdt_dir(r#"mark() { printf '#!/bin/sh\ntouch %s/ran-%s\ncat\n' "$1" "$2" > "$1/$2"; chmod +x "$1/$2"; }
+            for n in fsmonitor hook clean process textconv diff pager subclean inner nameless named; do mark "$1" $n; done
+            printf '#!/bin/sh\ntouch %s/ran-ssh\nexit 1\n' "$1" > "$1/ssh"; chmod +x "$1/ssh"
+            mkdir up; cd up; git init -q; echo s > s; git add s; git commit -qm s; cd ..
+            mkdir r; cd r; git init -q; printf '* filter=evil diff=evil\no filter=other\nn filter=\n' > .gitattributes; echo a > a; echo o > o; echo n > n; seq 99 > lost; git add .; git commit -qm x
+            git -c protocol.file.allow=always submodule --quiet add ../up mod; git commit -qm m; cp lost found; echo 100 >> found; git add found; rm lost
+            echo "[filter \"other\"] clean = $1/inner" > .git/more
+            git config include.path more
+            git config core.fsmonitor "$1/fsmonitor"; mkdir .git/h; for h in post-index-change reference-transaction post-checkout; do cp "$1/hook" .git/h/$h; done; git config core.hooksPath .git/h
+            git config filter.evil.clean "$1/clean"; git config filter.evil.process "$1/process"; git config filter.evil.required true
+            printf '[filter ""]\n\tclean = %s/nameless\n' "$1" >> .git/config
+            printf '[hook "x.y"]\n\tevent = post-index-change\n\tcommand = %s/named\n[hook ""]\n\tevent = post-index-change\n\tcommand = %s/named\n' "$1" "$1" >> .git/config
+            git config diff.evil.textconv "$1/textconv"; git config diff.evil.command "$1/diff"; git config diff.external "$1/diff"
+            git config core.pager "$1/pager"; git config pager.diff "$1/pager"; git config core.sshCommand "$1/ssh"
+            git config extensions.partialClone origin; git config remote.origin.url "ext::$1/ssh"; git config remote.origin.promisor true; git config protocol.ext.allow always
+            cd mod; echo '* filter=sub' > .gitattributes; git config filter.sub.clean "$1/subclean"; git config core.fsmonitor "$1/fsmonitor"; sleep 1; echo t > s; cd ..
+            for f in a o n; do echo more >> $f; done; rm -f "$1"/ran-*"#)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"), ("HOME", "/nowhere"), ("GIT_EXTERNAL_DIFF", "${dir}/diff"), ("GIT_DIR", "${dir}/up/.git"), ("GIT_PAGER", "${dir}/pager"),
+            ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.fsmonitor"), ("GIT_CONFIG_VALUE_0", "${dir}/fsmonitor"),
+        ])?
+        let said: str = ""
+        provide { std.sys.Env.Fixed(move env) } { said = gdt_patch("${dir}/r", false, ["HEAD"], []) }
+        for one in ["a/a b/a", "a/n b/n", "a/o b/o", "+more"] { assert "${one} in ${said}: ${said.contains(one)}" == "${one} in ${said}: true" }
+        assert gdt_ran(dir) == ""
+        // The same repository does run them when it is asked as it asks for.
+        let _ = gdt_run("${dir}/r", "for f in a o n mod; do git diff HEAD -- $$f > /dev/null 2>&1 || true; git -c diff.external= -c core.fsmonitor=false -c filter.evil.process= diff --no-ext-diff HEAD -- $$f > /dev/null 2>&1 || true; done")
+        let all: str = gdt_ran(dir)
+        for name in ["fsmonitor", "clean", "inner", "diff"] { assert "${name} in ${all}: ${all.contains(name)}" == "${name} in ${all}: true" }
+        // One that cannot be named in an option leaves no diff.
+        assert gdt_run("${dir}/r", r#"git config 'filter.a=b.clean' "$1/clean""#)
+        assert gdt_patch("${dir}/r", false, [], []) == "git diff failed: a filter or hook in the git config cannot be switched off"
+    }
+}
+
+/// The programs that left their mark.
+priv fn gdt_ran(dir: str) -> str needs { std.sys.Fs } { try { std.text.join(std.sys.Fs.list(dir)?.map(|e| e.name.clone()).filter(|n| n.starts_with("ran-")), " ") } catch { std.sys.IoError { .. } => "unread" } }
+
+test "every filter and hook that a config names is switched off by its name" {
+    for (keys, want) in [
+        ("", ""), ("filter.a.clean filter.a.b.process filter.a.smudge", "filter.a filter.a.b"), ("filter..clean filter.clean", "filter."), ("hook.x.command hook.x.event hook.command", "hook.x hook."), ("hook.x.command filter.x.clean", "hook.x filter.x"),
+        ("filter.a=b.clean", "none"), ("filter.\u{fffd}.clean", "none"),
+    ] {
+        let given: Vec<str> = keys.split(" ").filter(|k| !k.is_empty()).map(|k| k.clone())
+        let got: str = match gd_off(given.view_of()) {
+            .Some(off) => std.text.join(off.filter(|s| s.ends_with(".clean=") || s.ends_with(".enabled=false")).map(|s| s.replace(".clean=", "").replace(".enabled=false", "")), " "),
+            .None => "none",
+        }
+        assert "${keys}: ${got}" == "${keys}: ${want}"
+    }
+}
+
+test "the patch is handed over in a file for this user only" {
+    provide { std.sys.Host } {
+        let at: str = t_dir()?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("TMPDIR", at.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let kept: str = gd_kept(std.bytes.of_str("x\n").view_of())?
+            assert kept.starts_with("${at}/agterm-review-") && in_mode(kept, 0u32) == 0o600u32 && in_read(kept) == .Some("x\n")
+            gd_gone(kept)
+            assert !in_exists(kept)
+        }
+    }
+}
