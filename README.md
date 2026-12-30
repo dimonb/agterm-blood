@@ -7,23 +7,22 @@ here: `UPSTREAM.md`.
 
 ## Requirements
 
-Blood 0.0.24 from its `dev` branch, commit
-[`e9efb957`](https://github.com/anomalyco/blood/commit/e9efb9577fbda03aaba94dcef6adea8b63aea8d2): the commit the
-libraries in `package.blood` and `ctl/package.blood` are pinned to, and the one this version was built and tested with on
-macOS. Move the compiler and the pins together: Blood has no backward compatibility before 1.0, and 0.0.23 libraries do
-not pass the 0.0.24 checks. Released compilers have not been tried.
+Blood 0.0.27, the release that `package.blood` and `ctl/package.blood` name in `toolchain`; the libraries come from the
+same release. A `blood` of another version switches to it by itself once it is installed (tried with 0.0.24):
 
-`blood --version` prints `0.0.24` for the release too, so it does not tell the two apart. To build this one:
+    blood toolchain install 0.0.27
 
-    tools/build-blood.sh DIR
+Without a `blood` yet, `tools/get-blood.sh DIR` downloads that release, checks it and unpacks it into `DIR`.
 
-It takes the commit from `package.blood`, builds it with the released compiler named in that commit's
-`.github/release/seed.json`, and leaves `blood` and `std-store` in `DIR`; keep them side by side. On an x86-64 CPU
-without AVX2 set `BLOOD_CPU=generic`, both for building the compiler and for every program it builds.
+Blood has no backward compatibility before 1.0. To move to another release: change `toolchain` in both files, run
+`blood pkg update` in both folders and `blood rewrite --to X.Y.Z --from 0.0.27`, read its notes and the release's
+`UPGRADE.md` for what changes without an error, and put the checksums of the release into `tools/get-blood.sh`.
 
-CI (`.github/workflows/ci.yml`) does the same on Linux and caches the result until the pinned commit changes. It runs
-`make check`, `make test`, `make linux` and what `make test-deep` consists of (guard, more seeds, asan, ubsan) on every
-pull request, and tries the built app as a server: `python3 tools/try-serve.py build/agterm-blood`, which works on
+The released compiler for x86-64 Linux needs a CPU with AVX2, and so do the programs it builds unless `BLOOD_CPU=generic`
+is set. For an older CPU the compiler itself has to be built from source that way.
+
+CI (`.github/workflows/ci.yml`) runs `make check`, `make test`, `make linux` and what `make test-deep` consists of
+(guard, more seeds, asan, ubsan) with it on Linux for every pull request, and tries the built app as a server: `python3 tools/try-serve.py build/agterm-blood`, which works on
 macOS too. The macOS parts, `native/*.m` and `make app`, are not built there.
 
 `make app` also needs Xcode 26 for the icon.
