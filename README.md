@@ -1067,10 +1067,11 @@ filter, git-lfs and others of your own config included: git starts a filter in t
 code it may load. A file of git-lfs is compared with its pointer in the commit by the app itself (`src/folder_lfs.blood`): by its
 size, and then by its SHA-256. It reads files for at most a second for one listing and goes on with the next. A file that it
 cannot tell of, such as one over 512 MB or one that alone takes longer, or one with another filter, can show as `M` when it was
-touched but not changed, and the page says so. What **Diff** shows of a file with a filter is the file as it lies on the disk,
-beside its pointer in the commit for git-lfs. No setting for how git prints a diff changes one here; those for what counts as a
-change do, as for the marks: line endings (`core.autocrlf`), rights (`core.fileMode`) and a driver that calls a file binary. The
-list ends after 20,000 entries, or 100,000 files in a git repository, and the page says so.
+touched but not changed, and the page says so. **Diff** shows a file with a filter as git has it without one: for git-lfs the two
+pointers when the change is committed or staged and the file was not touched since, else the pointer in the commit beside the file
+on the disk. No setting for how git prints a diff changes one here; those for what counts as a change do, as for the marks: line
+endings (`core.autocrlf`), rights (`core.fileMode`) and a driver that calls a file binary. The list ends after 20,000 entries, or
+100,000 files in a git repository, and the page says so.
 
 ## Reviews
 
