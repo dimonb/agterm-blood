@@ -1479,14 +1479,20 @@ error keeps those names for compatibility.
   - show a folder as a tree with the picked file beside it, read-only. DIR is shown exactly as named, a worktree or the main
   checkout. Refused: `/`, the home folder, a missing or unreadable one, the page flags, `--block`, `--page`, `--companion`, a
   session of another Mac, and any request from a page. Wire `folder`. Read back `htmlOverlays[].fileTree`: `{root, path?, kind?,
-  ignored?, base?, error?}`, `path` and `kind` (`file`, `folder`, `repository`) the selected row, `base` the branch the marks
-  compare with or `HEAD`, `error` why the picked file is not shown; the shown file is the page's `page`, with `text` or
+  ignored?, diff?, base?, error?}`, `path` and `kind` (`file`, `folder`, `repository`) the selected row, `diff` while the Diff switch
+  is on, for a file without changes too, `base` the branch the marks and the diff compare with or `HEAD`, `error` why the picked file is not shown; the shown file is the page's `page`, with `text` or
   `markdownView`. `search`, `wrap`, `files`, `changes` and `expand` act on that file. The user opens the same page with File ▸
   Files (`open_files`, no default key).
 - `session overlay open-file PATH [--pane left|right] [--target] [--window W]`
   - show a file of the folder page, or select a folder in it; PATH is relative to the folder shown. Returns the path in
   `result.text` once the file shows. A page cannot send it. Refused `the overlay is not a folder page`, `no such file in the folder shown: PATH`,
   `the page was changed meanwhile` when the user picked something else first, and `the folder does not answer`.
+- `session overlay diff on|off|toggle [--pane left|right] [--target] [--window W]`
+  - show what changed in the folder page's file, or the file again. It stays on for the files picked next. Changes are counted from
+  where the branch left the main one, uncommitted work included, or from the last commit. Returns `on` or `off` in `result.text`
+  once the page shows it; a file without changes shows as it is. A page cannot send it. Wire `mode`, `toggle` without one. Refused `the
+  overlay is not a folder page`, `the folder is not in a git repository`, `the page was changed meanwhile` and `the folder does not answer`.
+  The user has it as Diff in the page's strip and as `d`.
 - `session overlay open --pdf FILE [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
   - show a `.pdf` file in macOS's PDF view, the page a user's ⌘-click on its path opens. The document runs no
   script, reads no other file, loads nothing from the network and gets no bridge; a web link in it opens in the
@@ -1560,7 +1566,7 @@ error keeps those names for compatibility.
   `htmlOverlays[].markdownView.search`. The page's own field (`/` or ⌘F, `n`/`N`,
   Esc) sets the same query.
 - `session overlay changes --next | --prev [--pane left|right] [--target] [--window W]`
-  - step the `.diff` or `.patch` page or the diff review in the addressed slot to its next or previous change, a change being one run of
+  - step the `.diff` or `.patch` page, the diff review or the changes of a folder page in the addressed slot to its next or previous change, a change being one run of
   removed and added lines inside a hunk; it wraps, and after the user scrolled away it goes on from the view. Returns
   `result.text` as `N of M`. Refused `no diff page` for any other page, `no changes` for a patch without any,
   `page not loaded` before the page exists, and, from a presenting agterm too old for live text pages,
