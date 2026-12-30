@@ -1,0 +1,407 @@
+/// Reviews of a file: what one is, the notes on its lines, and how it is kept on the disk until its answer is read. As agterm
+/// has it in `ReviewRegistry`, `ReviewSource`, `ReviewAnchors` and `ReviewAnswer`. Nothing here knows of windows or pages.
+///
+/// Each review has a folder of its own in `<state>/reviews`, named by its id, that only this user can look into: `source` with
+/// the text as it was opened, `pictures.json`, and `review.json` with the rest. After its end only `answer.json` is left.
+namespace bterm
+
+/// How far around a note its paragraph is looked for.
+priv const RV_NEAR: u64 = 200u64
+/// How many answers are kept.
+priv const RV_KEPT: u64 = 32u64
+/// The longest note, and the longest text that can be reviewed.
+priv const RV_NOTE: u64 = 65_536u64
+priv const RV_TEXT: u64 = 4_194_304u64
+/// The most that is read of a file of a review.
+priv const RV_FILE: u64 = 268_435_456u64
+
+priv const RV_NONE: str = "no such review"
+priv const RV_LOST: str = "the reviewed text cannot be read"
+
+/// Why a change was not made, or, with `NotSaved`, was made and is not on the disk.
+priv enum RvNo { Refused(str), NotSaved(str) }
+
+priv fn rv_why(no: RvNo) -> str { match no { .Refused(why) | .NotSaved(why) => why.clone() } }
+
+/// The lines a note is about, from 1 on. Both are 0 for the whole file.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RvAnchor { priv first: u64 = 0u64, priv last: u64 = 0u64 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RvNote { priv anchor: RvAnchor, priv text: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RvDraft {
+    /// Counts the changes of the notes.
+    priv revision: u64 = 0u64,
+    /// In the order of the answer: those on the whole file first, then by line.
+    priv notes: Vec<RvNote> = Vec.new<RvNote>(),
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RvReview {
+    priv id: str,
+    priv title: str,
+    /// The file as the answer names it.
+    priv path: str,
+    priv kind: str = "document",
+    /// A word of the script that asked.
+    priv tag: str = "",
+}
+
+/// Where a review shows, for its return.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct RvPlace {
+    priv session: str,
+    /// The id of the pane it covers, "" for the whole session.
+    priv pane: str = "",
+    priv window: str,
+    priv size_percent: u64 = 0u64,
+    /// The points of its panel, 0 where the percent decides.
+    priv wide: u64 = 0u64,
+    priv tall: u64 = 0u64,
+    /// Its panel follows the text until the user gives it a size.
+    priv fit: bool = false,
+    priv hidden: bool = false,
+}
+
+/// `review.json`. A file with a field that is not here comes from another version, and is left alone.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct RvStored { priv review: RvReview, priv place: RvPlace, priv draft: RvDraft, priv opened_ms: u64 }
+
+/// `answer.json`: what came of a review. One that was cancelled has nothing that the user wrote.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RvAnswer {
+    priv review: RvReview,
+    /// `submitted` or `cancelled`.
+    priv outcome: str,
+    /// `user` for the page, `control` for a command and for a review that ended with its session, pane or window.
+    priv by: str,
+    priv notes: Vec<RvNote>,
+    priv revision: u64,
+    priv ended_ms: u64,
+}
+
+/// The reviewed text as it was opened.
+priv struct RvText {
+    /// Every line ends with a line feed.
+    priv text: str,
+    /// Of each line, whether there is nothing on it.
+    priv blank: Vec<bool>,
+    /// The pictures of a markdown text by their paths beside it, as the addresses a page shows them by. "" for one that does not show.
+    priv pictures: Map<str, str> = Map.new<str, str>(),
+}
+
+/// An open review.
+priv struct RvEntry {
+    priv review: RvReview,
+    priv place: RvPlace,
+    priv draft: RvDraft,
+    priv opened_ms: u64,
+    /// The last change is only in memory, and why.
+    priv unsaved: str = "",
+    /// Read when it is first needed after a restart.
+    priv text: Option<RvText> = .None,
+    /// What the user has open in its page.
+    priv desk: RvDesk = RvDesk {},
+}
+
+priv struct RvStore {
+    /// `<state>/reviews`, "" to keep reviews in memory only.
+    priv dir: str = "",
+    /// The oldest first.
+    priv open: Vec<RvEntry> = Vec.new<RvEntry>(),
+    priv answers: Vec<RvAnswer> = Vec.new<RvAnswer>(),
+}
+
+// ---- Text and places
+
+/// `text` with a line feed for every line break.
+priv fn rv_breaks(text: str) -> str { if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() } }
+
+priv fn rv_text(text: str, move pictures: Map<str, str>) -> RvText {
+    let (plain, blank): (str, Vec<bool>) = (rv_breaks(text), Vec.new<bool>())
+    for line in plain.split("\n") { blank.push(line.trim().is_empty()) }
+    // The last line break ends a line and begins none.
+    if blank.len() > 1u64 && plain.ends_with("\n") { let _ = blank.try_pop() }
+    RvText { text: plain, blank, pictures }
+}
+
+priv fn rv_markdown(r: RvReview) -> bool { pg_ends_as(r.path, .Markdown) }
+
+/// `N` or `N-M`, "" for the whole file.
+priv fn rv_lines(a: RvAnchor) -> str { if a.first == 0u64 { "" } else if a.first == a.last { "${a.first}" } else { "${a.first}-${a.last}" } }
+
+/// Why there is no place `a` in the text, "" when there is one. In markdown a note needs a line that shows.
+priv fn rv_misplaced(t: RvText, markdown: bool, a: RvAnchor) -> str {
+    if a.first == 0u64 && a.last == 0u64 { return "" }
+    if a.first < 1u64 || a.first > a.last || a.last > t.blank.len() { return "lines ${a.first}${if a.first == a.last { "" } else { "-${a.last}" }} are outside 1-${t.blank.len()}" }
+    if !markdown { return "" }
+    for i in a.first - 1u64..a.last { if !t.blank[i] { return "" } }
+    "lines ${rv_lines(a)} are blank; pin it to the block it is about"
+}
+
+/// How far the text goes on without a blank line: up from the last line of `a`, and down from its first.
+priv fn rv_around(t: RvText, a: RvAnchor) -> (u64, u64) {
+    let (from, to): (u64, u64) = (a.last + 1u64, a.first - 1u64)
+    while from > 1u64 && from + RV_NEAR > a.first && from - 2u64 < t.blank.len() && !t.blank[from - 2u64] { from -= 1u64 }
+    while to < t.blank.len() && to < a.first + RV_NEAR && !t.blank[to] { to += 1u64 }
+    (from, to)
+}
+
+/// Puts `n` among the notes, which stand in the order of the file.
+priv fn rv_put_in(mut notes: Vec<RvNote>, n: RvNote) {
+    let to: u64 = notes.find_index(|x| x.anchor.first > n.anchor.first || (x.anchor.first == n.anchor.first && x.anchor.last > n.anchor.last)) ?? notes.len()
+    let all: Vec<RvNote> = Vec.new<RvNote>()
+    for x in notes[0u64..to] { all.push(x.clone()) }
+    all.push(n.clone())
+    for x in notes[to..notes.len()] { all.push(x.clone()) }
+    notes = move all
+}
+
+/// Puts `text` in the place of the note at `a`; one of nothing but space takes the note away. Returns whether that changed anything.
+priv fn rv_put_note(mut d: RvDraft, a: RvAnchor, text: str) -> bool {
+    let kept: str = text.trim_end().clone()
+    if d.notes.find_index(|n| n.anchor == a) is .Some(at) {
+        if d.notes[at].text == kept { return false }
+        if kept.is_empty() { let _ = d.notes.try_remove(at) } else { d.notes[at].text = kept }
+    } else {
+        if kept.is_empty() { return false }
+        rv_put_in(mut d.notes, RvNote { anchor: a, text: kept })
+    }
+    d.revision += 1u64
+    true
+}
+
+priv fn rv_note_at(d: RvDraft, a: RvAnchor) -> str { match d.notes.find_index(|n| n.anchor == a) { .Some(at) => d.notes[at].text.clone(), .None => "" } }
+
+// ---- The answer
+
+/// The answer as an object, which `agbloodctl` prints as text.
+priv fn rv_json(a: RvAnswer) -> str {
+    ca_object(|mut w| {
+        w.field_str("by", a.by)
+        w.field_str("id", a.review.id)
+        w.key("notes")
+        w.begin_array()
+        for n in a.notes {
+            w.begin_object()
+            w.key("lines")
+            if n.anchor.first == 0u64 { ca_raw(mut w, "null") } else { w.str(rv_lines(n.anchor)) }
+            w.field_str("text", n.text)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_str("outcome", a.outcome)
+        w.field_str("path", a.review.path)
+        w.key("replies")
+        w.begin_array()
+        w.end_array()
+    })
+}
+
+// ---- Finding one
+
+priv fn rv_find(s: RvStore, id: str) -> Option<u64> { s.open.find_index(|e| e.review.id == id) }
+
+priv fn rv_answer(s: RvStore, id: str) -> Option<u64> { s.answers.find_index(|a| a.review.id == id) }
+
+/// The id of the review that `name` means: a whole id, or the start of only one.
+priv fn rv_resolve(s: RvStore, name: str) -> Option<str> {
+    let want: str = std.text.ascii_lower_str(name)
+    let found: Vec<str> = Vec.new<str>()
+    for id in rv_ids(s) {
+        let low: str = std.text.ascii_lower_str(id)
+        if low == want { return .Some(id.clone()) }
+        if !want.is_empty() && low.starts_with(want) { found.push(id.clone()) }
+    }
+    if found.len() == 1u64 { .Some(found[0u64].clone()) } else { .None }
+}
+
+priv fn rv_ids(s: RvStore) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for e in s.open { out.push(e.review.id.clone()) }
+    for a in s.answers { out.push(a.review.id.clone()) }
+    out
+}
+
+/// Why the review `id` cannot be changed, which is not open.
+priv fn rv_missing(s: RvStore, id: str) -> str {
+    match rv_answer(s, id) { .Some(at) => "the review was already ${s.answers[at].outcome}", .None => RV_NONE.clone() }
+}
+
+// ---- The disk
+
+priv fn rv_folder(s: RvStore, id: str) -> str { "${s.dir}/${id}" }
+
+/// Puts `text` in the file at `path`, whole or not at all. Nobody else can read it at any time, which `write_atomic` does not say.
+priv fn rv_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh: str = "${path}.new"
+    // What is left of a write that failed.
+    if (try std.sys.Fs.lstat(fresh)) is .Ok(_) { std.sys.Fs.remove(fresh)? }
+    {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    }
+    std.sys.Fs.rename(fresh, path)?
+}
+
+/// A file of a review; nothing when it is missing, no file of its own, or no text. A link is not followed.
+priv fn rv_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.len > RV_FILE { return .None }
+        let data: std.bytes.Bytes = std.bytes.Bytes.new()
+        let at: u64 = 0u64
+        while at < st.len {
+            let n: u64 = std.sys.Fs.read_at(fd, at, st.len - at, mut data)?
+            if n == 0u64 { break }
+            at += n
+        }
+        match try std.text.from_utf8_slice(data.view_of()) { .Ok(text) => .Some(text.clone()), .Err(_) => .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn rv_is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+priv fn rv_save_entry(s: RvStore, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.dir.is_empty() { return }
+    let e: view RvEntry = s.open[at]
+    rv_write("${rv_folder(s, e.review.id)}/review.json", std.json.encode(RvStored { review: e.review.clone(), place: e.place.clone(), draft: e.draft.clone(), opened_ms: e.opened_ms }))?
+}
+
+/// Saves the draft of the review at `at`. One that the disk refuses stays in memory with the reason in `unsaved`, and the next
+/// change tries again.
+priv fn rv_save(mut s: RvStore, at: u64) needs { std.sys.Fs } {
+    s.open[at].unsaved = try { rv_save_entry(s, at)?; "" } catch { e => "the review could not be saved: ${e}" }
+}
+
+/// Leaves only the answer of a review that ended.
+priv fn rv_clear(folder: str) needs { std.sys.Fs, std.Log } { for name in ["review.json", "review.json.new", "source", "pictures.json"] { dm_unlink("${folder}/${name}") } }
+
+/// Forgets the folder of the review `id`, which is one of ours.
+priv fn rv_drop(s: RvStore, id: str) needs { std.sys.Fs, std.Log } {
+    if s.dir.is_empty() { return }
+    try { std.sys.Fs.remove_tree(rv_folder(s, id))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {}
+        err => dm_report_io("cannot remove a review", err)
+    }
+}
+
+/// Reads what an earlier run left. A folder that it cannot make sense of stays as it is, since the user's notes may be in it.
+priv fn rv_load(state_dir: str) -> RvStore needs { std.sys.Fs, std.Log } {
+    if state_dir.is_empty() { return RvStore {} }
+    let s: RvStore = RvStore { dir: "${state_dir}/reviews" }
+    if !rv_is_folder(s.dir) { return s }
+    for f in try { std.sys.Fs.list(s.dir)? } catch { err => { dm_report_io("cannot read the reviews", err); return s } } {
+        if !((try std.Uuid.parse(f.name)) is .Ok(_)) || !(f.kind is .Dir) { continue }
+        let folder: str = rv_folder(s, f.name)
+        let said: Option<str> = rv_read("${folder}/answer.json")
+        if said is .Some(text) && (try std.json.decode<RvAnswer>(text)) is .Ok(a) && a.review.id == f.name {
+            rv_clear(folder)
+            let to: u64 = s.answers.find_index(|x| x.ended_ms > a.ended_ms) ?? s.answers.len()
+            try { s.answers.insert(to, a.clone())? } catch { std.NotFound { .. } => {} }
+            continue
+        }
+        // With an answer that nobody can read it ended all the same.
+        let ended: bool = try { std.sys.Fs.exists("${folder}/answer.json")? } catch { std.sys.IoError { .. } => true }
+        if !ended && rv_read("${folder}/review.json") is .Some(text) && (try std.json.decode<RvStored>(text)) is .Ok(r) && r.review.id == f.name && r.review.kind == "document" {
+            let to: u64 = s.open.find_index(|x| x.opened_ms > r.opened_ms) ?? s.open.len()
+            try { s.open.insert(to, RvEntry { review: r.review.clone(), place: r.place.clone(), draft: r.draft.clone(), opened_ms: r.opened_ms, desk: RvDesk { heard: r.draft.revision } })? } catch { std.NotFound { .. } => {} }
+            continue
+        }
+        std.Log.log(.Warn, "agterm", "a review that cannot be read is left as it is", [.Str("path", folder)])
+    }
+    rv_forget_old(mut s)
+    s
+}
+
+priv fn rv_forget_old(mut s: RvStore) needs { std.sys.Fs, std.Log } {
+    while s.answers.len() > RV_KEPT { if s.answers.try_remove(0u64) is .Some(old) { rv_drop(s, old.review.id) } }
+}
+
+/// Has the text of the review at `at` in memory. False when it cannot be read.
+priv fn rv_has_text(mut s: RvStore, at: u64) -> bool needs { std.sys.Fs } {
+    if s.open[at].text is .Some(_) { return true }
+    if s.dir.is_empty() { return false }
+    let folder: str = rv_folder(s, s.open[at].review.id)
+    let .Some(text) = rv_read("${folder}/source") else { return false }
+    let pictures: Map<str, str> = match rv_read("${folder}/pictures.json") {
+        .Some(all) => match try std.json.decode<Map<str, str>>(all) { .Ok(m) => move m, .Err(_) => Map.new<str, str>() },
+        .None => Map.new<str, str>(),
+    }
+    s.open[at].text = .Some(rv_text(text, move pictures))
+    true
+}
+
+/// Keeps a new review. Nothing of it is left when the disk refuses it.
+priv fn rv_create(mut s: RvStore, move e: RvEntry) needs { std.sys.Fs, std.Log } fails { RvNo } {
+    let id: str = e.review.id.clone()
+    let folder: str = rv_folder(s, id)
+    let (text, pictures): (str, str) = match e.text { .Some(t) => (t.text.clone(), if t.pictures.is_empty() { "" } else { std.json.encode(t.pictures) }), .None => ("", "") }
+    s.open.push(move e)
+    if s.dir.is_empty() { return }
+    let why: str = try {
+        if !rv_is_folder(s.dir) { std.sys.Fs.create_dir_mode(s.dir, 0o700u32)? }
+        std.sys.Fs.create_dir_mode(folder, 0o700u32)?
+        rv_write("${folder}/source", text)?
+        if !pictures.is_empty() { rv_write("${folder}/pictures.json", pictures)? }
+        // The last one: a folder without it is a review that never opened.
+        rv_save_entry(s, s.open.len() - 1u64)?
+        ""
+    } catch { err => "the review could not be saved: ${err}" }
+    if why.is_empty() { return }
+    rv_discard(mut s, id)
+    fail .NotSaved(why)
+}
+
+/// Forgets a review that found no place, as if it had never opened.
+priv fn rv_discard(mut s: RvStore, id: str) needs { std.sys.Fs, std.Log } {
+    if rv_find(s, id) is .Some(at) { let _ = s.open.try_remove(at) }
+    rv_drop(s, id)
+}
+
+/// Writes a note of the open review at `at`, or takes it away with a blank `text`. Returns whether the draft is another one now.
+/// One that the disk refuses is in the draft all the same, and fails with `NotSaved`.
+priv fn rv_note(mut s: RvStore, at: u64, a: RvAnchor, text: str) -> bool needs { std.sys.Fs } fails { RvNo } {
+    if !rv_has_text(mut s, at) { fail .Refused(RV_LOST.clone()) }
+    let markdown: bool = rv_markdown(s.open[at].review)
+    let why: str = match s.open[at].text { .Some(t) => rv_misplaced(t, markdown, a), .None => RV_LOST.clone() }
+    if !why.is_empty() { fail .Refused(why) }
+    if text.len() > RV_NOTE { fail .Refused("text is over ${RV_NOTE / 1024u64} KB") }
+    let changed: bool = rv_put_note(mut s.open[at].draft, a, rv_breaks(text))
+    if changed || !s.open[at].unsaved.is_empty() { rv_save(mut s, at) }
+    if !s.open[at].unsaved.is_empty() { fail .NotSaved(s.open[at].unsaved.clone()) }
+    changed
+}
+
+/// Ends the open review at `at`. A submit that the disk refuses leaves it open; a cancel always ends it.
+priv fn rv_end(mut s: RvStore, at: u64, submitted: bool, by: str, now_ms: u64) needs { std.sys.Fs, std.Log } fails { RvNo } {
+    if submitted && !rv_has_text(mut s, at) { fail .Refused(RV_LOST.clone()) }
+    let e: view RvEntry = s.open[at]
+    let a: RvAnswer = RvAnswer {
+        review: e.review.clone(), outcome: if submitted { "submitted" } else { "cancelled" }, by: by.clone(),
+        notes: if submitted { e.draft.notes.clone() } else { Vec.new<RvNote>() }, revision: e.draft.revision, ended_ms: now_ms,
+    }
+    if !s.dir.is_empty() {
+        let folder: str = rv_folder(s, a.review.id)
+        let why: str = try { rv_write("${folder}/answer.json", std.json.encode(a))?; "" } catch { err => "the review could not be saved: ${err}" }
+        if why.is_empty() { rv_clear(folder) } else if submitted { fail .NotSaved(why) } else {
+            // Else the next start would bring the cancelled review back.
+            rv_drop(s, a.review.id)
+        }
+    }
+    let _ = s.open.try_remove(at)
+    s.answers.push(move a)
+    rv_forget_old(mut s)
+}

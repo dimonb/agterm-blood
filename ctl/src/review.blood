@@ -1,0 +1,169 @@
+/// `review`: a file the user looks through and writes notes on, and the answer that comes of it. As agterm has it in
+/// `ReviewCommands` and `ReviewAnswer`.
+namespace agbloodctl
+
+/// How long a wait goes on while the app does not answer, as it restarts, how long it gives one question, and the pause after it.
+priv const RE_PATIENCE_NS: u64 = 600_000_000_000u64
+priv const RE_CALL_NS: u64 = 30_000_000_000u64
+priv const RE_RETRY_NS: u64 = 1_000_000_000u64
+
+priv const RE_ID: str = "The review's id or a unique prefix of it."
+
+/// `N` or `N-M` as its two lines.
+priv fn re_lines(text: str) -> Option<(u64, u64)> {
+    let at: u64 = text.find("-") ?? text.len()
+    let (.Some(first), .Some(last)) = (re_line(text[0u64..at]), if at == text.len() { re_line(text) } else { re_line(text[at + 1u64..]) }) else { return .None }
+    if first <= last { .Some((first, last)) } else { .None }
+}
+
+priv fn re_line(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for b in std.bytes.of_str(text) { if b < 48u8 || b > 57u8 { return .None } }
+    try { let n: u64 = std.num.parse_u64(text)?; if n > 0u64 { .Some(n) } else { .None } } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn re_check(l: CtLine) fails { CtFail } {
+    match l.row.path {
+        "review open" => ck_need(!(val(l, "file") ?? "").is_empty(), "name one file to review")?,
+        "review note" => {
+            ck_need(has(l, "file") != has(l, "lines"), "use either --file or --lines")?
+            if val(l, "lines") is .Some(text) { ck_need(re_lines(text) is .Some(_), "--lines must be N or N-M")? }
+        }
+        _ => {}
+    }
+}
+
+/// The arguments of these commands are in an object of their own, `args.review`.
+priv fn re_request(l: CtLine, mut r: CtReq) needs { std.sys.Fs, std.sys.Env } {
+    if l.row.path == "review open" {
+        let file: str = rq_absolute(val(l, "file") ?? "")
+        let open: Vec<str> = ["\"kind\":\"document\"", "\"file\":${js(file)}", "\"path\":${js(file)}"]
+        if val(l, "title") is .Some(title) { open.push("\"title\":${js(title)}") }
+        if val(l, "tag") is .Some(tag) { open.push("\"tag\":${js(tag)}") }
+        if has(l, "fit") { open.push("\"fit\":true") }
+        rq_put(mut r, "review", "{\"open\":{${std.text.join(open, ",")}}}")
+        // An agent in the background asks over its own session, never the one the user is looking at.
+        let own: Option<str> = if has(l, "window") { .None } else { std.sys.Env.var_non_empty("AGTERM_SESSION_ID") }
+        r.target = .Some(val(l, "target") ?? (own ?? "active"))
+        return
+    }
+    let said: Vec<str> = ["\"id\":${js(val(l, "id") ?? "")}"]
+    if has(l, "content") { said.push("\"content\":true") }
+    if l.row.path == "review note" {
+        let lines: Option<(u64, u64)> = match val(l, "lines") { .Some(text) => re_lines(text), .None => .None }
+        said.push(match lines { .Some((first, last)) => "\"anchor\":{\"lines\":{\"first\":${first},\"last\":${last}}}", .None => "\"anchor\":{}" })
+        said.push("\"text\":${js(val(l, "text") ?? "")}")
+    }
+    rq_put(mut r, "review", "{${std.text.join(said, ",")}}")
+}
+
+/// Opens, shows or reads a review. `.None` for a command that is one request with the usual reply.
+priv fn re_run(l: CtLine, w: CtWire, r: CtReq) -> Option<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    match l.row.path {
+        "review open" if has(l, "wait") => {
+            let opened: CtReply = ask(w, r)?
+            rn_agreed(l, opened)?
+            let .Some(id) = nd_str(opened.result, "id") else { complain("error: review.open result missing the id"); return .Some(1u8) }
+            complain(id)
+            .Some(re_wait(l, w, id)?)
+        }
+        "review show" if !has(l, "json") => {
+            let a: CtReply = ask(w, r)?
+            rn_agreed(l, a)?
+            let review: std.json.Value = nd_copy(a.result, "review")
+            let text: str = nd_str(review, "content") ?? "${re_shown(review)}\n"
+            re_out(text)?
+            .Some(0u8)
+        }
+        "review result" => {
+            if has(l, "wait") { return .Some(re_wait(l, w, nd_or(re_said(r), "id", ""))?) }
+            let a: CtReply = ask(w, r)?
+            if re_ended(l, a)? is .Some(code) { return .Some(code) }
+            complain("error: the review is still open")
+            .Some(1u8)
+        }
+        _ => .None,
+    }
+}
+
+/// The arguments of a request made here.
+priv fn re_said(r: CtReq) -> std.json.Value {
+    for (name, json) in r.args { if name == "review" { return match try std.json.Value.parse(json) { .Ok(v) => move v, .Err(_) => std.json.Value.Null } } }
+    std.json.Value.Null
+}
+
+/// Text that the user or a file has written, whole. A terminal gets no codes from it.
+priv fn re_out(text: str) needs { std.sys.Stdio } fails { CtFail } {
+    let shown: str = if std.sys.Stdio.is_tty(1i32) { fm_harmless(text) } else { text.clone() }
+    if !shown.is_empty() { out(if shown.ends_with("\n") { shown } else { "${shown}\n" })? }
+}
+
+/// Prints the answer of an ended review and returns the exit code; `.None` while it is open.
+priv fn re_ended(l: CtLine, a: CtReply) -> Option<u8> needs { std.sys.Stdio } fails { CtFail } {
+    if !a.ok { complain(fm_error(a)); return .Some(1u8) }
+    let .Some(review) = nd(a.result, "review") else { complain("error: review.result missing the review"); return .Some(1u8) }
+    let .Some(answer) = nd(review, "answer") else { return .None }
+    let submitted: bool = nd_str(answer, "outcome") == .Some("submitted")
+    if has(l, "json") { say(answer.encode())? } else if submitted { re_out(re_records(answer))? }
+    .Some(if submitted { 0u8 } else { 2u8 })
+}
+
+/// Asks until the review has ended, through a restart of the app.
+priv fn re_wait(l: CtLine, w: CtWire, id: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { CtFail } {
+    let poll: CtReq = rq_new("review.result")
+    rq_put(mut poll, "review", "{\"id\":${js(id)}}")
+    let (polls, silent): (u64, Option<u64>) = (0u64, .None)
+    loop {
+        let started: u64 = std.sys.Clock.now()
+        let got: Result<CtReply, CtLost> = try cl_send(CtWire { until_ns: started + RE_CALL_NS, ..w.clone() }, poll)
+        match move got {
+            .Ok(a) => {
+                silent = .None
+                if re_ended(l, a)? is .Some(code) { return code }
+                polls += 1u64
+                rn_pause(polls)
+            }
+            .Err(e) => {
+                let since: u64 = silent ?? started
+                if std.sys.Clock.now() - since >= RE_PATIENCE_NS {
+                    complain("error: agterm does not answer (${e.text}); read the answer later with: agbloodctl review result ${id} --wait")
+                    return 1u8
+                }
+                silent = .Some(since)
+                nap(RE_RETRY_NS)
+            }
+        }
+    }
+}
+
+/// The answer as text: a record for each note, with the file and the lines. A line of a note that looks like the head of a
+/// record gets a space, so nobody takes it for the next note, and a name of several lines is one line.
+priv fn re_records(answer: std.json.Value) -> str {
+    let path: str = fm_one_line(nd_or(answer, "path", ""))
+    std.text.join(nd_map(answer, "notes", |n| {
+        let head: str = match nd_str(n, "lines") { .Some(lines) => "## ${path}:${lines} ( )", .None => "## ${path} (file-level)" }
+        let body: Vec<str> = nd_or(n, "text", "").split("\n").map(|line| if line.trim_start().starts_with("## ") { " ${line}" } else { line.clone() })
+        "${head}\n${std.text.join(body, "\n")}\n"
+    }), "\n")
+}
+
+/// A review for reading: its state, then the notes.
+priv fn re_shown(review: std.json.Value) -> str {
+    let lines: Vec<str> = [
+        fm_one_line("${nd_or(review, "title", "")} [${nd_or(review, "state", "")}]"), "id: ${fm_one_line(nd_or(review, "id", ""))}",
+        "path: ${fm_one_line(nd_or(review, "path", ""))}", "revision: ${nd_int(review, "revision") ?? 0i64}",
+    ]
+    if nd_str(review, "tag") is .Some(tag) { lines.push("tag: ${fm_one_line(tag)}") }
+    if nd_bool(review, "unsaved") { lines.push("not saved: the last change is only in memory") }
+    if nd(review, "answer") is .Some(answer) { lines.push(""); lines.push(re_records(answer)); return std.text.join(lines, "\n") }
+    if nd(review, "draft") is .Some(draft) {
+        for note in nd_map(draft, "notes", |n| {
+            let place: str = match nd(n, "anchor") { .Some(a) => match nd(a, "lines") { .Some(at) => {
+                let (first, last): (i64, i64) = (nd_int(at, "first") ?? 0i64, nd_int(at, "last") ?? 0i64)
+                if first == last { "${first}" } else { "${first}-${last}" }
+            }, .None => "the whole document" }, .None => "the whole document" }
+            "\nnote on ${place}\n${std.text.join(nd_or(n, "text", "").split("\n").map(|line| "  ${line}"), "\n")}"
+        }) { lines.push(note.clone()) }
+    }
+    std.text.join(lines, "\n")
+}

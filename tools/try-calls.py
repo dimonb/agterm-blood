@@ -25,6 +25,7 @@ const remove = await agterm.expose('t', {
   said: () => said, leave() { setTimeout(() => location.reload(), 0); return new Promise(() => {}) },
   gone: () => remove(), again: () => agterm.expose('t', {echo: () => 'other'}), more: ({n}) => agterm.expose('m' + n, Object.fromEntries(Array.from({length: n}, (_, i) => ['a' + i, () => i]))).then(() => n),
   call: ({to}) => agterm.request('session.overlay.call', {target: to, args: {method: 't.echo'}}).then(r => r, e => String(e.message ?? e)),
+  ask: ({cmd, args}) => agterm.request(cmd, {args}).then(r => r, e => String(e.message ?? e)),
   spoil({text}) { const real = JSON.stringify; JSON.stringify = () => text; setTimeout(() => JSON.stringify = real, 0); return 1 },
   half() { throw new Error('a'.repeat(999) + '\\u{1f600} more') }, broken() { throw 'x\\ud800y' },
   mark({v}) { window.marked = v; return true }, marked: () => window.marked, go({to}) { setTimeout(() => location.href = to, 0); return true },
@@ -113,6 +114,8 @@ def try_all(app):
     for name in ("a.html", "b.html", "plain.html"):
         with open(f"{app.home}/{name}", "w") as f:
             f.write(PAGE if name != "plain.html" else "<title>Plain</title>")
+    with open(app.home + "/note.txt", "w") as f:
+        f.write("one\n")
     page, other = app.open("a.html", "--js", "--cwd", app.home), app.open("b.html", "--js")  # without --cwd a page cannot load itself again
     for p in (page, other):
         app.until("its methods", lambda: app.pages()[p].get("title") == "Ready")
@@ -162,6 +165,12 @@ def try_all(app):
     assert not any(n.startswith("f.") for n in app.pages()[page]["methods"])
     for to in (page, other):
         assert "not available to a page" in json.dumps(call("call", to=to)), "a page called a page"
+    review = app.ask("review", "open", f"{app.home}/note.txt", "--target", app.ask("session", "new", "--json")["id"], "--json")["id"]
+    shown = next(p for p in app.pages().values() if p.get("review") == review)
+    same("the page of a review", app.call(shown["id"], "t.echo"), ("no_service", "no page with that id takes calls"))
+    for cmd in ("open", "show", "note", "submit", "cancel", "result"):
+        assert "not available to a page" in json.dumps(call("ask", cmd=f"review.{cmd}", args={"review": {"id": review}})), f"a page ran review.{cmd}"
+    app.ask("review", "cancel", review, "--json")
     call("cut")
     app.until("a title with half a letter", lambda: app.pages()[page]["title"] == "Half \ufffd")
     same("more than there is room for", call("more", n=257)[0], "failed")

@@ -20,6 +20,7 @@ enum : uint64_t {
     NV_AWAY = 2048,
     NV_ACCEPT = 4096,
     NV_DROPS = 8192,
+    NV_REVIEW = 16384,
 };
 
 /// What `agb_page_load` loads.
