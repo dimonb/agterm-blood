@@ -235,6 +235,10 @@ static __weak NSWindow *g_used;
 @property(nonatomic, strong) NSView *lid;
 @end
 
+/// A button of a page's strip, with the hand over it. AppKit asks a view for its pointer also where another one covers it.
+@interface AgbStripButton : NSButton
+@end
+
 @interface AgbLid : NSView <NSDraggingDestination>
 @property(nonatomic, weak) NSView<NSDraggingDestination> *shell;
 @end
@@ -267,6 +271,15 @@ static const size_t kHole = 6;
     for (size_t i = 0; i < self.count; i++) if ((all || [self at:i][5] != 0) && NSPointInRect(p, [self hole:i])) return nil;
     return [super hitTest:point];
 }
+/// Whether something lies over a part of the box: all of it behind a floating overlay, else what shows through a hole.
+- (BOOL)covers:(NSRect)part {
+    for (size_t i = 0; i < self.count; i++) if (NSIntersectsRect(part, [self hole:i])) return YES;
+    return self.lid != nil;
+}
+/// The pointer left the web view, where WebKit would leave it as it was. A button of the strip has set its own by now.
+- (void)mouseExited:(NSEvent *)event {
+    if (![[self hitTest:[self.superview convertPoint:event.locationInWindow fromView:nil]] isKindOfClass:AgbStripButton.class]) [NSCursor.arrowCursor set];
+}
 /// Cuts the holes out of what is drawn.
 - (void)cut {
     if (!self.count) { self.layer.mask = nil; return; }
@@ -286,6 +299,14 @@ static const size_t kHole = 6;
     mask.path = path;
     CGPathRelease(path);
     self.layer.mask = mask;
+}
+@end
+
+@implementation AgbStripButton
+- (void)resetCursorRects {
+    NSView *box = self;
+    while (box && ![box isKindOfClass:AgbBox.class]) box = box.superview;
+    if (![(AgbBox *)box covers:[self convertRect:self.bounds toView:box]]) [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
 }
 @end
 
@@ -592,7 +613,7 @@ static uint64_t host_kind(NSURL *url) {
 @end
 
 static NSButton *strip_button(AgbPage *p, NSString *symbol, NSString *tip, SEL action) {
-    NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip] target:p action:action];
+    NSButton *b = [AgbStripButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip] target:p action:action];
     b.bordered = NO;
     b.toolTip = tip;
     b.refusesFirstResponder = YES;
@@ -687,6 +708,8 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         // A page calls `focus()` whenever it likes, and WebKit would take the keyboard for it. A click and the app still give it.
         if ([p.web respondsToSelector:@selector(_setShouldSuppressFirstResponderChanges:)]) [p.web _setShouldSuppressFirstResponderChanges:YES];
         [p.box addSubview:p.web];
+        [p.web addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:p.box userInfo:nil]];
         if (!(flags & NV_CHROMELESS)) {
             // The title gives way first.
             p.label = strip_label(ink, NSLineBreakByTruncatingTail, 1);
@@ -847,6 +870,12 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     return 1;
 }
 
+/// Before a page goes from under the pointer, or something comes over it: the arrow, as in `mouseExited:` of its box.
+static void leave_pointer(AgbPage *p) {
+    NSWindow *w = p.box.window;
+    if (w.isKeyWindow && agb_page_over(w, w.mouseLocationOutsideOfEventStream) == p.web) [NSCursor.arrowCursor set];
+}
+
 /// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one.
 void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, float strip, uint64_t shown, uint64_t focus) {
     AgbPage *p = g_pages[@(ident)];
@@ -859,6 +888,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.strip.frame = NSMakeRect(0, h - strip, w, strip);
     BOOL had = agb_holds_keys(p.box);
     if ((!shown || focus == NV_KEYS_TAKE) && had) [root.window makeFirstResponder:p.web.shell];
+    if (!shown) leave_pointer(p);
     p.box.hidden = !shown;
     p.web.placing = YES;
     if (shown && focus == NV_KEYS_GIVE && !had) [root.window makeFirstResponder:p.web];
@@ -872,6 +902,8 @@ void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *hole
     if (!p) return;
     p.box.holes = [NSData dataWithBytes:holes length:count * sizeof(float)];
     [p.box cut];
+    // They are asked again before the next event, when the lid is as it is to be.
+    for (NSView *v in p.strip.subviews) [p.box.window invalidateCursorRectsForView:v];
     if (!under && !p.box.lid) return;
     // The pointer moves over a page wherever it lies, and would change its look there.
     if ([p.web respondsToSelector:@selector(_setIgnoresMouseMoveEvents:)]) [p.web _setIgnoresMouseMoveEvents:under != 0];
@@ -881,6 +913,7 @@ void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *hole
         return;
     }
     if (!p.box.lid) {
+        leave_pointer(p);
         AgbLid *lid = [[AgbLid alloc] initWithFrame:p.box.bounds];
         lid.shell = (NSView<NSDraggingDestination> *)p.web.shell;
         lid.wantsLayer = YES;
@@ -930,6 +963,7 @@ uint64_t agb_page_do(uint64_t ident, uint64_t op) {
 void agb_page_close(uint64_t ident) {
     AgbPage *p = g_pages[@(ident)];
     if (!p) return;
+    leave_pointer(p);
     [p endFiles:@"page closed"];
     p.web.onFiles = nil;
     NSWindow *w = p.box.window;
