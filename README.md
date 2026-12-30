@@ -1061,8 +1061,8 @@ narrower, on every page at once: at least 140 points and at most half of the pag
 Rest the pointer on a row to see its whole path.
 
 The strip of the page names the branch. Where the repository has other worktrees it is a menu of them: pick one, and the page shows that
-one, with the same folders open. A worktree that is gone is not in the menu, nor is a bare repository, and a page of a folder inside a
-checkout has no menu. A page less than 500 points wide leaves the name out.
+one, with the same folders open. A worktree that is gone is not in the menu, nor is a bare repository; one that is locked is marked so,
+and may be gone. The menu needs git 2.36 or newer. A page of a folder inside a checkout has no menu. A page less than 500 points wide leaves the name out.
 
 In a git repository a changed file has a mark: `M` modified, `A` added, `U` untracked, `R` renamed, `D` deleted, `!` in conflict;
 a folder with one in it has a dot. They compare with the point where the branch left the main one (`refs/remotes/origin/HEAD`),

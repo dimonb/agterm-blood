@@ -834,7 +834,7 @@ def keys_step_through_the_changes_of_a_file(open):
 
 
 @case
-def the_place_of_a_file_stays_while_the_edge_of_the_tree_is_dragged(open):
+def lines_that_do_not_wrap_stay_while_the_edge_of_the_tree_is_dragged(open):
     p = changes(open, "a.c", 200, [90, 150])
     p.key("]")
     before = p.js("scrollY")
