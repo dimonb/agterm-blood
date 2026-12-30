@@ -55,3 +55,76 @@ priv fn pt_unswallow(mut win: BtWin, button: u8) -> bool {
     win.swallowed = win.swallowed & (255u8 ^ button)
     was
 }
+
+/// Takes the mouse from whoever has it. A program that was told of a button hears that it is up, where the pointer is: what
+/// the button does from now on is not for it, and the library, which forgets the button, does not say so.
+priv fn pt_take(mut app: BtApp, wi: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if app.wins[wi].hold is .Pane { id, buttons } { pt_tell_up(mut app, wi, id, buttons, 0u32, mux, now_ns) }
+    bt_clear_win_pointer_state(mut app.wins[wi])
+}
+
+/// Ends what the pane `pi` has begun with the mouse, for one that goes or that another Mac takes over. A question about a paste
+/// goes too, and what the library kept back while it was open is sent: a release that came under it.
+priv fn pt_leave(mut app: BtApp, wi: u64, pi: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.SafePaste(_) {
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[wi].model.panes[pi].state.handle_input(.CloseOverlay, now_ns, mut actions)
+        pt_send(app, wi, pi, move actions, mux)
+    }
+    if pt_holder(app.wins[wi]) == .Some(app.wins[wi].model.panes[pi].id) { pt_take(mut app, wi, mux, now_ns) }
+}
+
+/// Something comes up over the window, and all that is dragged stays where it is. A pane keeps its button for `pt_came_up`.
+priv fn pt_cover(mut win: BtWin) needs { ui.WindowHost } {
+    if !(win.hold is .Pane) { bt_clear_win_pointer_state(mut win); return }
+    for pi in 0..win.model.panes.len() { win.model.panes[pi].state.drag = .None }
+    fi_let_go(mut win.model)
+}
+
+/// After the release of a button that `pane` had: it has the button no more, and its program knows.
+priv fn pt_came_up(mut app: BtApp, win_id: u64, pane: PaneId, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let button: u8 = bt_button_bit(ev.mods)
+    if app.wins[wi].hold is .Pane { id, buttons } && id == pane { app.wins[wi].hold = if buttons == button { .None } else { .Pane { id, buttons: buttons & (255u8 ^ button) } } }
+    let _ = bt_track_pointer(mut app.wins[wi], ev)
+    pt_tell_up(mut app, wi, pane, button, ev.mods, mux, now_ns)
+}
+
+/// Tells the program in `pane` that `buttons` are up, with the keys in `mods`. The library knows which of them it was told of
+/// and has not heard of since, and sends nothing for the others, so a second time does no harm.
+priv fn pt_tell_up(
+    mut app: BtApp, wi: u64, pane: PaneId, buttons: u8, mods: u32, mux: view BtMux, now_ns: u64,
+) needs { pty.PtySys, std.os.Libc } {
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    // Its place in its own tab: another one may be on screen by now.
+    let all: LyRect = bt_ws_bounds(app.wins[wi].model)
+    let at: LyRect = match ly_find_pane(app.wins[wi].model.ws, pane) {
+        .Some(loc) => ly_rect_of(ly_tab_rects(app.wins[wi].model.ws, loc.tab_idx, all, BT_DIVIDER_PT).panes.view_of(), pane) ?? all,
+        .None => all,
+    }
+    let (x, y): (f32, f32) = (app.wins[wi].pointer_x - at.x, app.wins[wi].pointer_y - at.y)
+    // Nothing of the pane's own takes this for a click: no button of a question, no text to copy.
+    app.wins[wi].model.panes[pi].state.drag = .None
+    let keys: u32 = mods & (0xffffffffu32 ^ (3u32 << ui.engine.BUTTON_SHIFT))
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    for (bit, no) in [(1u8, 0u32), (2u8, 1u32), (4u8, 2u32)] {
+        if (buttons & bit) == 0u8 { continue }
+        let ev = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: keys | (no << ui.engine.BUTTON_SHIFT), a: bt_pt_to_fx(x), b: bt_pt_to_fx(y), t_ns: now_ns }
+        if bt_translate_pane_ev(mut app.wins[wi], pi, ev, x, y, app.platform, "") is .Some(up) { app.wins[wi].model.panes[pi].state.handle_input(up, now_ns, mut actions) }
+    }
+    pt_send(app, wi, pi, move actions, mux)
+}
+
+/// Sends the bytes among `actions` to the program of the pane `pi`. Input of a pane that no longer leads would take the lead back
+/// or go to nobody. A program here hears it like a script's text, but not of the focus, which is where the lead is.
+priv fn pt_send(app: BtApp, wi: u64, pi: u64, move actions: Vec<ui.terminal.PaneAction>, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    let p: view BtPaneEntry = app.wins[wi].model.panes[pi]
+    let covered: bool = le_covered(p)
+    if covered && rm_pane(app.wins[wi].model.tree, p.id) is .Some(_) { return }
+    for act in move actions {
+        let .SendBytes(bytes) = act else { continue }
+        if !covered { bt_send_pty_bytes(p.mux_id, bytes.clone(), mux); continue }
+        let said: str = std.text.from_utf8_lossy(bytes.view_of())
+        if said != "\x1b[I" && said != "\x1b[O" { bt_type_pty(p.mux_id, bytes.clone(), mux) }
+    }
+}
