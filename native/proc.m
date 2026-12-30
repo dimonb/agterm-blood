@@ -1,14 +1,12 @@
 // What the app asks the system about the programs in its panes: whose process is at the other end of a
 // socket, which program holds a terminal, and the end of one that ignores its hangup. Also which build is in the app's bundle.
-#import <Foundation/Foundation.h>
+#import "agb.h"
 #include <libproc.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-uint64_t agb_answer(NSData *data);
 
 /// The process serving the unix socket `fd` is connected to, 0 when unknown.
 uint64_t agb_peer_pid(int32_t fd) {

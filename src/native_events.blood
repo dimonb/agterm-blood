@@ -1,0 +1,94 @@
+/// What passes between the app and its native side as a whole: which window is which, and what native code reports later.
+namespace bterm
+
+/// The title that points a window out to the native side. Programs choose the titles of their windows, and no title of
+/// theirs keeps a control character, so none can pass for this one.
+priv fn nv_mark(win_id: u64) -> str { "\u{1}agterm-blood-window-${win_id}" }
+
+/// Tells the native side which `NSWindow` this one is. The library gives no handle, so a title nobody
+/// else has points it out, and is replaced before anything is drawn.
+priv fn nv_claim(mut win: BtWin) needs { NvSys, ui.WindowHost } {
+    if win.claimed || !win.sh.is_open() { return }
+    let mark: str = nv_mark(win.model.win_id)
+    let _ = win.sh.set_title(mark)
+    win.claimed = NvSys.claim(nv(mark).view_of(), win.model.win_id) == 1u64
+    let _ = win.sh.set_title(win.model.native_title)
+}
+
+/// The window's place and size as text to save. Full screen has none of its own, so the last one stands.
+priv fn nv_frame(mut win: BtWin) -> str needs { NvSys } {
+    let now: str = nv_text(NvSys.window_frame(win.model.win_id))
+    if !now.is_empty() { win.frame = now }
+    win.frame.clone()
+}
+
+/// Puts the window back at a saved frame and returns the size it got, or `None` when it did not move.
+priv fn nv_reframe(mut win: BtWin, frame: str) -> Option<(u32, u32)> needs { NvSys, ui.WindowHost } {
+    if frame.is_empty() { return .None }
+    win.frame = frame.clone()
+    nv_claim(mut win)
+    if NvSys.window_reframe(win.model.win_id, nv(frame).view_of()) != 1u64 { return .None }
+    let at: [i64; 8] = [0i64; 8]
+    if NvSys.window_state(win.model.win_id, mut at) != 1u64 || at[2u64] <= 0i64 || at[3u64] <= 0i64 { return .None }
+    .Some((at[2u64].to_u32(), at[3u64].to_u32()))
+}
+
+priv fn nv_str(from: buf<u8>, len: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { out.push_byte(from.get(i)) }
+    out.into_str_lossy()
+}
+
+/// Where in the window or the page an event was, from its top left.
+priv fn nv_point(e: std.json.DocNode) -> (f32, f32) { ((ca_f64(e, "x") ?? 0.0f64).to_f32(), (ca_f64(e, "y") ?? 0.0f64).to_f32()) }
+
+/// Takes in what the native side reported: what was dropped or opened, the menus, the dialogs, and the web views, whose
+/// pages also send commands. `false` when there was nothing.
+priv fn nv_events(
+    mut app: BtApp, mux: view BtMux, now_ns: u64,
+) -> bool needs { BtHost } {
+    if NvSys.events() == 0u64 { return false }
+    let room: buf<u8> = std.buf.filled<u8>(65_536u64, 0u8)
+    // A page reporting without end must not hold up the terminals.
+    for _ in 0u64..256u64 {
+        let size: u64 = {
+            let into: [u8] = std.buf.slice_u8_mut(mut room, 0u64, room.len())
+            NvSys.event(mut into)
+        }
+        if size == 0u64 { return true }
+        if size > room.len() {
+            room = std.buf.filled<u8>(size, 0u8)
+            continue
+        }
+        let text: str = nv_str(room, size)
+        let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+        let .Ok(doc) = move parsed else { continue }
+        let e: std.json.DocNode = doc.root()
+        let kind: str = ca_str(e, "kind") ?? ""
+        let win: u64 = ca_u64(e, "win") ?? 0u64
+        match kind {
+            "drop" => {
+                let what: DrThings = DrThings { links: ca_strings(e, "links"), text: ca_str(e, "text") ?? "", picture: Vec.new<u8>(), large: ca_bool(e, "large") }
+                if ca_bool(e, "picture") { what.picture = nv_taken(NvSys.drop_picture()) }
+                let (x, y): (f32, f32) = nv_point(e)
+                dr_drop(mut app, win, x, y, what, mux, now_ns)
+            }
+            "hang" => {
+                let (x, y): (f32, f32) = nv_point(e)
+                fo_hang(mut app, win, ca_bool(e, "there"), x, y, now_ns)
+            }
+            "double" => {
+                let (x, y): (f32, f32) = nv_point(e)
+                tb_double(app, win, x, y)
+            }
+            "menu" => mb_chosen(mut app, ca_str(e, "menu") ?? "", ca_str(e, "act") ?? "", mux, now_ns),
+            "folder" => fo_chosen(mut app, win, ca_str(e, "place") ?? "", ca_str(e, "path") ?? "", mux, now_ns),
+            "open" => fo_given(mut app, ca_strings(e, "paths").view_of(), mux, now_ns),
+            "link" => li_given(mut app, ca_str(e, "link") ?? "", mux, now_ns),
+            "welcome" => wl_answered(mut app, ca_u64(e, "picked") ?? 0u64, now_ns),
+            "alert" => is_picked(mut app, ca_u64(e, "button") ?? 0u64, now_ns),
+            _ => pg_event(mut app, kind, e, mux, now_ns),
+        }
+    }
+    true
+}
