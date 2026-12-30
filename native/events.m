@@ -75,6 +75,13 @@ void agb_end_wait(void) {
     [NSApp postEvent:wake atStart:NO];
 }
 
+void agb_wait_hears(NSNotificationCenter *center, NSNotificationName name, void (^then)(void)) {
+    [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        if (then) then();
+        agb_end_wait();
+    }];
+}
+
 /// Lets SIGTERM and SIGHUP end the wait for events, `agb_rest` as well as AppKit's own. Their handler, `agb_watch_term`,
 /// may not call AppKit; a dispatch source hears of the signal beside it.
 void agb_term_wakes(void) {
@@ -124,11 +131,4 @@ uint64_t agb_woken(void) {
         nw_path_monitor_start(monitor);
     });
     return atomic_exchange(&g_woken, 0);
-}
-
-// MARK: - a test run
-
-BOOL agb_hidden(void) {
-    const char *hidden = getenv("AGTERM_BLOOD_HIDDEN");
-    return hidden && strcmp(hidden, "1") == 0;
 }

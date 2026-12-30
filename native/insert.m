@@ -43,11 +43,8 @@ void agb_insert_track(WKUserContentController *ucc) {
 }
 
 static NSString *ask_page(WKWebView *web, NSString *script, NSDictionary *args) {
-    __block BOOL done = NO;
-    __block id got = nil;
-    [web callAsyncJavaScript:[kFocused stringByAppendingString:script] arguments:args inFrame:nil inContentWorld:insert_world()
-        completionHandler:^(id r, NSError *e) { got = r; done = YES; }];
-    return agb_spin(&done, 5) && [got isKindOfClass:NSString.class] ? got : nil;
+    id got = agb_page_ask(web, [kFocused stringByAppendingString:script], args, insert_world(), NULL);
+    return [got isKindOfClass:NSString.class] ? got : nil;
 }
 
 uint64_t agb_window_key(uint64_t win) {
@@ -60,8 +57,7 @@ static NSString *lost(uint64_t ident, uint64_t win, BOOL any) {
     WKWebView *web = agb_page_web(ident);
     if (!any && !agb_window_key(win)) return @"window is not the key window";
     if (!web || web.window != agb_window(win) || web.isHiddenOrHasHiddenAncestor) return @"page is not on top";
-    NSResponder *r = web.window.firstResponder;
-    return [r isKindOfClass:NSView.class] && [(NSView *)r isDescendantOf:web] ? nil : @"field does not have focus";
+    return agb_holds_keys(web) ? nil : @"field does not have focus";
 }
 
 /// Answers with nothing when the field holds the text, else with a letter and why: `r` nothing was typed, `u` nobody knows,

@@ -122,8 +122,7 @@ static __weak NSWindow *g_used;
     self.draggedIn = NO;
     if (own) return [super performDragOperation:drag];
     if (![self takes:drag.draggingPasteboard]) return NO;
-    NSPoint p = [self convertPoint:drag.draggingLocation fromView:nil];
-    if (!self.isFlipped) p.y = self.bounds.size.height - p.y;
+    NSPoint p = agb_from_top(self, [self convertPoint:drag.draggingLocation fromView:nil]);
     // In the page's own pixels.
     return self.onFiles(drag.draggingPasteboard, YES, NSMakePoint(p.x / self.pageZoom, p.y / self.pageZoom));
 }
@@ -166,11 +165,10 @@ static __weak NSWindow *g_used;
 // Control-Tab opens the switcher of recent sessions from a page too.
 - (BOOL)switches:(NSEvent *)event {
     if (event.keyCode != kVK_Tab || !(event.modifierFlags & NSEventModifierFlagControl)) return NO;
-    if (![self.window.firstResponder isKindOfClass:NSView.class] ||
-        ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
-    uint64_t held = 8 | (event.modifierFlags & NSEventModifierFlagShift ? 2 : 0) | (event.isARepeat ? 16 : 0);
+    if (!agb_holds_keys(self)) return NO;
     if (!event.isARepeat) self.pressed = -1;
-    blood_ui_post_event(self.host, 7, held, NSTabCharacter, event.keyCode);
+    // Command or Option held with it change nothing.
+    agb_press(self.host, agb_held(event) & (AGB_CONTROL | AGB_SHIFT | AGB_REPEAT), NSTabCharacter, event);
     return YES;
 }
 // The app's own shortcuts keep working while the page has the keyboard; editing ones stay with the page.
@@ -186,8 +184,7 @@ static __weak NSWindow *g_used;
     BOOL edit = [edits containsObject:key] || [edits containsObject:event.characters.lowercaseString ?: @""];
     BOOL cancel = self.cancels && self.window.firstResponder == self && (mods & ~NSEventModifierFlagCapsLock) == NSEventModifierFlagCommand && [event.characters isEqualToString:@"."];
     // WebKit has a paste of its own for the key, which does not go by `paste:` in every version.
-    BOOL pastes = (mods & NSEventModifierFlagCommand) && ([key isEqualToString:@"v"] || [event.characters.lowercaseString isEqualToString:@"v"]) &&
-        [self.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)self.window.firstResponder isDescendantOf:self];
+    BOOL pastes = (mods & NSEventModifierFlagCommand) && ([key isEqualToString:@"v"] || [event.characters.lowercaseString isEqualToString:@"v"]) && agb_holds_keys(self);
     if (pastes && (agb_has_files(NSPasteboard.generalPasteboard) || [self takes:NSPasteboard.generalPasteboard])) {
         g_used = self.window;
         if (!event.isARepeat) [self keepsPaste:NSPasteboard.generalPasteboard];
@@ -200,16 +197,13 @@ static __weak NSWindow *g_used;
         event = [NSEvent keyEventWithType:event.type location:event.locationInWindow modifierFlags:event.modifierFlags timestamp:event.timestamp
                              windowNumber:event.windowNumber context:nil characters:@"." charactersIgnoringModifiers:@"." isARepeat:NO keyCode:event.keyCode];
     if ((mods & NSEventModifierFlagCommand) && !line && !edit && !cancel) {
-        if (![self.window.firstResponder isKindOfClass:NSView.class] ||
-            ![(NSView *)self.window.firstResponder isDescendantOf:self]) return NO;
+        if (!agb_holds_keys(self)) return NO;
         if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
         // The library reads its keys before AppKit does, so one that comes back from a page is put in its queue.
         NSString *base = [event charactersByApplyingModifiers:0].lowercaseString;
         BOOL named = code < 32 || code == NSDeleteCharacter || code >= 0xF700;
-        uint64_t held = 1 | (mods & NSEventModifierFlagShift ? 2 : 0) | (mods & NSEventModifierFlagOption ? 4 : 0) |
-            (mods & NSEventModifierFlagControl ? 8 : 0) | (event.isARepeat ? 16 : 0);
         if (code == NSEnterCharacter) code = NSCarriageReturnCharacter;
-        blood_ui_post_event(self.host, 7, held, named || !base.length ? code : [base characterAtIndex:0], event.keyCode);
+        agb_press(self.host, agb_held(event), named || !base.length ? code : [base characterAtIndex:0], event);
         return YES;
     }
     return [super performKeyEquivalent:event];
@@ -617,6 +611,14 @@ static NSTextField *strip_label(NSColor *ink, NSLineBreakMode cut, NSLayoutPrior
     return t;
 }
 
+/// Where the app's own scripts run in a page, apart from the page's.
+static WKContentWorld *own_world(void) { return [WKContentWorld worldWithName:@"agterm"]; }
+
+/// Runs a script in every main frame before the document's own.
+static void add_script(WKUserContentController *ucc, NSString *source, WKContentWorld *world) {
+    [ucc addUserScript:[[WKUserScript alloc] initWithSource:source injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:world]];
+}
+
 /// `file` is the one the page was opened with, none for a web address or one of another Mac. `script` is there in every
 /// document of a page with `NV_VIEWER`, before its own text, in the world where `agb_page_run` and `agb_page_send` call it.
 uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t ident, uint64_t flags,
@@ -642,24 +644,24 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         NSData *quoted = [NSJSONSerialization dataWithJSONObject:@[ str(css, css_len) ] options:0 error:nil];
         NSString *style = [NSString stringWithFormat:@"{const s=document.createElement('style');s.textContent=%@[0];"
             "(document.head||document.documentElement).prepend(s)}", [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding]];
-        WKContentWorld *own = [WKContentWorld worldWithName:@"agterm"];
-        [ucc addUserScript:[[WKUserScript alloc] initWithSource:style injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+        WKContentWorld *own = own_world(), *theirs = WKContentWorld.pageWorld;
+        add_script(ucc, style, own);
         agb_insert_track(ucc);
         if (flags & NV_VIEWER) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
-            [ucc addUserScript:[[WKUserScript alloc] initWithSource:str(script, script_len) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+            add_script(ucc, str(script, script_len), own);
         }
         if (flags & NV_BRIDGE) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
-            [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTagScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:own]];
+            add_script(ucc, kTagScript, own);
             if (flags & NV_SCRIPT) {
-                [ucc addScriptMessageHandlerWithReply:p contentWorld:WKContentWorld.pageWorld name:@"agterm"];
-                [ucc addUserScript:[[WKUserScript alloc] initWithSource:kRequestScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
+                [ucc addScriptMessageHandlerWithReply:p contentWorld:theirs name:@"agterm"];
+                add_script(ucc, kRequestScript, theirs);
             }
         }
         if ((flags & NV_ACCEPT) && (flags & NV_SCRIPT)) {
-            [ucc addScriptMessageHandlerWithReply:p contentWorld:WKContentWorld.pageWorld name:@"agtermFiles"];
-            [ucc addUserScript:[[WKUserScript alloc] initWithSource:kFilesScript injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.pageWorld]];
+            [ucc addScriptMessageHandlerWithReply:p contentWorld:theirs name:@"agtermFiles"];
+            add_script(ucc, kFilesScript, theirs);
         }
         NSColor *ground = agb_color(str(bg, bg_len), NSColor.windowBackgroundColor), *ink = agb_color(str(fg, fg_len), NSColor.labelColor);
         p.box = [[AgbBox alloc] initWithFrame:NSMakeRect(0, 0, 640, 480)];
@@ -857,7 +859,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     p.box.layer.cornerRadius = radius;
     p.web.frame = NSMakeRect(0, 0, w, MAX(0, h - strip));
     p.strip.frame = NSMakeRect(0, h - strip, w, strip);
-    BOOL had = [root.window.firstResponder isKindOfClass:NSView.class] && [(NSView *)root.window.firstResponder isDescendantOf:p.box];
+    BOOL had = agb_holds_keys(p.box);
     if ((!shown || focus == NV_KEYS_TAKE) && had) [root.window makeFirstResponder:p.web.shell];
     p.box.hidden = !shown;
     p.web.placing = YES;
@@ -933,7 +935,7 @@ void agb_page_close(uint64_t ident) {
     [p endFiles:@"page closed"];
     p.web.onFiles = nil;
     NSWindow *w = p.box.window;
-    BOOL had = [w.firstResponder isKindOfClass:NSView.class] && [(NSView *)w.firstResponder isDescendantOf:p.box];
+    BOOL had = agb_holds_keys(p.box);
     [p.web removeObserver:p forKeyPath:@"title"];
     [p.web removeObserver:p forKeyPath:@"URL"];
     p.web.navigationDelegate = nil;
@@ -1000,14 +1002,21 @@ WKWebView *agb_page_over(NSWindow *w, NSPoint at) {
     return over;
 }
 
+id agb_page_ask(WKWebView *web, NSString *js, NSDictionary *args, WKContentWorld *world, BOOL *late) {
+    __block BOOL done = NO;
+    __block id got = nil;
+    [web callAsyncJavaScript:js arguments:args inFrame:nil inContentWorld:world completionHandler:^(id r, NSError *e) { got = r; done = YES; }];
+    BOOL told = agb_spin(&done, 5);
+    if (late) *late = !told;
+    return told ? got : nil;
+}
+
 /// Reads the main frame as it is now, `{page,title,html|text}` or `{error}`, and returns its size.
 static uint64_t run_script(AgbPage *p, NSString *js) {
     if (!p) return agb_answer(nil);
-    __block BOOL done = NO;
-    __block id got = nil;
-    [p.web callAsyncJavaScript:js arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"]
-        completionHandler:^(id r, NSError *e) { got = r; done = YES; }];
-    if (!agb_spin(&done, 5)) got = @{ @"error" : @"the page did not answer after 5 seconds" };
+    BOOL late;
+    id got = agb_page_ask(p.web, js, @{}, own_world(), &late);
+    if (late) got = @{ @"error" : @"the page did not answer after 5 seconds" };
     if (![got isKindOfClass:NSDictionary.class]) got = @{ @"error" : @"the page could not be read" };
     return agb_answer([NSJSONSerialization dataWithJSONObject:got options:0 error:nil]);
 }
@@ -1021,7 +1030,7 @@ uint64_t agb_page_run(uint64_t ident, const uint8_t *js, size_t js_len) { return
 
 void agb_page_send(uint64_t ident, const uint8_t *js, size_t js_len) {
     AgbPage *p = g_pages[@(ident)];
-    [p.web callAsyncJavaScript:str(js, js_len) arguments:@{} inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"agterm"] completionHandler:nil];
+    [p.web callAsyncJavaScript:str(js, js_len) arguments:@{} inFrame:nil inContentWorld:own_world() completionHandler:nil];
 }
 
 uint64_t agb_page_snapshot(uint64_t ident, const uint8_t *path, size_t path_len) {

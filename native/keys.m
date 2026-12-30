@@ -4,6 +4,17 @@
 #import <Carbon/Carbon.h>
 #import <objc/runtime.h>
 
+uint64_t agb_held(NSEvent *event) {
+    NSEventModifierFlags f = event.modifierFlags;
+    return (f & NSEventModifierFlagCommand ? AGB_COMMAND : 0) | (f & NSEventModifierFlagShift ? AGB_SHIFT : 0) |
+           (f & NSEventModifierFlagOption ? AGB_OPTION : 0) | (f & NSEventModifierFlagControl ? AGB_CONTROL : 0) | (event.isARepeat ? AGB_REPEAT : 0);
+}
+
+void agb_press(uint64_t host, uint64_t held, int64_t key, NSEvent *event) {
+    // A key that went down.
+    blood_ui_post_event(host, 7, held, key, event.keyCode);
+}
+
 /// The key that types `scalar` in `layout`, with Shift or without: its virtual code plus one, 0 for none.
 static uint64_t key_typing(const UCKeyboardLayout *layout, uint32_t scalar) {
     static const UInt32 kShift = shiftKey >> 8;
@@ -58,11 +69,6 @@ static NSString *g_own_layout;
 static BOOL g_own_focus;
 static BOOL g_layout_moved;
 
-static void layout_moved(void) {
-    g_layout_moved = YES;
-    agb_end_wait();
-}
-
 void agb_own_layouts(void) {
     if (g_own_layouts) return;
     g_own_layout = @"com.apple.keylayout.Russian";
@@ -73,7 +79,8 @@ uint64_t agb_layout_test(uint64_t focus, const uint8_t *ident, size_t len) {
     if (!g_own_layouts) return 0;
     g_own_focus = focus != 0;
     if (len) g_own_layout = str(ident, len);
-    layout_moved();
+    g_layout_moved = YES;
+    agb_end_wait();
     return 1;
 }
 
@@ -136,14 +143,14 @@ uint64_t agb_layout_moved(void) {
     dispatch_once(&once, ^{
         g_layout_moved = YES;
         if (g_own_layouts || agb_hidden()) return;
-        void (^heard)(NSNotification *) = ^(NSNotification *n) { (void)n; layout_moved(); };
+        void (^moved)(void) = ^{ g_layout_moved = YES; };
         // Those of the app too: a window can stay the key window after the app is no longer in front.
         for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
                                           NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
-            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:heard];
+            agb_wait_hears(NSNotificationCenter.defaultCenter, name, moved);
         for (NSString *name in @[(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged,
                                  (__bridge NSString *)kTISNotifyEnabledKeyboardInputSourcesChanged])
-            [NSDistributedNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:heard];
+            agb_wait_hears(NSDistributedNotificationCenter.defaultCenter, name, moved);
     });
     BOOL moved = g_layout_moved;
     g_layout_moved = NO;
@@ -176,10 +183,7 @@ void agb_function_keys(void) {
             uint64_t host = agb_drops_host(view);
             NSResponder *first = e.window.firstResponder;
             if (!host || (first != e.window && first != view)) return e;
-            NSEventModifierFlags f = e.modifierFlags;
-            uint64_t held = (f & NSEventModifierFlagCommand ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0) | (f & NSEventModifierFlagOption ? 4 : 0) |
-                (f & NSEventModifierFlagControl ? 8 : 0) | (e.isARepeat ? 16 : 0);
-            blood_ui_post_event(host, 7, held, NSF13FunctionKey + i, e.keyCode);
+            agb_press(host, agb_held(e), NSF13FunctionKey + i, e);
         }
         return e;
     }));

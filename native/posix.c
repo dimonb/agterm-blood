@@ -10,12 +10,22 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+uint64_t agb_hidden(void) {
+    static int hidden = -1;
+    if (hidden < 0) {
+        const char *said = getenv("AGTERM_BLOOD_HIDDEN");
+        hidden = said && strcmp(said, "1") == 0;
+    }
+    return (uint64_t)hidden;
+}
 
 // A run without a window has no event queue to post to, so its threads wake the main one through a pipe.
 static int g_wake[2] = {-1, -1};

@@ -152,15 +152,17 @@ enum : uint64_t {
 
 uint64_t agb_host_kind(const uint8_t *host, size_t len);
 
+/// Whether this is a test run without a visible window, which has to leave alone what is the user's. In posix.c.
+uint64_t agb_hidden(void);
+
 // The rest is for `native/*.m` alone: what more than one of them needs. All of these names begin with `agb_`, as those that Blood
 // calls, since the libraries of the app are in one program with them.
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
-@class NSColor, NSPasteboard, NSView, NSWindow, WKWebView;
+@class NSColor, NSEvent, NSPasteboard, NSView, NSWindow, WKContentWorld, WKWebView;
 
-/// Puts an event in the queue of the window library. `kind` 7 is a key: `mods` are what is held with it, `a` what it types and
-/// `b` its code.
+/// Puts an event in the queue of the window library.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
 /// A text of Blood's; an empty one when it is not UTF-8.
@@ -175,10 +177,24 @@ NSData *agb_take_answer(void);
 NSData *agb_left_answer(void);
 void agb_post(uint64_t host, uint64_t wake, NSDictionary *event);
 void agb_end_wait(void);
+/// From now on the notification `name` ends the wait for events, after `then`, which may be nil.
+void agb_wait_hears(NSNotificationCenter *center, NSNotificationName name, void (^then)(void));
 /// Lets the run loop go on until `done`, at most for `seconds`. Returns `done`.
 BOOL agb_spin(BOOL *done, NSTimeInterval seconds);
-/// Whether this is a test run without a visible window, which has to leave alone what is the user's.
-BOOL agb_hidden(void);
+
+// keys.m
+/// What can be held with a key, in the window library's own bits.
+enum : uint64_t {
+    AGB_COMMAND = 1,
+    AGB_SHIFT = 2,
+    AGB_OPTION = 4,
+    AGB_CONTROL = 8,
+    /// The key itself is held.
+    AGB_REPEAT = 16,
+};
+uint64_t agb_held(NSEvent *event);
+/// Gives the window library a press of a key that did not come to it, as `event` had it.
+void agb_press(uint64_t host, uint64_t held, int64_t key, NSEvent *event);
 
 // files.m
 NSString *agb_picture_kind(NSData *d);
@@ -196,6 +212,10 @@ NSColor *agb_color(NSString *hex, NSColor *fallback);
 NSWindow *agb_window(uint64_t win);
 BOOL agb_is_window(NSWindow *w);
 NSView *agb_shell_view(NSWindow *w);
+/// Whether the view or one in it has the keyboard of its window.
+BOOL agb_holds_keys(NSView *view);
+/// A point of a view, counted from its top. The same turns such a point back into one of the view's own.
+NSPoint agb_from_top(NSView *view, NSPoint p);
 
 // drops.m
 BOOL agb_has_promises(NSPasteboard *board);
@@ -211,4 +231,7 @@ uint64_t agb_drops_host(NSView *view);
 // pages.m
 WKWebView *agb_page_web(uint64_t ident);
 WKWebView *agb_page_over(NSWindow *w, NSPoint at);
+/// Runs a script in a page's main frame and waits up to 5 seconds for what it returns. nil when it failed, or when it was `late`,
+/// which may be NULL.
+id agb_page_ask(WKWebView *web, NSString *js, NSDictionary *args, WKContentWorld *world, BOOL *late);
 #endif

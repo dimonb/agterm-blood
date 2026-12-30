@@ -85,7 +85,7 @@ uint64_t agb_drop_picture(void) {
 }
 
 static BOOL dragged_folders(NSPasteboard *board) {
-    for (NSURL *url in [board readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }]) {
+    for (NSURL *url in agb_files_on(board)) {
         BOOL folder = NO;
         if ([NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&folder] && folder) return YES;
     }
@@ -103,8 +103,7 @@ static void drag_hangs(AgbDrops *d, BOOL there, NSPoint at) {
 /// The point of the drag from the view's top left, and what is taken there, one of `NV_DROP_*`.
 static int drop_at(NSView *view, id<NSDraggingInfo> drag, NSPoint *at) {
     AgbDrops *d = objc_getAssociatedObject(view, &kDrops);
-    NSPoint p = [view convertPoint:drag.draggingLocation fromView:nil];
-    if (!view.isFlipped) p.y = view.bounds.size.height - p.y;
+    NSPoint p = agb_from_top(view, [view convertPoint:drag.draggingLocation fromView:nil]);
     *at = p;
     const float *a = d.areas.bytes;
     for (size_t i = 0; i + 5 <= d.areas.length / sizeof(float); i += 5) {
@@ -166,8 +165,7 @@ static void watch_double_clicks(void) {
         NSView *view = w && agb_is_window(w) ? agb_shell_view(w) : nil;
         AgbDrops *d = view ? objc_getAssociatedObject(view, &kDrops) : nil;
         if (!d || w.attachedSheet) return e;
-        NSPoint p = [view convertPoint:e.locationInWindow fromView:nil];
-        if (!view.isFlipped) p.y = view.bounds.size.height - p.y;
+        NSPoint p = agb_from_top(view, [view convertPoint:e.locationInWindow fromView:nil]);
         // The window's own three buttons lie over the bar.
         NSView *hit = [w.contentView.superview hitTest:e.locationInWindow];
         if (p.y < 0 || p.y > kDoubleBand || [hit isKindOfClass:NSControl.class]) return e;
@@ -269,7 +267,7 @@ uint64_t agb_drop_test(uint64_t win, double x, double y, uint64_t hold, const ui
     drag.window = w;
     drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
     put_things(drag.draggingPasteboard, str(things, things_len));
-    drag.draggingLocation = [view convertPoint:NSMakePoint(x, view.isFlipped ? y : view.bounds.size.height - y) toView:nil];
+    drag.draggingLocation = [view convertPoint:agb_from_top(view, NSMakePoint(x, y)) toView:nil];
     // A page in front gets it, as from AppKit.
     view = (id)agb_page_over(w, drag.draggingLocation) ?: view;
     id<NSDraggingInfo> info = (id)drag;

@@ -348,6 +348,9 @@ static NSData *log_end(int fd, off_t size, uint64_t most, uint64_t lines, BOOL *
     return good_text(b + shown, end - shown) ? [d subdataWithRange:NSMakeRange(from, end - from)] : nil;
 }
 
+/// Leaves what was read of a good file as the answer. `clipped` as in `log_end`.
+static uint64_t read_well(NSData *d, BOOL clipped) { return LI_FILE | (clipped ? LI_CLIPPED : 0) | agb_answer(d) << 8; }
+
 /// Checks a file before a page shows it: that it is what its name says, by its contents, and at most `most` long. Keeps what it
 /// read, for `agb_take`; a picture or a PDF also for `agb_page_load`. `form` is one of `NV_FORM_*`; of a log, which may have any
 /// length, the last `most` bytes are read, and the page shows `lines` lines. Returns `LI_FILE` for a good one, else why not, and
@@ -369,15 +372,14 @@ uint64_t agb_path_open(const uint8_t *path, size_t path_len, uint64_t form, uint
         if (form == NV_FORM_PICTURE) good = agb_picture_kind(d) != nil;
         if (form == NV_FORM_PDF) good = agb_is_pdf(d);
         if (!good) return LI_FALSE;
-        agb_answer(d);
-        return LI_FILE | (clipped ? LI_CLIPPED : 0) | (uint64_t)d.length << 8;
+        return read_well(d, clipped);
     }
 }
 
-/// The folder of the file `first`, whose disk may be read: whoever named the file without a click chose it.
-static NSString *trusted_folder(NSString *first, uint64_t clicked) {
+/// Where `folder` really is, if its disk may be read: whoever named it, or a file in it, without a click chose it. Else nil.
+static NSString *trusted_folder(NSString *folder, uint64_t clicked) {
     char at[PATH_MAX];
-    return !clicked && realpath(first.stringByDeletingLastPathComponent.fileSystemRepresentation, at) ? str((const uint8_t *)at, strlen(at)) : nil;
+    return !clicked && realpath(folder.fileSystemRepresentation, at) ? str((const uint8_t *)at, strlen(at)) : nil;
 }
 
 uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
@@ -386,7 +388,7 @@ uint64_t agb_path_real(const uint8_t *path, size_t path_len, uint64_t clicked) {
         OFFLINE;
         struct stat st;
         NSString *real = nil, *named = str(path, path_len);
-        Mounts m = mounts_now(trusted_folder(named, clicked));
+        Mounts m = mounts_now(trusted_folder(named.stringByDeletingLastPathComponent, clicked));
         BOOL is = walk(named, &m, &real, &st) == LI_FILE && lstat(named.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
         mounts_free(&m);
         return agb_answer(is ? [real dataUsingEncoding:NSUTF8StringEncoding] : nil);
@@ -403,7 +405,7 @@ uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t
         OFFLINE;
         struct stat st;
         NSString *first = str(origin, origin_len), *from = nil, *real = nil;
-        NSString *trusted = trusted_folder(first, clicked);
+        NSString *trusted = trusted_folder(first.stringByDeletingLastPathComponent, clicked);
         Mounts m = mounts_now(trusted);
         int why = walk(first, &m, &from, &st);
         mounts_free(&m);
@@ -425,8 +427,7 @@ uint64_t agb_path_beside(const uint8_t *origin, size_t origin_len, const uint8_t
         close(fd);
         if (d.length != (size_t)st.st_size) return LI_OTHER;
         if (!good_text(d.bytes, d.length)) return LI_FALSE;
-        agb_answer(d);
-        return LI_FILE | (uint64_t)d.length << 8;
+        return read_well(d, NO);
     }
 }
 
@@ -466,8 +467,7 @@ uint64_t agb_file_tail(const uint8_t *path, size_t path_len, uint64_t most, uint
         NSData *d = file ? log_end(fd, st.st_size, most, lines, &clipped) : nil;
         close(fd);
         if (!d) return file ? LI_FALSE : LI_OTHER;
-        agb_answer(d);
-        return LI_FILE | (clipped ? LI_CLIPPED : 0) | (uint64_t)d.length << 8;
+        return read_well(d, clipped);
     }
 }
 
@@ -480,8 +480,7 @@ uint64_t agb_picture(const uint8_t *folder, size_t folder_len, const uint8_t *pa
         NSString *want = [NSString stringWithFormat:@"%@/%@", from, str(path, path_len)];
         struct stat st;
         OFFLINE;
-        char real[PATH_MAX];
-        NSString *trusted = !clicked && realpath(from.fileSystemRepresentation, real) ? str((const uint8_t *)real, strlen(real)) : nil;
+        NSString *trusted = trusted_folder(from, clicked);
         Mounts m = mounts_now(trusted);
         BOOL inside = walk(from, &m, &dir, &st) == LI_FOLDER && walk(want, &m, &file, &st) == LI_FILE &&
             [file hasPrefix:[dir isEqualToString:@"/"] ? dir : [dir stringByAppendingString:@"/"]];

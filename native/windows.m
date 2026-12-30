@@ -7,6 +7,15 @@
 
 static NSMapTable<NSNumber *, NSWindow *> *g_windows;
 
+NSWindow *agb_window(uint64_t win) { return [g_windows objectForKey:@(win)]; }
+
+BOOL agb_holds_keys(NSView *view) {
+    NSResponder *first = view.window.firstResponder;
+    return [first isKindOfClass:NSView.class] && [(NSView *)first isDescendantOf:view];
+}
+
+NSPoint agb_from_top(NSView *view, NSPoint p) { return view.isFlipped ? p : NSMakePoint(p.x, view.bounds.size.height - p.y); }
+
 uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
     if (!g_windows) g_windows = [NSMapTable strongToWeakObjectsMapTable];
     NSString *want = str(title, title_len);
@@ -24,18 +33,12 @@ uint64_t agb_claim(const uint8_t *title, size_t title_len, uint64_t win) {
 uint64_t agb_window_seen(uint64_t win) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil
-                                                         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-            (void)n;
-            agb_end_wait();
-        }];
+        agb_wait_hears(NSNotificationCenter.defaultCenter, NSWindowDidChangeOcclusionStateNotification, nil);
     });
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     if (!w) return 2;
     return (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
-
-NSWindow *agb_window(uint64_t win) { return [g_windows objectForKey:@(win)]; }
 
 /// Whether it is one that `agb_claim` has found.
 BOOL agb_is_window(NSWindow *w) { return [g_windows.objectEnumerator.allObjects containsObject:w]; }
@@ -53,7 +56,7 @@ void agb_activate(void) {
 
 /// x, y from the display's top left, width, height, display, zoomed, full screen, minimized.
 uint64_t agb_window_state(uint64_t win, int64_t *out, size_t cap) {
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     if (!w || cap < 8) return 0;
     NSArray<NSScreen *> *screens = NSScreen.screens;
     NSScreen *s = w.screen ?: screens.firstObject;
@@ -71,7 +74,7 @@ uint64_t agb_window_state(uint64_t win, int64_t *out, size_t cap) {
 
 /// `display` below 0 keeps the window's own. Returns one of `NV_MOVE_*`.
 uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     if (!w) return NV_MOVE_NO_WINDOW;
     NSArray<NSScreen *> *screens = NSScreen.screens;
     if (display >= (int64_t)screens.count) return NV_MOVE_NO_DISPLAY;
@@ -87,7 +90,7 @@ uint64_t agb_window_move(uint64_t win, int64_t x, int64_t y, int64_t display) {
 
 /// AppKit's own text for a window's frame. Nothing for a full-screen window, whose frame is the screen's.
 uint64_t agb_window_frame(uint64_t win) {
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     BOOL none = !w || (w.styleMask & NSWindowStyleMaskFullScreen);
     return agb_answer(none ? nil : [w.stringWithSavedFrame dataUsingEncoding:NSUTF8StringEncoding]);
 }
@@ -95,7 +98,7 @@ uint64_t agb_window_frame(uint64_t win) {
 /// Puts a window where `agb_window_frame` found it. When that display is gone or changed AppKit picks the nearest
 /// place, which may have the title bar off the screen, so the limits of a move apply too.
 uint64_t agb_window_reframe(uint64_t win, const uint8_t *frame, size_t frame_len) {
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     if (!w || frame_len == 0) return 0;
     [w setFrameFromString:str(frame, frame_len)];
     int64_t at[8];
@@ -113,7 +116,7 @@ static void title_double(NSWindow *w) {
 
 /// `op` is one of `NV_WIN_*`.
 uint64_t agb_window_do(uint64_t win, uint64_t op) {
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     if (!w) return 0;
     switch (op) {
         case NV_WIN_ZOOM: [w zoom:nil]; break;
@@ -128,6 +131,29 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
 }
 
 // MARK: - the title bar
+
+/// Something that goes with a window and has to be put right again after full screen.
+@interface AgbTied : NSObject
+@property(weak) NSWindow *window;
+- (void)again:(NSNotification *)note;
+@end
+
+@implementation AgbTied
+- (void)again:(NSNotification *)note {}
+@end
+
+/// The one of a class that goes with a window under `key`. `made` says that there was none yet.
+static AgbTied *tied(NSWindow *w, const void *key, Class of, BOOL *made) {
+    AgbTied *it = objc_getAssociatedObject(w, key);
+    *made = !it;
+    if (it) return it;
+    it = [of new];
+    it.window = w;
+    objc_setAssociatedObject(w, key, it, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
+        [NSNotificationCenter.defaultCenter addObserver:it selector:@selector(again:) name:name object:w];
+    return it;
+}
 
 /// Lies over the terminal's first rows where they are in the title bar's band: there a press moves the window, unless a
 /// view says no. It takes no click itself, so they reach the terminal.
@@ -145,8 +171,7 @@ uint64_t agb_window_do(uint64_t win, uint64_t op) {
 static const CGFloat kBarStrip = 3;
 
 /// A window's title bar, put right again after full screen, for which AppKit and the library set up their own.
-@interface AgbBar : NSObject
-@property(weak) NSWindow *window;
+@interface AgbBar : AgbTied
 @property uint64_t mode;
 @property(strong) NSToolbar *toolbar;
 @property(strong) AgbStill *still;
@@ -197,24 +222,17 @@ static const CGFloat kBarStrip = 3;
 /// `mode` is one of `NV_BAR_*`: that of a window with a toolbar, the lower one without, or that one with no buttons. 0 no such window.
 uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
     static const char key;
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     if (!w) return 0;
-    AgbBar *bar = objc_getAssociatedObject(w, &key);
-    if (!bar) {
-        bar = [AgbBar new];
-        bar.window = w;
-        objc_setAssociatedObject(w, &key, bar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
-            [NSNotificationCenter.defaultCenter addObserver:bar selector:@selector(again:) name:name object:w];
-    }
+    BOOL made;
+    AgbBar *bar = (AgbBar *)tied(w, &key, AgbBar.class, &made);
     bar.mode = mode;
     [bar apply];
     return 1;
 }
 
 /// A window that shows the desktop without a material, and how it was before.
-@interface AgbSheer : NSObject
-@property(weak) NSWindow *window;
+@interface AgbSheer : AgbTied
 @property int64_t blur;
 @property BOOL opaque;
 @property(strong) NSColor *color;
@@ -240,17 +258,13 @@ uint64_t agb_window_bar(uint64_t win, uint64_t mode) {
 /// `blur`: how much the desktop is blurred, below 0 for a window as the library made it. 0 no such window.
 uint64_t agb_window_blur(uint64_t win, int64_t blur) {
     static const char key;
-    NSWindow *w = [g_windows objectForKey:@(win)];
+    NSWindow *w = agb_window(win);
     if (!w || w.windowNumber <= 0) return 0;
-    AgbSheer *sheer = objc_getAssociatedObject(w, &key);
-    if (!sheer) {
-        sheer = [AgbSheer new];
-        sheer.window = w;
+    BOOL made;
+    AgbSheer *sheer = (AgbSheer *)tied(w, &key, AgbSheer.class, &made);
+    if (made) {
         sheer.opaque = w.opaque;
         sheer.color = w.backgroundColor;
-        objc_setAssociatedObject(w, &key, sheer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
-            [NSNotificationCenter.defaultCenter addObserver:sheer selector:@selector(again:) name:name object:w];
     }
     sheer.blur = MIN(blur, 100);
     [sheer apply];
@@ -266,12 +280,8 @@ uint64_t agb_reduced(void) {
     dispatch_once(&once, ^{
         NSWorkspace *space = NSWorkspace.sharedWorkspace;
         reduced = space.accessibilityDisplayShouldReduceTransparency;
-        [space.notificationCenter addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil
-                                               queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-            (void)n;
-            reduced = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
-            agb_end_wait();
-        }];
+        agb_wait_hears(space.notificationCenter, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+                       ^{ reduced = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency; });
     });
     return reduced;
 }
