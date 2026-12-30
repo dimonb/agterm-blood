@@ -1157,9 +1157,9 @@ There the bar also has **Later**, or `L`: the review goes home, stays open and i
 same, and marks a review that is at home. A review goes home by itself, not marked, when `session overlay close` closes it there,
 when that session closes, and with a restart. Submit and Cancel, Esc and ⌘W too, end it wherever it shows. `review move`,
 `review later` and `session overlay close` are refused when the disk or the review does not take what was typed there. A session
-that closes waits for nothing: the text stays with the review, whose next page says so when the last of it may be missing. `tree`
-and `review show` have the other session as `shownOver`, and the time it was put aside as `later`, in seconds since 1970, until it
-is moved over a session again.
+that closes waits for nothing: the text stays with the review, whose next page says so when the last of it may be missing. If no
+page has said that yet, `review submit` is refused once. `tree` and `review show` have the other session as `shownOver`, and the
+time it was put aside as `later`, in seconds since 1970, until it is moved over a session again.
 
 An open review keeps its session `blocked`, also while its page is hidden: in the sidebar, in the attention list, for
 auto-follow, for a [snoozed](#snoozed-sessions) session and on another Mac that shows it. Typing, Clear Status and

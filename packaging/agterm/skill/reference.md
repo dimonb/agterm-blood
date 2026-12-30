@@ -2299,6 +2299,7 @@ agterm-blood has no `--folder` or `--render` yet.
   `review submit ID --revision N --answers JSON` answers and submits in one step; refused, it leaves none of these answers behind.
 - `--tag TEXT` is the opener's own word for the review, given back as `tag` by `review show` and `tree`.
 - `review submit ID`, `review cancel ID`: end it. The user ends their own review: submit one only when they asked.
+  A submit is refused once when the last text typed may be missing; the same command again sends the review as it is.
 - `review move ID --target SESSION`: shows an open review over another session of its window, with all that is written so far. It
   takes that session's whole-session overlay slot. The review still belongs to its own session, which stays `blocked`; name that one as
   the target to bring it back. It also goes back, still open, when the user presses Later there, on `session overlay close`, when that
