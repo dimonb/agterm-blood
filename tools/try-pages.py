@@ -72,13 +72,15 @@ class Page:
         self.tab.add_init_script(BEFORE % json.dumps(page["css"]))
         self.tab.add_init_script(page["script"])
         self.load = page["load"]
-        self.tab.route("**/*", lambda route: route.fulfill(body=page["html"], content_type="text/html; charset=utf-8"))
+        self.tab.route("**/*", lambda route: route.abort())  # a link in the page leads nowhere
+        self.tab.route("http://page.test/", lambda route: route.fulfill(body=page["html"], content_type="text/html; charset=utf-8"))
 
     def start(self):
         self.tab.goto("http://page.test/")
         assert not self.errors, self.errors
         self.waiting += self.app.ask(event="loaded", of={"kind": "loaded", "page": self.id, "load": self.load})["sent"]
         self.settle()
+        self.first = list(self.said)
         self.did()
 
     def settle(self):
@@ -154,8 +156,11 @@ class Page:
 
 
 class Review(Page):
-    def __init__(self, app, browser, text, name="/try.txt"):
-        super().__init__(app, browser, name, text, "review.open", {"review": {"open": {"file": name}}})
+    def __init__(self, app, browser, text, name="/try.txt", cards=None, **more):
+        if cards:
+            more["cards"] = "/cards.json"
+            app.ask(file="/cards.json", text=json.dumps(cards))
+        super().__init__(app, browser, name, text, "review.open", {"review": {"open": {"file": name, **more}}})
         self.review = self.answer["result"]["id"]
 
     def ask(self, cmd, **more):
@@ -172,6 +177,10 @@ class Review(Page):
     def notes(self):
         """What the app has, by the last line of each."""
         return {n["anchor"]["lines"]["last"]: n["text"] for n in self.ask("review.show")["review"]["draft"]["notes"]}
+
+    def replies(self):
+        """What the app has of the cards: the picks, or None for none of them, and the text."""
+        return {k: (None if r["none"] else r["picks"], r["text"]) for k, r in self.ask("review.show")["review"]["draft"]["replies"].items()}
 
     def close(self):
         self.app.ask(cmd=json.dumps({"cmd": "review.cancel", "args": {"review": {"id": self.review}}}))
@@ -332,15 +341,211 @@ def typing_leaves_the_view_alone(open):
     p.settle()
     p.click(line(41))  # near the bottom edge, so that the page scrolls to show the whole note
     was = p.js("scrollY")
-    p.js("(() => { const real = scrollBy.bind(window); window.moved = []; window.scrollBy = (x, y) => { moved.push(y); real(x, y) } })()")
+    p.js("(() => { const real = scrollBy.bind(window); window.moved = []; window.scrollBy = (x, y) => { moved.push(y); real(x, y) }; const to = scrollTo.bind(window); window.scrollTo = (x, y) => { moved.push(y - scrollY); to(x, y) } })()")
     seen = []
     for k in ["w", "h", "y", "Backspace", "x"]:
         p.key(k)
         seen.append(p.js("scrollY"))
     same("the view after each key", seen, [was] * len(seen))
-    # #541: the page still asks for a part of a point at each key. It stays here, but the web view of macOS moves by a whole one.
-    # With that repaired there is no call at all: same("the calls", p.js("moved"), []).
-    assert all(abs(y) < 1 for y in p.js("moved")), p.js("moved")
+    # #541: a part of a point leaves the page where it is here, but moves it by a whole one in the web view of macOS.
+    same("the calls", p.js("moved"), [])
+    p.key(*["Enter"] * 6)
+    assert p.js("moved.length") and p.js("scrollY") > was, "a longer note stays in view"
+
+
+PLAN = "# Plan\n\nfirst\n\nsecond\n\n" + "".join(f"paragraph {n}\n\n" for n in range(60))
+CARDS = [
+    {"kind": "question", "text": "Which **one**?", "lines": "3", "options": [{"label": "One", "recommended": True}, {"label": "Two"}]},
+    {"kind": "question", "text": "What else?", "lines": "3-5", "multi": True, "options": [{"label": "a"}, {"label": "b"}]},
+    {"kind": "question", "text": "Who?", "lines": "65"},
+    {"kind": "remark", "text": "<img src=x onerror=alert(1)> [web](https://a.b/)\n\n## Head\n\n|a|b|\n|-|-|\n|" + "word " * 40 + "|b|", "lines": "5"},
+    {"kind": "change", "text": "all of it", "lines": None},
+]
+CARD = "document.querySelector('.agv-card.agv-cur')?.dataset.key ?? null"
+AT = "document.querySelector('.agv-at')?.innerText ?? null"
+ASKED = "document.querySelector('.agv-bar .agv-main').textContent"
+
+
+def card(key, n=None):
+    return f".agv-card[data-key={key}]" + (f" >> .agv-choice >> nth={n}" if n is not None else "")
+
+
+@case
+def cards_stand_at_their_lines(open):
+    p = open(PLAN, "/plan.md", cards=CARDS)
+    same("the order", p.js("[...document.querySelectorAll('.agv-card')].map(e => [e.dataset.key, e.previousElementSibling?.textContent.slice(0, 5) ?? ''])")[1:3], [["A1", "first"], ["A2", "secon"]])
+    same("on top", p.js("document.querySelector('.agv-card').dataset.key"), "A5")
+    same("elements a card made", p.js("document.querySelectorAll('.agv-card img, .agv-card script').length"), 0)
+    assert "<img src=x onerror=alert(1)>" in p.text(card("A4"))[0]
+    same("the parts of the page", p.js("V.parts().length"), 1)
+    same("the table of a card", p.js("[...document.querySelectorAll('.agv-card table')].map(t => t.className)"), [""])
+    same("the counts", (p.js(ASKED), p.text("button[title^='Questions']")), ("Submit3", ["Inbox\n3"]))
+
+
+@case
+def picks_by_mouse(open):
+    p = open(PLAN, "/plan.md", cards=CARDS)
+    p.click(card("A1", 1))
+    p.click(card("A1", 0))
+    p.click(card("A2", 0))
+    p.click(card("A2", 1))
+    same("the picks", p.replies(), {"A1": (["One"], ""), "A2": (["a", "b"], "")})
+    p.click(card("A2", 3))  # unselect all
+    p.click(card("A2", 2))
+    p.click(card("A1", 0))  # taken back
+    same("none of several", p.replies(), {"A2": (None, "")})
+    same("what is marked", p.js("[...document.querySelectorAll('.agv-choice[aria-checked=true]')].map(e => e.innerText)"), ["none of these"])
+    same("the marked lines", p.js("[...document.querySelectorAll('[data-noted]')].map(e => [e.textContent, e.dataset.noted])"), [["second", "question"]])
+    # Text takes the place of the pick where only one is asked for, and Escape brings that back.
+    p.click(card("A1", 1))
+    p.click(card("A1") + " .agv-text")
+    p.type("mine")
+    same("while it is typed", p.js("document.querySelectorAll('[data-key=A1] [aria-checked=true]').length"), 0)
+    p.key("Escape")
+    same("after Escape", (p.editor(), p.replies()["A1"]), (None, (["Two"], "")))
+    p.did()
+    p.js("document.addEventListener('click', e => { window.hit = [e.target.outerHTML, e.defaultPrevented] })")
+    p.click(card("A4") + " a")
+    same("a link opens no reply", (p.js("window.hit"), p.did(), p.editor()), (['<a href="https://a.b/">web</a>', False], [], None))
+
+
+@case
+def keys_go_through_the_cards(open):
+    p = open(PLAN, "/plan.md", cards=CARDS)
+    p.key("j", "j")
+    same("the first line with a card", (p.js(CURRENT), p.js(AT)), (["first"], None))
+    seen = []
+    for k in "jjjjjjjk":
+        p.key(k)
+        seen.append((p.js(CARD), p.js(AT)))
+    same("card by card and choice by choice", seen, [("A1", "One recommended"), ("A1", "Two"), (None, None), ("A2", "a"), ("A2", "b"), ("A2", "none of these"), ("A2", "select all"), ("A2", "none of these")])
+    p.key("Space", "Shift+Tab", "Space", "Tab", "Tab")
+    same("the picks", (p.replies(), p.js(CARD)), ({"A1": (["One"], ""), "A2": (None, "")}, "A4"))
+    p.key("u")
+    same("the next open question", (p.js(CARD), p.editor()), ("A3", None))
+    p.spot(card("A3"))
+    p.key("Enter")
+    p.type("me")
+    p.key("Meta+Enter")
+    same("a reply in words", (p.replies()["A3"], p.editor(), p.js(ASKED)), (([], "me"), None, "Submit"))
+    p.key("i")
+    same("the list", p.text(".agv-row"), ["3\n✓ Which one?", "3-5\n✓ What else?", "65\n✓ Who?", "5\n<img src=x onerror=alert(1)> web Head a b " + "word " * 40 + "b", "file\nall of it"])
+    same("its one current row", p.js("[...document.querySelectorAll('.agv-row[aria-selected]')].map(e => e.innerText)"), ["65\n✓ Who?"])
+    p.key("Escape", "s")
+    same("hidden", p.js("[...document.querySelectorAll('.agv-item')].filter(e => e.offsetHeight).length"), 0)
+    p.key("i", "ArrowDown", "Enter")
+    same("shown again by a pick, with its reply open", (p.js(CARD), p.js("document.body.classList.contains('agv-off')"), p.editor()), ("A2", False, ["", True]))
+    p.key("Escape")
+    p.did()
+    p.key("Escape")
+    same("Escape leaves the card", (p.js(CARD), p.js(CURRENT), p.did()), (None, ["second"], []))
+
+
+@case
+def a_submit_goes_to_an_open_question(open):
+    p = open(PLAN, "/plan.md", cards=CARDS)
+    p.js("scrollTo(0, 900)")
+    p.settle()
+    p.key("q")
+    same("all are left", (p.js(ASKED), p.js(CARD), p.editor(), p.js("document.querySelectorAll('.agv-missing').length")), ("3 unanswered", "A1", None, 3))
+    p.spot(card("A1"))
+    p.click(card("A1", 0))
+    p.click(card("A2", 0))
+    p.click(".agv-bar .agv-main")
+    same("one is left", (p.js(ASKED), p.editor(), p.js("[...document.querySelectorAll('.agv-missing')].map(e => e.dataset.key)")), ("1 unanswered", ["", True], ["A3"]))
+    p.spot(card("A3"))
+    p.type("me")
+    p.key("Meta+Enter")
+    same("answered", (p.js("document.querySelectorAll('.agv-missing').length"), p.replies()["A3"]), (0, ([], "me")))
+    # A note on the whole file lets it through too.
+    p.ask("review.answer", answers={"cards": {"A3": {}}})
+    same("open again", p.js(ASKED), "Submit1")
+    p.ask("review.note", anchor={}, text="later")
+    same("with a note", p.js(ASKED), "Submit")
+    p.did()
+    p.click(".agv-bar .agv-main")
+    answer = json.loads(p.app.ask(cmd=json.dumps({"cmd": "review.result", "args": {"review": {"id": p.review}}}))["said"])["result"]["review"]["answer"]
+    same("the answer", [(r["id"], r["picks"], r.get("deferred", False)) for r in answer["replies"]], [("A1", ["One"], False), ("A2", ["a"], False), ("A3", [], True)])
+
+
+@case
+def keys_get_past_cards_that_fill_the_view(open):
+    tall = {"kind": "remark", "text": "x\n" * 60}
+    for text, name, lines, first, last in ((LINES, "/try.txt", "200", "line 1", "line 200"), (PLAN, "/plan.md", "125", "Plan", "paragraph 59")):
+        p = open(text, name, cards=[{**tall, "lines": None}, {**tall, "lines": lines}])
+        same("nothing is current", p.js(CURRENT), [])
+        p.key("j")
+        same("the first line", p.js(CURRENT), [first])
+        p.spot(".agv-cur")
+        p.key("k")
+        same("the card above it", p.js(CARD), "A1")
+        p.key("End")
+        p.key("ArrowDown")
+        same("the last line", p.js(CURRENT), [last])
+        p.spot(".agv-cur")
+        p.key("j")
+        same("the card under it", p.js(CARD), "A2")
+        # Hidden, they leave the line of the one the keys were on in view.
+        p.key("s")
+        same("its line", p.js(CURRENT), [last])
+        p.spot(".agv-cur")
+        p.close()
+
+
+@case
+def hiding_a_card_that_fills_the_view_shows_its_line(open):
+    for text, name, at in ((LINES, "/try.txt", "line 65"), (PLAN, "/plan.md", "paragraph 29")):
+        p = open(text, name, cards=[{"kind": "remark", "text": "x\n" * 60, "lines": "65"}])
+        p.key("Tab")
+        p.js("scrollBy(0, 100)")
+        p.settle()
+        same("only the card is in view", (p.js(CARD), p.js("[...document.querySelectorAll('pre.agv>i,[data-ls]')].some(e => { const b = e.getBoundingClientRect(); return b.bottom > V.H && b.top < innerHeight })")), ("A1", False))
+        p.key("s")
+        same("its line", p.js(CURRENT), [at])
+        p.spot(".agv-cur")
+        # But not when the user has gone elsewhere.
+        p.key("s", "Tab")
+        p.js("scrollTo(0, 0)")
+        p.settle()
+        p.key("s")
+        same("the view", p.js("scrollY"), 0)
+        p.close()
+
+
+@case
+def cards_of_a_text_file_and_of_an_empty_one(open):
+    p = open(LINES, cards=[{"kind": "question", "text": "Sure?", "lines": "2-3", "options": [{"label": "Yes"}]}])
+    same("under its last line", p.text(line(3) + " + .agv-card .agv-text"), ["Sure?"])
+    p.click(card("A1", 0))
+    same("the pick", p.replies(), {"A1": (["Yes"], "")})
+    p.close()
+    p = open("", "/empty.txt", cards=[{"kind": "question", "text": "Sure?", "lines": None, "options": [{"label": "Yes"}]}], fit=True)
+    assert any(m["do"] == "fit" and m["wide"] > 300 and 100 < m["tall"] < 400 for m in p.first), p.first
+    p.key("j", "Space")
+    same("the pick", p.replies(), {"A1": (["Yes"], "")})
+
+
+@case
+def a_pick_closes_the_reply_of_another_card(open):
+    p = open(PLAN, "/plan.md", cards=CARDS)
+    p.click(card("A2") + " .agv-text")
+    p.type("both")
+    p.did()
+    p.click(card("A1", 0))
+    same("both are there", (p.did(), p.editor(), p.replies()), (["pick"], None, {"A1": (["One"], ""), "A2": ([], "both")}))
+    # A pick from the list closes it too, and opens the reply of the card that was picked.
+    p.click(card("A2") + " .agv-text")
+    p.type("!")
+    p.click("button[title^='Questions']")
+    p.click(".agv-row:nth-child(2)")
+    same("the list has the answered ones last", p.text(".agv-card.agv-writing .agv-text"), ["Which one?"])
+    same("the reply that opened", (p.editor(), p.replies()["A2"]), (["", True], ([], "both!")))
+    p.key("Escape")
+    # Of several, a pick leaves the field open and the keyboard in it.
+    p.click(card("A2") + " .agv-text")
+    p.type("!")
+    p.click(card("A2", 1))
+    same("the open field", (p.editor(), p.replies()["A2"][0]), (["both!!", True], ["b"]))
 
 
 def table(columns, rows):
@@ -417,8 +622,8 @@ def run(cases, app, browser):
         pages = []
         signal.alarm(LIMIT)
 
-        def open(*args, kind=Review):
-            pages.append(kind(app, browser, *args))
+        def open(*args, kind=Review, **more):
+            pages.append(kind(app, browser, *args, **more))
             pages[-1].start()
             return pages[-1]
 

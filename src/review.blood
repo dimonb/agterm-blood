@@ -1,8 +1,8 @@
-/// Reviews of a file: what one is, the notes on its lines, and how it is kept on the disk until its answer is read. As agterm
+/// Reviews of a file: what one is, the notes on its lines and the replies to its cards (`review_cards.blood`), and how it is kept on the disk until its answer is read. As agterm
 /// has it in `ReviewRegistry`, `ReviewSource`, `ReviewAnchors` and `ReviewAnswer`. Nothing here knows of windows or pages.
 ///
 /// Each review has a folder of its own in `<state>/reviews`, named by its id, that only this user can look into: `source` with
-/// the text as it was opened, `pictures.json`, and `review.json` with the rest. After its end only `answer.json` is left.
+/// the text as it was opened, `pictures.json` and `card-pictures.json`, and `review.json` with the rest. After its end only `answer.json` is left.
 namespace bterm
 
 /// How far around a note its paragraph is looked for.
@@ -35,10 +35,12 @@ priv struct RvNote { priv anchor: RvAnchor, priv text: str }
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 priv struct RvDraft {
-    /// Counts the changes of the notes.
+    /// Counts the changes of the notes and replies.
     priv revision: u64 = 0u64,
     /// In the order of the answer: those on the whole file first, then by line.
     priv notes: Vec<RvNote> = Vec.new<RvNote>(),
+    /// In the order of the cards, and only those that say something.
+    priv replies: Vec<RkReply> = Vec.new<RkReply>(),
 }
 
 @derive(Eq, Show, std.Json)
@@ -51,6 +53,8 @@ priv struct RvReview {
     priv kind: str = "document",
     /// A word of the script that asked.
     priv tag: str = "",
+    /// What the script asks and says in it.
+    priv cards: Vec<RkCard> = Vec.new<RkCard>(),
 }
 
 /// Where a review shows, for its return.
@@ -79,12 +83,16 @@ priv struct RvStored { priv review: RvReview, priv place: RvPlace, priv draft: R
 @derive(Eq, Show, std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct RvAnswer {
+    /// Without its cards.
     priv review: RvReview,
     /// `submitted` or `cancelled`.
     priv outcome: str,
     /// `user` for the page, `control` for a command and for a review that ended with its session, pane or window.
     priv by: str,
     priv notes: Vec<RvNote>,
+    priv replies: Vec<RkSaid> = Vec.new<RkSaid>(),
+    /// Whether it had cards.
+    priv carded: bool = false,
     priv revision: u64,
     priv ended_ms: u64,
 }
@@ -97,6 +105,8 @@ priv struct RvText {
     priv blank: Vec<bool>,
     /// The pictures of a markdown text by their paths beside it, as the addresses a page shows them by. "" for one that does not show.
     priv pictures: Map<str, str> = Map.new<str, str>(),
+    /// Those of the cards, see `rk_gather`.
+    priv card_pictures: Map<str, str> = Map.new<str, str>(),
 }
 
 /// An open review.
@@ -203,6 +213,22 @@ priv fn rv_json(a: RvAnswer) -> str {
         w.field_str("path", a.review.path)
         w.key("replies")
         w.begin_array()
+        for r in a.replies {
+            w.begin_object()
+            w.field_str("id", r.card.id)
+            if !r.card.path.is_empty() { w.field_str("path", r.card.path) }
+            if !r.card.side.is_empty() { w.field_str("side", r.card.side) }
+            w.key("lines")
+            if r.card.anchor.first == 0u64 { ca_raw(mut w, "null") } else { w.str(rv_lines(r.card.anchor)) }
+            w.key("picks")
+            w.begin_array()
+            for p in r.reply.picks { w.str(p) }
+            w.end_array()
+            w.field_str("text", r.reply.text)
+            if r.reply.none { w.field_bool("none", true) }
+            if r.deferred { w.field_bool("deferred", true) }
+            w.end_object()
+        }
         w.end_array()
     })
 }
@@ -287,7 +313,7 @@ priv fn rv_save(mut s: RvStore, at: u64) needs { std.sys.Fs } {
 }
 
 /// Leaves only the answer of a review that ended.
-priv fn rv_clear(folder: str) needs { std.sys.Fs, std.Log } { for name in ["review.json", "review.json.new", "source", "pictures.json"] { dm_unlink("${folder}/${name}") } }
+priv fn rv_clear(folder: str) needs { std.sys.Fs, std.Log } { for name in ["review.json", "review.json.new", "source", "pictures.json", "card-pictures.json"] { dm_unlink("${folder}/${name}") } }
 
 /// Forgets the folder of the review `id`, which is one of ours.
 priv fn rv_drop(s: RvStore, id: str) needs { std.sys.Fs, std.Log } {
@@ -336,19 +362,27 @@ priv fn rv_has_text(mut s: RvStore, at: u64) -> bool needs { std.sys.Fs } {
     if s.dir.is_empty() { return false }
     let folder: str = rv_folder(s, s.open[at].review.id)
     let .Some(text) = rv_read("${folder}/source") else { return false }
-    let pictures: Map<str, str> = match rv_read("${folder}/pictures.json") {
+    let t: RvText = rv_text(text, rv_pictures("${folder}/pictures.json"))
+    if !s.open[at].review.cards.is_empty() { t.card_pictures = rv_pictures("${folder}/card-pictures.json") }
+    s.open[at].text = .Some(move t)
+    true
+}
+
+priv fn rv_pictures(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    match rv_read(path) {
         .Some(all) => match try std.json.decode<Map<str, str>>(all) { .Ok(m) => move m, .Err(_) => Map.new<str, str>() },
         .None => Map.new<str, str>(),
     }
-    s.open[at].text = .Some(rv_text(text, move pictures))
-    true
 }
 
 /// Keeps a new review. Nothing of it is left when the disk refuses it.
 priv fn rv_create(mut s: RvStore, move e: RvEntry) needs { std.sys.Fs, std.Log } fails { RvNo } {
     let id: str = e.review.id.clone()
     let folder: str = rv_folder(s, id)
-    let (text, pictures): (str, str) = match e.text { .Some(t) => (t.text.clone(), if t.pictures.is_empty() { "" } else { std.json.encode(t.pictures) }), .None => ("", "") }
+    let (text, pictures, of_cards): (str, str, str) = match e.text {
+        .Some(t) => (t.text.clone(), if t.pictures.is_empty() { "" } else { std.json.encode(t.pictures) }, if t.card_pictures.is_empty() { "" } else { std.json.encode(t.card_pictures) }),
+        .None => ("", "", ""),
+    }
     s.open.push(move e)
     if s.dir.is_empty() { return }
     let why: str = try {
@@ -356,6 +390,7 @@ priv fn rv_create(mut s: RvStore, move e: RvEntry) needs { std.sys.Fs, std.Log }
         std.sys.Fs.create_dir_mode(folder, 0o700u32)?
         rv_write("${folder}/source", text)?
         if !pictures.is_empty() { rv_write("${folder}/pictures.json", pictures)? }
+        if !of_cards.is_empty() { rv_write("${folder}/card-pictures.json", of_cards)? }
         // The last one: a folder without it is a review that never opened.
         rv_save_entry(s, s.open.len() - 1u64)?
         ""
@@ -385,13 +420,34 @@ priv fn rv_note(mut s: RvStore, at: u64, a: RvAnchor, text: str) -> bool needs {
     changed
 }
 
-/// Ends the open review at `at`. A submit that the disk refuses leaves it open; a cancel always ends it.
-priv fn rv_end(mut s: RvStore, at: u64, submitted: bool, by: str, now_ms: u64) needs { std.sys.Fs, std.Log } fails { RvNo } {
+/// Puts replies on the cards of the open review at `at`, all of them or none. Returns whether the draft is another one now. As
+/// with a note, one that the disk refuses is in the draft all the same.
+priv fn rv_reply(mut s: RvStore, at: u64, replies: [RkReply], revision: Option<u64>) -> bool needs { std.sys.Fs } fails { RvNo } {
+    if !rv_has_text(mut s, at) { fail .Refused(RV_LOST.clone()) }
+    let d: RvDraft = rk_edited(s.open[at], replies, revision)?
+    let changed: bool = d.revision != s.open[at].draft.revision
+    s.open[at].draft = move d
+    if changed || !s.open[at].unsaved.is_empty() { rv_save(mut s, at) }
+    if !s.open[at].unsaved.is_empty() { fail .NotSaved(s.open[at].unsaved.clone()) }
+    changed
+}
+
+/// Ends the open review at `at`, a submit with `replies` put on its cards first. One that the disk or an open question refuses
+/// leaves the review as it was; a cancel always ends it.
+priv fn rv_end(
+    mut s: RvStore, at: u64, submitted: bool, by: str, now_ms: u64, replies: Vec<RkReply> = Vec.new<RkReply>(), revision: Option<u64> = .None,
+) needs { std.sys.Fs, std.Log } fails { RvNo } {
     if submitted && !rv_has_text(mut s, at) { fail .Refused(RV_LOST.clone()) }
     let e: view RvEntry = s.open[at]
+    let d: RvDraft = if submitted { rk_edited(e, replies.view_of(), revision)? } else { e.draft.clone() }
+    if submitted {
+        let left: Vec<str> = rk_blocking(e.review, d)
+        if !left.is_empty() { fail .Refused("${std.text.join(left, ", ")} not answered: answer ${if left.len() == 1u64 { "it" } else { "them" }}, or leave a file note saying why not") }
+    }
     let a: RvAnswer = RvAnswer {
-        review: e.review.clone(), outcome: if submitted { "submitted" } else { "cancelled" }, by: by.clone(),
-        notes: if submitted { e.draft.notes.clone() } else { Vec.new<RvNote>() }, revision: e.draft.revision, ended_ms: now_ms,
+        review: RvReview { cards: Vec.new<RkCard>(), ..e.review.clone() }, outcome: if submitted { "submitted" } else { "cancelled" }, by: by.clone(),
+        notes: if submitted { d.notes.clone() } else { Vec.new<RvNote>() }, replies: if submitted { rk_said(e.review, d) } else { Vec.new<RkSaid>() },
+        carded: !e.review.cards.is_empty(), revision: d.revision, ended_ms: now_ms,
     }
     if !s.dir.is_empty() {
         let folder: str = rv_folder(s, a.review.id)
