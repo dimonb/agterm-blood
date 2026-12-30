@@ -793,7 +793,7 @@ match its owner. Tree exposes terminal asks on session nodes as `ask: {id, pane?
 top-level `askPending`. See [reference.md](reference.md#ask) for result formats and command details.
 
 **review**: `review open FILE` shows a text or markdown file for notes, see [Asking for a review](#asking-for-a-review) ·
-`review show|result ID` · `review note ID ...` · `review submit|cancel ID`.
+`review show|result ID` · `review note ID ...` · `review answer ID ...` · `review submit|cancel ID`.
 
 **quick** — `quick [show|hide|toggle]` (visibility; read back from the tree's `quickVisible`; a panel YOU open
 with `quick show` stays up when agterm loses focus, unlike one the user summoned by hotkey, so a following
@@ -978,17 +978,23 @@ resolves the DEFAULT socket, which may be another app. The same identity is on t
 
 ## Asking for a review
 
-When the user should read a text or markdown file and comment on it, such as a plan or a draft, open a review instead of asking
-in the terminal:
+When the user should read a text or markdown file and comment on it, such as a plan or a draft, or when a question needs the
+text around it, open a review instead of asking in the terminal:
 
 ```bash
-agtermctl review open plan.md --wait     # exit 0 submitted, 2 cancelled, 1 error
+agtermctl review open plan.md --cards cards.json --wait     # exit 0 submitted, 2 cancelled, 1 error
 ```
 
-The user writes notes on lines; the command prints them, each under its file and lines. The id is printed on stderr. Run the
-wait in the background when your tool calls have a time limit; `review result ID --wait` picks it up again. The session reads
-`blocked` until the review ends, so set no status for it. A submit is
-feedback, never permission to push, post or merge. Formats: [reference.md](reference.md#review).
+The user writes notes on lines and answers your cards; the command prints them. Cards are optional, in a JSON array:
+
+```json
+[{"kind": "question", "lines": "12", "text": "Where should the cache live?", "options": [{"label": "sqlite"}, {"label": "memory"}]}]
+```
+
+`remark` and `change` cards pin a comment and take no `options`. The id is printed on stderr. Run the wait in the background
+when your tool calls have a time limit; `review result ID --wait` picks it up again. The session reads `blocked` until the
+review ends, so set no status for it. When you edited the text for the user's notes, a next round can say what changed in
+`change` cards. A submit is feedback, never permission to push, post or merge. Formats: [reference.md](reference.md#review).
 
 ## Sidebar projections
 

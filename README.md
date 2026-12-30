@@ -145,7 +145,7 @@ paste or submit something, each argument that the command would pass over. Neith
 | Pages | `session.overlay.open` with `--html` `--url` `--markdown` `--text` `--image`, then `.page` `.reload` `.navigate` `.submit` `.call` `.result --page`; `.search` `.wrap` `.follow` `.files` `.changes` `.expand` on text and markdown pages; `session.page` `session.companion.page`; `sidebar.panel.open` `.close` `.reload` `.collapse` `.expand` `.height`; `insert` `insert.submit` `browser.links` `browser.clear` |
 | Looks | `session.background` with an image, a text or a color; `dashboard` |
 | Talking to the user | `notify` `session.hud.open` `.update` `.close` `pick.open` `.result` `.cancel` `ask.open` `.result` `.cancel` `.agent` `question.answer` `.presence` |
-| [Reviews](#reviews) | `review.open` `.show` `.note` `.submit` `.cancel` `.result` |
+| [Reviews](#reviews) | `review.open` `.show` `.note` `.answer` `.submit` `.cancel` `.result` |
 | Talking to other agents | `msg.send` `.read` `.ack` |
 | Other Macs | `remote.list` `zmx.tree` `zmx.attach` `.attach.group` `session.remote.new` `session.reconnect` `session.lead` `window.remote.open` `.reconnect` `.dismiss` `session.detach` `.reattach` `workspace.detach` `.reattach` |
 | Workspaces | `workspace.new` `.rename` `.select` `.go` `.move` `.delete` `.collapse` `.expand` `.focus` `.filter` `.flag` `.tint` |
@@ -1026,7 +1026,8 @@ Forward are in the strip, and in `session overlay navigate`. `session overlay re
 `agbloodctl review open FILE` shows the user a text or markdown file to write notes on, over a session or with `--pane` over
 one pane, and prints the id of the review. With `--wait` it waits for the answer and prints it, a record for each note:
 `## /x/plan.md:3-5 ( )` and the text under it, or `(file-level)` for a note on the whole file. It exits 0 when the user
-submitted, 2 when cancelled, 1 on an error. `review show`, `note`, `submit`, `cancel` and `result` take the id or its start.
+submitted, 2 when cancelled, 1 on an error. `review show`, `note`, `answer`, `submit`, `cancel` and `result` take the id or its
+start.
 
 The review keeps a copy of the text and of its pictures, so a later change of the file moves no note. The file may have up
 to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the start; `w` turns that off.
@@ -1038,7 +1039,11 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 | `a` | write a note on the marked line: the one under the mouse, else the current one, or that of the current note |
 | `A` | write a note on the whole file |
 | `n`, `p` | next and previous note |
-| `m`, `s` | the list of the notes, where a pick saves and closes the open note first; hide or show them |
+| `m`, `s` | the list of the notes, where a pick saves and closes the open note first; hide or show notes and cards |
+| Tab, ⇧Tab | next and previous card; `j` and `k` go through the cards too, choice by choice |
+| Space, a click | pick the choice or take it back; elsewhere Space goes by a screen |
+| Return, a click on a card | reply in words |
+| `u`, `i` | the next question without an answer; the list of questions and remarks, the open ones first |
 | ⌘Return, `q` | submit; in the note being written ⌘Return saves it |
 | Esc, `Q`, ⌘W | cancel the review; in the note being written Esc takes back what was typed since it opened |
 
@@ -1047,6 +1052,26 @@ and an Esc meant for the terminal could end the review. Once a note is written, 
 In its first half second a review takes no answer: the key may have been meant for the terminal under it. While a note is open, the
 keys of a review only bring the keyboard back to it. The other keys are those of the [viewer](#pages), with `t` for the list
 of headings; records and tables are reviewed as the plain lines of their file, without `e`.
+
+With `--cards FILE` the program asks and remarks beside the lines. The file, at most 256 KB, is a JSON array of cards, which get
+the ids `A1`, `A2` and on:
+
+```json
+[{"kind": "question", "lines": "12", "text": "Where should the cache live?",
+  "options": [{"label": "sqlite", "description": "one more file", "recommended": true}, {"label": "memory"}]},
+ {"kind": "remark", "lines": "20-24", "text": "Counted from the prototype."},
+ {"kind": "change", "lines": null, "text": "The storage part is new."}]
+```
+
+A card without lines stands above the text. `multi` lets the user pick several options, or none of them, and `checked` picks one of
+those from the start. Texts, labels and descriptions are markdown, in which HTML shows as it is written; a picture lies in the
+folder of the cards file, and a link opens after a question. `path` and `side`, for a diff, are refused for a document.
+
+A question can also be answered in words, which take the place of the pick where only one is asked for; the other cards take a
+reply too. Submit goes to the first question without an answer and says how many there are, unless a note on the whole file says why
+they stay open. The answer is then one JSON object, in which `replies` names each card by its id. A script answers with
+`review answer ID A1 --pick LABEL`, `--none`, `--text T` or `--clear`, or several cards at once with `--answers JSON`, also in
+`review submit`; all of them are taken or none. `--revision N` refuses when the review has changed since `review show`.
 
 What the user types is saved half a second later, in `reviews` in the state directory, in folders that only this user can
 read. A review waits while its page is hidden, its window closed or the app not running, and comes back with its notes, its
@@ -1061,7 +1086,7 @@ without the review, which `tree` gives meanwhile as `reportedStatus` and `report
 blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
-note that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
+note or reply that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
 `reviews`; the events are `review.opened`, `review.changed` and `review.ended`.
 
 ## Dashboard
@@ -1240,7 +1265,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: questions of an agent beside the lines, a diff, a folder or a rendered page to review, moving a review over
+- In a review: a diff, a folder or a rendered page to review, moving a review over
   another session, putting one aside for later, and a review over a session of another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.

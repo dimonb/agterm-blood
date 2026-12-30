@@ -1,4 +1,4 @@
-/// What the user has under their hands in the page of a review: the open note, and the buttons that want a second press. As
+/// What the user has under their hands in the page of a review: the open note or reply, what a pick does, and the buttons that want a second press. As
 /// agterm has it in `ReviewModel`. The page shows this and says what the user does; it decides nothing.
 namespace bterm
 
@@ -6,22 +6,26 @@ namespace bterm
 priv const RD_SAVE_NS: u64 = 500_000_000u64
 priv const RD_ASK_NS: u64 = 3_000_000_000u64
 
-/// The open note.
+/// What is written on: a card, or without one the note at a place.
+@derive(Eq, Show)
+priv struct RdOn { priv card: str = "", priv anchor: RvAnchor = RvAnchor {} }
+
+/// The open note or reply. Of a note only the text of a reply counts.
 priv struct RdEditor {
     /// Tells it from those before, whose text can come late.
     priv id: u64,
-    priv anchor: RvAnchor,
-    /// What the note was when it opened, or what a command made of it since.
-    priv original: str,
+    priv on: RdOn,
+    /// What was there when it opened, or what a command made of it since.
+    priv original: RkReply,
     /// What the editor saved over it last.
-    priv written: Option<str> = .None,
+    priv written: Option<RkReply> = .None,
     priv text: str,
     /// `text` when it was saved last.
     priv stored: str,
 }
 
-/// A button that asks to be pressed again.
-priv struct RdAsk { priv submit: bool, priv label: str, priv until_ns: u64 }
+/// What a button says for a while. When it `asks`, the same button goes on at the next press.
+priv struct RdAsk { priv submit: bool, priv label: str, priv until_ns: u64, priv asks: bool = true }
 
 /// What of a page is in sight: nothing, the page before it has its text, or all of it.
 @derive(std.Eq)
@@ -32,6 +36,8 @@ priv struct RvDesk {
     /// How many there were.
     priv editors: u64 = 0u64,
     priv ask: Option<RdAsk> = .None,
+    /// The questions that held the last submit back and are still open.
+    priv missing: Vec<str> = Vec.new<str>(),
     /// Why the last change was refused, until the next one.
     priv refusal: str = "",
     /// It was the text of the open note.
@@ -53,13 +59,17 @@ priv struct RvDesk {
     priv retry_ns: u64 = 0u64,
 }
 
-/// What a press of Submit or Cancel led to.
+/// What a press of Submit or Cancel led to: `Missing` of a submit that open questions hold back.
 @derive(Copy, Eq, Show)
-priv enum RdPress { Asked, Go, Held }
+priv enum RdPress { Asked, Go, Held, Missing }
 
-/// Writes the note for the page. False when the draft refuses it; one that only the disk refuses is in the draft.
-priv fn rd_put(mut s: RvStore, at: u64, a: RvAnchor, text: str) -> bool needs { std.sys.Fs } {
-    let why: str = match try rv_note(mut s, at, a, text) { .Ok(_) | .Err(.NotSaved(_)) => "", .Err(.Refused(why)) => why.clone() }
+/// What the draft has there.
+priv fn rd_held(d: RvDraft, on: RdOn) -> RkReply { if on.card.is_empty() { RkReply { text: rv_note_at(d, on.anchor) } } else { rk_held(d, on.card) } }
+
+/// Writes the note or reply for the page. False when the draft refuses it; one that only the disk refuses is in the draft.
+priv fn rd_put(mut s: RvStore, at: u64, on: RdOn, r: RkReply) -> bool needs { std.sys.Fs } {
+    let done: Result<bool, RvNo> = if on.card.is_empty() { try rv_note(mut s, at, on.anchor, r.text) } else { try rv_reply(mut s, at, [r.clone()], .None) }
+    let why: str = match done { .Ok(_) | .Err(.NotSaved(_)) => "", .Err(.Refused(why)) => why.clone() }
     s.open[at].desk.refusal = why.clone()
     why.is_empty()
 }
@@ -69,10 +79,55 @@ priv fn rd_open(mut s: RvStore, at: u64, a: RvAnchor) -> bool needs { std.sys.Fs
     if s.open[at].desk.editor is .Some(_) || !rv_has_text(mut s, at) { return false }
     let place: bool = match s.open[at].text { .Some(t) => rv_misplaced(t, rv_markdown(s.open[at].review), a).is_empty(), .None => false }
     if !place { return false }
-    let held: str = rv_note_at(s.open[at].draft, a)
+    rd_edit(mut s.open[at], RdOn { anchor: a })
+    true
+}
+
+/// Opens the reply to `card` in place of what else is open, which is saved. False when that text is refused, and for the one open.
+priv fn rd_answer(mut s: RvStore, at: u64, card: str) -> bool needs { std.sys.Fs } {
+    if rk_card(s.open[at].review, card) is .None || !rv_has_text(mut s, at) { return false }
+    if s.open[at].desk.editor.clone() is .Some(ed) { if ed.on.card == card || !rd_leave(mut s, at, ed.id) { return false } }
+    rd_edit(mut s.open[at], RdOn { card: card.clone() })
+    true
+}
+
+priv fn rd_edit(mut e: RvEntry, on: RdOn) {
+    let held: RkReply = rd_held(e.draft, on)
+    // How many questions are left stays to be read: the page opens the field of the first one.
+    if e.desk.ask is .Some(a) && a.asks { e.desk.ask = .None }
+    e.desk.editors += 1u64
+    e.desk.editor = .Some(RdEditor { id: e.desk.editors, on: on.clone(), original: held.clone(), text: held.text.clone(), stored: held.text })
+}
+
+/// Whether what is typed takes the place of a pick: where only one is asked for, it is another answer.
+priv fn rd_replaces(e: RvEntry, ed: RdEditor) -> bool { !rk_blank(ed.text) && rk_card(e.review, ed.on.card) is .Some(c) && !c.multi }
+
+/// A press on the choice `n` of `card`: an option, and where several can be picked also "none of these" and "select all" after
+/// them. False leaves everything as it was, since the text of another open field is refused.
+priv fn rd_choose(mut s: RvStore, at: u64, card: str, n: u64) -> bool needs { std.sys.Fs } {
+    let .Some(c) = rk_card(s.open[at].review, card) else { return true }
+    let all: u64 = c.options.len()
+    if all == 0u64 || n >= all + (if c.multi { 2u64 } else { 0u64 }) { return true }
+    let on: RdOn = RdOn { card: card.clone() }
+    let own: Option<RdEditor> = s.open[at].desk.editor.clone()
+    let typing: bool = !c.multi && own is .Some(ed) && ed.on == on
+    // A pick made while typing takes the place of the text.
+    if typing { rd_shut(mut s.open[at]) } else if own is .Some(ed) && ed.on != on && !rd_leave(mut s, at, ed.id) { return false }
     s.open[at].desk.ask = .None
-    s.open[at].desk.editors += 1u64
-    s.open[at].desk.editor = .Some(RdEditor { id: s.open[at].desk.editors, anchor: a, original: held.clone(), text: held.clone(), stored: held })
+    let was: RkReply = rd_held(s.open[at].draft, on)
+    let label: str = if n < all { c.options[n].label.clone() } else { "" }
+    let had: bool = n < all && was.picks.any(|p| p == label)
+    let picks: Vec<str> = Vec.new<str>()
+    if !c.multi { if typing || !had { picks.push(label) } } else if n < all {
+        for p in was.picks { if p != label { picks.push(p.clone()) } }
+        if !had { picks.push(label) }
+    } else if n > all && was.picks.len() < all { for o in c.options { picks.push(o.label.clone()) } }
+    let _ = rd_put(mut s, at, on, RkReply { card: card.clone(), picks, text: if c.multi { was.text.clone() } else { "" }, none: c.multi && n == all && !was.none })
+    // Cancel in the open field of this card takes back the text alone.
+    if s.open[at].desk.editor.clone() is .Some(ed) && ed.on == on {
+        let now: RkReply = rd_held(s.open[at].draft, on)
+        s.open[at].desk.editor = .Some(RdEditor { original: RkReply { text: ed.original.text.clone(), ..now.clone() }, written: match ed.written { .Some(w) => .Some(RkReply { text: w.text.clone(), ..now.clone() }), .None => .None }, ..ed })
+    }
     true
 }
 
@@ -91,13 +146,14 @@ priv fn rd_store(mut s: RvStore, at: u64, over: bool = false) -> bool needs { st
     s.open[at].desk.save_ns = 0u64
     let .Some(ed) = s.open[at].desk.editor.clone() else { return true }
     if !over && ed.text == ed.stored { return true }
-    let held: str = rv_note_at(s.open[at].draft, ed.anchor)
-    let (original, written): (str, Option<str>) = (ed.original.clone(), ed.written.clone())
-    if ed.text != held {
-        if !rd_put(mut s, at, ed.anchor, ed.text) { s.open[at].desk.refused = true; return false }
+    let held: RkReply = rd_held(s.open[at].draft, ed.on)
+    let (original, written): (RkReply, Option<RkReply>) = (ed.original.clone(), ed.written.clone())
+    if ed.text != held.text {
+        let picks: Vec<str> = if rd_replaces(s.open[at], ed) { Vec.new<str>() } else { held.picks.clone() }
+        if !rd_put(mut s, at, ed.on, RkReply { text: ed.text.clone(), picks, ..held.clone() }) { s.open[at].desk.refused = true; return false }
         // Leaving the note without Save brings back what the last command wrote.
         if held != (written ?? original) { original = held }
-        written = .Some(rv_note_at(s.open[at].draft, ed.anchor))
+        written = .Some(rd_held(s.open[at].draft, ed.on))
     }
     s.open[at].desk.editor = .Some(RdEditor { original, written, stored: ed.text.clone(), ..ed })
     true
@@ -128,42 +184,63 @@ priv fn rd_leave(mut s: RvStore, at: u64, id: u64) -> bool needs { std.sys.Fs } 
 /// Brings back what the note was, unless a command changed it after the editor saved.
 priv fn rd_undo(mut s: RvStore, at: u64) needs { std.sys.Fs } {
     let .Some(ed) = s.open[at].desk.editor.clone() else { return }
-    if ed.written is .Some(w) && rv_note_at(s.open[at].draft, ed.anchor) == w { let _ = rd_put(mut s, at, ed.anchor, ed.original) }
+    if ed.written is .Some(w) && rd_held(s.open[at].draft, ed.on) == w { let _ = rd_put(mut s, at, ed.on, ed.original) }
     rd_shut(mut s.open[at])
 }
 
 priv fn rd_delete(mut s: RvStore, at: u64) needs { std.sys.Fs } {
     let .Some(ed) = s.open[at].desk.editor.clone() else { return }
-    let _ = rd_put(mut s, at, ed.anchor, "")
+    let _ = rd_put(mut s, at, ed.on, RkReply { text: "", ..rd_held(s.open[at].draft, ed.on) })
     rd_shut(mut s.open[at])
 }
 
 /// Whether the button was pressed a moment ago; else it asks with `label`.
 priv fn rd_pressed(mut e: RvEntry, submit: bool, label: str, now_ns: u64) -> RdPress {
-    if e.desk.ask is .Some(a) && a.submit == submit && now_ns < a.until_ns { e.desk.ask = .None; return .Go }
+    if e.desk.ask is .Some(a) && a.asks && a.submit == submit && now_ns < a.until_ns { e.desk.ask = .None; return .Go }
     e.desk.ask = .Some(RdAsk { submit, label: label.clone(), until_ns: now_ns + RD_ASK_NS })
     .Asked
 }
 
-/// Submit. With `asks`, for a key, a second press is wanted once there is something to send.
+/// Submit, which open questions hold back. With `asks`, for a key, a second press is wanted once there is something to send.
 priv fn rd_submit(mut s: RvStore, at: u64, asks: bool, now_ns: u64) -> RdPress needs { std.sys.Fs } {
     if !rd_save(mut s, at) { return .Held }
-    if asks && !s.open[at].draft.notes.is_empty() { return rd_pressed(mut s.open[at], true, "Press ⌘↵ again", now_ns) }
+    let left: Vec<str> = rk_blocking(s.open[at].review, s.open[at].draft)
+    if !left.is_empty() {
+        s.open[at].desk.ask = .Some(RdAsk { submit: true, label: "${left.len()} unanswered", until_ns: now_ns + RD_ASK_NS, asks: false })
+        s.open[at].desk.missing = left
+        return .Missing
+    }
+    if asks && (!s.open[at].draft.notes.is_empty() || rk_count(s.open[at].draft) > 0u64) { return rd_pressed(mut s.open[at], true, "Press ⌘↵ again", now_ns) }
     .Go
 }
+
+priv fn rd_many(n: u64, what: str) -> str { "${n} ${what}${if n == 1u64 { "" } else { "s" }}" }
 
 /// Cancel by the user, which asks once there is something to lose. With `keyed`, for a key, it asks in any case: Esc is as easily
 /// meant for the terminal under the review.
 priv fn rd_cancel(mut e: RvEntry, keyed: bool, now_ns: u64) -> RdPress {
-    let n: u64 = e.draft.notes.len()
-    if e.desk.editor is .Some(ed) && !ed.text.trim().is_empty() && rv_note_at(e.draft, ed.anchor).is_empty() { n += 1u64 }
-    if n == 0u64 && !keyed { return .Go }
-    rd_pressed(mut e, false, if n == 0u64 { "Cancel the review?" } else { "Discard ${n} note${if n == 1u64 { "" } else { "s" }}?" }, now_ns)
+    let (n, answers): (u64, u64) = (e.draft.notes.len(), rk_count(e.draft))
+    if e.desk.editor is .Some(ed) && !rk_blank(ed.text) {
+        let held: RkReply = rd_held(e.draft, ed.on)
+        if held.text.is_empty() { if ed.on.card.is_empty() { n += 1u64 } else if held.picks.is_empty() && !held.none || held.seeded { answers += 1u64 } }
+    }
+    if n + answers == 0u64 && !keyed { return .Go }
+    let what: str = if answers == 0u64 { rd_many(n, "note") } else if n == 0u64 { rd_many(answers, "answer") } else { "${n + answers} notes and answers" }
+    rd_pressed(mut e, false, if n + answers == 0u64 { "Cancel the review?" } else { "Discard ${what}?" }, now_ns)
+}
+
+/// Forgets those questions that held a submit back which are answered by now, and all once nothing does.
+priv fn rd_answered(mut e: RvEntry) {
+    if e.desk.missing.is_empty() { return }
+    let (left, open): (Vec<str>, Vec<str>) = (Vec.new<str>(), rk_blocking(e.review, e.draft))
+    for id in e.desk.missing { if open.any(|o| o == id) { left.push(id.clone()) } }
+    e.desk.missing = move left
 }
 
 /// What comes with time.
 priv fn rd_tick(mut s: RvStore, at: u64, now_ns: u64) needs { std.sys.Fs } {
     if s.open[at].desk.ask is .Some(a) && now_ns >= a.until_ns { s.open[at].desk.ask = .None }
+    rd_answered(mut s.open[at])
     let due: u64 = s.open[at].desk.save_ns
     if due > 0u64 && now_ns >= due { let _ = rd_store(mut s, at) }
 }
@@ -177,43 +254,70 @@ priv fn rd_due_ns(e: RvEntry) -> Option<u64> {
 /// `line 3` or `lines 3-5`, "" for the whole file.
 priv fn rd_place(a: RvAnchor) -> str { if a.first == 0u64 { "" } else { "${if a.first == a.last { "line" } else { "lines" }} ${rv_lines(a)}" } }
 
-/// The review as its page draws it: every note, the open one among them, and the buttons.
+/// The review as its page draws it: every card and note, the open one among them, and the buttons.
 priv fn rd_state(e: RvEntry) -> str {
     let all: Vec<RvNote> = e.draft.notes.clone()
-    if e.desk.editor is .Some(ed) && !all.any(|n| n.anchor == ed.anchor) { rv_put_in(mut all, RvNote { anchor: ed.anchor, text: "" }) }
-    let markdown: bool = rv_markdown(e.review)
+    if e.desk.editor is .Some(ed) && ed.on.card.is_empty() && !all.any(|n| n.anchor == ed.on.anchor) { rv_put_in(mut all, RvNote { anchor: ed.on.anchor, text: "" }) }
     ca_object(|mut w| {
         w.key("items")
         w.begin_array()
+        // Under one line the cards come before the note.
+        for c in e.review.cards {
+            let on: RdOn = RdOn { card: c.id.clone() }
+            let held: RkReply = rk_held(e.draft, c.id)
+            // A pick that the text being typed replaces is gone already.
+            let picks: Vec<str> = if e.desk.editor is .Some(ed) && ed.on == on && rd_replaces(e, ed) { Vec.new<str>() } else { held.picks.clone() }
+            w.begin_object()
+            w.field_str("key", c.id)
+            w.field_str("kind", c.kind)
+            w.field_str("mark", if c.anchor.first == 0u64 { "file" } else { rv_lines(c.anchor) })
+            w.key("picks")
+            w.begin_array()
+            for i in 0..c.options.len() { if picks.any(|p| p == c.options[i].label) { w.u64(i) } }
+            w.end_array()
+            w.field_bool("none", held.none)
+            w.field_bool("missing", e.desk.missing.any(|m| m == c.id))
+            rd_item(mut w, e, on, c.anchor, held.text, if c.kind == "question" { "your answer" } else { "reply" })
+            w.end_object()
+        }
         for n in all {
             let (a, place): (RvAnchor, str) = (n.anchor, rd_place(n.anchor))
             w.begin_object()
             w.field_str("key", if a.first == 0u64 { "file" } else { rv_lines(a) })
-            w.field_str("place", place)
-            if a.first > 0u64 {
-                w.field_u64("first", a.first)
-                w.field_u64("last", a.last)
-                let (from, to): (u64, u64) = match e.text { .Some(t) if markdown => rv_around(t, a), _ => (a.first, a.last) }
-                w.field_u64("from", from)
-                w.field_u64("to", to)
-            }
-            w.field_str("text", n.text)
-            w.field_str("hint", "note for ${if a.first == 0u64 { "the whole file" } else if a.first == a.last { "this line" } else { place }}")
-            if e.desk.editor is .Some(ed) && ed.anchor == a {
-                w.key("editing")
-                w.begin_object()
-                w.field_u64("id", ed.id)
-                w.field_str("text", ed.text)
-                w.field_bool("fresh", ed.original.is_empty())
-                w.end_object()
-            }
+            rd_item(mut w, e, RdOn { anchor: a }, a, n.text, "note for ${if a.first == 0u64 { "the whole file" } else if a.first == a.last { "this line" } else { place }}")
             w.end_object()
         }
         w.end_array()
         w.field_u64("notes", e.draft.notes.len())
+        w.field_u64("cards", e.review.cards.len())
+        // The questions without an answer, and those of them that hold a submit back.
+        w.field_u64("unanswered", rk_unanswered(e.review, e.draft).len())
+        w.field_u64("open", rk_blocking(e.review, e.draft).len())
         w.field_str("ask", match e.desk.ask { .Some(a) => if a.submit { "submit" } else { "cancel" }, .None => "" })
         w.field_str("label", match e.desk.ask { .Some(a) => a.label.clone(), .None => "" })
         w.field_bool("unsaved", !e.unsaved.is_empty())
         w.field_str("problem", if e.desk.refusal.is_empty() { e.unsaved } else { e.desk.refusal })
     })
+}
+
+/// What a card and a note have alike: the place, the text, and the open field.
+priv fn rd_item(mut w: std.json.Writer, e: RvEntry, on: RdOn, a: RvAnchor, text: str, hint: str) {
+    w.field_str("place", rd_place(a))
+    if a.first > 0u64 {
+        w.field_u64("first", a.first)
+        w.field_u64("last", a.last)
+        let (from, to): (u64, u64) = match e.text { .Some(t) if rv_markdown(e.review) => rv_around(t, a), _ => (a.first, a.last) }
+        w.field_u64("from", from)
+        w.field_u64("to", to)
+    }
+    w.field_str("text", text)
+    w.field_str("hint", hint)
+    let .Some(ed) = e.desk.editor else { return }
+    if ed.on != on { return }
+    w.key("editing")
+    w.begin_object()
+    w.field_u64("id", ed.id)
+    w.field_str("text", ed.text)
+    w.field_bool("fresh", ed.original.text.is_empty())
+    w.end_object()
 }

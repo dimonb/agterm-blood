@@ -1,0 +1,465 @@
+/// The cards of a review: what a program asks, remarks or changed at places of the text, and what the user replied. As agterm has
+/// it in `ReviewCards`, `Review` and `ReviewAnswer`.
+///
+/// A program writes the cards, and another one reads the answers. So what a card says reaches the page only through the markdown
+/// renderer, which writes no HTML of its own; an answer names its card by the id that it got here, never by its words.
+namespace bterm
+
+/// The most that is read of a file of cards.
+priv const RK_FILE: u64 = 262_144u64
+priv const RK_NOT_CARDS: str = "cards must be a non-empty JSON array"
+/// The reply to a question that the user left open.
+priv const RK_LATER: str = "no choice yet, see the file note"
+
+/// One choice of a question. The answer names it by its label.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RkOption {
+    priv label: str,
+    priv description: str = "",
+    priv recommended: bool = false,
+    /// Of several picks: it is one from the start.
+    priv checked: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RkCard {
+    /// `A1`, `A2` and on, in the order of their file.
+    priv id: str,
+    /// `question`, `remark` or `change`.
+    priv kind: str,
+    priv text: str,
+    /// Its place: in a review of several files the path of one, and of a changed one the side, `old` or `new`.
+    priv path: str = "",
+    priv side: str = "",
+    priv anchor: RvAnchor = RvAnchor {},
+    priv options: Vec<RkOption> = Vec.new<RkOption>(),
+    /// More than one of them can be picked, or none.
+    priv multi: bool = false,
+}
+
+/// What the user, or a command, replied to a card.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RkReply {
+    priv card: str = "",
+    /// Labels, in the order of the options.
+    priv picks: Vec<str> = Vec.new<str>(),
+    priv text: str = "",
+    /// Every option was declined.
+    priv none: bool = false,
+    /// Its picks are the ones the card came with, and nobody's answer yet.
+    priv seeded: bool = false,
+}
+
+/// A reply in the answer of a review, with the place of its card.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RkSaid { priv card: RkCard, priv reply: RkReply, priv deferred: bool = false }
+
+priv fn rk_blank(text: str) -> bool { text.trim().is_empty() }
+
+// ---- The file
+
+priv fn rk_only(item: std.json.DocNode, names: [str], what: str) -> str {
+    let extra: str = ""
+    let fields: std.json.DocFields = item.fields()
+    while fields.next(item) is .Some(f) {
+        let name: str = f.key_str()
+        if names.any(|n| n == name) || (!extra.is_empty() && extra <= name) { continue }
+        extra = name
+    }
+    if extra.is_empty() { "" } else { "unknown ${what} ${extra}" }
+}
+
+/// Whether `key` is there, also with `null`.
+priv fn rk_has(item: std.json.DocNode, key: str) -> bool { item.get(key) is .Some(_) }
+
+priv fn rk_flag(item: std.json.DocNode, key: str) -> bool fails { CaNo } {
+    let .Some(v) = item.get(key) else { return false }
+    let .Some(on) = v.as_bool() else { fail .Why("${key} must be true or false") }
+    on
+}
+
+/// `N` or `N-M` as its lines.
+priv fn rk_lines(text: str) -> Option<RvAnchor> {
+    let at: u64 = text.find("-") ?? text.len()
+    let (.Some(first), .Some(last)) = (li_number(text[0u64..at].clone()), li_number(if at == text.len() { text.clone() } else { text[at + 1u64..].clone() })) else { return .None }
+    if first == 0u64 || first > last { .None } else { .Some(RvAnchor { first, last }) }
+}
+
+priv fn rk_options(item: std.json.DocNode, kind: str) -> Vec<RkOption> fails { CaNo } {
+    let out: Vec<RkOption> = Vec.new<RkOption>()
+    let .Some(list) = item.get("options") else { return out }
+    if kind != "question" { fail .Why("options need kind question") }
+    if !list.is_array() || list.len() == 0u64 { fail .Why("options must be a non-empty array") }
+    let seen: Set<str> = Set.new<str>()
+    let all: std.json.DocElems = list.elems()
+    while all.next(list) is .Some(raw) {
+        if !raw.is_object() { fail .Why("each option must be an object") }
+        let extra: str = rk_only(raw, ["label", "description", "recommended", "checked"], "option key")
+        if !extra.is_empty() { fail .Why(extra) }
+        let label: str = ca_str(raw, "label") ?? ""
+        if rk_blank(label) { fail .Why("option label must be a non-blank string") }
+        if !seen.insert(label.clone()) { fail .Why("duplicate option label ${label}") }
+        if rk_has(raw, "description") && ca_str(raw, "description") is .None { fail .Why("description must be a string") }
+        let o: RkOption = RkOption { label, description: ca_str(raw, "description") ?? "", recommended: rk_flag(raw, "recommended")?, checked: rk_flag(raw, "checked")? }
+        if o.recommended && out.any(|x| x.recommended) { fail .Why("only one option can be recommended") }
+        out.push(move o)
+    }
+    out
+}
+
+/// One card of the file. Its place is not looked at yet.
+priv fn rk_card_of(item: std.json.DocNode, id: str) -> RkCard fails { CaNo } {
+    if !item.is_object() { fail .Why("must be an object") }
+    let extra: str = rk_only(item, ["kind", "text", "lines", "options", "multi", "path", "side"], "key")
+    if !extra.is_empty() { fail .Why(extra) }
+    for key in ["kind", "text", "lines"] { if !rk_has(item, key) { fail .Why("missing ${key}") } }
+    let kind: str = ca_str(item, "kind") ?? ""
+    if !["question", "remark", "change"].any(|k| k == kind) { fail .Why("kind must be question, remark or change") }
+    let text: str = ca_str(item, "text") ?? ""
+    if rk_blank(text) { fail .Why("text must be a non-blank string") }
+    if text.len() > RV_NOTE { fail .Why("text is over ${RV_NOTE / 1024u64} KB") }
+    let anchor: RvAnchor = RvAnchor {}
+    if rf_has(item, "lines") {
+        let .Some(found) = rk_lines(ca_str(item, "lines") ?? "") else { fail .Why("lines must be \"N\", \"N-M\" or null") }
+        anchor = found
+    }
+    let side: str = ca_str(item, "side") ?? ""
+    if rk_has(item, "side") && side != "old" && side != "new" { fail .Why("side must be old or new") }
+    if rk_has(item, "path") && ca_str(item, "path") is .None { fail .Why("path must be a string") }
+    let options: Vec<RkOption> = rk_options(item, kind)?
+    let multi: bool = rk_flag(item, "multi")?
+    if rk_has(item, "multi") && options.is_empty() { fail .Why("multi needs options") }
+    if !multi && options.any(|o| o.checked) { fail .Why("checked needs multi") }
+    RkCard { id: id.clone(), kind, text: rv_breaks(text), path: ca_str(item, "path") ?? "", side, anchor, options, multi }
+}
+
+/// The cards in `text`, a JSON array of them. A mistake is told with the card it is in.
+priv fn rk_parse(text: str) -> Vec<RkCard> fails { CaNo } {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+    let .Ok(doc) = move parsed else { fail .Why(RK_NOT_CARDS.clone()) }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_array() || root.len() == 0u64 { fail .Why(RK_NOT_CARDS.clone()) }
+    let out: Vec<RkCard> = Vec.new<RkCard>()
+    let all: std.json.DocElems = root.elems()
+    while all.next(root) is .Some(item) {
+        let id: str = "A${out.len() + 1u64}"
+        match try rk_card_of(item, id) { .Ok(c) => out.push(c.clone()), .Err(.Why(why)) | .Err(.With(why, _)) | .Err(.Coded(_, why)) => fail .Why("${id}: ${why}") }
+    }
+    out
+}
+
+/// Why a card stands nowhere in the text, with its id, "" when all have a place.
+priv fn rk_misplaced(cards: [RkCard], t: RvText, markdown: bool) -> str {
+    for c in cards {
+        let why: str = if !c.path.is_empty() || !c.side.is_empty() { "path and side are for a diff" } else { rv_misplaced(t, markdown, c.anchor) }
+        if !why.is_empty() { return "${c.id}: ${why}" }
+    }
+    ""
+}
+
+// ---- Replies
+
+priv fn rk_card(r: RvReview, id: str) -> Option<RkCard> { match r.cards.find_index(|c| c.id == id) { .Some(at) => .Some(r.cards[at].clone()), .None => .None } }
+
+/// What a draft starts from: the options that came checked.
+priv fn rk_seeds(cards: [RkCard]) -> Vec<RkReply> {
+    let out: Vec<RkReply> = Vec.new<RkReply>()
+    for c in cards {
+        let picks: Vec<str> = rk_checked(c)
+        if !picks.is_empty() { out.push(RkReply { card: c.id.clone(), picks, seeded: true }) }
+    }
+    out
+}
+
+priv fn rk_checked(c: RkCard) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for o in c.options { if o.checked { out.push(o.label.clone()) } }
+    out
+}
+
+/// The reply to the card `id`, an empty one when there is none.
+priv fn rk_held(d: RvDraft, id: str) -> RkReply { match d.replies.find_index(|r| r.card == id) { .Some(at) => d.replies[at].clone(), .None => RkReply { card: id.clone() } } }
+
+priv fn rk_answers(r: RkReply) -> bool { r.none || !r.picks.is_empty() || !rk_blank(r.text) }
+
+/// The reply as the card takes it, `.None` when it does not: known picks, each once and in the order of the options, more than
+/// one or `none` only where several can be picked, and else no text beside a pick.
+priv fn rk_normal(c: RkCard, r: RkReply) -> Option<RkReply> {
+    if r.text.len() > RV_NOTE || r.picks.any(|p| !c.options.any(|o| o.label == p)) { return .None }
+    let picks: Vec<str> = Vec.new<str>()
+    for o in c.options { if r.picks.any(|p| p == o.label) { picks.push(o.label.clone()) } }
+    if !c.multi && (picks.len() > 1u64 || r.none || (!picks.is_empty() && !rk_blank(r.text))) { return .None }
+    if r.none && !picks.is_empty() { return .None }
+    let seeded: bool = r.seeded && r.text.is_empty() && !r.none && picks == rk_checked(c)
+    .Some(RkReply { card: c.id.clone(), picks, text: rv_breaks(r.text), none: r.none, seeded })
+}
+
+/// Puts a reply that its card takes into the draft; an empty one takes it away. Returns whether that changed anything.
+priv fn rk_put(mut d: RvDraft, cards: [RkCard], r: RkReply) -> bool {
+    let was: RkReply = rk_held(d, r.card)
+    let now: RkReply = RkReply { text: r.text.trim_end().clone(), ..r.clone() }
+    // Closing the field of a card without a change is no answer of the user.
+    if was.seeded && now.picks == was.picks && now.text == was.text && now.none == was.none { now = RkReply { seeded: true, ..now } }
+    if was == now || (!rk_answers(was) && !rk_answers(now)) { return false }
+    let all: Vec<RkReply> = Vec.new<RkReply>()
+    for c in cards {
+        let one: RkReply = if c.id == now.card { now.clone() } else { rk_held(d, c.id) }
+        if rk_answers(one) { all.push(move one) }
+    }
+    d.replies = move all
+    d.revision += 1u64
+    true
+}
+
+/// The questions without an answer, in the order of the cards.
+priv fn rk_unanswered(r: RvReview, d: RvDraft) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for c in r.cards { if c.kind == "question" && !rk_answers(rk_held(d, c.id)) { out.push(c.id.clone()) } }
+    out
+}
+
+/// Whether a note on the whole file leaves questions open on purpose.
+priv fn rk_deferred(d: RvDraft) -> bool { !rv_note_at(d, RvAnchor {}).is_empty() }
+
+/// The questions that hold a submit back.
+priv fn rk_blocking(r: RvReview, d: RvDraft) -> Vec<str> { if rk_deferred(d) { Vec.new<str>() } else { rk_unanswered(r, d) } }
+
+/// How many cards the user has answered.
+priv fn rk_count(d: RvDraft) -> u64 {
+    let n: u64 = 0u64
+    for r in d.replies { if !r.seeded { n += 1u64 } }
+    n
+}
+
+/// The draft of `e` with all of `replies` in it, made against `revision` when there is one. Nothing is kept yet, so a refusal leaves
+/// none of them behind.
+priv fn rk_edited(e: RvEntry, replies: [RkReply], revision: Option<u64>) -> RvDraft fails { RvNo } {
+    if revision is .Some(r) && r != e.draft.revision { fail .Refused("the review changed meanwhile") }
+    let d: RvDraft = e.draft.clone()
+    for r in replies {
+        let .Some(c) = rk_card(e.review, r.card) else { fail .Refused("no card ${r.card}") }
+        let .Some(taken) = rk_normal(c, r) else { fail .Refused("${r.card} does not take that answer") }
+        let _ = rk_put(mut d, e.review.cards.view_of(), taken)
+    }
+    d
+}
+
+/// What the answer of a submitted review says of its cards: each one with a reply, and each question left open.
+priv fn rk_said(r: RvReview, d: RvDraft) -> Vec<RkSaid> {
+    let out: Vec<RkSaid> = Vec.new<RkSaid>()
+    for c in r.cards {
+        let (reply, later): (RkReply, bool) = (rk_held(d, c.id), c.kind == "question" && rk_deferred(d))
+        // Only its place is of use from here on.
+        let place: RkCard = RkCard { id: c.id.clone(), kind: c.kind.clone(), text: "", path: c.path.clone(), side: c.side.clone(), anchor: c.anchor }
+        if rk_answers(reply) { out.push(RkSaid { card: place, reply }) } else if later { out.push(RkSaid { card: place, reply: RkReply { card: c.id.clone(), text: RK_LATER.clone() }, deferred: true }) }
+    }
+    out
+}
+
+/// The answers of a command, `args.review.answers`: by the ids of their cards, and the revision they were made against.
+priv fn rk_given(said: std.json.DocNode) -> (Vec<RkReply>, Option<u64>) fails { CaNo } {
+    let out: Vec<RkReply> = Vec.new<RkReply>()
+    let .Some(answers) = said.get("answers") else { return (out, .None) }
+    if answers.is_null() { return (out, .None) }
+    let revision: Option<u64> = ca_u64(answers, "revision")
+    if !answers.is_object() || (rf_has(answers, "revision") && revision is .None) { fail .Why("answers must have cards and a revision") }
+    let .Some(cards) = answers.get("cards") else { return (out, revision) }
+    if !cards.is_object() { fail .Why("answers must be an object of cards and their answers") }
+    let all: std.json.DocFields = cards.fields()
+    while all.next(cards) is .Some(f) {
+        let (card, a): (str, std.json.DocNode) = (f.key_str(), f.value)
+        if !a.is_object() { fail .Why("${card}: an answer has picks, text and none") }
+        let names: std.json.DocFields = a.fields()
+        while names.next(a) is .Some(x) { let name: str = x.key_str(); if name != "picks" && name != "text" && name != "none" { fail .Why("an answer has picks, text and none, not ${name}") } }
+        let picks: Vec<str> = ca_strings(a, "picks")
+        let whole: bool = match a.get("picks") { .Some(p) if !p.is_null() => p.is_array() && p.len() == picks.len(), _ => true }
+        if !whole || (rf_has(a, "text") && ca_str(a, "text") is .None) || (rf_has(a, "none") && !(a.get("none") is .Some(n) && n.is_bool())) { fail .Why("${card}: picks are labels, text is a string and none true or false") }
+        let r: RkReply = RkReply { card, picks, text: ca_str(a, "text") ?? "", none: ca_bool(a, "none") }
+        if out.any(|x| x.card == r.card) { fail .Why("${r.card} is answered twice") }
+        out.push(move r)
+    }
+    (out, revision)
+}
+
+// ---- Their HTML
+
+/// Whether a tag of the renderer stands within a line of text.
+priv fn rk_inline(tag: str) -> bool {
+    let name: str = if tag.starts_with("/") { tag[1u64..].clone() } else { tag.clone() }
+    let end: u64 = 0u64
+    while end < name.len() && name.byte(end) != 32u8 && name.byte(end) != 62u8 { end += 1u64 }
+    ["a", "em", "strong", "code", "del", "img"].any(|n| n == name[0u64..end])
+}
+
+/// Keeps the line breaks of a card, as agterm does: in markdown one alone is a space.
+priv fn rk_breaks(html: str) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    let (from, held): (u64, u64) = (0u64, 0u64)
+    loop {
+        let at: u64 = html.find_from("\n", from) ?? html.len()
+        out.push_str(html[from..at])
+        if at == html.len() { break }
+        // Code keeps its own.
+        let line: str = html[from..at].clone()
+        held += line.split("<pre").len() - 1u64
+        held -= std.num.min(held, line.split("</pre>").len() - 1u64)
+        let before: bool = !line.ends_with(">") || rk_inline(line[(line.rfind("<") ?? 0u64) + 1u64..].clone())
+        let next: str = html[at + 1u64..std.num.min(html.len(), html.floor_char_boundary(at + 16u64))].clone()
+        let after: bool = !next.is_empty() && (!next.starts_with("<") || rk_inline(next[1u64..].clone()))
+        out.push_str(if held == 0u64 && before && after && !line.is_empty() { "<br>\n" } else { "\n" })
+        from = at + 1u64
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// Whether nothing of this HTML shows.
+priv fn rk_empty(html: str) -> bool {
+    if html.contains("<img ") { return false }
+    let from: u64 = 0u64
+    loop {
+        let at: u64 = html.find_from("<", from) ?? html.len()
+        if !rk_blank(html[from..at].clone()) { return false }
+        if at == html.len() { return true }
+        from = std.num.min(html.len(), (html.find_from(">", at) ?? html.len()) + 1u64)
+    }
+}
+
+/// The text of a card. One that markdown draws nothing for shows as it is written.
+priv fn rk_html(text: str) -> str {
+    let html: str = rk_breaks(md.to_html_with(text, md.Options.gfm()))
+    if rk_empty(html) { "<p>${pg_escape(text).replace("\n", "<br>")}</p>" } else { html }
+}
+
+/// A label or a description, which is no block of its own: as it is written when markdown would make one of it.
+priv fn rk_line(text: str) -> str {
+    let html: str = rk_breaks(md.to_html_with(text, md.Options.gfm()).trim())
+    let lone: bool = html.starts_with("<p>") && html.ends_with("</p>") && !html[3u64..].contains("<p>")
+    let inner: str = if lone { html[3u64..html.len() - 4u64].clone() } else { "" }
+    if rk_empty(inner) { pg_escape(rv_breaks(text)).replace("\n", "<br>") } else { inner }
+}
+
+/// A picture or a link in the HTML of a card: its tag, and what it names.
+priv struct RkRef { priv at: u64, priv end: u64, priv link: bool, priv to: str }
+
+/// Every `<` that a card has written itself is `&lt;` here.
+priv fn rk_refs(html: str) -> Vec<RkRef> {
+    let (out, from): (Vec<RkRef>, u64) = (Vec.new<RkRef>(), 0u64)
+    loop {
+        let (a, i): (u64, u64) = (html.find_from("<a ", from) ?? html.len(), html.find_from("<img ", from) ?? html.len())
+        let at: u64 = std.num.min(a, i)
+        if at == html.len() { return out }
+        let end: u64 = std.num.min(html.len(), (html.find_from(">", at) ?? html.len()) + 1u64)
+        out.push(RkRef { at, end, link: a < i, to: vw_attr(html[at..end].clone(), if a < i { "href" } else { "src" }) })
+        from = end
+    }
+}
+
+/// The name a picture is kept by, which is as the card writes it.
+priv fn rk_name(to: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_lossy(mut out, to)
+    out
+}
+
+/// Reads the pictures of the cards in `file`, which lie in its folder: each as an address with its contents. A link to one shows
+/// it too, and any other link does not.
+priv fn rk_gather(cards: [RkCard], file: str) -> Map<str, str> needs { NvSys } fails { CaNo } {
+    let (out, folder, left): (Map<str, str>, str, u64) = (Map.new<str, str>(), vw_folder(file), VW_PICTURE_BYTES)
+    // A link that is none is not looked for again.
+    let looked: Set<str> = Set.new<str>()
+    for c in cards {
+        let texts: Vec<str> = [rk_html(c.text)]
+        for o in c.options { texts.push(rk_line(o.label)); if !o.description.is_empty() { texts.push(rk_line(o.description)) } }
+        for html in texts {
+            for r in rk_refs(html) {
+                let name: str = rk_name(r.to)
+                if out.contains(name) || (r.link && !looked.insert(name.clone())) { continue }
+                let path: str = vw_place(r.to, folder)
+                let got: Option<(str, Vec<u8>)> = if path.is_empty() { .None } else { vw_picture(folder, path, false, mut left) }
+                match move got {
+                    .Some((kind, data)) => { out.insert(name, std.text.concat(vw_address(kind), std.enc.base64_str(data.view_of(), .Standard))) }
+                    .None if r.link => {}
+                    .None => fail .Why("${c.id}: cannot show ${name}: a card's picture is a PNG, JPEG, GIF or WebP inside the folder of the cards file"),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the pictures of the cards may still take in the page, and which have been in it.
+priv struct RkRoom { priv left: u64, priv shown: Set<str> }
+
+/// The link that is open in the HTML of a card: whether only its words stay, and the picture that comes after them.
+priv struct RkLink { priv drops: bool = false, priv after: str = "" }
+
+/// Writes HTML without a picture or the start of a link, and ends the open link in it.
+priv fn rk_words(mut out: std.text.Builder, html: str, mut link: RkLink) {
+    let at: u64 = html.find("</a>") ?? html.len()
+    out.push_str(html[0u64..at])
+    if at == html.len() { return }
+    if !link.drops { out.push_str("</a>") }
+    out.push_str(link.after)
+    link = RkLink {}
+    out.push_str(html[at + 4u64..])
+}
+
+/// The HTML with its pictures in it. A link goes to the web or is its words.
+priv fn rk_with(html: str, pictures: Map<str, str>, mut room: RkRoom) -> str {
+    let (out, from): (std.text.Builder, u64) = (std.text.Builder.new(), 0u64)
+    let link: RkLink = RkLink {}
+    for r in rk_refs(html) {
+        rk_words(mut out, html[from..r.at].clone(), mut link)
+        from = r.end
+        let name: str = rk_name(r.to)
+        let data: str = pictures.get_cloned(name) ?? ""
+        // Each time it shows it takes its place in the page.
+        if !data.is_empty() && !room.shown.insert(name) { if data.len() > room.left { data = "" } else { room.left -= data.len() } }
+        let alt: str = pg_escape(vw_attr(html[r.at..r.end].clone(), "alt")).replace("\"", "&quot;")
+        let shows: str = if data.is_empty() { alt.clone() } else { "<img alt=\"${alt}\" src=\"${data}\">" }
+        if !r.link { out.push_str(shows); continue }
+        let low: str = std.text.ascii_lower_str(r.to)
+        link.drops = !(low.starts_with("https://") || low.starts_with("http://"))
+        if !data.is_empty() { link.after = shows }
+        if !link.drops { out.push_str("<a href=\"${pg_escape(r.to).replace("\"", "&quot;")}\">") }
+    }
+    rk_words(mut out, html[from..].clone(), mut link)
+    std.text.Builder.finish(move out)
+}
+
+/// The cards as they lie ready in the page, whose script puts them in their places: what never changes of them.
+priv fn rk_page(cards: [RkCard], pictures: Map<str, str>) -> str {
+    if cards.is_empty() { return "" }
+    let out: std.text.Builder = std.text.Builder.new()
+    let room: RkRoom = RkRoom { left: VW_PICTURE_BYTES, shown: Set.new<str>() }
+    for data in pictures.values_view() { room.left = room.left.saturating_sub(data.len()) }
+    out.push_str("<div class=\"agv agv-cards\" hidden>")
+    for c in cards {
+        out.push_str("<div data-card=\"${c.id}\"><div class=\"agv-text\">")
+        out.push_str(rk_with(rk_html(c.text), pictures, mut room))
+        out.push_str("</div>")
+        let choice: str = "<div class=\"agv-choice${if c.multi { " agv-many" } else { "" }}\" role=\"${if c.multi { "checkbox" } else { "radio" }}\"><span class=\"agv-tick\"></span><span class=\"agv-words\">"
+        for o in c.options {
+            out.push_str(choice)
+            out.push_str(rk_with(rk_line(o.label), pictures, mut room))
+            if o.recommended { out.push_str(" <span class=\"agv-tag\">recommended</span>") }
+            if !rk_blank(o.description) {
+                out.push_str(" <span class=\"agv-about\">")
+                out.push_str(rk_with(rk_line(o.description), pictures, mut room))
+                out.push_str("</span>")
+            }
+            out.push_str("</span></div>")
+        }
+        if c.multi {
+            out.push_str(choice)
+            out.push_str("<span class=\"agv-about\">none of these</span></span></div><div class=\"agv-choice agv-all\" role=\"button\"></div>")
+        }
+        out.push_str("</div>")
+    }
+    out.push_str("</div>")
+    std.text.Builder.finish(move out)
+}

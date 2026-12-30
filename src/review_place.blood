@@ -8,7 +8,7 @@ namespace bterm
 
 /// How long a review that could not be placed waits before the next try.
 priv const RW_RETRY_NS: u64 = 5_000_000_000u64
-/// The least height of a panel that follows its text: a line with its open editor.
+/// The least height of a panel that follows its text: a line with its open field.
 priv const RW_LEAST_PT: f32 = 230.0
 
 /// The page of a review.
@@ -44,15 +44,15 @@ priv fn rw_load(mut app: BtApp, p: PgPage) -> str needs { NvSys, std.sys.Fs } {
     if !rv_has_text(mut app.agent.reviews, n) { return RV_LOST.clone() }
     let .Some(t) = app.agent.reviews.open[n].text else { return RV_LOST.clone() }
     // Nothing that a program wrote reaches a server from here.
-    let _ = NvSys.page_load(p.view, p.load, NV_LOAD_SEALED, nv(rw_html(p, t)).view_of(), [])
+    let _ = NvSys.page_load(p.view, p.load, NV_LOAD_SEALED, nv(rw_html(p, t, app.agent.reviews.open[n].review.cards.view_of())).view_of(), [])
     ""
 }
 
-/// The document that shows the reviewed text `t`.
-priv fn rw_html(p: PgPage, t: RvText) -> str {
+/// The document that shows the reviewed text `t` and has the cards ready.
+priv fn rw_html(p: PgPage, t: RvText, cards: [RkCard]) -> str {
     let style: str = std.text.concat(std.text.concat(if p.kind == .Markdown { PG_MD_STYLE } else { PG_TEXT_STYLE }, VW_STYLE), std.text.concat(CO_STYLE, RG_STYLE))
-    let body: str = if p.kind == .Markdown { vw_with_pictures(rs_page(t), p.source, t.pictures) } else { vw_lines(t.text, 0u64, 0u64, .Plain, p.source) }
-    li_sealed(std.text.concat(style, body))
+    let text: str = if p.kind == .Markdown { vw_with_pictures(rs_page(t), p.source, t.pictures) } else { vw_lines(t.text, 0u64, 0u64, .Plain, p.source) }
+    li_sealed(std.text.join([style, rk_page(cards, t.card_pictures), text], ""))
 }
 
 // ---- Events
@@ -248,12 +248,15 @@ priv fn rw_event(mut app: BtApp, at: PgAt, e: std.json.DocNode, mux: view BtMux,
     if ca_str(e, "text") is .Some(text) { rd_typed(mut app.agent.reviews.open[n], editor, text, now_ns) }
     let what: str = ca_str(e, "do") ?? ""
     // `asks` is of a key.
-    if (what == "cancel" || what == "submit") && rw_early(mut app, at, n, !ca_bool(e, "asks"), now_ns) { return }
+    if (what == "cancel" || what == "submit" || what == "pick") && rw_early(mut app, at, n, !ca_bool(e, "asks"), now_ns) { return }
     match what {
         "write" => {
             let a: RvAnchor = RvAnchor { first: ca_u64(e, "first") ?? 0u64, last: ca_u64(e, "last") ?? 0u64 }
             let _ = rd_open(mut app.agent.reviews, n, a)
         }
+        // Refused text of another field keeps that one open, and gets the keyboard back.
+        "answer" => if !rd_answer(mut app.agent.reviews, n, ca_str(e, "card") ?? "") { vw_send(mut app, at, "R.left(false)") },
+        "pick" => if !rd_choose(mut app.agent.reviews, n, ca_str(e, "card") ?? "", ca_u64(e, "choice") ?? std.u64.MAX) { vw_send(mut app, at, "R.left(false)") },
         "save" if mine => { let _ = rd_save(mut app.agent.reviews, n) }
         "leave" => {
             let left: bool = rd_leave(mut app.agent.reviews, n, editor)
@@ -267,9 +270,14 @@ priv fn rw_event(mut app: BtApp, at: PgAt, e: std.json.DocNode, mux: view BtMux,
         "again" => { rv_save(mut app.agent.reviews, n) }
         "fit" => rw_fit(mut app, at, n, ca_f64(e, "wide") ?? 0.0f64, ca_f64(e, "tall") ?? 0.0f64, mux, now_ns),
         "cancel" => rw_cancel(mut app, id, ca_bool(e, "asks"), mux, now_ns),
-        "submit" => if rd_submit(mut app.agent.reviews, n, ca_bool(e, "asks"), now_ns) == .Go {
-            let ended: Result<(), RvNo> = try rw_end(mut app, id, true, "user", mux, now_ns)
-            if ended is .Err(no) && rv_find(app.agent.reviews, id) is .Some(still) { app.agent.reviews.open[still].desk.refusal = rv_why(no) }
+        "submit" => match rd_submit(mut app.agent.reviews, n, ca_bool(e, "asks"), now_ns) {
+            .Go => {
+                let ended: Result<(), RvNo> = try rw_end(mut app, id, true, "user", mux, now_ns)
+                if ended is .Err(no) && rv_find(app.agent.reviews, id) is .Some(still) { app.agent.reviews.open[still].desk.refusal = rv_why(no) }
+            }
+            // The page goes to the first of them.
+            .Missing => { rw_draw(mut app, at, n); vw_send(mut app, at, "R.missing()") }
+            _ => {}
         },
         _ => {},
     }
@@ -327,15 +335,18 @@ priv fn rw_hear(mut app: BtApp, id: str, now_ns: u64) -> str needs { NvSys } {
 
 // ---- Its end
 
-/// Ends the open review `id` and closes its page. A submit that the disk refuses leaves both as they are.
-priv fn rw_end(mut app: BtApp, id: str, submitted: bool, by: str, mux: view BtMux, now_ns: u64) needs { BtHost } fails { RvNo } {
+/// Ends the open review `id`, a submit with `replies` on its cards, and closes its page. A submit that the disk or an open
+/// question refuses leaves both as they are.
+priv fn rw_end(
+    mut app: BtApp, id: str, submitted: bool, by: str, mux: view BtMux, now_ns: u64, replies: Vec<RkReply> = Vec.new<RkReply>(), revision: Option<u64> = .None,
+) needs { BtHost } fails { RvNo } {
     let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Refused(rv_missing(app.agent.reviews, id)) }
     let (r, place): (RvReview, RvPlace) = { let e: view RvEntry = app.agent.reviews.open[n]; (e.review.clone(), e.place.clone()) }
     // A reader of the events hears of the last note before the end.
     rw_changed(mut app, n)
-    rv_end(mut app.agent.reviews, n, submitted, by, bt_wall_ms())?
-    let revision: u64 = match rv_answer(app.agent.reviews, id) { .Some(a) => app.agent.reviews.answers[a].revision, .None => 0u64 }
-    rw_tell(mut app, "review.ended", r, place, revision, [("outcome", if submitted { "submitted" } else { "cancelled" }), ("by", by.clone())])
+    rv_end(mut app.agent.reviews, n, submitted, by, bt_wall_ms(), replies, revision)?
+    let last: u64 = match rv_answer(app.agent.reviews, id) { .Some(a) => app.agent.reviews.answers[a].revision, .None => 0u64 }
+    rw_tell(mut app, "review.ended", r, place, last, [("outcome", if submitted { "submitted" } else { "cancelled" }), ("by", by.clone())])
     if rw_shown(app, id) is .Some(at) { pg_close(mut app, at, mux, now_ns); bt_sync_tree(mut app, mux, now_ns) }
     rw_mark(mut app, place.session)
 }
