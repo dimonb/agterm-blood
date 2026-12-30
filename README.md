@@ -1074,7 +1074,8 @@ from`, a binary one, or `too large to compare` above 4 MB. The file comes back w
 [review](#reviews) of it. Without git only the folders you opened are read, so the filter knows only those and says so.
 
 A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page
-of a web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read.
+of a web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read,
+unless you went there in the menu of worktrees and the link leads to a worktree of the same repository.
 Nor is git asked about a file whose path, or whose old path, goes through a link by now: **Diff** says `git could not compare it`.
 A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the window nor the quit;
 the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without any
