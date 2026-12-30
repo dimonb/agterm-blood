@@ -1043,7 +1043,10 @@ commit. Without git only the folders you opened are read, so the filter knows on
 A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page of a
 web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read. A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the
 window nor the quit; the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without
-the filters that the repository's own config names; those of your own config, such as git-lfs, stay. The list ends after 20,000 entries,
+the filters that the repository's own config names. Those of your own config, such as git-lfs, run only in a repository whose config, with
+all it includes, and whose `.lfsconfig` hold nothing outside a short list of harmless settings (`FG_HARMLESS` in `src/folder_read.blood`):
+what git writes for a clone, a branch and a remote, and the `https` address of an LFS server. With anything else in there files are compared
+without filters, so one that a filter changes may show as modified, and the page says so. The list ends after 20,000 entries,
 or 100,000 files in a git repository, and the page says so.
 
 ## Reviews
