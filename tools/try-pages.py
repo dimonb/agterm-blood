@@ -83,6 +83,7 @@ class Page:
         self.tab.route("http://page.test/", lambda route: route.fulfill(body=self.html, content_type="text/html; charset=utf-8"))
 
     def start(self):
+        self.newest()
         self.tab.goto("http://page.test/")
         assert not self.errors, self.errors
         self.waiting += self.app.ask(event="loaded", of={"kind": "loaded", "page": self.id, "load": self.load})["sent"]
@@ -117,12 +118,15 @@ class Page:
             self.tab.wait_for_timeout(100)
         assert not self.errors, self.errors
 
-    def reload(self):
-        """The app gave the page another document. Only the last one counts."""
+    def newest(self):
+        """Of the documents that the app gave the page only the last one counts."""
         for load in self.loads:
             assert load["page"] == self.id, load["page"]
             self.load, self.html = load["load"], load["html"]
-        self.loads, self.waiting = [], []
+        self.loads = []
+
+    def reload(self):
+        self.newest()
         self.tab.goto("http://page.test/")
         got = self.app.ask(event="loaded", of={"kind": "loaded", "page": self.id, "load": self.load}, **self.more)
         self.waiting, self.loads = got["sent"], got["loads"]
