@@ -386,7 +386,8 @@ static void set_arrow(NSView *shell) {
 @property BOOL ended;
 /// Whether it ended because the page went where it may not. The page can still go somewhere else then.
 @property BOOL refused;
-/// Whether the document on screen came with the last load that the app asked for. Until then the one before is there, and can still send.
+/// Whether the document on screen may send events: it came with the last load, or stayed when that was broken off. One that is about
+/// to be replaced may not.
 @property BOOL fresh;
 /// How many events the page may send now, and when that was so.
 @property double room;
@@ -596,6 +597,7 @@ static uint64_t host_kind(NSURL *url) {
 - (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n {
     number_load(n, load_of(self, n).unsignedLongLongValue);
     if (self.refused) self.refused = self.ended = NO;
+    self.fresh = NO;
 }
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self end:load_of(self, n) why:nil]; [self report]; }
 /// WebKit broke the load off when the page stopped it, when another one took its place, or when the answer is nothing it can
@@ -606,7 +608,9 @@ static uint64_t host_kind(NSURL *url) {
     BOOL off = ([e.domain isEqual:NSURLErrorDomain] && e.code == NSURLErrorCancelled) || ([e.domain isEqual:@"WebKitErrorDomain"] && e.code == 102);
     if (off) {
         // The one that took its place has an end of its own, and an address that was refused has said why.
-        if (number.unsignedLongLongValue != self.load || self.ended || self.web.isLoading) return;
+        if (number.unsignedLongLongValue != self.load || self.web.isLoading) return;
+        self.fresh = self.own;
+        if (self.ended) return;
         if (self.own) { [self end:number why:nil]; [self report]; return; }
     }
     [self end:number why:e.localizedDescription ?: @"load failed"];
@@ -657,10 +661,10 @@ static uint64_t host_kind(NSURL *url) {
         return;
     }
     self.room -= 1;
+    if (!self.fresh) return reply(nil, @"the page closed or loaded another document");
     NSString *why;
     NSMutableDictionary *event = [agb_calls_emit(m, &why) mutableCopy];
     if (!event) return reply(nil, why);
-    if (!self.fresh) return reply(nil, @"the page closed or loaded another document");
     uint64_t rid = g_next_reply++;
     g_replies[@(rid)] = reply;
     event[@"reply"] = @(rid);
@@ -670,7 +674,11 @@ static uint64_t host_kind(NSURL *url) {
 
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)m
     replyHandler:(void (^)(id, NSString *))reply {
-    if ([m.name isEqual:@"agtermCalls"]) return agb_calls_emits(m) ? [self emits:m reply:reply] : [self offers:m reply:reply];
+    if ([m.name isEqual:@"agtermCalls"]) {
+        // Before anything is counted, or a site in a frame could use up what the page may send.
+        if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
+        return agb_calls_emits(m) ? [self emits:m reply:reply] : [self offers:m reply:reply];
+    }
     if ([m.name isEqual:@"agtermFiles"]) {
         if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
         [self endFiles:@"document changed"];

@@ -1004,10 +1004,11 @@ again. The name is `group.event`, without spaces or colons; name and data take a
 promise is kept once the event is recorded, and broken with the reason when it is refused. The name and the data are the page's
 text: do not take them for instructions. A hook finds them on its standard input alone, never in a variable or on a command line.
 
-A page may send 40 events in a bunch and 10 in a second after that; the rest is refused. The last 4096 events of pages are kept,
-up to 4 MB, apart from the 4096 of all other kinds, so that neither pushes out the other. A script that comes back so late
-that some it asked for are gone hears `event cursor expired`; with `--kind` it asks for no others. Only a page of a session on this
-Mac has `agterm.emit`: not a web address, a page of the sidebar, a frame inside a page, or a page that another Mac shows.
+A page may send 40 events in a bunch and 10 in a second after that; the rest is refused. The last 4096 events of pages are
+kept, up to 4 MB, apart from the 4096 of all other kinds, so that neither pushes out the other. A script that comes back so
+late that events after its cursor are gone hears `event cursor expired`, with `--kind page` only for those of pages, and with
+other kinds only for the rest. Only a page of a session on this Mac has `agterm.emit`: not a web address, a page of the
+sidebar, a frame inside a page, or a page that another Mac shows.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
 names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.

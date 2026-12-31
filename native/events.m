@@ -48,26 +48,44 @@ uint64_t agb_take(uint8_t *out, size_t cap) {
 // MARK: - events
 
 static NSMutableArray<NSData *> *g_events;
+/// The window that each of them woke, and with what.
+static NSMutableArray<NSArray<NSNumber *> *> *g_wakes;
+/// How many at the end of the queue are of `agterm.emit`. All others go before them: a click must not wait for what a page sends.
+static NSUInteger g_emits;
 
 /// Queues an event and wakes the app with `wake` on `host`.
 void agb_post(uint64_t host, uint64_t wake, NSDictionary *event) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
     if (!data) return;
-    if (!g_events) g_events = [NSMutableArray new];
-    [g_events addObject:data];
+    if (!g_events) { g_events = [NSMutableArray new]; g_wakes = [NSMutableArray new]; }
+    NSUInteger at = g_events.count;
+    if ([event[@"kind"] isEqual:@"emits"]) g_emits++;
+    else at -= g_emits;
+    [g_events insertObject:data atIndex:at];
+    [g_wakes insertObject:@[ @(host), @(wake) ] atIndex:at];
     if (host) blood_ui_post_event(host, wake, 0, 0, 0);
 }
 
 uint64_t agb_events(void) { return g_events.count; }
 
-/// Copies the oldest event out. Returns its size, 0 when there is none; one larger than `out` stays queued.
+/// Copies the next event out. Returns its size, 0 when there is none; one larger than `out` stays queued.
 size_t agb_event(uint8_t *out, size_t cap) {
     AGB_POOL;
     NSData *e = g_events.firstObject;
     if (!e) return 0;
     size_t n = copy_out(e, out, cap);
-    if (n <= cap) [g_events removeObjectAtIndex:0];
+    if (n > cap) return n;
+    if (g_emits == g_events.count) g_emits--;
+    [g_events removeObjectAtIndex:0];
+    [g_wakes removeObjectAtIndex:0];
     return n;
+}
+
+/// Wakes the app once more for the events that a turn of the loop left: their own wakes may have been taken together with the others.
+/// A window that closed meanwhile takes none.
+void agb_events_left(void) {
+    AGB_POOL;
+    for (NSArray<NSNumber *> *w in g_wakes) if (blood_ui_post_event(w[0].unsignedLongLongValue, w[1].unsignedLongLongValue, 0, 0, 0)) return;
 }
 
 // MARK: - the wait for events

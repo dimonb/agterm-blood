@@ -58,8 +58,9 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   shell use `session restart`. What troubleshooting.md says of an earlier session host is about agterm.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
->   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
->   opened has `agterm.request` there, not one it leads to, and none has `agterm.emit`, with 20 requests in a second for all pages of a Mac together,
+>   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows, and such a
+>   page has no `agterm.emit`. Only the document that was
+>   opened has `agterm.request` there, not one it leads to, with 20 requests in a second for all pages of a Mac together,
 >   and 64 KB for each and its answer. It waits while its session has another page open there. `--persistent` does nothing
 >   there for an address on the loopback, and of another web address `tree` on the session's own Mac has no `title` and
 >   `page`. A page that no other Mac can show opens on the session's own Mac; on a host with `--serve` it ends as `dismissed`.

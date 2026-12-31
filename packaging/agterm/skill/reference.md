@@ -31,7 +31,8 @@ The CLI immediately reads again after a non-empty page and waits 250 ms after an
 
 With no cursor, the first read subscribes from now: it returns an empty batch anchored at the current
 tail, and the CLI prints only later events. The app keeps a non-destructive ring of the latest 4,096
-events for its current process run. Independent readers do not consume one another's events.
+events for its current process run, and apart from them the latest 4,096 of the kind `page`, up to 4 MB. A cursor
+expires when an event after it is gone from a ring that the asked kinds are in. Independent readers do not consume one another's events.
 
 The event kinds and payloads are:
 

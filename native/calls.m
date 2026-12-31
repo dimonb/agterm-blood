@@ -93,8 +93,6 @@ NSString *agb_calls_script(uint64_t flags) {
 }
 
 NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why) {
-    *why = @"requests from frames are refused";
-    if (!m.frameInfo.isMainFrame) return nil;
     *why = @"invalid registration";
     NSDictionary *body = [m.body isKindOfClass:NSDictionary.class] ? m.body : nil;
     NSString *token = body[@"token"];
@@ -112,8 +110,6 @@ NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why) {
 BOOL agb_calls_emits(WKScriptMessage *m) { return [m.body isKindOfClass:NSDictionary.class] && m.body[@"event"] != nil; }
 
 NSDictionary *agb_calls_emit(WKScriptMessage *m, NSString **why) {
-    *why = @"requests from frames are refused";
-    if (!m.frameInfo.isMainFrame) return nil;
     NSString *name = m.body[@"event"], *data = m.body[@"data"];
     *why = @"emit: the event name must be group.event, without spaces or colons";
     if (![name isKindOfClass:NSString.class]) return nil;
@@ -122,8 +118,10 @@ NSDictionary *agb_calls_emit(WKScriptMessage *m, NSString **why) {
     // The app counts the bytes, of which there are no fewer. What is far too large does not get there.
     *why = [NSString stringWithFormat:@"emit: the event name and data are larger than %llu bytes", (uint64_t)NV_MOST_EVENT];
     if (name.length + data.length > NV_MOST_EVENT) return nil;
-    // An event cannot carry half of a pair of surrogates.
-    return data ? @{ @"name" : agb_whole(name), @"data" : agb_whole(data) } : @{ @"name" : agb_whole(name) };
+    // An event cannot carry half of a pair of surrogates, and in JSON there is none.
+    *why = @"emit: the data must be JSON nested at most 64 levels deep";
+    if (data && ![agb_whole(data) isEqual:data]) return nil;
+    return data ? @{ @"name" : agb_whole(name), @"data" : data } : @{ @"name" : agb_whole(name) };
 }
 
 NSString *agb_whole(NSString *text) {

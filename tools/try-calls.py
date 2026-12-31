@@ -4,6 +4,8 @@
 The tests of Blood have no web view, so what runs in the page is tried here. The app has a home, settings, state and socket of its own
 in a temporary folder and is stopped by its own process, so a running app is not touched. Every wait has a limit.
 """
+import functools
+import http.server
 import json
 import os
 import re
@@ -61,16 +63,27 @@ const said = {}, note = (name, work) => Promise.resolve().then(work).then(() => 
 const early = note('loading', () => agterm.emit('test.loading'))
 const post = body => webkit.messageHandlers.agtermCalls.postMessage(body)
 const nest = n => { let v = 0; for (let i = 0; i < n; i++) v = [v]; return v }
+// The timers of a page that nobody sees are held up.
+const pause = ms => new Promise(go => { const end = performance.now() + ms, c = new MessageChannel; c.port1.onmessage = () => performance.now() < end ? c.port2.postMessage(0) : (c.port1.close(), go()); c.port2.postMessage(0) })
 await agterm.expose('t', {
   said: () => said, send: ({name, data}) => note(name, () => agterm.emit(name, data)).then(() => said[name]),
   async mine(count) { let taken = 0, last; for (let i = 0; i < count.n; i++) try { await agterm.emit('flood.mine', {i}); taken++ } catch (e) { last = e.message } return [taken, last] },
-  // Past the page's own script, without waiting, and then one after the other for as long.
-  async raw({n, ms}) {
-    let taken = 0, refused = 0, why, turns = 0; const one = i => post({event: 'flood.raw', data: `${i}`}).then(() => taken++, e => { refused++; why = String(e.message ?? e) })
-    const all = Array.from({length: n}, (_, i) => one(i)); for (const end = performance.now() + ms; performance.now() < end; turns++) await one(-1)
-    await Promise.all(all); return [taken, refused, why, turns]
+  // Past the page's own script: one after the other, and without waiting, long ones among them.
+  async turns({ms}) { let turns = 0; for (const end = performance.now() + ms; performance.now() < end; turns++) await post({event: 'flood.turn'}).catch(() => 0); return turns },
+  async raw({each, ms}) {
+    const long = JSON.stringify(Array.from({length: 8000}, (_, i) => i % 10)), all = []; let taken = 0, refused = 0, why
+    for (const end = performance.now() + ms; performance.now() < end; await pause(10)) for (let i = 0; i < each; i++)
+      all.push(post({event: 'flood.raw', data: i % 10 ? '1' : long}).then(() => taken++, e => { refused++; why = String(e.message ?? e) }))
+    await Promise.all(all); return [taken, refused, why]
   },
-  leave() { const old = agterm.emit; setTimeout(() => location.reload(), 0); return 1 },
+  // The frame may not send, and uses up nothing of what the page may.
+  frame: ({n}) => new Promise(done => {
+    addEventListener('message', async e => done([e.data, await note('beside', () => agterm.emit('test.beside')).then(() => said.beside)]), {once: true})
+    const frame = document.createElement('iframe')
+    frame.srcdoc = `<script>Promise.allSettled(Array.from({length: ${n}}, () => webkit.messageHandlers.agtermCalls.postMessage({event: 'test.no'}))).then(all => parent.postMessage([...new Set(all.map(a => String(a.reason?.message ?? a.reason)))], '*'))<\/script>`
+    document.body.append(frame)
+  }),
+  go({to}) { globalThis.stays = true; setTimeout(() => location.href = to, 0); return 1 }, stays: () => !!globalThis.stays, stop() { window.stop(); return 1 },
 })
 await early
 await note('data', () => agterm.emit('test.data', {b: [1.5, null, '\u2028é'], a: {status: 'blocked'}}))
@@ -88,7 +101,8 @@ await note('post name', () => post({event: 7}))
 await note('post data', () => post({event: 'test.no', data: {a: 1}}))
 await note('post line', () => post({event: 'test.no', data: '1}\n{"ok":true'}))
 await note('post large', () => post({event: 'test.no', data: '"' + 'x'.repeat(5000000) + '"'}))
-await note('post half', () => post({event: 'test.half', data: '"\ud800"'}))
+await note('post half', () => post({event: 'test.no', data: '"\ud800"'}))
+await note('half', () => agterm.emit('test.no', '\ud800'))
 await note('frame', () => new Promise((_, refused) => {
   addEventListener('message', e => refused(e.data))
   const frame = document.createElement('iframe')
@@ -98,7 +112,9 @@ await note('frame', () => new Promise((_, refused) => {
 document.title = 'Ready'
 </script>"""
 
-BARE = """<!doctype html><title>Loading</title><script>document.title = 'emit ' + typeof window.agterm?.emit</script>"""
+BARE = """<!doctype html><title>Loading</title><script type="module">
+const sent = await (async () => webkit.messageHandlers.agtermCalls.postMessage({event: 'test.no'}))().then(() => 'taken', () => 'refused')
+document.title = `emit ${typeof window.agterm?.emit}, ${sent}`</script>"""
 
 NO_PAGE = "550e8400-e29b-41d4-a716-446655440000"
 
@@ -362,13 +378,20 @@ def try_review(app):
     app.until("a common page to ask", lambda: {"/script", "/picture", "/sheet", "/frame"} <= set(calls["page"]))
 
 
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
 def try_events(app):
     """What a page tells scripts, and that one which does so without end is in nobody's way."""
     app.until("an answer", lambda: app.ask("tree", "--json"))
     heard, hook = f"{app.home}/heard", f"{app.home}/state/config/hooks.conf"
     os.makedirs(os.path.dirname(hook), exist_ok=True)
+    for name in (heard, heard + ".ps", heard + ".env"):
+        open(name, "w").close()
     with open(hook, "w") as f:
-        f.write(f"on page cat >> {heard}; ps -Awwo command= | grep -cE '[f]lood.raw|[t]est.data' >> {heard}.ps; env >> {heard}.env\n")
+        f.write(f"on page cat >> {heard}; ps -Awwo command= | grep -c '[t]est.data' >> {heard}.ps; env >> {heard}.env\n")
     app.ask("hooks", "reload", "--json")
     for name, text in {"e.html": EMITS, "bare.html": BARE}.items():
         with open(f"{app.home}/{name}", "w") as f:
@@ -405,12 +428,12 @@ def try_events(app):
     same("what a page is told of its events", said, {
         "loading": "taken", "data": "taken", "null": "taken", "undefined": "taken", "no name": "emit: pass an event name, such as comments.changed", "bad name": name,
         "function": "emit: the data is not JSON", "large": large, "wide": large, "deep": "taken", "deeper": data, "post name": name, "post data": data, "post line": data,
-        "post large": large, "post half": "taken", "frame": "requests from frames are refused"})
+        "post large": large, "post half": data, "half": data, "frame": "requests from frames are refused"})
     events = [e["payload"] for e in read(["page"])]
-    same("the events", [e["event"] for e in events], ["test.loading", "test.data", "test.null", "test.undefined", "test.deep", "test.half"])
+    same("the events", [e["event"] for e in events], ["test.loading", "test.data", "test.null", "test.undefined", "test.deep"])
     same("their data", [e.get("data", "none") for e in events][:4], ["none", {"b": [1.5, None, "\u2028é"], "a": {"status": "blocked"}}, None, "none"])
     same("whose they are", ({e["page"] for e in events}, len({e["instance"] for e in events}), read(["page"])[0]["session"]), ({page}, 1, app.session(page)))
-    app.until("the hook", lambda: open(heard).read().count("\n") == 6)
+    app.until("the hook", lambda: [open(heard + end).read().count("\n") for end in ("", ".ps")] == [5, 5])
     same("what a hook reads", [json.loads(line)["payload"] for line in open(heard)], events)
     assert "test." not in open(heard + ".env").read() and set(open(heard + ".ps").read().split()) == {"0"}, "a page wrote a variable or a command line of a hook"
 
@@ -420,27 +443,49 @@ def try_events(app):
         for _ in range(count):
             asked = time.monotonic()
             ask("events.read")
-            times.append(time.monotonic() - asked)
+            times.append((time.monotonic() - asked) * 1000)
             time.sleep(0.02)
-        return sorted(times)
+        times.sort()
+        return times[count // 2], times[-1]
 
+    much = "emit: the page sends too many events"
     time.sleep(6)  # it may send in a bunch again
-    calm, ends = pace(100), []
+    same("a frame that floods", call("frame", n=500), [["requests from frames are refused"], "taken"])
+    time.sleep(6)
+    calm, ends = pace(150), []
     taken, why = call("mine", n=20000)
-    assert 40 <= taken <= 80 and why.startswith("emit: the page sends too many events"), (taken, why)
+    assert 40 <= taken <= 80 and why.startswith(much), (taken, why)
+    turns = call("turns", ms=4000)
+    assert turns <= 100, f"a page that waits for its answers sent {turns} in 4 s"
     time.sleep(6)
     before = read(["page"])[-1]["seq"]
-    flood = threading.Thread(target=lambda: ends.append(call("raw", n=5000, ms=5000)), daemon=True)
+    flood = threading.Thread(target=lambda: ends.append(call("raw", each=20, ms=5000)), daemon=True)
     flood.start()
     app.ask("session", "status", "blocked", "--target", app.session(page), "--json")
-    busy = pace(100)
+    busy = pace(150)
     flood.join(60)
-    taken, refused, why, turns = ends[0]
-    assert 40 <= taken <= 160 and refused >= 4900 and turns <= 160 and why.startswith("emit: the page sends too many events"), ends
+    taken, refused, why = ends[0]
+    assert 40 <= taken <= 160 and refused >= 2000 and why.startswith(much), ends
     same("the events of the flood", len(read(["page"], before)), taken)
     same("another event meanwhile", [e["payload"]["status"] for e in read(["status"])], ["blocked"])
-    print(f"a request, in ms: {calm[50] * 1000:.1f} at rest and {calm[95] * 1000:.1f} at worst of 95 %, {busy[50] * 1000:.1f} and {busy[95] * 1000:.1f} while a page floods", flush=True)
-    assert busy[50] < 2 * calm[50] + 0.05, (calm, busy)
+    print(f"a request, usual and longest in ms: {calm[0]:.1f} and {calm[1]:.1f} at rest, {busy[0]:.1f} and {busy[1]:.1f} while a page sends {taken + refused} events", flush=True)
+    assert busy[0] < 2 * calm[0] + 5, (calm, busy)
+
+    # A document that is about to be replaced sends nothing, and one that stays after all does again. The next one hangs, for nobody
+    # writes to its file.
+    gone = "the page closed or loaded another document"
+    os.mkfifo(f"{app.home}/hangs.html")
+    with open(f"{app.home}/a.zip", "wb") as f:
+        f.write(b"PK\5\6" + bytes(18))
+    time.sleep(6)
+    call("go", to="a.zip")
+    app.until("the page after a file that cannot show", lambda: call("send", name="stays.file") == "taken" and call("stays"))
+    call("go", to="hangs.html")
+    app.until("no event of a page that leaves", lambda: call("send", name="stays.no") == gone)
+    call("stop")
+    app.until("the page that stays", lambda: call("send", name="stays.stop") == "taken" and call("stays"))
+    # WebKit still waits for a writer, and reads no other file until then.
+    os.close(os.open(f"{app.home}/hangs.html", os.O_WRONLY | os.O_NONBLOCK))
 
     # Another document of the view keeps its instance, another view has its own.
     time.sleep(6)
@@ -453,8 +498,13 @@ def try_events(app):
         seen.setdefault(e["payload"]["page"], set()).add(e["payload"]["instance"])
     assert len(seen) == 2 and all(len(i) == 1 for i in seen.values()) and len(set.union(*seen.values())) == 2, seen
     app.ask("sidebar", "panel", "open", "--html", f"{app.home}/bare.html", "--js", "--json")
-    app.until("the page of the sidebar", lambda: "emit undefined" in json.dumps(app.ask("tree", "--json")))
-    same("the end of them", [app.run(*line)[0] for line in (("sidebar", "panel", "close"), *(("session", "close", "--target", app.session(p)) for p in (page, other)))], [0, 0, 0])
+    app.until("the page of the sidebar", lambda: "emit undefined, refused" in json.dumps(app.ask("tree", "--json")))
+    site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=app.home))
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    away = app.ask("session", "overlay", "open", "--page", "--url", f"http://127.0.0.1:{site.server_address[1]}/bare.html", "--js", "--json")["pageID"]
+    app.until("a web address", lambda: app.pages()[away].get("title") == "emit undefined, refused")
+    site.shutdown()
+    same("the end of them", [app.run(*line)[0] for line in (("sidebar", "panel", "close"), *(("session", "close", "--target", app.session(p)) for p in (page, other, away)))], [0] * 4)
 
 
 def main():
