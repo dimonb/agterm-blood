@@ -1,6 +1,6 @@
 # Bugs found in agterm
 
-Collected while porting. Checked against `umputun/agterm` master `922c52d0` (2026-12-29). Not reported upstream.
+Collected while porting. Checked against `umputun/agterm` master `ae60bac8` (2026-12-30). Not reported upstream.
 
 ## 1. An empty `AGTERM_STATE_DIR` is taken as a path, not as unset
 
