@@ -21,14 +21,17 @@ static bool info_of(pid_t pid, struct proc_bsdinfo *b) {
 
 static uint64_t started(const struct proc_bsdinfo *b) { return b->pbi_start_tvsec * 1000000ull + b->pbi_start_tvusec; }
 
-/// The child of `pid` that started last, 0 without one. `pid` 0 is this process.
+/// The child of `pid` that started last, 0 without one. `pid` 0 is this process, of whose children only those count that lead
+/// a terminal of their own: git and what `kp_detach` starts can be there beside the shell of a pane.
 uint64_t agb_child(uint64_t pid) {
+    static const uint32_t LEADS = PROC_FLAG_SLEADER | PROC_FLAG_CTTY;
     pid_t kids[4096];
     int n = proc_listchildpids(pid ? (pid_t)pid : getpid(), kids, sizeof kids);
     uint64_t best = 0, at = 0;
     for (int i = 0; i < n && i < 4096; i++) {
         struct proc_bsdinfo b;
         if (!info_of(kids[i], &b) || b.pbi_status == SZOMB) continue;
+        if (!pid && (b.pbi_flags & LEADS) != LEADS) continue;
         if (!best || started(&b) >= at) { best = (uint64_t)kids[i]; at = started(&b); }
     }
     return best;
