@@ -62,8 +62,8 @@ static NSString *lost(uint64_t ident, uint64_t win, BOOL any) {
 }
 
 /// Answers with nothing when the field holds the text, else with a letter and why: `r` nothing was typed, `u` nobody knows,
-/// `s` the text is there but Return was not pressed. Returns the size. With `submit` it presses Return, and with 2, for the page of a
-/// review, Command-Return in a field of several lines, which is a note or a reply: Return only adds a line there.
+/// `s` the text is there but Return was not pressed. Returns the size. `submit` is one of `NV_SUBMIT_*`: for the page of a
+/// review it presses Command-Return in a field of several lines, which is a note or a reply: Return only adds a line there.
 uint64_t agb_insert(uint64_t ident, uint64_t win, uint64_t any, uint64_t submit, const uint8_t *text, size_t len) {
     @autoreleasepool {
         NSString *what = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] ?: @"";
@@ -78,10 +78,10 @@ uint64_t agb_insert(uint64_t ident, uint64_t win, uint64_t any, uint64_t submit,
             [(id)web insertText:what];
             NSString *holds = ask_page(web, kVerify, @{ @"token" : token });
             if (![holds hasPrefix:@"confirmed"]) said = @"u";
-            else if (submit) {
+            else if (submit != NV_SUBMIT_NONE) {
                 why = lost(ident, win, any != 0);
                 NSWindow *w = web.window;
-                NSEventModifierFlags with = submit == 2 && [holds isEqualToString:@"confirmed lines"] ? NSEventModifierFlagCommand : 0;
+                NSEventModifierFlags with = submit == NV_SUBMIT_REVIEW && [holds isEqualToString:@"confirmed lines"] ? NSEventModifierFlagCommand : 0;
                 for (NSNumber *type in why ? @[] : @[ @(NSEventTypeKeyDown), @(NSEventTypeKeyUp) ]) {
                     NSEvent *event = [NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint modifierFlags:with
                         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
