@@ -1741,6 +1741,13 @@ def a_page_as_it_looks_keeps_its_place_under_a_heading_that_stays(open):
     y = p.js("V.y()")
     same("its text", [inside(p, first) for _ in widths(p, 600, 420, 1100)], ["p150"] * 4)
     same("back at the heading", p.js("V.y()"), y)
+    # One further down is no goal either: the first text stays, and no step moves the page from it.
+    p.key(*"jjjj")
+    low = "(e => [e.localName, e.getBoundingClientRect().top > 100])(f.querySelector('[data-agterm-cur]'))"
+    same("a heading further down", inside(p, low), ["h2", True])
+    line, y = inside(p, first), p.js("V.y()")
+    same("the first text", [inside(p, first) for _ in widths(p, 700, 600, 500, 420, 500, 600, 700)], [line] * 8)
+    same("back again", p.js("V.y()"), y)
 
 
 @case
@@ -1766,6 +1773,22 @@ def a_box_that_scrolls_over_a_page_keeps_its_place_and_not_that_of_the_page(open
     line, y = inside(p, first), p.js("V.y()")
     assert y > 1000 and line != "b100", (y, line)
     same("the box, and the page behind it", [(inside(p, first), p.js("V.y()")) for _ in widths(p, 700, 600)], [(line, y)] * 3)
+
+
+@case
+def a_box_that_fits_when_wider_does_not_move_the_page_behind_it(open):
+    p = drawn(open, "".join(f"<p style='width:400px'>{n} {WORDS}</p>\n" for n in range(100, 200)) + f"<div id=box style='position:fixed;top:0;left:20%;width:60%;height:320px;overflow:auto;background:#fff'>{WORDS * 6}</div>")
+    p.tab.mouse.move(400, 500)
+    p.tab.mouse.wheel(0, 2000)
+    p.settle()
+    p.tab.mouse.move(400, 60)
+    p.tab.mouse.wheel(0, 40)
+    p.settle()
+    y, inner = p.js("V.y()"), "f.getElementById('box').scrollTop"
+    assert inside(p, inner) > 0, inside(p, inner)
+    seen = [(inside(p, inner) > 0, p.js("V.y()")) for _ in widths(p, 1400, 1450, 1500)]
+    same("it fits, and the page is where it was", seen[:3], [(False, y)] * 3)
+    same("back again", seen[3][1], y)
 
 
 @case
