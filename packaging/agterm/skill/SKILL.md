@@ -70,7 +70,9 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - A program opens on the session's own Mac when no other Mac has shown it for 30 seconds, or could not show; on a
 >   host with `--serve` it ends as `launch-failed`. `session progress` does not reach a program that another Mac
 >   shows. A `--sound` plays on the session's own Mac, and `--follow` selects no row and raises no window on another
->   Mac. A picker for another Mac waits there until its user works in a session of this one. No question or picker for
+>   Mac. A session panel (`overlay open --session`) is other than a program in both: it never opens on the session's own Mac instead
+>   but ends when nobody has shown it for 30 seconds, and with `--follow` it selects the row on the other Mac, once its user types nothing
+>   and has nothing open over the window. Until it is open `remoteOverlays` has it with `waiting`. A picker for another Mac waits there until its user works in a session of this one. No question or picker for
 >   another Mac opens over a page there by itself: a strip offers it, a click on Show opens it, and until then `tree` there
 >   has it with `waiting`.
 > - A markdown page from `/` or the home folder reads back `navigation`, but no link in it opens another file. A page of another

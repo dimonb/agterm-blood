@@ -1328,7 +1328,7 @@ error keeps those names for compatibility.
     `toggle` without `--pane` answer `overlay is shown on another Mac`.
   - Refused with nothing opened: other open options, the target itself, a shown pane not running in Live sessions, an
     occupied slot (`overlay already open`, `overlay hidden` for a hidden one; a HUD is replaced), a page session as the
-    target, a session from a third host for a panel on another Mac, another Mac that has 16 overlays already, a host with
+    target, a session attached from another host for a panel on another Mac, another Mac that has 16 overlays already, a host with
     `--serve` when no Mac shows the target.
 - `session overlay resize (--size-percent N [--width PT] [--height PT] | --width PT [--height PT] | --height PT | --full) [--target] [--window W]`
   — resize an ALREADY-OPEN overlay in place. `--size-percent N` (1–100) makes it a floating framed panel and
