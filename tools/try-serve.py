@@ -181,8 +181,8 @@ class Folder:
             if line != b"{}\n":
                 return json.loads(line)
 
-    def ask(self, **question):
-        self.asks.write(json.dumps(question).encode() + b"\n")
+    def ask(self, *questions, **question):
+        self.asks.write(b"".join(json.dumps(q).encode() + b"\n" for q in questions or [question]))
 
     def answer(self):
         """The number of the next whole answer, its JSON and the rest of it."""
@@ -235,6 +235,9 @@ def read_from_afar(server):
     server.ask("session.overlay.open", session, folder=root)
     page = seen()["remote"]["views"][0]
     assert page["kind"] == "page", page
+    # An offer that nobody takes ends after 30 s.
+    says["views"] = [{"id": page["id"], "offer": page["offer"], "did": "open"}]
+    seen()
     helpers = []
 
     def start(*args, **more):
@@ -247,6 +250,7 @@ def read_from_afar(server):
         assert refused.line() == {"error": "this page is closed"}, "another reason"
         far = start(page["id"], page["offer"])
         # With nothing to do it says once that it lives, and then nothing for a while.
+        far.more(WAIT_S)
         end = time.monotonic() + 2
         while time.monotonic() < end:
             seen()
@@ -261,10 +265,10 @@ def read_from_afar(server):
             far.ask(n=3, do="file", root=place, path=path)
             n, said, data = far.answer()
             assert n == 3 and said.get("why") and not data, (path, place, said, data)
-        # A question for a file goes before a list, which comes after it.
-        far.ask(n=4, do="list", root=root, anew=True)
-        far.ask(n=5, do="file", root=root, path="a.txt")
-        assert sorted([far.answer()[0], far.answer()[0]]) == [4, 5]
+        seen()
+        # A question for a file goes before a list that waits with it.
+        far.ask({"n": 4, "do": "list", "root": root, "anew": True}, {"n": 5, "do": "file", "root": root, "path": "a.txt"})
+        assert [far.answer()[0], far.answer()[0]] == [5, 4], "the list came first"
         server.ask("session.overlay.close", session)
         assert far.line() == {"error": "this page is closed"}, "another reason"
         assert far.process.wait(WAIT_S) == 0
