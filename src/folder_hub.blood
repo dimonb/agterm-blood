@@ -1,7 +1,8 @@
 /// The thread that reads folders and files for Files pages, and the way there and back. The main thread asks and goes on: a
 /// disk that does not answer, a big repository or a long file holds up nothing but the page that shows it.
 ///
-/// There is one such thread for the whole app, and none in `--serve`. A read that hangs cannot be ended, so nobody waits for
+/// There is one such thread for the whole app. It reads no folder of another Mac: what one says of its own comes as a file, see
+/// `src/far_folder.blood`, and is made into the same answers here. A read that hangs cannot be ended, so nobody waits for
 /// it: a page says after `FH_WAIT_NS` that its folder does not answer, and `fh_end` lets the app quit without the thread.
 namespace bterm
 
@@ -29,8 +30,27 @@ priv enum FhWhat {
 }
 
 /// A question. `page` is the number of the Files page, or of a page that is still to open, and comes back with `turn`. `host`
-/// is the window to wake.
-priv struct FhAsk { priv page: u64, priv turn: u64, priv host: u64, priv what: FhWhat }
+/// is the window to wake. With `far` another Mac has answered it already, in
+/// `took_ns`, and what it said is to be read.
+priv struct FhAsk { priv page: u64, priv turn: u64, priv host: u64, priv what: FhWhat, priv far: Option<WrAnswer> = .None, priv took_ns: u64 = 0u64 }
+
+/// What was read for a file, before it is made a document. Another Mac sends this, and no document.
+priv struct FhRaw {
+    /// These as in `FhDoc`.
+    priv mark: u64 = 0u64,
+    priv why: str = "",
+    priv same: bool = false,
+    /// `data` is git's patch of the file.
+    priv patch: bool = false,
+    priv note: str = "",
+    /// What is in the file.
+    priv data: Vec<u8> = Vec.new<u8>(),
+    /// Of a markdown file the pictures beside it, by their names in it.
+    priv beside: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>(),
+    /// What was made of `data` to find them, and the patch as it was read, so that nobody does it twice.
+    priv made: str = "",
+    priv lines: Option<DgPatch> = .None,
+}
 
 /// A file made ready to show: a sealed document in `html`, or what is in a picture or a PDF, or in `why` the reason that there is
 /// nothing to show. All are empty when it is `same` as the page has it.
@@ -83,7 +103,10 @@ priv fn fh_main(hub: view FhHub) needs { FgHost, DmHostPostSys } {
         let _ = std.sync.Channel.drain(hub.asks, mut wait)
         let ask: FhAsk = match wait.try_remove(0u64) { .Some(a) => a, .None => continue }
         if std.sync.Channel.is_closed(hub.asks) { break }
-        if wait.any(|w| fh_replaces(w, ask)) { continue }
+        if wait.any(|w| fh_replaces(w, ask)) {
+            if ask.far is .Some(said) { let _ = wr_remove(said.file) }
+            continue
+        }
         let host: u64 = ask.host
         let _ = std.sync.Channel.send(hub.answers, fh_answer(ask))
         let _ = dm_wake_ui(host)
@@ -105,6 +128,10 @@ priv struct FhDesk {
     priv next: u64 = 1u64,
     /// Pages that open once their folder was looked at.
     priv opening: Vec<FvOpening> = Vec.new<FvOpening>(),
+    /// The pages of folders of other Macs.
+    priv looks: Vec<FxLook> = Vec.new<FxLook>(),
+    /// Who reads folders of this Mac for another one.
+    priv served: Vec<FxServed> = Vec.new<FxServed>(),
 }
 
 priv fn fh_number(mut d: FhDesk) -> u64 {
@@ -146,14 +173,14 @@ priv fn fh_end(hub: view FhHub) -> bool needs { std.sys.Clock } {
 /// Does what is asked. Everything in here may take long.
 priv fn fh_answer(ask: FhAsk) -> FhAnswer needs { FgHost } {
     let from: u64 = std.sys.Clock.now()
-    let got: FhGot = match ask.what {
+    let got: FhGot = if ask.far is .Some(said) { fx_made(ask.what, said) } else { match ask.what {
         .Start { folder, programs } => .Place(fg_start(folder, programs.view_of())),
         .Check(folder) => { let why: str = fg_refusal(folder); .Place(if why.is_empty() { .Ok(fg_seen(FgSpot { root: fg_real(folder).1, named: folder.clone() })) } else { .Err(why) }) }
         .List(of) => .List(fg_list(of)),
-        .File { root, named, path, known, of } => .File(match of { .Some(o) => fh_changes(root, named, path, known, o), .None => fh_file(root, named, path, known) }),
-        .Inside { root, named, path } => { let mark: u64 = 0u64; .Inside(FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark) != NV_IN_OUTSIDE) }
-    }
-    FhAnswer { page: ask.page, turn: ask.turn, took_ns: dm_elapsed_ns(from, std.sys.Clock.now()), got: move got }
+        .File { root, named, path, known, of } => .File(fh_doc(root, path, fh_raw(root, named, path, known, of))),
+        .Inside { root, named, path } => .Inside(fh_inside(root, named, path)),
+    } }
+    FhAnswer { page: ask.page, turn: ask.turn, took_ns: ask.took_ns + dm_elapsed_ns(from, std.sys.Clock.now()), got: move got }
 }
 
 // ---- A file
@@ -172,50 +199,91 @@ priv fn fh_page(root: str, path: str) -> PgPage {
 
 priv const FH_UNREAD: str = "The file could not be read"
 
-/// Reads a file and makes the document that shows it, or says why there is none.
-priv fn fh_file(root: str, named: str, path: str, known: u64) -> FhDoc needs { FgSys } {
+/// Whether `path` stays in the folder, wherever its links lead.
+priv fn fh_inside(root: str, named: str, path: str) -> bool needs { FgSys } {
+    let mark: u64 = 0u64
+    FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark) != NV_IN_OUTSIDE
+}
+
+/// Reads what shows a file, or with `of` what changed in it.
+priv fn fh_raw(root: str, named: str, path: str, known: u64, of: Option<FcOf>) -> FhRaw needs { FgHost } {
+    match of { .Some(o) => fh_changes(root, named, path, known, o), .None => fh_file(root, named, path, known) }
+}
+
+/// Reads a file, or says why there is nothing to show.
+priv fn fh_file(root: str, named: str, path: str, known: u64) -> FhRaw needs { FgSys } {
     let p: PgPage = fh_page(root, path)
     let (media, mark, seen): (bool, u64, u64) = (pg_is(p.kind).media, 0u64, 0u64)
     let there: u64 = FgSys.look(nv(root).view_of(), nv(named).view_of(), nv(path).view_of(), 1u64, mut mark)
-    if there == NV_IN_FILE && known != 0u64 && mark == known { return FhDoc { kind: p.kind, mark, same: true } }
+    if there == NV_IN_FILE && known != 0u64 && mark == known { return FhRaw { mark, same: true } }
     let data: Vec<u8> = Vec.new<u8>()
     let read: u64 = fh_read(root, named, path, if media { LI_MAX_MEDIA } else { LI_MAX_TEXT }, mut data, mut seen)
-    let none: FhDoc = FhDoc { kind: p.kind, mark: if there == NV_IN_FILE { mark } else { 0u64 } }
+    let none: FhRaw = FhRaw { mark: if there == NV_IN_FILE { mark } else { 0u64 } }
     match read {
         NV_IN_FILE => {}
-        NV_IN_OUTSIDE => return FhDoc { why: "Outside the folder, not shown", ..none },
-        NV_IN_LARGE => return FhDoc { why: "Too large to show", ..none },
-        _ => return FhDoc { why: FH_UNREAD.clone(), ..none },
+        NV_IN_OUTSIDE => return FhRaw { why: "Outside the folder, not shown", ..none },
+        NV_IN_LARGE => return FhRaw { why: "Too large to show", ..none },
+        _ => return FhRaw { why: FH_UNREAD.clone(), ..none },
     }
-    let kind: str = fh_magic(data.view_of())
-    if media {
-        let fits: bool = if p.kind == .Pdf { kind == "pdf" } else { !kind.is_empty() && kind != "pdf" }
-        return if fits { FhDoc { kind: p.kind, mark: seen, data: move data } } else { FhDoc { why: "Not what its name says", ..none } }
+    let why: str = fh_amiss(p.kind, data.view_of())
+    if !why.is_empty() { return FhRaw { why, ..none } }
+    let raw: FhRaw = FhRaw { mark: seen, data: move data }
+    if p.kind == .Markdown {
+        raw.made = co_fences(mf_page(std.text.from_utf8_lossy(raw.data.view_of())))
+        raw.beside = fh_beside(p, named, path, raw.made)
     }
-    let text: str = try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { .. } => "\u{0}" }
-    if text.contains("\u{0}") { return FhDoc { why: "Not a text file", ..none } }
-    let html: str = if p.kind == .Markdown {
-        let made: str = co_fences(mf_page(text))
-        vw_with_pictures(made, p.source, fh_pictures(p, named, path, made))
-    } else { vw_lines(text, 0u64, 0u64, vw_form(p), p.source) }
-    FhDoc { kind: p.kind, mark: seen, html: li_sealed(pg_dressed(p.kind, html)) }
+    raw
 }
 
-/// Makes the document of what changed in a file. One without lines to compare shows itself, and the note says why. What git could
+/// Why a file cannot show by what is in it, "" when it can.
+priv fn fh_amiss(kind: PgKind, data: [u8]) -> str {
+    if pg_is(kind).media {
+        let is: str = fh_magic(data)
+        return if if kind == .Pdf { is == "pdf" } else { !is.is_empty() && is != "pdf" } { "" } else { "Not what its name says" }
+    }
+    let text: str = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => "\u{0}" }
+    if text.contains("\u{0}") { "Not a text file" } else { "" }
+}
+
+/// Reads what changed in a file. One without lines to compare shows itself, and the note says why. What git could
 /// not compare it is not asked again until something else changed: a repository that makes git slow would hold the thread at each
 /// listing.
-priv fn fh_changes(root: str, named: str, path: str, known: u64, of: FcOf) -> FhDoc needs { FgHost } {
+priv fn fh_changes(root: str, named: str, path: str, known: u64, of: FcOf) -> FhRaw needs { FgHost } {
     let mark: u64 = fc_mark(root, named, path, of)
-    if known != 0u64 && mark == known { return FhDoc { kind: .Text, mark, same: true } }
+    if known != 0u64 && mark == known { return FhRaw { mark, same: true } }
     let FcGot { note, text, patch, .. } = fc_changes(root, named, path, of)
-    let html: str = match patch { .Some(p) => li_sealed(pg_dressed(.Text, fc_html(text, p))), .None => "" }
-    let doc: FhDoc = if !html.is_empty() { FhDoc { kind: .Text, html: move html, patch: true } } else {
+    let raw: FhRaw = if patch is .Some(_) { FhRaw { patch: true, data: std.bytes.of_str(text).view_of().to_vec(), lines: patch } } else {
         let why: str = ft_refusal(of.kind, of.mark)
-        if why.is_empty() { fh_file(root, named, path, 0u64) } else { FhDoc { kind: .Text, why } }
+        if why.is_empty() { fh_file(root, named, path, 0u64) } else { FhRaw { why } }
     }
-    if mark == 0u64 { mark = fg_sum([], "${doc.mark} ${note} ${text}") }
-    if known != 0u64 && mark == known { return FhDoc { kind: .Text, mark, same: true } }
-    FhDoc { mark, note, ..doc }
+    if mark == 0u64 { mark = fg_sum([], "${raw.mark} ${note} ${text}") }
+    if known != 0u64 && mark == known { return FhRaw { mark, same: true } }
+    FhRaw { mark, note, ..raw }
+}
+
+/// Makes the document of what was read, here or on another Mac: nothing is taken for granted but that its size is within limits.
+priv fn fh_doc(root: str, path: str, move raw: FhRaw) -> FhDoc {
+    let p: PgPage = fh_page(root, path)
+    let FhRaw { mark, why, same, patch, note, data, beside, made, lines } = move raw
+    let none: FhDoc = FhDoc { kind: if patch { .Text } else { p.kind }, mark, note }
+    if same { return FhDoc { same: true, ..none } }
+    if !why.is_empty() { return FhDoc { why, ..none } }
+    if patch {
+        let text: str = dg_clean(data.view_of())
+        let is: Option<DgPatch> = match lines { .Some(l) => .Some(l.clone()), .None => fc_read(text.clone(), path).patch }
+        // The text for a link that git does not know names no path, see `fc_link`.
+        if is is .None { is = fc_read(text.clone()).patch }
+        return match is { .Some(l) => FhDoc { html: li_sealed(pg_dressed(.Text, fc_html(text, l))), patch: true, ..none }, .None => FhDoc { why: FH_UNREAD.clone(), ..none } }
+    }
+    let amiss: str = fh_amiss(p.kind, data.view_of())
+    if !amiss.is_empty() { return FhDoc { why: amiss, ..none } }
+    if pg_is(p.kind).media { return FhDoc { data: move data, ..none } }
+    let text: str = std.text.from_utf8_lossy(data.view_of())
+    let html: str = if p.kind == .Markdown {
+        let page: str = if made.is_empty() { co_fences(mf_page(text)) } else { made }
+        vw_with_pictures(page, p.source, fh_pictures(p, page, beside.view_of()))
+    } else { vw_lines(text, 0u64, 0u64, vw_form(p), p.source) }
+    FhDoc { html: li_sealed(pg_dressed(p.kind, html)), ..none }
 }
 
 /// What a file is by its first bytes: `png`, `jpeg`, `gif`, `webp`, `pdf`, or "" for anything else.
@@ -248,17 +316,36 @@ priv fn fh_read(root: str, named: str, path: str, most: u64, mut out: Vec<u8>, m
     NV_IN_UNREAD
 }
 
-/// The pictures of a markdown file that lie beside it, for `vw_with_pictures`: none from outside of the folder.
-priv fn fh_pictures(p: PgPage, named: str, path: str, html: str) -> Map<str, str> needs { FgSys } {
-    let read: Map<str, str> = Map.new<str, str>()
+/// Reads the pictures of a markdown file that lie beside it: none from outside of the folder.
+priv fn fh_beside(p: PgPage, named: str, path: str, html: str) -> Vec<(str, Vec<u8>)> needs { FgSys } {
+    let read: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
     let (folder, left): (str, u64) = (ft_parent(path), VW_PICTURE_BYTES)
     for beside in vw_beside(html, p.source) {
         let (data, mark): (Vec<u8>, u64) = (Vec.new<u8>(), 0u64)
         let what: u64 = fh_read(p.folder, named, if folder.is_empty() { beside.clone() } else { "${folder}/${beside}" }, vw_room(left), mut data, mut mark)
-        let kind: str = if what == NV_IN_FILE { fh_magic(data.view_of()) } else { "" }
-        if kind.is_empty() || kind == "pdf" { read.insert(beside.clone(), ""); continue }
-        left -= std.num.min(left, vw_size(kind, data.len()))
-        read.insert(beside.clone(), std.text.concat(vw_address(kind), std.enc.base64_str(data.view_of(), .Standard)))
+        if what != NV_IN_FILE || fh_drawn(data.view_of()).is_empty() { continue }
+        left -= std.num.min(left, vw_size(fh_magic(data.view_of()), data.len()))
+        read.push((beside.clone(), move data))
     }
     read
+}
+
+/// What a picture beside a text is, "" for anything else.
+priv fn fh_drawn(data: [u8]) -> str { let kind: str = fh_magic(data); if kind == "pdf" { "" } else { kind } }
+
+/// The same pictures for `vw_with_pictures`, "" for each that is missing.
+priv fn fh_pictures(p: PgPage, html: str, read: [(str, Vec<u8>)]) -> Map<str, str> {
+    let (out, left): (Map<str, str>, u64) = (Map.new<str, str>(), VW_PICTURE_BYTES)
+    for beside in vw_beside(html, p.source) {
+        out.insert(beside.clone(), "")
+        for r in read {
+            if r.0 != beside { continue }
+            let kind: str = fh_drawn(r.1.view_of())
+            if kind.is_empty() || r.1.len() > vw_room(left) { break }
+            left -= std.num.min(left, vw_size(kind, r.1.len()))
+            out.insert(beside.clone(), std.text.concat(vw_address(kind), std.enc.base64_str(r.1.view_of(), .Standard)))
+            break
+        }
+    }
+    out
 }
