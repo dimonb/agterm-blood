@@ -784,14 +784,16 @@ palette, or use the CLI:
   screen`, takes no more, and gives its last text away before the next Mac shows the review with the open note as it was. When
   the connection is lost, the page there takes nothing until it is back; after 30 seconds the review goes on on its own Mac, and
   says `The last text you typed may be missing` when a note was open. If nobody has seen that yet, `review submit` is refused once.
-- `review submit`, `move` and `later`, and closing or quitting a window on either Mac, wait up to 3 seconds for the last text.
-  After that the command is refused, and you are asked whether to close all the same. A submit from the other Mac is refused when
+- `review submit`, `move` and `later`, `session overlay close` of a review from another session, and closing a window or quitting
+  on either Mac wait up to 3 seconds for the last text. After that the command is refused, and you are asked whether to close all
+  the same. A submit from the other Mac is refused when
   a command changed the review after what its page showed. Closing the row there, or losing that Mac, leaves the review open;
   `waiting` in `tree` says that no screen has it now.
 - On the Mac that shows it `review show`, `note`, `answer`, `submit`, `cancel`, `later` and `result` go to the review's own Mac
-  and answer as there, also after the end, for as long as the app runs. `review move` is refused there. `session overlay close`
-  takes the review home from another session, or cancels it. A text or patch that is over 32 MB with its pictures leaves those
-  out that do not fit. The other Mac checks all that comes before it makes the page, and a reviewed HTML file has no more rights
+  and answer as there, also after the end, for as long as the app runs. An answer over 1 MB, as of `review show --content` with a
+  large text, is refused with that reason. `review move` is refused there. `session overlay close` takes the review home from
+  another session, or cancels it, and waits up to 10 seconds for the answer. `session overlay changes` and `files` are refused
+  while a note is open. Text and pictures together may have 32 MB, and pictures that do not fit are left out. The other Mac checks all that comes before it makes the page, and a reviewed HTML file has no more rights
   there than on its own Mac.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.

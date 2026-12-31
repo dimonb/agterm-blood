@@ -11,6 +11,9 @@ priv const AL_PART_NS: u64 = 3_000_000_000u64
 /// The most requests that wait behind the open ones, and the most reviews of other Macs that are known by their id.
 priv const AL_QUEUE: u64 = 64u64
 priv const AL_KNOWN: u64 = 256u64
+/// How long `session.overlay.close` waits for the host, and a window or the quit for its word that nothing more comes.
+priv const AL_CLOSE_NS: u64 = 10_000_000_000u64
+priv const AL_BYE_NS: u64 = 1_000_000_000u64
 
 /// Of a review of another Mac, for as long as it shows here.
 priv struct AlView {
@@ -26,6 +29,8 @@ priv struct AlView {
     /// Why nothing can be typed: the host's word, and this app's, "" for none.
     priv paused: str = "",
     priv holds: str = "",
+    /// What waited for the text here has waited long enough.
+    priv late: bool = false,
     /// The number of the host's question for the last text, 0 without one.
     priv asked: u64 = 0u64,
     /// The open field and the text in it, whether that is still to go, and when the last one went.
@@ -47,9 +52,8 @@ priv struct AlView {
     /// The size of a panel that follows its text.
     priv points: TrPoints = TrPoints {},
     priv sight: RdSight = RdSight {},
-    /// The request that closes the review for a command, and the connection that waits for what comes of it.
-    priv closer: u64 = 0u64,
-    priv closer_conn: u64 = 0u64,
+    /// The number of the request that only says that nothing more comes, as a window closes or the app quits. 0 for none.
+    priv bye: u64 = 0u64,
     /// The page is gone, and until when what is left of it can go out.
     priv parted: bool = false,
     priv until_ns: u64 = 0u64,
@@ -71,14 +75,25 @@ priv fn al_view(e: std.json.DocNode, p: std.json.DocNode, host: str) -> Option<A
     .Some(AyView { page: .Some(page), hidden: ca_bool(e, "hidden"), heard: ay_last(e), ordered: ay_last(e), fit: ca_bool(e, "fit") })
 }
 
-/// Remembers which host keeps a review, for commands about it, also after its end. One kept here is this Mac's, whatever a host says.
+/// Remembers which host keeps a review that shows here now, for commands about it, also after its end. One kept here is this Mac's,
+/// whatever a host says, and no host takes one from another that shows it.
 priv fn al_learn(mut app: BtApp, host: str, v: AyView) {
     let .Some(p) = v.page else { return }
     let id: str = std.text.ascii_lower_str(p.review)
-    if id.is_empty() || app.agent.remote.reviews.any(|r| r.0 == id) { return }
-    if app.agent.remote.reviews.len() >= AL_KNOWN { let _ = app.agent.remote.reviews.try_remove(0u64) }
+    if id.is_empty() { return }
+    if app.agent.remote.reviews.find_index(|r| r.0 == id) is .Some(k) {
+        let had: str = app.agent.remote.reviews[k].1.clone()
+        if had == host || al_shows(app, id, had) { return }
+        let _ = app.agent.remote.reviews.try_remove(k)
+    }
+    if app.agent.remote.reviews.len() >= AL_KNOWN {
+        let _ = app.agent.remote.reviews.try_remove(app.agent.remote.reviews.find_index(|r| !al_shows(app, r.0, r.1)) ?? 0u64)
+    }
     app.agent.remote.reviews.push((id, host.clone()))
 }
+
+/// Whether the review `id` of `host` is on the screen here.
+priv fn al_shows(app: BtApp, id: str, host: str) -> bool { app.agent.remote.views.any(|v| v.host == host && v.state is .Shown && (v.web.page is .Some(p) && std.text.ascii_lower_str(p.review) == id)) }
 
 /// The review of another Mac that `name` means, by its id or the beginning of one that no other review has.
 priv fn al_known(app: BtApp, name: str) -> Option<(str, str)> {
@@ -104,61 +119,43 @@ priv fn al_unclear(app: BtApp, id: str, name: str) -> bool {
 priv fn al_forward(mut app: BtApp, host: str, cmd: str, id: str, said: std.json.DocNode) -> CaRes needs { std.sys.Env, std.sys.Process } fails { CaNo } {
     let job: RmJob = rm_job(mut app.agent, .Review, 0u64, host, "")
     job.cmd = cmd.clone()
-    let line: str = ca_object(|mut w| {
-        w.field_str("cmd", cmd)
-        w.key("args")
-        w.begin_object()
+    rm_send(mut app.agent, move job, al_line(cmd, id, said))?
+}
+
+/// The command with its arguments as they came, but for the id, which is whole.
+priv fn al_line(cmd: str, id: str, said: std.json.DocNode) -> str {
+    rq(cmd, .None, |mut w| {
         w.key("review")
         w.begin_object()
         w.field_str("id", id)
         let it: std.json.DocFields = said.fields()
         while it.next(said) is .Some(f) { if f.key_str() != "id" { w.key(f.key_str()); ca_raw(mut w, f.value.encode()) } }
         w.end_object()
-        w.end_object()
     })
-    rm_send(mut app.agent, move job, line)?
 }
 
 /// `session.overlay.close` of the review of another Mac in the page at `at`: closed only here, it would come up there. Its own Mac
-/// takes it home from another session, or ends it. `.None` when there is no such review.
-priv fn al_close(mut app: BtApp, at: PgAt, cmd: str, now_ns: u64) -> Option<CaRes> needs { NvSys } fails { CaNo } {
+/// takes it home from another session, or ends it, and its answer is the caller's. `.None` when there is no such review.
+priv fn al_close(mut app: BtApp, at: PgAt, cmd: str, now_ns: u64) -> Option<CaRes> needs { NvSys, std.sys.Env, std.sys.Process } fails { CaNo } {
     let .Some(k) = al_at(app, at) else { return .None }
     let host: str = app.agent.remote.views[k].host.clone()
     if !al_linked(app, host) { fail .Why("${cmd}: ${host} did not answer") }
     if app.agent.remote.views[k].web.link.state.is_empty() { fail .Why("the review is still loading") }
-    if app.agent.remote.views[k].web.link.queue.len() >= AL_QUEUE { fail .Why("too many open requests") }
+    // What was typed goes before it.
     al_last(mut app, k, false, now_ns)
-    let n: u64 = al_push(mut app, k, ca_texts([("do", "close")]))
-    al_send(mut app, k, now_ns)
-    let conn: u64 = app.agent.asking
-    if conn == 0u64 { return .Some(.Done) }
-    app.agent.remote.views[k].web.link.closer = n
-    app.agent.remote.views[k].web.link.closer_conn = conn
-    .Some(.Later)
+    let v: AhView = app.agent.remote.views[k].clone()
+    let job: RmJob = rm_job(mut app.agent, .Review, 0u64, host, v.session)
+    job.cmd = cmd.clone()
+    job.row = v.row.clone()
+    job.until_ns = now_ns + AL_CLOSE_NS
+    let side: str = match at { .Cover { wi, i, k: c } => al_side(app.wins[wi].model.tree.sessions[i], c), _ => "" }
+    .Some(rm_send(mut app.agent, move job, rq(cmd, .Some(v.session.clone()), |mut w| { if !side.is_empty() { w.field_str("pane", side) } }))?)
 }
 
-/// Tells the command that closes the review in `v` why it stays, when the host's entry `e` has that.
-priv fn al_answered(mut agent: BtAgent, mut v: AhView, e: std.json.DocNode) {
-    let n: u64 = v.web.link.closer
-    let .Some(list) = e.get("answers") else { return }
-    if n == 0u64 { return }
-    for i in 0..std.num.min(list.len(), AY_MAX_OPEN) {
-        let .Some(a) = list.at(i) else { continue }
-        if ca_u64(a, "n") != .Some(n) { continue }
-        let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(ca_str(a, "line") ?? "")
-        let why: str = match move parsed { .Ok(d) => if ca_bool(d.root(), "ok") { "" } else { ay_plain(ca_str(d.root(), "error") ?? "the host refused", 500u64) }, .Err(_) => "the host refused" }
-        al_closed(mut agent, mut v, why)
-        return
-    }
-}
-
-/// Tells the command that closes the review in `v` what came of it, `why` it stays or "".
-priv fn al_closed(mut agent: BtAgent, mut v: AhView, why: str) {
-    let conn: u64 = v.web.link.closer_conn
-    if conn == 0u64 { return }
-    v.web.link.closer = 0u64
-    v.web.link.closer_conn = 0u64
-    agent.remote.replies.push((conn, ca_line(if why.is_empty() { .Id(v.row.clone()) } else { .Fail(why.clone()) })))
+/// The side of the pane that the cover `c` lies over, "" for the whole session.
+priv fn al_side(s: TrSession, c: u64) -> str {
+    let .Some(base) = s.covers[c].base else { return "" }
+    match s.panes.find_index(|p| p.pane == base) { .Some(n) => tr_side_name(n), .None => "" }
 }
 
 // ---- Its text
@@ -182,19 +179,56 @@ priv fn al_read(p: PgPage, folder: str) -> Result<(RvEntry, bool), str> needs { 
     let .Some(text) = rv_read("${folder}/source") else { return .Err(RV_LOST.clone()) }
     let r: RvReview = RvReview { title: p.title.clone(), path: p.source.clone(), ..given.review.clone() }
     if r.id != p.review || rv_diff(r) != p.patch || rv_html(r) != p.drawn || rv_markdown(r) != (p.kind == .Markdown) { return .Err(bad) }
-    if text.len() > (if rv_diff(r) { DG_PATCH } else { 2u64 * RV_TEXT }) || rk_size(r.cards.view_of()) > RK_FILE { return .Err(bad) }
+    if text.len() > (if rv_diff(r) { DG_PATCH } else { 2u64 * RV_TEXT }) || al_weight(r.cards.view_of()) > RK_FILE { return .Err(bad) }
     // Their ids go into the page as they are.
     for i in 0..r.cards.len() { if r.cards[i].id != "A${i + 1u64}" || !["question", "remark", "change"].any(|k| k == r.cards[i].kind) { return .Err(bad) } }
     let t: RvText = if rv_diff(r) { rv_patch(text) } else { rv_text(text, al_pictures("${folder}/pictures.json")) }
     t.card_pictures = al_pictures("${folder}/card-pictures.json")
-    if !rk_misplaced(r.cards.view_of(), t, rv_blocks(r)).is_empty() { return .Err(bad) }
+    // Only what is short of a diff has to be told where the notes are.
+    let places: Vec<RvAnchor> = if rv_diff(r) { given.places.clone() } else { Vec.new<RvAnchor>() }
+    if !al_cheap(t, rk_places(r.cards.view_of()).view_of(), places.view_of()) || !rk_misplaced(r.cards.view_of(), t, rv_blocks(r)).is_empty() { return .Err(bad) }
     let notes: Vec<RvNote> = Vec.new<RvNote>()
-    for a in given.places { if rv_misplaced(t, rv_blocks(r), a).is_empty() { notes.push(RvNote { anchor: a.clone(), text: "" }) } }
+    for a in places { if rv_misplaced(t, rv_blocks(r), a).is_empty() { notes.push(RvNote { anchor: a.clone(), text: "" }) } }
     let whole: bool = rw_whole(t, r.cards.view_of())
     let e: RvEntry = RvEntry { review: r, place: RvPlace { session: "", window: "" }, draft: RvDraft { notes: move notes }, opened_ms: 0u64 }
     if !whole && t.patch is .Some(patch) && dg_short(text, patch, rv_places(e).view_of()).len() > 2u64 * DG_SHOWN { return .Err("the diff is too large to show") }
     e.text = .Some(move t)
     .Ok((move e, whole))
+}
+
+/// The least that the cards take in their file, which has a limit on its Mac.
+priv fn al_weight(cards: [RkCard]) -> u64 {
+    let n: u64 = 0u64
+    for c in cards {
+        n += 10u64 + c.text.len() + c.path.len()
+        for o in c.options { n += 3u64 + o.label.len() + o.description.len() }
+    }
+    n
+}
+
+/// Whether looking up those places in the text takes no longer than the app can stand still for.
+priv fn al_cheap(t: RvText, cards: [RvAnchor], notes: [RvAnchor]) -> bool {
+    let work: u64 = 0u64
+    for all in [cards, notes] {
+        for a in all {
+            work += 1u64
+            match t.patch {
+                .Some(p) => {
+                    let (from, to): (u64, u64) = dg_named(p, a.path)
+                    work += to - from
+                    // All the lines from the first to the last show.
+                    if dg_at(p, a) is .Some((_, .Some(rows))) { work += rows.1 - rows.0 }
+                }
+                // The blank lines before the first that is none.
+                .None => for i in a.first.saturating_sub(1u64)..std.num.min(a.last, t.blank.len()) {
+                    if !t.blank[i] || work > DG_WORK { break }
+                    work += 1u64
+                },
+            }
+            if work > DG_WORK { return false }
+        }
+    }
+    true
 }
 
 /// The pictures that came with it: only what is one, written as `rk_gather` and `vw_gather` write it.
@@ -296,7 +330,7 @@ priv fn al_event(mut app: BtApp, at: PgAt, k: u64, e: std.json.DocNode, mux: vie
     // Once the host has asked for the last text, this one is from before that.
     if link.paused.is_empty() && ca_str(e, "text") is .Some(text) { al_typed(mut app, k, ca_u64(e, "id") ?? 0u64, text) }
     app.news = true
-    if what == "typed" || what == "last" || what == "close" || !ae_may(what) { return }
+    if what == "typed" || what == "last" || what == "back" || !ae_may(what) { return }
     let host: str = app.agent.remote.views[k].host.clone()
     let ends: bool = what == "cancel" || what == "submit" || what == "pick" || what == "later"
     if !al_linked(app, host) || !link.paused.is_empty() || !link.holds.is_empty() || link.queue.len() >= AL_QUEUE || (ends && al_early(mut app, at, k, !ca_bool(e, "asks"), now_ns)) { vw_send(mut app, at, "R.free()"); return }
@@ -356,6 +390,7 @@ priv fn al_tick(mut app: BtApp, k: u64, at: PgAt, now_ns: u64) needs { NvSys, ui
     let .Some(p) = pg_get(app, at) else { return }
     let host: str = app.agent.remote.views[k].host.clone()
     // Only its view was another one.
+    if app.agent.remote.views[k].web.link.parted { let _ = al_push(mut app, k, ca_texts([("do", "back")])) }
     app.agent.remote.views[k].web.link.parted = false
     app.agent.remote.views[k].web.link.until_ns = 0u64
     if app.agent.remote.views[k].web.link.asked != 0u64 {
@@ -434,6 +469,12 @@ priv fn al_closes(mut app: BtApp, view: u64) needs { NvSys } {
 /// Whether something that the user did there is not at the host yet.
 priv fn al_unsent(v: AhView) -> bool { v.web.link.waits || !v.web.link.queue.is_empty() || !v.web.asks.is_empty() }
 
+/// Whether that is more than the word that nothing comes.
+priv fn al_unsaid(v: AhView) -> bool {
+    let link: view AlView = v.web.link
+    link.waits || link.queue.len() > (if link.bye > v.web.asked { 1u64 } else { 0u64 }) || v.web.asks.any(|a| a.n != link.bye)
+}
+
 /// Whether a page that closed keeps the connection to `host` for a moment.
 priv fn al_keeps(app: BtApp, host: str) -> bool { app.agent.remote.views.any(|v| v.host == host && v.web.link.parted && v.state is .Shown) }
 
@@ -458,12 +499,16 @@ priv fn al_in(app: BtApp, uuid: str) -> Vec<(str, str, u64)> {
     out
 }
 
-/// Takes the last text of `v` for the host. Whether there is something to wait for. One that waited before does not again.
+/// Takes the last text of `v` for the host. Whether there is something to wait for. One that waited before does not again. The
+/// host hears that nothing comes after it, or it would have to warn of what it cannot know.
 priv fn al_ask(mut app: BtApp, v: (str, str, u64), why: str) -> bool needs { NvSys } {
     let .Some(k) = al_find(app, v) else { return false }
-    // Another window or quit waits for it, or one did and its time is up.
+    if app.agent.remote.views[k].web.link.late { return false }
+    // Another window or quit waits for it.
     if !app.agent.remote.views[k].web.link.holds.is_empty() { return al_waits(app, v) && app.agent.remote.holds.any(|h| h.views.any(|x| x == v)) }
-    al_last(mut app, k, false, 0u64)
+    let ends: bool = al_linked(app, v.0) && al_edits(app.agent.remote.views[k].web.link.state)
+    al_last(mut app, k, ends, 0u64)
+    if ends { app.agent.remote.views[k].web.link.bye = app.agent.remote.views[k].web.asked + app.agent.remote.views[k].web.link.queue.len() }
     if !al_linked(app, v.0) || !al_unsent(app.agent.remote.views[k]) { return false }
     app.agent.remote.views[k].web.link.holds = why.clone()
     true
@@ -471,14 +516,33 @@ priv fn al_ask(mut app: BtApp, v: (str, str, u64), why: str) -> bool needs { NvS
 
 priv fn al_waits(app: BtApp, v: (str, str, u64)) -> bool { al_find(app, v) is .Some(k) && al_linked(app, v.0) && al_unsent(app.agent.remote.views[k]) }
 
-priv fn al_resume(mut app: BtApp, v: (str, str, u64)) { if al_find(app, v) is .Some(k) { app.agent.remote.views[k].web.link.holds = "" } }
+/// Whether a note or a reply is open in what the page is to draw.
+priv fn al_edits(state: str) -> bool {
+    match try std.json.Doc.parse(state) {
+        .Ok(doc) => if doc.root().get("items") is .Some(items) { for i in 0..items.len() { if items.at(i) is .Some(item) && item.get("editing") is .Some(_) { break true } } else { false } } else { false },
+        .Err(_) => false,
+    }
+}
+
+/// The time for the text of `v` is up.
+priv fn al_expire(mut app: BtApp, v: (str, str, u64)) { if al_waits(app, v) && al_find(app, v) is .Some(k) { app.agent.remote.views[k].web.link.late = true } }
+
+/// The page of `v` goes on, unless something else waits for it too.
+priv fn al_resume(mut app: BtApp, v: (str, str, u64)) {
+    let .Some(k) = al_find(app, v) else { return }
+    if app.agent.remote.holds.any(|h| h.views.any(|x| x == v)) { return }
+    app.agent.remote.views[k].web.link.holds = ""
+    app.agent.remote.views[k].web.link.late = false
+    // The user stays, so the last word was none.
+    if !app.quitting && app.agent.remote.views[k].web.link.bye != 0u64 { app.agent.remote.views[k].web.link.bye = 0u64; let _ = al_push(mut app, k, ca_texts([("do", "back")])) }
+}
 
 /// What of the reviews of other Macs in that window is not at their hosts, a line for each.
 priv fn al_unsaved(app: BtApp, uuid: str) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     for v in al_in(app, uuid) {
         let .Some(k) = al_find(app, v) else { continue }
-        if !al_unsent(app.agent.remote.views[k]) { continue }
+        if !al_unsaid(app.agent.remote.views[k]) { continue }
         let title: str = match app.agent.remote.views[k].web.page { .Some(p) => p.title.clone(), .None => "" }
         out.push("The last change of the review “${ch_quotable(title)}” is not saved: ${if al_linked(app, v.0) { "${ch_truncate_utf8(v.0, 120u64)} did not answer in time" } else { "there is no connection to ${ch_truncate_utf8(v.0, 120u64)}" }}.")
     }

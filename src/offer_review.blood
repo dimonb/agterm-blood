@@ -14,6 +14,8 @@ priv const AE_PARTS: u64 = 2u64
 priv const AE_STATE: u64 = 8_388_608u64
 /// The most of a typed text in one request: written as JSON it is within `AY_MAX_LINE`, whatever is in it.
 priv const AE_PIECE: u64 = 8_192u64
+/// How many messages may wait for the other Mac before no more is taken from it.
+priv const AE_QUEUE: u64 = 4u64
 /// How long a command and a window wait for the last text, and how long a move of the lead does: agterm's figures.
 priv const AE_HOLD_NS: u64 = 3_000_000_000u64
 priv const AE_MOVE_NS: u64 = 30_000_000_000u64
@@ -86,12 +88,14 @@ priv fn ae_shown(app: BtApp, id: str) -> bool {
 priv fn ae_open(app: BtApp, id: str) -> bool { rv_find(app.agent.reviews, id) is .Some(n) && app.agent.reviews.open[n].desk.editor is .Some(_) }
 
 /// Gives the open review `n` to the Mac that leads in its place. False when it is for this one. A host without windows keeps it for the next Mac.
-priv fn ae_hand(mut app: BtApp, n: u64, wi: u64, si: u64, over: Option<PaneId>, now_ns: u64) -> bool needs { std.sys.Random } {
+priv fn ae_hand(mut app: BtApp, n: u64, wi: u64, si: u64, over: Option<PaneId>, now_ns: u64) -> bool needs { std.sys.Random, std.sys.Fs } {
     if app.agent.holder.is_empty() || app.wins[wi].model.tree.sessions[si].far is .Some(_) { return false }
     let id: str = app.agent.reviews.open[n].review.id.clone()
     let had: OfTo = OfTo { barred: app.agent.remote.barred.get_cloned(id) ?? 0u64 }
     let to: OfTo = match of_next(app, wi, si, over, had, .None) { .Offer(r) => of_given(had, r), _ => had }
     if to.viewer.is_empty() && !app.serving { return false }
+    // Without the text nobody knows where its cards and notes are. No page here has read it after a start without windows.
+    let _ = rv_has_text(mut app.agent.reviews, n)
     // A panel that follows its text is measured there anew.
     if rv_at(app.agent.reviews.open[n]).fit { let _ = rw_put(mut app.agent.reviews.open[n], RvPlace { wide: 0u64, tall: 0u64, ..rv_at(app.agent.reviews.open[n]) }) }
     let (page, place): (PgPage, RvPlace) = { let e: view RvEntry = app.agent.reviews.open[n]; (rw_page(e.review), rv_at(e)) }
@@ -133,7 +137,9 @@ priv fn ae_lose(mut app: BtApp, k: u64) {
     let (id, runs, last): (str, bool, AeLast) = { let a: view AwItem = app.agent.remote.away[k]; (a.web.id.clone(), a.state == .Runs, a.web.link.last) }
     app.agent.remote.away[k].web.link = AeHost {}
     let .Some(n) = rv_find(app.agent.reviews, id) else { return }
-    if runs && ae_open(app, id) && (last == .No || last == .Asked || last == .Late) { app.agent.reviews.open[n].desk.lost = true }
+    // One over the limit came only so far that it is refused.
+    let cut: bool = app.agent.reviews.open[n].desk.editor is .Some(ed) && ed.text.len() > RV_NOTE
+    if runs && ae_open(app, id) && (last == .No || last == .Asked || last == .Late || cut) { app.agent.reviews.open[n].desk.lost = true }
     app.agent.reviews.open[n].desk.ask = .None
 }
 
@@ -213,7 +219,7 @@ priv fn ae_says(mut app: BtApp, id: str, say: RwSay) needs { NvSys } {
 // ---- What is done in it
 
 /// Whether the page of a review of another Mac may say this here. What only its own Mac can do for it, it does not say.
-priv fn ae_may(what: str) -> bool { ["write", "answer", "pick", "typed", "save", "leave", "undo", "delete", "key", "again", "cancel", "later", "submit", "last", "close"].any(|w| w == what) }
+priv fn ae_may(what: str) -> bool { ["write", "answer", "pick", "typed", "save", "leave", "undo", "delete", "key", "again", "cancel", "later", "submit", "last", "back"].any(|w| w == what) }
 
 /// Does what the user did in the page of the item `id`, which its Mac has judged not to be too early, as `rw_event` does here.
 priv fn ae_does(mut app: BtApp, k: u64, line: str, mux: view BtMux, now_ns: u64) needs { BtHost } fails { CaNo } {
@@ -225,6 +231,7 @@ priv fn ae_does(mut app: BtApp, k: u64, line: str, mux: view BtMux, now_ns: u64)
     if !ae_may(what) { fail .Why("the page of a review cannot ask this") }
     // The connection is back, or the page is.
     if link.last == .Lost || link.last == .Left { app.agent.remote.away[k].web.link.last = .No; link.last = .No }
+    if what == "back" { return }
     if what == "typed" {
         // A text that is too long is refused like any other here, so that the user sees why.
         let text: str = std.text.concat(link.piece, ca_str(e, "text") ?? "")
@@ -249,10 +256,6 @@ priv fn ae_does(mut app: BtApp, k: u64, line: str, mux: view BtMux, now_ns: u64)
     }
     // The text typed there came before this.
     app.agent.remote.away[k].web.link.last = .Done
-    if what == "close" {
-        if app.agent.reviews.open[n].visit is .Some(_) { rw_home(mut app, id, mux, now_ns) } else { rw_drop(mut app, id, "control", mux, now_ns) }
-        return
-    }
     rw_does(mut app, id, e, mux, now_ns)
     if ae_item(app, id) is .Some(still) && app.agent.remote.away[still].web.link.last == .Done { app.agent.remote.away[still].web.link.last = link.last }
 }
@@ -277,6 +280,9 @@ priv fn ae_resume(mut app: BtApp, k: u64) {
     app.agent.remote.away[k].web.link.last = .No
     ae_tell(mut app, k, n, [("resume", "yes")])
 }
+
+/// The lead that the item `k` was to go to is gone, or was never away.
+priv fn ae_stays(mut app: BtApp, k: u64) { if ae_is(app.agent.remote.away[k]) && !ae_held(app, app.agent.remote.away[k].web.id) { ae_resume(mut app, k) } }
 
 /// Whether the item `k`, whose lead is elsewhere now, can go there: its last text is here, or does not come any more.
 priv fn ae_ready(mut app: BtApp, k: u64, now_ns: u64) -> bool {
@@ -318,7 +324,8 @@ priv fn ae_hold(mut app: BtApp, ids: Vec<str>, views: Vec<(str, str, u64)>, why:
     }
     for v in views { if al_ask(mut app, v, why) { theirs.push(v.clone()) } }
     if own.is_empty() && theirs.is_empty() { return false }
-    app.agent.remote.holds.push(AeHold { ids: move own, views: move theirs, due_ns: now_ns + AE_HOLD_NS, then: move then })
+    let text: bool = !own.is_empty() || theirs.any(|v| al_find(app, v) is .Some(k) && al_unsaid(app.agent.remote.views[k]))
+    app.agent.remote.holds.push(AeHold { ids: move own, views: move theirs, due_ns: now_ns + (if text { AE_HOLD_NS } else { AL_BYE_NS }), then: move then })
     true
 }
 
@@ -331,6 +338,8 @@ priv fn ae_window(mut app: BtApp, uuid: str, move then: AeThen, now_ns: u64) -> 
 
 /// `ae_hold` for the request `cmd` about the review `id`, or for a window with `uuid`.
 priv fn ae_command(mut app: BtApp, id: str, uuid: str, cmd: str, target: str, args: std.json.DocNode, now_ns: u64) -> bool needs { NvSys } {
+    // A page has its answer at once, so for one the text is just not there.
+    if app.agent.asking == 0u64 && app.agent.scripted { return false }
     let then: AeThen = .Line { conn: app.agent.asking, line: mi_line(cmd, target, args, "", [], false) }
     if id.is_empty() { ae_window(mut app, uuid, move then, now_ns) } else { ae_hold(mut app, [id.clone()], [], if cmd == "review.submit" { "Ending the review" } else { "Moving to another screen" }, move then, now_ns) }
 }
@@ -364,6 +373,7 @@ priv fn ae_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
         let .Some(h) = app.agent.remote.holds.try_remove(k) else { return }
         app.news = true
         for id in ids { if ae_item(app, id) is .Some(n) && app.agent.remote.away[n].web.link.last == .Asked { app.agent.remote.away[n].web.link.last = .Late } }
+        for v in views { al_expire(mut app, v) }
         let AeHold { then, .. } = move h
         match then {
             .Line { conn, line } => {
@@ -378,8 +388,8 @@ priv fn ae_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } {
             .Window { win_id, how } => rw_close_window(mut app, win_id, how, mux, now_ns),
             .Quit => rw_quit(mut app, mux, now_ns),
         }
-        // What is still there goes on, unless something else waits for it too.
-        for id in ids { if !ae_held(app, id) && ae_item(app, id) is .Some(n) { ae_resume(mut app, n) } }
+        // What is still there goes on, unless something else waits for it too. With its session closed it has said its last.
+        for id in ids { if !ae_held(app, id) && ae_item(app, id) is .Some(n) && wk_session(app, app.agent.remote.away[n].session) is .Some(_) { ae_resume(mut app, n) } }
         for v in views { al_resume(mut app, v) }
         bt_sync_tree(mut app, mux, now_ns)
     }
