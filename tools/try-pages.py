@@ -207,6 +207,10 @@ class Review(Page):
         self.waiting += self.app.ask(tint=tint)["sent"]
         self.settle()
 
+    def size(self, size):
+        self.waiting += self.app.ask(size=size)["sent"]
+        self.settle()
+
     def move(self, to):
         """Shows the review over the session `to`, where it gets a page of its own."""
         got = self.app.ask(cmd=json.dumps({"cmd": "review.move", "target": to, "args": {"review": {"id": self.review}}}))
@@ -1100,6 +1104,33 @@ def a_note_is_on_the_run_of_changed_lines(open):
     p.key("Meta+Enter")
     same("marks beside all lines of a note", p.js("[...document.querySelectorAll('i[data-noted]')].map(e => e.dataset.l.replace(/ +/g, ''))"), ["5+", "6+", "12-"])
     same("the notes", places(p), [("a.c", None, None, None, "all"), ("a.c", "new", 5, 6, "one note"), ("a.c", "old", 12, 12, "a lineby key")])
+
+
+SIZES = """[...document.querySelectorAll('.agv-row')].map(e => {
+  const b = e.getBoundingClientRect(), n = e.querySelector('.agv-name'), css = getComputedStyle(n)
+  return [b.height, parseFloat(css.fontSize), n.scrollHeight <= Math.ceil(b.height), document.elementFromPoint(b.left + 60, b.top + b.height - 2)?.closest('.agv-row') === e]
+})"""
+
+
+@case
+def the_list_of_files_has_the_size_of_the_sidebar(open):
+    p = diff(open, *((f"f{n}.c", 9, [5]) for n in range(9)))
+    p.key("Tab")
+    for size in (9, 13, 20):
+        # The list is open meanwhile.
+        p.size(size)
+        same(f"the rows at {size}", p.js(SIZES), [[size + 10, size, True, True]] * 9)
+        same("the filter", p.js("[parseFloat(getComputedStyle(V.filter).fontSize), V.filter.offsetHeight]"), [size, size + 12])
+    p.key("ArrowDown", "Enter")
+    same("the file of the next row", p.js(FILE), "f1.c")
+    p.key("Tab")
+    p.click(".agv-row:nth-child(9)")
+    same("the file of the last row", p.js(FILE), "f8.c")
+    # Another list has its own size.
+    p.click(at_row("f8.c 7"))
+    p.type("mine")
+    p.key("Meta+Enter", "m")
+    same("the list of the notes", [r[:2] for r in p.js(SIZES)], [[22, 12]])
 
 
 @case
