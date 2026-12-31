@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Calls methods of a page in a hidden app on macOS, and reviews one that tries to get out: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
+"""Calls methods of a page in a hidden app on macOS, has pages send events, and reviews one that tries to get out: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
 
 The tests of Blood have no web view, so what runs in the page is tried here. The app has a home, settings, state and socket of its own
 in a temporary folder and is stopped by its own process, so a running app is not touched. Every wait has a limit.
@@ -54,6 +54,51 @@ await note('frame', () => new Promise((_, refused) => {
 await note('frozen', async () => { 'use strict'; agterm.expose = 1 })
 document.title = 'Ready'
 </script>"""
+
+# Its script says what became of each event, and floods when it is told to.
+EMITS = r"""<!doctype html><title>Loading</title><script type="module">
+const said = {}, note = (name, work) => Promise.resolve().then(work).then(() => said[name] = 'taken', e => said[name] = String(e.message ?? e))
+const early = note('loading', () => agterm.emit('test.loading'))
+const post = body => webkit.messageHandlers.agtermCalls.postMessage(body)
+const nest = n => { let v = 0; for (let i = 0; i < n; i++) v = [v]; return v }
+await agterm.expose('t', {
+  said: () => said, send: ({name, data}) => note(name, () => agterm.emit(name, data)).then(() => said[name]),
+  async mine(count) { let taken = 0, last; for (let i = 0; i < count.n; i++) try { await agterm.emit('flood.mine', {i}); taken++ } catch (e) { last = e.message } return [taken, last] },
+  // Past the page's own script, without waiting, and then one after the other for as long.
+  async raw({n, ms}) {
+    let taken = 0, refused = 0, why, turns = 0; const one = i => post({event: 'flood.raw', data: `${i}`}).then(() => taken++, e => { refused++; why = String(e.message ?? e) })
+    const all = Array.from({length: n}, (_, i) => one(i)); for (const end = performance.now() + ms; performance.now() < end; turns++) await one(-1)
+    await Promise.all(all); return [taken, refused, why, turns]
+  },
+  leave() { const old = agterm.emit; setTimeout(() => location.reload(), 0); return 1 },
+})
+await early
+await note('data', () => agterm.emit('test.data', {b: [1.5, null, '\u2028é'], a: {status: 'blocked'}}))
+await note('null', () => agterm.emit('test.null', null))
+await note('undefined', () => agterm.emit('test.undefined', undefined))
+await note('no name', () => agterm.emit(7))
+await note('bad name', () => agterm.emit('a b.c'))
+await note('function', () => agterm.emit('test.no', () => 1))
+await note('loop', () => { const a = {}; a.a = a; return agterm.emit('test.no', a) })
+await note('large', () => agterm.emit('test.no', 'x'.repeat(16384)))
+await note('wide', () => agterm.emit('test.no', 'é'.repeat(8200)))
+await note('deep', () => agterm.emit('test.deep', nest(64)))
+await note('deeper', () => agterm.emit('test.no', nest(65)))
+await note('post name', () => post({event: 7}))
+await note('post data', () => post({event: 'test.no', data: {a: 1}}))
+await note('post line', () => post({event: 'test.no', data: '1}\n{"ok":true'}))
+await note('post large', () => post({event: 'test.no', data: '"' + 'x'.repeat(5000000) + '"'}))
+await note('post half', () => post({event: 'test.half', data: '"\ud800"'}))
+await note('frame', () => new Promise((_, refused) => {
+  addEventListener('message', e => refused(e.data))
+  const frame = document.createElement('iframe')
+  frame.srcdoc = `<script>(async () => webkit.messageHandlers.agtermCalls.postMessage({event: 'test.no'}))().then(() => 'let in', e => String(e.message ?? e)).then(t => parent.postMessage(t, '*'))<\/script>`
+  document.body.append(frame)
+}))
+document.title = 'Ready'
+</script>"""
+
+BARE = """<!doctype html><title>Loading</title><script>document.title = 'emit ' + typeof window.agterm?.emit</script>"""
 
 NO_PAGE = "550e8400-e29b-41d4-a716-446655440000"
 
@@ -317,15 +362,111 @@ def try_review(app):
     app.until("a common page to ask", lambda: {"/script", "/picture", "/sheet", "/frame"} <= set(calls["page"]))
 
 
+def try_events(app):
+    """What a page tells scripts, and that one which does so without end is in nobody's way."""
+    app.until("an answer", lambda: app.ask("tree", "--json"))
+    heard, hook = f"{app.home}/heard", f"{app.home}/state/config/hooks.conf"
+    os.makedirs(os.path.dirname(hook), exist_ok=True)
+    with open(hook, "w") as f:
+        f.write(f"on page cat >> {heard}; ps -Awwo command= | grep -cE '[f]lood.raw|[t]est.data' >> {heard}.ps; env >> {heard}.env\n")
+    app.ask("hooks", "reload", "--json")
+    for name, text in {"e.html": EMITS, "bare.html": BARE}.items():
+        with open(f"{app.home}/{name}", "w") as f:
+            f.write(text)
+
+    def ask(cmd, **args):
+        with socket.socket(socket.AF_UNIX) as wire:
+            wire.settimeout(30)
+            wire.connect(app.home + "/state/agterm.sock")
+            wire.sendall(json.dumps({"cmd": cmd, "args": args}).encode() + b"\n")
+            return json.loads(wire.makefile().readline())
+
+    start = ask("events.read")["result"]["events"]
+    run, first = start["run"], start["next"]
+
+    def read(kinds, after=first):
+        items = []
+        while True:
+            batch = ask("events.read", run=run, after=str(after), kinds=kinds, limit=1000)
+            assert batch["ok"], batch
+            items += batch["result"]["events"]["items"]
+            if not batch["result"]["events"]["items"]:
+                return items
+            after = batch["result"]["events"]["next"]
+
+    page = app.open("e.html", "--js", "--cwd", app.home)
+    app.until("its events", lambda: app.pages()[page].get("title") == "Ready")
+    call = lambda method, **params: app.call(page, "t." + method, **params)
+    name, data, large = ("emit: the event name must be group.event, without spaces or colons", "emit: the data must be JSON nested at most 64 levels deep",
+                         "emit: the event name and data are larger than 16384 bytes")
+    said = call("said")
+    looped = said.pop("loop")
+    assert looped not in ("taken", ""), looped
+    same("what a page is told of its events", said, {
+        "loading": "taken", "data": "taken", "null": "taken", "undefined": "taken", "no name": "emit: pass an event name, such as comments.changed", "bad name": name,
+        "function": "emit: the data is not JSON", "large": large, "wide": large, "deep": "taken", "deeper": data, "post name": name, "post data": data, "post line": data,
+        "post large": large, "post half": "taken", "frame": "requests from frames are refused"})
+    events = [e["payload"] for e in read(["page"])]
+    same("the events", [e["event"] for e in events], ["test.loading", "test.data", "test.null", "test.undefined", "test.deep", "test.half"])
+    same("their data", [e.get("data", "none") for e in events][:4], ["none", {"b": [1.5, None, "\u2028é"], "a": {"status": "blocked"}}, None, "none"])
+    same("whose they are", ({e["page"] for e in events}, len({e["instance"] for e in events}), read(["page"])[0]["session"]), ({page}, 1, app.session(page)))
+    app.until("the hook", lambda: open(heard).read().count("\n") == 6)
+    same("what a hook reads", [json.loads(line)["payload"] for line in open(heard)], events)
+    assert "test." not in open(heard + ".env").read() and set(open(heard + ".ps").read().split()) == {"0"}, "a page wrote a variable or a command line of a hook"
+
+    # The app counts, not the script of the page. Others are heard meanwhile, and a request takes no longer than before.
+    def pace(count):
+        times = []
+        for _ in range(count):
+            asked = time.monotonic()
+            ask("events.read")
+            times.append(time.monotonic() - asked)
+            time.sleep(0.02)
+        return sorted(times)
+
+    time.sleep(6)  # it may send in a bunch again
+    calm, ends = pace(100), []
+    taken, why = call("mine", n=20000)
+    assert 40 <= taken <= 80 and why.startswith("emit: the page sends too many events"), (taken, why)
+    time.sleep(6)
+    before = read(["page"])[-1]["seq"]
+    flood = threading.Thread(target=lambda: ends.append(call("raw", n=5000, ms=5000)), daemon=True)
+    flood.start()
+    app.ask("session", "status", "blocked", "--target", app.session(page), "--json")
+    busy = pace(100)
+    flood.join(60)
+    taken, refused, why, turns = ends[0]
+    assert 40 <= taken <= 160 and refused >= 4900 and turns <= 160 and why.startswith("emit: the page sends too many events"), ends
+    same("the events of the flood", len(read(["page"], before)), taken)
+    same("another event meanwhile", [e["payload"]["status"] for e in read(["status"])], ["blocked"])
+    print(f"a request, in ms: {calm[50] * 1000:.1f} at rest and {calm[95] * 1000:.1f} at worst of 95 %, {busy[50] * 1000:.1f} and {busy[95] * 1000:.1f} while a page floods", flush=True)
+    assert busy[50] < 2 * calm[50] + 0.05, (calm, busy)
+
+    # Another document of the view keeps its instance, another view has its own.
+    time.sleep(6)
+    app.run("session", "overlay", "reload", "--target", app.session(page))
+    app.until("its events again", lambda: call("send", name="again.sent") == "taken")
+    other = app.open("e.html", "--js")
+    app.until("those of the other", lambda: app.pages()[other].get("title") == "Ready")
+    seen = {}
+    for e in read(["page"]):
+        seen.setdefault(e["payload"]["page"], set()).add(e["payload"]["instance"])
+    assert len(seen) == 2 and all(len(i) == 1 for i in seen.values()) and len(set.union(*seen.values())) == 2, seen
+    app.ask("sidebar", "panel", "open", "--html", f"{app.home}/bare.html", "--js", "--json")
+    app.until("the page of the sidebar", lambda: "emit undefined" in json.dumps(app.ask("tree", "--json")))
+    same("the end of them", [app.run(*line)[0] for line in (("sidebar", "panel", "close"), *(("session", "close", "--target", app.session(p)) for p in (page, other)))], [0, 0, 0])
+
+
 def main():
     exe, ctl = (os.path.abspath(p) for p in sys.argv[1:3])
     home = tempfile.mkdtemp(prefix="agc", dir="/tmp")
     app = App(exe, ctl, home)
     try:
+        try_events(app)
         try_review(app)
         try_all(app)
         code = 0
-        print("ok: calls of pages, and a page under review", flush=True)
+        print("ok: events and calls of pages, and a page under review", flush=True)
     except BaseException:
         code = 1
         app.log.flush()

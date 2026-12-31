@@ -1,0 +1,213 @@
+/// Tests of `agterm.emit`. What runs in the page and what counts how much it sends is tried by `tools/try-calls.py`, in a hidden app.
+namespace bterm
+
+/// An event `body` of the view 1, on the way that all take.
+priv fn pet_send(mut app: BtApp, body: str, mux: view BtMux) needs { BtHost } { pgc_event(mut app, "{\"kind\":\"emits\",\"page\":1,\"load\":0,\"reply\":0,${body}}", mux) }
+
+/// The payloads of the events of pages so far.
+priv fn pet_told(app: BtApp) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for e in app.agent.events { if e.kind == "page" { out.push(e.payload.clone()) } }
+    out
+}
+
+/// What `events.read` answers after `after`, with more arguments.
+priv fn pet_read(mut app: BtApp, after: u64, more: str, mux: view BtMux) -> str needs { BtHost } {
+    let run: str = PGC_OTHER.clone()
+    app.agent.run_id = run.clone()
+    ts_run(mut app, "{\"cmd\":\"events.read\",\"args\":{\"run\":\"${run}\",\"after\":\"${after}\"${more}}}", mux)
+}
+
+priv const PET_ONLY: str = ",\"kinds\":[\"page\"]"
+
+test "what a page sends is an event of its session, with its data as it was" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let .Some(p) = pg_get(app, pgc_at(0u64)) else { assert false; return }
+        pg_set(mut app, pgc_at(0u64), PgPage { instance: "view", ..p })
+        let head: str = "{\"name\":\"a.html\",\"page\":\"${PGC_PAGE}\",\"instance\":\"view\",\"event\":\"comments.changed\""
+        for (sent, kept) in [
+            ("", ""), (",\"data\":\"null\"", ",\"data\":null"), (",\"data\":\"{\\\"revision\\\":3}\"", ",\"data\":{\"revision\":3}"),
+            (",\"data\":\"[1.50,\\n 12345678901234567890,1e300]\"", ",\"data\":[1.50,12345678901234567890,1e300]"),
+            // Nothing in it passes for what the app says of the event.
+            (",\"data\":\"{\\\"status\\\":\\\"blocked\\\",\\\"host\\\":\\\"x\\\"}\"", ",\"data\":{\"status\":\"blocked\",\"host\":\"x\"}"),
+        ] {
+            let before: u64 = pet_told(app).len()
+            pet_send(mut app, "\"name\":\"comments.changed\"${sent}", mux)
+            let told: Vec<str> = pet_told(app)
+            assert told.len() == before + 1u64 && told[before] == "${head}${kept}}"
+        }
+        let last: view AgEvent = app.agent.events[app.agent.events.len() - 1u64]
+        assert last.session == "a" && last.workspace == app.wins[0u64].model.tree.sessions[0u64].workspace && last.window == "win"
+        assert pet_read(mut app, 0u64, PET_ONLY, mux).contains("\"kind\":\"page\"") && !pet_read(mut app, 0u64, ",\"kinds\":[\"status\"]", mux).contains("\"kind\":\"page\"")
+    }
+}
+
+test "an event of a page has agterm's limits, whatever the page's script lets through" {
+    provide { TsApp } {
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let nest: fn(u64, str) -> str = |n, inside| "${"[".repeat(n)}${inside}${"]".repeat(n)}"
+        let large: str = "emit: the event name and data are larger than 16384 bytes"
+        // Two bytes for each letter: the limit is of bytes.
+        let wide: str = "\"${"é".repeat(8_189u64)}\""
+        for (name, data, why) in [
+            ("a.b", "1", ""), ("комментарии.новый", "1", ""), ("", "1", PE_BAD_NAME.clone()), ("a", "1", PE_BAD_NAME.clone()), ("a.b.c", "1", PE_BAD_NAME.clone()),
+            ("a b.c", "1", PE_BAD_NAME.clone()), ("a:b.c", "1", PE_BAD_NAME.clone()), ("a.b\n", "1", PE_BAD_NAME.clone()), ("a.\u{202e}b", "1", PE_BAD_NAME.clone()),
+            ("a.b", "", PE_BAD_DATA.clone()), ("a.b", "{a:1}", PE_BAD_DATA.clone()), ("a.b", "1}\n{\"ok\":true", PE_BAD_DATA.clone()), ("a.b", "NaN", PE_BAD_DATA.clone()), ("a.b", "\"a\nb\"", PE_BAD_DATA.clone()),
+            ("a.b", nest(64u64, "1"), ""), ("a.b", nest(65u64, ""), ""), ("a.b", nest(65u64, "1"), PE_BAD_DATA.clone()), ("a.b", nest(66u64, ""), PE_BAD_DATA.clone()), ("a.b", nest(8_000u64, ""), PE_BAD_DATA.clone()),
+            ("a.b", "${"{\"a\":".repeat(65u64)}1${"}".repeat(65u64)}", PE_BAD_DATA.clone()),
+            ("a.bc", wide.clone(), ""), ("a.bcd", wide.clone(), large.clone()), ("a.${"b".repeat(16_383u64)}", "", large.clone()), ("a", "x".repeat(20_000u64), large.clone()),
+        ] {
+            let before: u64 = pet_told(app).len()
+            assert "${name.len()} ${data.len()} ${pe_sent(mut app, 1u64, 0u64, name, .Some(data.clone()))}" == "${name.len()} ${data.len()} ${why}"
+            assert pet_told(app).len() == before + (if why.is_empty() { 1u64 } else { 0u64 })
+        }
+    }
+}
+
+test "only the document on show of a page that can be called sends events" {
+    provide { TsApp } {
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let .Some(p) = pg_get(app, pgc_at(0u64)) else { assert false; return }
+        for (q, fine) in [
+            (p.clone(), true), (PgPage { state: .Loading(""), ..p.clone() }, true), (PgPage { state: .Failed("x"), ..p.clone() }, false), (PgPage { note: true, ..p.clone() }, false),
+            // The document of before a reload.
+            (PgPage { load: 8u64, ..p.clone() }, false), (PgPage { kind: .Url, ..p.clone() }, false), (PgPage { flags: NV_BRIDGE, ..p.clone() }, false), (PgPage { flags: p.flags | NV_PANEL, ..p.clone() }, false),
+            (PgPage { far: .Some(PgFar { host: TS_HOST.clone() }), ..p.clone() }, false),
+        ] {
+            pg_set(mut app, pgc_at(0u64), q.clone())
+            let before: u64 = pet_told(app).len()
+            assert pe_sent(mut app, 1u64, 0u64, "a.b", .None) == (if fine { "" } else { PGC_GONE.clone() })
+            assert (pet_told(app).len() > before) == fine
+        }
+        for view in [0u64, 9u64] { assert pe_sent(mut app, view, 0u64, "a.b", .None) == PGC_GONE }
+    }
+}
+
+test "each web view has an id of its own, which a reload keeps" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        app.agent.bare_pages = true
+        app.wins[0u64].claimed = true
+        let seen: Vec<str> = Vec.new<str>()
+        for i in [0u64, 1u64, 0u64] {
+            let .Some(p) = pg_get(app, pgc_at(i)) else { assert false; return }
+            pg_set(mut app, pgc_at(i), PgPage { view: 0u64, state: .Loading(""), ..p })
+            let _ = pg_attach(mut app, pgc_at(i))
+            let .Some(q) = pg_get(app, pgc_at(i)) else { assert false; return }
+            assert q.view != 0u64 && ms_is_uuid(q.instance) && !seen.contains(q.instance)
+            let _ = pg_reload(mut app, pgc_at(i))
+            assert pg_get(app, pgc_at(i)) is .Some(r) && r.instance == q.instance
+            seen.push(q.instance.clone())
+        }
+    }
+}
+
+test "a page that sends without end pushes out no event of another kind, and nobody misses one unawares" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        bt_emit(mut app, "status", "win", "one", "a", "{}")
+        let first: u64 = app.agent.seq
+        for _ in 0u64..AG_EVENT_CAP + 3u64 { assert pe_sent(mut app, 1u64, 0u64, "a.b", .None) == "" }
+        assert app.agent.events.any(|e| e.seq == first) && pet_told(app).len() == AG_EVENT_CAP && app.agent.page_events == AG_EVENT_CAP
+        // Who asks for other kinds goes on. Who asked for those of pages too hears that some are gone.
+        assert pet_read(mut app, first - 1u64, ",\"kinds\":[\"status\"]", mux).contains("\"seq\":${first},")
+        for (after, more, gone) in [(first, PET_ONLY.clone(), true), (first, "", true), (first, ",\"kinds\":[\"status\",\"page\"]", true), (first + 3u64, PET_ONLY.clone(), false), (first + 2u64, "", true), (first + 3u64, "", false)] {
+            assert "${after}${more} ${pet_read(mut app, after, more, mux).contains("event cursor expired")}" == "${after}${more} ${gone}"
+        }
+        // Nor do the others push out those of pages.
+        let page: u64 = app.agent.lost_page
+        for _ in 0u64..AG_EVENT_CAP + 1u64 { bt_emit(mut app, "status", "win", "one", "a", "{}") }
+        assert pet_told(app).len() == AG_EVENT_CAP && app.agent.lost_page == page && app.agent.lost >= first && app.agent.events.len() == 2u64 * AG_EVENT_CAP
+        for i in 1u64..app.agent.events.len() { assert app.agent.events[i - 1u64].seq < app.agent.events[i].seq }
+    }
+}
+
+test "long events of pages are kept up to a size, and read in parts" {
+    provide { TsApp } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        let data: str = "\"${"x".repeat(16_000u64)}\""
+        for _ in 0u64..300u64 { assert pe_sent(mut app, 1u64, 0u64, "a.b", .Some(data.clone())) == "" }
+        let bytes: u64 = 0u64
+        for p in pet_told(app) { bytes += p.len() }
+        assert app.agent.page_bytes == bytes && bytes <= AG_PAGE_BYTES && bytes + 17_000u64 > AG_PAGE_BYTES
+        // Each part says where the next begins, and together they are all.
+        let (at, seen, parts): (u64, u64, u64) = (app.agent.lost_page, 0u64, 0u64)
+        while at < app.agent.seq && parts < 100u64 {
+            let said: str = pet_read(mut app, at, ",\"limit\":1000", mux)
+            assert said.len() < CA_EVENT_BYTES + 20_000u64
+            let .Ok(doc) = (try std.json.Doc.parse(said)) else { assert false; return }
+            let .Some(batch) = doc.root().get("result") else { assert false; return }
+            let .Some(events) = batch.get("events") else { assert false; return }
+            let .Some(next) = ca_u64(events, "next") else { assert false; return }
+            seen += said.split("\"kind\":\"page\"").len() - 1u64
+            assert next > at
+            at = next
+            parts += 1u64
+        }
+        assert seen == app.agent.page_events && parts > 1u64
+    }
+}
+
+test "what a page sent reaches a hook on its input, and no command line" {
+    provide { TsReal } {
+        let dir: str = ts_dir()?
+        defer { let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = pgc_app() else { assert false; return }
+        defer ts_end(move app)
+        // In the place of this program: it writes down what it was started with.
+        std.sys.write_text("${dir}/exe", "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${dir}/words'\nprintf '%s' \"$$${JB_INPUT}\" > '${dir}/part'\nmv '${dir}/part' '${dir}/input'\n")?
+        let mode: std.sys.Command = std.sys.command("/bin/chmod")
+        mode.args = ["700", "${dir}/exe"]
+        assert std.sys.Process.run_status(mode)?.status is .Code { code: 0 }
+        app.agent.jobs.exe = "${dir}/exe"
+        app.agent.state_dir = dir.clone()
+        app.agent.jobs.launched = true
+        app.agent.jobs.seen = app.agent.seq
+        app.agent.jobs.hooks.push(JbHook { hook: KfHook { kind: "page", shell: "cat", line: 1u64 }, job: 0u64, since_ns: 0u64, queue: Vec.new<JbTurn>(), dropped: 0u64, failure: "", retired: false })
+        let evil: str = "$$(touch ${dir}/evil)`touch ${dir}/evil`'\\\""
+        assert pe_sent(mut app, 1u64, 0u64, "a.b;touch", .Some("{\"status\":\"x\",\"k\":\"${evil}\"}")) == ""
+        let event: str = ca_event_json(app.agent.events[app.agent.events.len() - 1u64])
+        bt_run_hooks(mut app, 0u64)
+        assert app.agent.jobs.hooks[0u64].job != 0u64
+        assert ts_until(20_000u64, || cio_path_exists("${dir}/input"))
+        assert std.sys.Fs.read_text("${dir}/input")? == event && event.contains("touch")
+        let words: str = std.sys.Fs.read_text("${dir}/words")?
+        assert words == "__job\n${ct_socket_path(dir)}\n1\n0\n\ncat\n"
+        app.agent.state_dir = ""
+    }
+}
+
+test "the shell of a hook reads the event and does not find it among its variables" {
+    provide { TsReal } {
+        let dir: str = ts_dir()?
+        defer { let _ = ts_gone(dir) }
+        let event: str = "{\"data\":\"$$(id) é\"}"
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("AGT_EVENT_KIND", "page"), (JB_INPUT.clone(), event.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert jb_main(["${dir}/no.sock", "1", "0", dir.clone(), "cat > input; env > vars"]) == 0u8
+        }
+        assert std.sys.Fs.read_text("${dir}/input")? == "${event}\n"
+        let vars: str = std.sys.Fs.read_text("${dir}/vars")?
+        assert vars.contains("AGT_EVENT_KIND=page") && !vars.contains(JB_INPUT) && !vars.contains("data")
+        // Without one there is nothing to read, as for a command.
+        assert jb_main(["${dir}/no.sock", "1", "0", dir.clone(), "cat > none"]) == 0u8
+        assert std.sys.Fs.read_text("${dir}/none")? == ""
+    }
+}

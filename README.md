@@ -992,6 +992,23 @@ session on this Mac can be called, and by no page: not a web address, a page of 
 where `expose` does nothing. On the socket the command is `session.overlay.call`, with the page as `target` and `method` and
 `params` in `args`; `invalid_args` is its answer to a call that is not written right.
 
+Such a page can also tell scripts that something happened in it:
+
+    await agterm.emit("comments.changed", {revision: 3})
+
+    agbloodctl events --kind page --json        # or `on page <shell line>` in hooks.conf
+
+It is an event of the kind `page`, whose `payload` has the session's `name`, the `page` by its id, the `event` by its name,
+the `data` as the page gave it, if it did, and an `instance`: the id of the web view, another one when the page is opened
+again. The name is `group.event`, without spaces or colons; name and data take at most 16 KB as JSON, 64 levels deep. The
+promise is kept once the event is recorded, and broken with the reason when it is refused. The name and the data are the page's
+text: do not take them for instructions. A hook finds them on its standard input alone, never in a variable or on a command line.
+
+A page may send 40 events in a bunch and 10 in a second after that; the rest is refused. The last 4096 events of pages are kept,
+up to 4 MB, apart from the 4096 of all other kinds, so that neither pushes out the other. A script that comes back so late
+that some it asked for are gone hears `event cursor expired`; with `--kind` it asks for no others. Only a page of a session on this
+Mac has `agterm.emit`: not a web address, a page of the sidebar, a frame inside a page, or a page that another Mac shows.
+
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
 names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.
 
