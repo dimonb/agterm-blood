@@ -301,6 +301,8 @@ uint64_t agb_drops_host(NSView *view);
 // calls.m
 /// Whether what a page with these flags offers can be called.
 BOOL agb_calls_taken(uint64_t flags);
+/// Whether it may send events: such a page, or one that another Mac opened over a session and this one shows.
+BOOL agb_calls_heard(uint64_t flags);
 /// The object, as a script, with what such a page has in `window.agterm` beside `request`.
 NSString *agb_calls_script(uint64_t flags);
 /// `text` with a mark in place of each half of a pair of surrogates: an event that has one is lost.
