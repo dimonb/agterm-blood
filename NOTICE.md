@@ -4,9 +4,9 @@ agterm-blood started as a copy of `apps/bterm` from [Blood](https://github.com/a
 `9d1841f6e698513356450b7b159a465e2552be44`, MIT licensed; see `LICENSE-blood`.
 
 Its behavior, control protocol and command names follow [agterm](https://github.com/umputun/agterm), MIT licensed; see
-`packaging/agterm/LICENSE`. From agterm at `4b799194cabc7459658e5f584ca3aa2bdcb76530` come the agent skill and the agent
-status scripts in `packaging/agterm`, with changes that fit them to this app (in the scripts, one comment), and the help
-and error texts of `agbloodctl`. What `packaging/Info.plist` says when a program asks
+`packaging/agterm/LICENSE`. From agterm at `922c52d027ba17efc09d2ba63c730cb1d9819410` come the agent skill and the agent
+status scripts in `packaging/agterm`, with changes that fit them to this app (in the scripts, one comment), and from there and
+from `4b799194cabc7459658e5f584ca3aa2bdcb76530` the help and error texts of `agbloodctl`. What `packaging/Info.plist` says when a program asks
 for a permission is agterm's with this app's name, and so is the text of the welcome dialog, but for the sentence on who needs
 the command line tool. The code of `agbloodctl` (`ctl/`) is this project's own.
 

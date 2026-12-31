@@ -103,6 +103,9 @@ way. The same from a shell:
     agbloodctl install hooks    # agent status for Claude Code, Codex, Pi, OpenCode, Antigravity, Copilot and the shells
     agbloodctl install all
 
+The skill is that of agterm at `922c52d0` and tells agents what differs here. Reviews, the Files page, and calling actions, commands
+and methods of a page are in it. An installed one stays as it is until you install it again.
+
 All can be repeated, and should be after the app has moved: the hooks remember where its command line is. Skill and hooks
 take the place of the ones agterm installed. A configuration file they change is kept beside it as `.bak`, save the
 shells' own, which get one marked block at the end; one they cannot parse, or that has other hooks in their place, is
