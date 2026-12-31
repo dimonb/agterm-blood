@@ -1102,14 +1102,15 @@ endings (`core.autocrlf`), rights (`core.fileMode`) and a driver that calls a fi
 In a session of another Mac, **File ▸ Files** shows the folder of the pane there, with its marks, its diff and its pictures, and a
 folder that a script opens there shows on the Mac that has the lead of the session. The action needs the lead: while another Mac has
 it, or the connection is down, it says so. That Mac opens the page and reads the folder, and it remembers how you left it; here
-nothing of it is kept. It goes by what it has opened itself: this Mac can ask for files in that folder or in a worktree of the
-same repository, by the same rules as at home, and for nothing else. Each page has a connection of its own through ssh while it is
-in sight, so nothing is asked for one that is not, and a login that wants a touch or a password asks again when the page comes back.
-After one that you declined the page asks again with ⌘R. A Mac reads up to 8 folders for others at once. When the connection
-is lost, the page stays as it is, says so under the tree, and goes on when it is back. A listing above 32 MB is cut. Outside git, and
-of the files that git ignores, only as many open folders are read as fit in 160 KB of names, and the page says when that is not all.
-What the other Mac may read is up to the permissions that macOS gives to programs started through its Remote Login. A script here
-cannot put a folder of this Mac over a session of another one, and `navigate browser` and `finder` do not work for these pages.
+nothing of it is kept. When the worktree on show is gone by the time the page comes to another Mac, it goes back to the folder that
+it was opened with. The other Mac goes by what it has opened itself: this Mac can ask for files in that folder or in a worktree of
+the same repository, by the same rules as at home, and for nothing else. Each page has a connection of its own through ssh while it
+is in sight, so nothing is asked for one that is not, and a login that wants a touch or a password asks again when the page comes
+back. After one that you declined the page asks again with ⌘R. A Mac reads up to 8 folders for others at once. When the connection
+is lost, the page stays as it is, says so under the tree, and goes on when it is back. A listing above 32 MB is cut. Outside git,
+and of the files that git ignores, only as many open folders are read as fit in 160 KB of names, and the page says when that is not
+all. What the other Mac may read is up to the permissions that macOS gives to programs started through its Remote Login. A script
+here cannot put a folder of this Mac over a session of another one, and `navigate browser` and `finder` do not work for these pages.
 
 ## Reviews
 
