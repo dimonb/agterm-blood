@@ -1,0 +1,885 @@
+/// Tests of a review of the files of a folder in a whole app, over real folders. `flt_turn` answers for the reader.
+namespace bterm
+
+priv const RYT_TREE: str = "mkdir -p src/deep; echo '# Read' > README.md; printf 'one\\ntwo\\nthree\\n' > src/main.c; echo c > src/deep/x.txt; echo z > z.txt; ln -s /etc/hosts out; printf 'a\\0b' > raw"
+
+/// An app that keeps its reviews in `state`.
+priv fn ryt_app(state: str) -> Option<BtApp> needs { ui.WindowHost, std.sys.Random, std.sys.Fs, std.Log } {
+    let .Some(app) = flt_app() else { return .None }
+    app.agent.state_dir = state.clone()
+    bt_agent_load(mut app.agent)
+    .Some(move app)
+}
+
+/// Turns of the loop until nothing is asked any more, with what they do for the reviews.
+priv fn ryt_turn(mut app: BtApp, mux: view BtMux, from_ns: u64 = FWT_S) needs { BtHost, FgSys } {
+    for k in 0u64..4u64 {
+        let _ = flt_turn(mut app, mux, from_ns + k * 100_000_000u64)
+        rw_settle(mut app, mux, from_ns + k * 100_000_000u64)
+    }
+}
+
+/// A request whose answer may have to wait for the reader.
+priv fn ryt_run(mut app: BtApp, cmd: str, target: str, args: str, mux: view BtMux) -> str needs { BtHost, FgSys } {
+    app.agent.asking = 7u64
+    let said: str = ts_do(mut app, cmd, target, args, mux)
+    app.agent.asking = 0u64
+    app.agent.remote.replies = Vec.new<(u64, str)>()
+    ryt_turn(mut app, mux)
+    let late: str = flt_said(mut app)
+    if late.is_empty() { said } else { late }
+}
+
+priv fn ryt_open(mut app: BtApp, dir: str, more: str, mux: view BtMux) -> str needs { BtHost, FgSys } {
+    ryt_run(mut app, "review.open", "a", "\"review\":{\"open\":{\"kind\":\"folder\",\"file\":\"${dir}\"${more}}}", mux)
+}
+
+priv fn ryt_ask(mut app: BtApp, cmd: str, id: str, more: str, mux: view BtMux) -> str needs { BtHost, FgSys } { ryt_run(mut app, cmd, "", "\"review\":{\"id\":\"${id}\"${more}}", mux) }
+
+/// Writes a note as a script does. `lines` is `N`, or "" for the whole file.
+priv fn ryt_note(mut app: BtApp, id: str, file: str, lines: str, text: str, mux: view BtMux) -> str needs { BtHost, FgSys } {
+    ryt_ask(mut app, "review.note", id, ",\"anchor\":{\"path\":\"${file}\"${if lines.is_empty() { "" } else { ",\"lines\":{\"first\":${lines},\"last\":${lines}}" }}},\"text\":\"${text}\"", mux)
+}
+
+/// Goes to the file `path` in the tree, and says when that does not work.
+priv fn ryt_goes(mut app: BtApp, path: str, mux: view BtMux) -> str needs { BtHost, FgSys } { ryt_goes_in(mut app, "a", path, mux) }
+
+priv fn ryt_goes_in(mut app: BtApp, session: str, path: str, mux: view BtMux) -> str needs { BtHost, FgSys } {
+    let said: str = ryt_run(mut app, "session.overlay.open.file", session, "\"path\":\"${path}\"", mux)
+    if said.contains("\"ok\":true") { "" } else { said }
+}
+
+/// The user does something in the page. A note is written on what shows there.
+priv fn ryt_does(mut app: BtApp, id: str, what: str, more: str, mux: view BtMux) needs { BtHost, FgSys } {
+    let version: u64 = app.agent.reviews.open[0u64].files.shown
+    rwt_does(mut app, id, what, if what == "write" { ",\"path\":\"${app.agent.reviews.open[0u64].files.path}\",\"version\":${version}${more}" } else { more.clone() }, mux, FWT_S)
+}
+
+/// All that was said when `part` is not in it, "" when it is.
+priv fn ryt_lacks(said: str, part: str) -> str { if said.contains(part) { "" } else { "${said} has no ${part}" } }
+
+/// The notes with their files, in their order.
+priv fn ryt_notes(app: BtApp) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for n in app.agent.reviews.open[0u64].draft.notes { out.push("${n.anchor.path}${if n.anchor.first == 0u64 { "" } else { ":${rv_lines(n.anchor)}" }}=${n.text}") }
+    std.text.join(out, " ")
+}
+
+/// The files that have a copy, and how many versions of files are on the disk for the review.
+priv fn ryt_kept(app: BtApp, state: str) -> str needs { std.sys.Fs } {
+    let (out, id): (Vec<str>, str) = (Vec.new<str>(), app.agent.reviews.open[0u64].review.id.clone())
+    for v in app.agent.reviews.open[0u64].files.all { if v.copy { out.push(v.file.path.clone()) } }
+    let on_disk: u64 = try { std.sys.Fs.list("${state}/reviews/${id}/files")?.len() } catch { std.sys.IoError { .. } => 99u64 }
+    "${std.text.join(out, " ")} | ${on_disk}"
+}
+
+/// The row of a file: its mark, and how many notes and open questions it has. "none" without one.
+priv fn ryt_row(app: BtApp, path: str) -> str {
+    let f: view FvPage = app.wins[0u64].model.files[0u64]
+    let node: u64 = ft_find(f.tree.nodes, path)
+    if node == 0u64 { return "none" }
+    let (letter, marks): (str, (u64, u64)) = (ft_letter(f.tree.nodes.nodes[node].mark), f.marks.get_cloned(path) ?? (0u64, 0u64))
+    "${if letter.is_empty() { "-" } else { letter }} ${marks.0} ${marks.1}"
+}
+
+/// Moves the review to a session, which is selected then. "" when that worked.
+priv fn ryt_moves(mut app: BtApp, id: str, target: str, mux: view BtMux) -> str needs { BtHost, FgSys } {
+    let said: str = ts_do(mut app, "review.move", target, "\"review\":{\"id\":\"${id}\"}", mux)
+    let _ = ts_do(mut app, "session.select", target, "", mux)
+    ryt_turn(mut app, mux)
+    ryt_lacks(said, "\"ok\":true")
+}
+
+/// Whether the page shows the review's copy of a file, on which the user can write.
+priv fn ryt_copied(app: BtApp) -> bool {
+    let e: view RvEntry = app.agent.reviews.open[0u64]
+    rx_shown(e) is .Some((n, true)) && e.files.all[n].copy && app.wins[0u64].model.files[0u64].coming.is_empty()
+}
+
+/// What is asked now and nobody has answered.
+priv fn ryt_asked(mut app: BtApp, now_ns: u64) -> Vec<FhAsk> needs { BtHost } {
+    fv_tick(mut app, now_ns)
+    std.mem.replace(mut app.agent.folders.asks, Vec.new<FhAsk>())
+}
+
+/// The text of the version in the page.
+priv fn ryt_text(app: BtApp) -> str {
+    let e: view RvEntry = app.agent.reviews.open[0u64]
+    match rx_at(e.files, e.files.shown) { .Some(n) => match e.files.all[n].text { .Some(t) => t.text.clone(), .None => "-" }, .None => "none" }
+}
+
+test "notes and cards on several files of a folder make one answer, on the text that they were written about" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        std.sys.write_text("${state}/cards.json", "[{\"kind\":\"question\",\"text\":\"Go?\",\"path\":\"src/main.c\",\"lines\":\"2\"},{\"kind\":\"remark\",\"text\":\"Hm\",\"path\":\"z.txt\",\"lines\":null}]")?
+        let opened: str = ryt_open(mut app, dir, ",\"cards\":\"${state}/cards.json\"", mux)
+        for part in ["\"ok\":true", "\"kind\":\"folder\"", "\"path\":\"${dir}\""] { assert ryt_lacks(opened, part) == "" }
+        let id: str = ts_field(opened, "id")
+        // It opens at the first card, whose folder unfolds, and the keys stay with the tree.
+        assert flt_look(app) == "src src/deep [src/main.c] out raw README.md z.txt | Tree | src/main.c"
+        assert ryt_kept(app, state) == "src/main.c z.txt | 2"
+        // A folder that is folded stays so, with its file on show.
+        app.wins[0u64].model.files[0u64].keys = .Tree
+        assert flt_type(mut app, mux, "hh") == "[src] out raw README.md z.txt | Tree | src/main.c"
+        ryt_turn(mut app, mux, FWT_S + 5u64 * FLT_S)
+        assert flt_look(app) == "[src] out raw README.md z.txt | Tree | src/main.c"
+        // The user writes on another file.
+        assert ryt_goes(mut app, "README.md", mux) == ""
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        let editor: u64 = rwt_editor(app)
+        assert editor > 0u64
+        ryt_does(mut app, id, "typed", ",\"id\":${editor},\"text\":\"why\"", mux)
+        // The file changes under the open note, which keeps its text; going on saves it.
+        std.sys.write_text("${dir}/README.md", "other\n\nmore\n")?
+        ryt_turn(mut app, mux, FWT_S + 9u64 * FLT_S)
+        assert ryt_text(app) == "# Read\n" && rwt_editor(app) == editor
+        assert ryt_goes(mut app, "src/main.c", mux) == ""
+        assert ryt_notes(app) == "README.md:1=why" && ryt_text(app) == "one\ntwo\nthree\n"
+        // The user went to this file, so a pick counts at once, as it did not when the review came up.
+        let .Some(at) = rw_shown(app, id) else { assert false; return }
+        let page: PgPage = flt_page(app)
+        assert app.agent.reviews.open[0u64].desk.sight.seen == RdSeen.Drawn
+        // As while the document of another file loads.
+        pg_set(mut app, at, PgPage { load: page.load + 1u64, ..page.clone() })
+        assert !rw_early(mut app, at, 0u64, true, FWT_S + 40u64 * FLT_S)
+        pg_set(mut app, at, page)
+        // A card that the page had with another file opens no field here.
+        assert ryt_goes(mut app, "README.md", mux) == ""
+        ryt_does(mut app, id, "answer", ",\"card\":\"A1\"", mux)
+        assert rwt_editor(app) == 0u64 && ryt_goes(mut app, "src/main.c", mux) == ""
+        // The strip says that this is a copy, and the row how much there is in the file.
+        assert fv_switch(app.wins[0u64].model.files[0u64]) is .Some(strip) && strip.text == "copy"
+        assert ryt_row(app, "src/main.c") == "- 0 1" && ryt_row(app, "README.md") == "- 1 0" && ryt_row(app, "src") == "- 0 0"
+        let (_, spoken): (Vec<ui.engine.A11yNode>, str) = cht_render_a11y(app.wins[0u64].model)
+        assert spoken.contains(", 1 open question") && spoken.contains(", 1 note")
+        // A script writes on a file that nobody has a copy of, and on one that there is one of.
+        std.sys.Fs.remove("${dir}/z.txt")?
+        assert ryt_lacks(ryt_note(mut app, id, "src/deep/x.txt", "1", "deep", mux), "\"ok\":true") == ""
+        assert ryt_lacks(ryt_note(mut app, id, "z.txt", "", "gone", mux), "\"ok\":true") == ""
+        assert ryt_lacks(ryt_note(mut app, id, "src/main.c", "", "all", mux), "\"ok\":true") == ""
+        assert ryt_notes(app) == "README.md:1=why src/deep/x.txt:1=deep src/main.c=all z.txt=gone"
+        let tree: str = ts_run(mut app, "{\"cmd\":\"tree\"}", mux)
+        assert tree.contains("\"reviews\":[{\"id\":\"${id}\",\"title\":\"${pg_file_name(dir)}\",\"kind\":\"document\",\"folder\":true,\"open\":1,\"notes\":4}]") && tree.contains("\"fileTree\":{")
+        // The copies are what a script gets.
+        assert ryt_lacks(ryt_ask(mut app, "review.show", id, ",\"content\":true,\"path\":\"README.md\"", mux), "\"content\":\"# Read\\n\",\"pictures\":false") == ""
+        for (more, why) in [
+            ("", "review.show: name a file of the folder with --path"), (",\"path\":\"raw\"", "review.show: the review has no copy of raw"), (",\"path\":\"../x\"", "review.show: the review has no copy of ../x"),
+        ] { assert ryt_lacks(ryt_ask(mut app, "review.show", id, ",\"content\":true${more}", mux), why) == "" }
+        ryt_does(mut app, id, "pick", ",\"card\":\"A1\",\"choice\":0", mux)
+        assert ryt_lacks(ryt_ask(mut app, "review.submit", id, ",\"answers\":{\"cards\":{\"A1\":{\"picks\":[],\"text\":\"yes\"}}}", mux), "\"ok\":true") == ""
+        let answer: str = ryt_ask(mut app, "review.result", id, "", mux)
+        assert ryt_lacks(answer, "\"notes\":[{\"path\":\"README.md\",\"lines\":\"1\",\"text\":\"why\"},{\"path\":\"src/deep/x.txt\",\"lines\":\"1\",\"text\":\"deep\"},{\"path\":\"src/main.c\",\"lines\":null,\"text\":\"all\"},{\"path\":\"z.txt\",\"lines\":null,\"text\":\"gone\"}]") == ""
+        assert ryt_lacks(answer, "\"replies\":[{\"id\":\"A1\",\"path\":\"src/main.c\",\"lines\":\"2\",\"picks\":[],\"text\":\"yes\"}]") == ""
+        assert !rv_is_folder("${state}/reviews/${id}/files")
+    } }
+}
+
+test "a review of a folder opens with its lines wrapped, and a file opened there or its changes too" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("git init -q; echo one > a.txt; echo two > b.txt; echo '# C' > c.md; git add .; git commit -qm x; echo more >> b.txt")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        for file in ["a.txt", "c.md", "b.txt"] { assert ryt_goes(mut app, file, mux) == "" && flt_page(app).look.wrap }
+        assert ts_do(mut app, "tree", "", "", mux).contains("\"wrap\":true")
+        assert ryt_run(mut app, "session.overlay.diff", "a", "\"mode\":\"on\"", mux).contains("\"ok\":true") && flt_page(app).patch && flt_page(app).look.wrap
+        // Over another session it opens anew, and is wrapped there too.
+        assert ryt_moves(mut app, id, "b", mux) == ""
+        let .Some(at) = rw_shown(app, id) else { assert false; return }
+        assert pg_get(app, at) is .Some(p) && p.look.wrap && !fv_page(dir, "").look.wrap
+    } }
+}
+
+test "a script hears why there is no note on a file of the folder, and nothing is left of one that is none" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        for (file, lines, why) in [
+            ("../z.txt", "", "no file ../z.txt in the folder's tree"), ("/etc/hosts", "", "in the folder's tree"), ("src", "", "no file src in the folder's tree"), ("nobody", "1", "no file nobody in the folder's tree"),
+            (".git/config", "", "in the folder's tree"), ("src/main.c", "9", "lines 9 are outside 1-3"), ("raw", "1", "raw has no lines"), ("out", "", "no file out in the folder's tree"), ("a\\nb", "", "no file a b in the folder's tree"),
+        ] { assert ryt_lacks(ryt_note(mut app, id, file, lines, "x", mux), why) == "" }
+        assert ryt_lacks(ryt_ask(mut app, "review.note", id, ",\"anchor\":{},\"text\":\"x\"", mux), "a folder needs the path of a file in it") == ""
+        assert ryt_lacks(ryt_ask(mut app, "review.note", id, ",\"anchor\":{\"path\":\"z.txt\",\"side\":\"old\",\"lines\":{\"first\":1,\"last\":1}},\"text\":\"x\"", mux), "side is for a diff") == ""
+        assert ryt_lacks(ryt_note(mut app, id, "z.txt", "", "", mux), "\"ok\":true") == ""
+        assert ryt_notes(app).is_empty() && ryt_kept(app, state) == " | 0"
+        // One that cannot show takes a note on the whole of it.
+        assert ryt_note(mut app, id, "raw", "", "what", mux).contains("\"ok\":true")
+        assert ryt_notes(app) == "raw=what" && ryt_kept(app, state) == "raw | 0"
+        assert ryt_lacks(ryt_ask(mut app, "review.show", id, ",\"content\":true,\"path\":\"raw\"", mux), "review.show: raw has no text") == ""
+        // Nothing is read through a link that leads out, by the user either.
+        let .Ok(got) = rx_gather(RxWant { folder: dir.clone(), keep: RxKeep { review: id.clone(), dir: "${state}/reviews/${id}", version: 90u64, room: RX_ROOM }, files: [("", "z.txt")] }) else { assert false; return }
+        let doc: FhDoc = rx_doc(got.spot.root, "", "out", 0u64, .None, RxKeep { review: id.clone(), dir: "${state}/reviews/${id}", version: 91u64, room: RX_ROOM })
+        assert doc.why == "Outside the folder, not shown" && doc.html.is_empty() && !rv_is_folder("${state}/reviews/${id}/files/91")
+        std.sys.Fs.remove_tree("${state}/reviews/${id}/files/90")?
+        // Without its note a copy goes.
+        assert ryt_note(mut app, id, "z.txt", "1", "z", mux).contains("\"ok\":true") && ryt_kept(app, state) == "raw z.txt | 1"
+        assert ryt_note(mut app, id, "z.txt", "1", "", mux).contains("\"ok\":true") && ryt_kept(app, state) == "raw | 0"
+    } }
+}
+
+test "a review of a folder that cannot open says why and leaves nothing behind" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        for (card, why) in [
+            ("\"path\":\"nope\",\"lines\":null", "review.open: A1: no file nope in the folder's tree"), ("\"path\":\"z.txt\",\"lines\":\"7\"", "review.open: A1: lines 7 are outside 1-1"),
+            ("\"lines\":\"1\"", "review.open: A1: a folder needs the path of a file in it"), ("\"path\":\"z.txt\",\"side\":\"old\",\"lines\":\"1\"", "review.open: A1: side is for a diff"), ("\"path\":\"raw\",\"lines\":\"1\"", "raw has no lines"),
+            ("\"path\":\"out\",\"lines\":null", "review.open: A1: no file out in the folder's tree"),
+        ] {
+            std.sys.write_text("${state}/cards.json", "[{\"kind\":\"remark\",\"text\":\"x\",${card}}]")?
+            assert ryt_lacks(ryt_open(mut app, dir, ",\"cards\":\"${state}/cards.json\"", mux), why) == ""
+        }
+        for (more, why) in [(",\"fit\":true", "review.open: --fit takes a text, not a folder"), (",\"file\":\"z\"", "absolute")] {
+            let said: str = if more.contains("file") { ryt_open(mut app, "z", "", mux) } else { ryt_open(mut app, dir, more, mux) }
+            assert ryt_lacks(said, why) == ""
+        }
+        assert ryt_open(mut app, "${dir}/none", "", mux).contains("\"ok\":false") && ryt_open(mut app, "${dir}/z.txt", "", mux).contains("\"ok\":false")
+        assert app.agent.reviews.open.is_empty() && app.wins[0u64].model.files.is_empty()
+        let left: u64 = try { std.sys.Fs.list("${state}/reviews")?.len() } catch { std.sys.IoError { .. } => 0u64 }
+        assert left == 0u64
+        // The reader does not answer, and does so too late.
+        app.agent.asking = 7u64
+        assert ts_do(mut app, "review.open", "a", "\"review\":{\"open\":{\"kind\":\"folder\",\"file\":\"${dir}\"}}", mux).contains("\"ok\":true")
+        app.agent.asking = 0u64
+        let asks: Vec<FhAsk> = std.mem.replace(mut app.agent.folders.asks, Vec.new<FhAsk>())
+        fv_tick(mut app, RY_WAIT_NS + FLT_S)
+        assert ryt_lacks(flt_said(mut app), FH_SILENT) == ""
+        for ask in asks { fv_answer(mut app, fh_answer(ask), mux, FWT_S) }
+        assert app.agent.reviews.open.is_empty() && std.sys.Fs.list("${state}/reviews")?.is_empty()
+    } }
+}
+
+test "a review of a folder is back after a restart with its copies and notes, whatever became of the files" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_lacks(ryt_note(mut app, id, "src/main.c", "3", "end", mux), "\"ok\":true") == ""
+        assert ryt_goes(mut app, "z.txt", mux) == ""
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        ryt_does(mut app, id, "typed", ",\"id\":${rwt_editor(app)},\"text\":\"half\"", mux)
+        assert rw_kept(mut app, id, FWT_S) == ""
+        let at: str = "${state}/reviews/${id}"
+        let version: u64 = app.agent.reviews.open[0u64].files.all[0u64].file.version
+        assert ctt_broken(app) == ""
+        ts_end(move app)
+        for (path, mode) in [("files", 0o700u16), ("files/${version}/content", 0o600u16)] { assert rvt_mode("${at}/${path}") == mode }
+        // What the app left when it ended in the middle of something.
+        std.sys.Fs.create_dir_mode("${at}/files/77", 0o700u32)?
+        std.sys.Fs.make_dir_all("${state}/reviews/${bt_fresh_id()}/files/1")?
+        fgt_run(dir, "rm -r src z.txt")
+        let s: RvStore = rv_load(state)
+        assert s.open.len() == 1u64 && std.sys.Fs.list("${state}/reviews")?.len() == 1u64 && std.sys.Fs.list("${at}/files")?.len() == 2u64
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        rw_hold(mut app, 0u64)
+        ryt_turn(mut app, mux)
+        assert ryt_notes(app) == "src/main.c:3=end z.txt:1=half"
+        let .Some(there) = rw_shown(app, id) else { assert false; return }
+        ry_jump(mut app, there, "3:src/main.c", 0u64, FWT_S)
+        ryt_turn(mut app, mux)
+        assert ryt_text(app) == "one\ntwo\nthree\n" && ryt_row(app, "src/main.c") == "D 1 0" && app.wins[0u64].model.files[0u64].copied
+        ryt_turn(mut app, mux, FWT_S + 9u64 * FLT_S)
+        assert ryt_text(app) == "one\ntwo\nthree\n"
+        assert ryt_lacks(ryt_note(mut app, id, "src/main.c", "1", "first", mux), "\"ok\":true") == ""
+    } }
+}
+
+test "a review with nothing written yet starts at its first card after a restart too" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        std.sys.write_text("${state}/cards.json", "[{\"kind\":\"remark\",\"text\":\"Last\",\"path\":\"z.txt\",\"lines\":null},{\"kind\":\"question\",\"text\":\"Go?\",\"path\":\"src/main.c\",\"lines\":\"2\"},{\"kind\":\"remark\",\"text\":\"First\",\"path\":\"src/main.c\",\"lines\":\"1\"},{\"kind\":\"remark\",\"text\":\"All\",\"path\":\"src/main.c\",\"lines\":null}]")?
+        for again in [false, true] {
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            defer ts_end(move app)
+            if again { rw_hold(mut app, 0u64); ryt_turn(mut app, mux) } else { assert ryt_lacks(ryt_open(mut app, dir, ",\"cards\":\"${state}/cards.json\"", mux), "\"ok\":true") == "" }
+            assert flt_look(app) == "src src/deep [src/main.c] out raw README.md z.txt | Tree | src/main.c" && ryt_text(app) == "one\ntwo\nthree\n"
+            // A card on the whole file stands before those on its lines.
+            assert app.agent.page_sent.any(|x| x.1.contains("R.reach(\"A4\"") || x.1.contains("R.reach('A4'"))
+        }
+    } }
+}
+
+test "full copies take no other note, say so, and lose none" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_lacks(ryt_note(mut app, id, "z.txt", "1", "z", mux), "\"ok\":true") == ""
+        // As if that one was as large as they all may be.
+        let .Some(n) = rx_copy(app.agent.reviews.open[0u64].files, "z.txt") else { assert false; return }
+        app.agent.reviews.open[0u64].files.all[n].file.bytes = RX_ROOM - 1u64
+        assert ryt_goes(mut app, "src/main.c", mux) == ""
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        assert rwt_editor(app) == 0u64 && app.agent.reviews.open[0u64].desk.refusal == RX_FULL
+        assert ryt_lacks(ryt_note(mut app, id, "src/main.c", "1", "x", mux), RX_FULL) == ""
+        assert ryt_note(mut app, id, "z.txt", "", "more", mux).contains("\"ok\":true") && ryt_notes(app) == "z.txt=more z.txt:1=z"
+        assert ryt_kept(app, state) == "z.txt | 1"
+        // Once there is room again the file on show takes notes, without a way round.
+        assert ryt_note(mut app, id, "z.txt", "", "", mux).contains("\"ok\":true") && ryt_note(mut app, id, "z.txt", "1", "", mux).contains("\"ok\":true")
+        ryt_turn(mut app, mux, FWT_S + 9u64 * FLT_S)
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        assert rwt_editor(app) > 0u64
+        // So does one that the disk had refused.
+        let files: str = "${state}/reviews/${id}/files"
+        std.sys.Fs.rename(files, "${files}.away")?
+        assert ryt_goes(mut app, "z.txt", mux) == "" && app.wins[0u64].model.files[0u64].said.contains("z.txt could not be copied")
+        // The page says it once, and tries on.
+        let load: u64 = flt_page(app).load
+        for k in 1u64..4u64 { ryt_turn(mut app, mux, FWT_S + (9u64 + 3u64 * k) * FLT_S) }
+        assert flt_page(app).load == load && app.wins[0u64].model.files[0u64].said.contains("z.txt could not be copied")
+        std.sys.Fs.rename("${files}.away", files)?
+        ryt_turn(mut app, mux, FWT_S + 20u64 * FLT_S)
+        assert app.wins[0u64].model.files[0u64].said.is_empty() && ryt_text(app) == "z\n"
+    } }
+}
+
+test "a refused text keeps its file on show, and the changes of a file take no notes" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("git init -q; printf 'one\\ntwo\\n' > a.txt; echo b > b.txt; git add .; git commit -qm x; printf 'one\\n2\\n' > a.txt")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_goes(mut app, "a.txt", mux) == ""
+        ryt_does(mut app, id, "write", ",\"first\":2,\"last\":2", mux)
+        ryt_does(mut app, id, "typed", ",\"id\":${rwt_editor(app)},\"text\":\"${"é".repeat(33_000u64)}\"", mux)
+        assert ryt_goes(mut app, "b.txt", mux).contains("text is over 64 KB")
+        assert app.wins[0u64].model.files[0u64].shown == "a.txt" && rwt_editor(app) > 0u64 && fv_foot(app.wins[0u64].model.files[0u64]).contains("64 KB")
+        assert ryt_lacks(flt_diff(mut app, "on", mux), "a note is being written, save or cancel it first") == ""
+        ryt_does(mut app, id, "typed", ",\"id\":${rwt_editor(app)},\"text\":\"two?\"", mux)
+        assert ryt_goes(mut app, "b.txt", mux) == ""
+        assert app.wins[0u64].model.files[0u64].shown == "b.txt" && ryt_notes(app) == "a.txt:2=two?"
+        assert ryt_text(app) == "b\n"
+        assert ryt_lacks(flt_diff(mut app, "on", mux), "on") == ""
+        assert ryt_goes(mut app, "a.txt", mux) == ""
+        assert flt_page(app).patch && app.agent.reviews.open[0u64].files.shown == 0u64
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        assert rwt_editor(app) == 0u64
+        // Going to a note leaves the changes.
+        ryt_does(mut app, id, "jump", ",\"key\":\"2:a.txt\",\"how\":0", mux)
+        ryt_turn(mut app, mux)
+        assert !flt_page(app).patch && ryt_text(app) == "one\n2\n" && app.wins[0u64].model.files[0u64].marks.get_cloned("a.txt") == .Some((1u64, 0u64))
+        // No other folder: a review is of the one that it was opened for.
+        assert fv_branch(app.wins[0u64].model.files[0u64], "", true).trees.is_empty()
+    } }
+}
+
+test "the letters of a review work while the tree has the keys, and its own go first" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let _ = ryt_open(mut app, dir, "", mux)
+        assert ryt_goes(mut app, "README.md", mux) == ""
+        for (letter, sent, file) in [("s", true, false), ("x", false, false), ("n", true, true), ("t", true, true)] {
+            app.agent.page_sent = []
+            app.wins[0u64].model.files[0u64].keys = .Tree
+            ts_type(mut app, mux, letter)
+            let told: Vec<str> = Vec.new<str>()
+            for (_, script) in app.agent.page_sent { if script.contains("R.key(") { told.push(script.clone()) } }
+            assert "${letter} ${std.text.join(told, " ")}" == "${letter} ${if sent { "V.seen=${flt_page(app).calls};R.key(\"${letter}\");V.post()" } else { "" }}"
+            assert "${letter} ${flt_look(app)}" == "${letter} src out raw [README.md] z.txt | ${if file { "File" } else { "Tree" }} | README.md"
+        }
+        app.agent.page_sent = []
+        app.wins[0u64].model.files[0u64].keys = .Tree
+        app.platform = .MacOs
+        ts_key(mut app, mux, ui.engine.HOST_KEY_ENTER, KMT_MOD_PRIMARY)
+        assert app.agent.page_sent.any(|x| x.1.contains("R.key('Enter',true)"))
+        assert flt_type(mut app, mux, "k") == "src out [raw] README.md z.txt | Tree | raw: Not a text file"
+    } }
+}
+
+test "a script writes on nothing that is deleted, cannot be opened or is a repository of its own" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("git init -q; echo a > a.txt; echo b > b.txt; git add .; git commit -qm x; rm a.txt; ln -s nowhere link; mkdir own; git -C own init -q; echo i > own/i; git -C own add i; git -C own commit -qm y; echo s > shut; chmod 000 shut")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let refused: Vec<(str, str)> = [("a.txt", "a.txt cannot be read"), ("link", "link"), ("own", "no file own in the folder's tree")]
+        // Root reads it.
+        let shut: Option<str> = try std.sys.Fs.read_text("${dir}/shut")
+        if shut is .None { refused.push(("shut", "shut cannot be read")) }
+        for (path, why) in refused {
+            std.sys.write_text("${state}/cards.json", "[{\"kind\":\"remark\",\"text\":\"x\",\"path\":\"${path}\",\"lines\":null}]")?
+            let said: str = ryt_open(mut app, dir, ",\"cards\":\"${state}/cards.json\"", mux)
+            assert ryt_lacks(said, "A1: ") == "" && ryt_lacks(said, why) == "" && said.contains("\"ok\":false")
+        }
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        for (path, why) in refused {
+            let said: str = ryt_note(mut app, id, path, "", "x", mux)
+            assert ryt_lacks(said, why) == "" && said.contains("\"ok\":false")
+        }
+        assert ryt_notes(app).is_empty() && ryt_kept(app, state) == " | 0"
+    } }
+}
+
+test "a review that found its folder gone and showed nothing goes to the file that the user left, when the folder is back" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        {
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            defer ts_end(move app)
+            let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+            assert ryt_note(mut app, id, "src/main.c", "1", "why", mux).contains("\"ok\":true")
+        }
+        std.sys.Fs.rename(dir, "${dir}.away")?
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        app.agent.places.entries.push(FkEntry { root: dir.clone(), place: FkPlace { selected: "src/main.c" } })
+        rw_hold(mut app, 0u64)
+        ryt_turn(mut app, mux)
+        assert app.wins[0u64].model.files[0u64].alone > 0u64 && app.wins[0u64].model.files[0u64].shown.is_empty()
+        std.sys.Fs.rename("${dir}.away", dir)?
+        for k in 1u64..4u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+        assert ryt_lacks(flt_look(app), "[src/main.c]") == "" && ryt_copied(app)
+    } }
+}
+
+test "a row that the user selected while the folder was gone stays the selected one" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("${RYT_TREE}; mkdir tests; echo t > tests/t.c")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        {
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            defer ts_end(move app)
+            let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+            for file in ["src/main.c", "tests/t.c"] { assert ryt_note(mut app, id, file, "1", "why", mux).contains("\"ok\":true") }
+        }
+        std.sys.Fs.rename(dir, "${dir}.away")?
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        app.agent.places.entries.push(FkEntry { root: dir.clone(), place: FkPlace { selected: "src/main.c" } })
+        rw_hold(mut app, 0u64)
+        ryt_turn(mut app, mux)
+        app.wins[0u64].model.files[0u64].tree.picked = "tests"
+        assert ryt_lacks(flt_look(app), "[tests]") == "" && app.wins[0u64].model.files[0u64].shown.is_empty()
+        std.sys.Fs.rename("${dir}.away", dir)?
+        for k in 1u64..4u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+        assert ryt_lacks(flt_look(app), "[tests]") == ""
+    } }
+}
+
+test "a review of a folder stays on its Mac when another one takes the lead, and none opens or goes where that has it" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(host) = wkt_host() else { assert false; return }
+        defer ts_end(move host)
+        host.agent.state_dir = state.clone()
+        bt_agent_load(mut host.agent)
+        host.agent.folders.on = true
+        host.agent.bare_pages = true
+        host.agent.holder = "/bin/false"
+        host.wins[0u64].claimed = true
+        host.wins[0u64].visible = true
+        wkt_lead(mut host, true)
+        let opens: str = "\"review\":{\"open\":{\"kind\":\"folder\",\"file\":\"${dir}\"}}"
+        let id: str = ts_field(ryt_run(mut host, "review.open", WKT_SESSION, opens, mux), "id")
+        assert ms_is_uuid(id) && ryt_goes_in(mut host, WKT_SESSION, "src/main.c", mux) == ""
+        ryt_does(mut host, id, "write", ",\"first\":1,\"last\":1", mux)
+        ryt_does(mut host, id, "typed", ",\"id\":${rwt_editor(host)},\"text\":\"half\"", mux)
+        // The other Mac takes the lead while a note is open.
+        let .Some(here) = aet_here(host) else { assert false; return }
+        defer ts_end(move here)
+        here.agent.state_dir = state.clone()
+        wkt_lead(mut host, false)
+        for k in 0u64..3u64 { aet_turn(mut host, mut here, mux, 60u64 * FWT_S + k * WKT_S); ryt_turn(mut host, mux, 60u64 * FWT_S + k * WKT_S) }
+        assert ry_led(host, 0u64, 0u64, .None) && ae_item(host, id) is .None && host.agent.remote.away.is_empty() && aet_page(here) is .None
+        assert rw_shown(host, id) is .Some(_) && aet_text(host) == "half" && host.wins[0u64].model.files[0u64].shown == "src/main.c"
+        assert ryt_lacks(ryt_ask(mut host, "review.submit", id, "", mux), "\"ok\":true") == ""
+        assert ryt_lacks(ryt_ask(mut host, "review.result", id, "", mux), "\"text\":\"half\"") == ""
+        // None opens there now, and one from beside does not go there.
+        assert ryt_run(mut host, "review.open", WKT_SESSION, opens, mux).contains("review.open: ${RY_LED}") && host.agent.reviews.open.is_empty()
+        assert std.sys.Fs.list("${state}/reviews")?.len() == 1u64
+        let other: str = ts_field(ryt_run(mut host, "review.open", WKT_OTHER, opens, mux), "id")
+        assert ms_is_uuid(other) && ts_do(mut host, "review.move", WKT_SESSION, "\"review\":{\"id\":\"${other}\"}", mux).contains("review.move: ${RY_LED}")
+        assert rv_at(host.agent.reviews.open[0u64]).session == WKT_OTHER
+        assert ryt_run(mut host, "review.open", WKT_SESSION, "\"pane\":\"left\",${opens}", mux).contains("review.open: ${RY_LED}")
+        // One that is over another session when the lead goes can still go back to its own, and shows there on this Mac.
+        assert ryt_lacks(ryt_ask(mut host, "review.cancel", other, "", mux), "\"ok\":true") == ""
+        wkt_lead(mut host, true)
+        let last: str = ts_field(ryt_run(mut host, "review.open", WKT_SESSION, opens, mux), "id")
+        assert ms_is_uuid(last) && ryt_note(mut host, last, "src/main.c", "1", "why", mux).contains("\"ok\":true")
+        assert ts_do(mut host, "review.move", WKT_OTHER, "\"review\":{\"id\":\"${last}\"}", mux).contains("\"ok\":true")
+        wkt_lead(mut host, false)
+        assert ry_led(host, 0u64, 0u64, .None) && ts_do(mut host, "review.move", WKT_SESSION, "\"review\":{\"id\":\"${last}\"}", mux).contains("\"ok\":true")
+        // At once, and not only when the other Mac did not take it.
+        assert ae_item(host, last) is .None && rw_shown(host, last) is .Some(_)
+        ryt_turn(mut host, mux, 60u64 * FWT_S + 4u64 * WKT_S)
+        assert ae_item(host, last) is .None && host.agent.remote.away.is_empty() && rw_shown(host, last) is .Some(_)
+        assert rv_at(host.agent.reviews.open[0u64]).session == WKT_SESSION && ryt_notes(host) == "src/main.c:1=why"
+        // Of a split it counts who has the lead of the pane that is meant.
+        assert ryt_lacks(ryt_ask(mut host, "review.cancel", last, "", mux), "\"ok\":true") == ""
+        let right: PaneId = host.wins[0u64].model.tree.sessions[0u64].panes[1u64].pane
+        for p in mut host.wins[0u64].model.panes { p.role = if p.id == right { .Follows } else { .Leads } }
+        assert ryt_lacks(ryt_run(mut host, "review.open", WKT_SESSION, "\"pane\":\"right\",${opens}", mux), "review.open: ${RY_LED}") == ""
+        assert ms_is_uuid(ts_field(ryt_run(mut host, "review.open", WKT_SESSION, "\"pane\":\"left\",${opens}", mux), "id"))
+    } }
+}
+
+test "a copy that is let go while the page waits for it gives way to the file" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("git init -q; echo one > a.txt; echo b > b.txt; git add .; git commit -qm x; echo 2 > b.txt")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_note(mut app, id, "a.txt", "1", "why", mux).contains("\"ok\":true") && ryt_goes(mut app, "b.txt", mux) == "" && ryt_lacks(flt_diff(mut app, "on", mux), "on") == ""
+        fv_on(mut app, 0u64, 0u64, |mut f| { ft_reveal(mut f.tree, "a.txt") })
+        fv_go(mut app, 0u64, 0u64, 0u64, FWT_S + 9u64 * FLT_S)
+        // The reader has read the copy before it goes.
+        let answers: Vec<FhAnswer> = Vec.new<FhAnswer>()
+        for ask in ryt_asked(mut app, FWT_S + 9u64 * FLT_S) { answers.push(fh_answer(ask)) }
+        assert ryt_ask(mut app, "review.note", id, ",\"anchor\":{\"path\":\"a.txt\",\"lines\":{\"first\":1,\"last\":1}},\"text\":\"\"", mux).contains("\"ok\":true")
+        while answers.try_pop() is .Some(answer) { fv_answer(mut app, move answer, mux, FWT_S + 10u64 * FLT_S) }
+        for k in 3u64..5u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+        assert app.wins[0u64].model.files[0u64].shown == "a.txt" && ryt_text(app) == "one\n"
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        assert rwt_editor(app) > 0u64
+    } }
+}
+
+test "a file that is gone keeps its row while the review has a copy of it" {
+    provide { TsReal } { provide { FgSys } {
+        for git in [false, true] {
+            let (dir, state): (str, str) = (fgt_dir(if git { "git init -q; ${RYT_TREE}; git add README.md; git commit -qm x; echo s > staged; git add staged" } else { "${RYT_TREE}; echo s > staged" })?, ts_short_dir()?)
+            defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            defer ts_end(move app)
+            let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+            for file in ["z.txt", "staged", "src/deep/x.txt"] { assert ryt_lacks(ryt_note(mut app, id, file, "1", "n", mux), "\"ok\":true") == "" }
+            fgt_run(dir, "rm z.txt staged")
+            assert ryt_goes(mut app, "README.md", mux) == ""
+            ryt_turn(mut app, mux, FWT_S + 9u64 * FLT_S)
+            assert "${git} ${ryt_row(app, "z.txt")}, ${ryt_row(app, "staged")}" == "${git} D 1 0, D 1 0"
+            // That one is only in a folder that is closed.
+            assert !ryt_row(app, "src/deep/x.txt").contains("D")
+            for file in ["z.txt", "staged"] { assert ryt_goes(mut app, file, mux) == "" && ryt_copied(app) && ryt_text(app).len() == 2u64 }
+            // Something else stands there by now.
+            fgt_run(dir, "mkdir staged; echo i > staged/in; ln -s /etc/hosts z.txt")
+            assert ryt_goes(mut app, "README.md", mux) == ""
+            ryt_turn(mut app, mux, FWT_S + 19u64 * FLT_S)
+            assert !ryt_row(app, "staged").contains("D") && !ryt_row(app, "z.txt").contains("D")
+            assert ryt_goes(mut app, "z.txt", mux) == "" && ryt_text(app) == "z\n"
+            // Without its last note there is no copy, and no row.
+            fgt_run(dir, "rm -r staged z.txt")
+            assert ryt_note(mut app, id, "z.txt", "1", "", mux).contains("\"ok\":true") && ryt_goes(mut app, "README.md", mux) == ""
+            ryt_turn(mut app, mux, FWT_S + 29u64 * FLT_S)
+            assert ryt_row(app, "z.txt") == "none" && ryt_row(app, "staged") == "D 1 0"
+        }
+    } }
+}
+
+test "a review whose folder cannot be read any more shows its copies, to answer on, and goes on when it is back" {
+    provide { TsReal } { provide { FgSys } {
+        for git in [false, true] {
+            let (dir, state): (str, str) = (fgt_dir(if git { "git init -q; ${RYT_TREE}" } else { RYT_TREE.clone() })?, ts_short_dir()?)
+            defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            std.sys.write_text("${state}/cards.json", "[{\"kind\":\"question\",\"text\":\"Go?\",\"path\":\"src/main.c\",\"lines\":\"2\"},{\"kind\":\"remark\",\"text\":\"Last\",\"path\":\"z.txt\",\"lines\":null}]")?
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            let id: str = ts_field(ryt_open(mut app, dir, ",\"cards\":\"${state}/cards.json\"", mux), "id")
+            assert ctt_broken(app) == ""
+            ts_end(move app)
+            // The folder is gone, or git does not read it.
+            if git { fgt_run(dir, "cp .git/config ../${pg_file_name(state)}.config; echo '[' > .git/config") } else { std.sys.Fs.rename(dir, "${dir}.away")? }
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            defer ts_end(move app)
+            rw_hold(mut app, 0u64)
+            ryt_turn(mut app, mux)
+            assert "${git} ${flt_look(app)}" == "${git} src [src/main.c] z.txt | Tree | src/main.c" && ryt_copied(app) && ryt_text(app) == "one\ntwo\nthree\n"
+            assert ryt_row(app, "src/main.c") == "D 0 1" && !fv_foot(app.wins[0u64].model.files[0u64]).is_empty() && !fv_foot(app.wins[0u64].model.files[0u64]).contains("the list is old")
+            let load: u64 = flt_page(app).load
+            for k in 1u64..4u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+            assert flt_page(app).load == load && ryt_copied(app)
+            // A script hears why another file does not show, and the user gets to the other card and back.
+            let said: str = ryt_goes(mut app, "README.md", mux)
+            assert if git { said.contains("\"ok\":false") } else { said.contains("no such folder") }
+            assert ryt_goes(mut app, "z.txt", mux) == "" && ryt_text(app) == "z\n" && ryt_goes(mut app, "src/main.c", mux) == ""
+            // Over another session it is the same.
+            assert ryt_moves(mut app, id, "b", mux) == "" && ryt_copied(app)
+            assert ryt_moves(mut app, id, "a", mux) == "" && ryt_copied(app)
+            assert ryt_goes(mut app, "src/main.c", mux) == ""
+            ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+            let editor: u64 = rwt_editor(app)
+            assert editor > 0u64
+            ryt_does(mut app, id, "typed", ",\"id\":${editor},\"text\":\"half\"", mux)
+            assert app.agent.places.entries.is_empty()
+            // It is there again: the page stays where it is, with the note that is open.
+            if git { fgt_run(dir, "mv ../${pg_file_name(state)}.config .git/config") } else { std.sys.Fs.rename("${dir}.away", dir)? }
+            for k in 6u64..9u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+            assert "${git} ${rwt_editor(app)} ${app.wins[0u64].model.files[0u64].shown}" == "${git} ${editor} src/main.c" && ryt_row(app, "README.md") != "none" && !ryt_row(app, "src/main.c").contains("D")
+            assert flt_look(app).contains("[src/main.c]")
+            assert app.wins[0u64].model.files[0u64].alone == 0u64 && app.agent.places.entries.is_empty()
+            assert ryt_lacks(ryt_ask(mut app, "review.submit", id, ",\"answers\":{\"cards\":{\"A1\":{\"picks\":[],\"text\":\"yes\"}}}", mux), "\"ok\":true") == ""
+            assert ryt_lacks(ryt_ask(mut app, "review.result", id, "", mux), "\"text\":\"half\"") == ""
+        }
+    } }
+}
+
+test "what is typed in a review of a folder goes with it over another session, for later, and through a reload" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_goes(mut app, "z.txt", mux) == ""
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        let editor: u64 = rwt_editor(app)
+        for way in ["b", "a", "reload", "b", "later"] {
+            // The app has not heard of the last letters yet.
+            app.agent.page_said = "{\"id\":${editor},\"text\":\"half, and ${way}\"}"
+            if way == "reload" { if rw_shown(app, id) is .Some(at) { fv_reload(mut app, at) } }
+            else if way == "later" { assert ryt_ask(mut app, "review.later", id, "", mux).contains("\"ok\":true"); let _ = ts_do(mut app, "session.select", "a", "", mux) }
+            else { assert ryt_moves(mut app, id, way, mux) == "" }
+            // A reload asks for them when the new document is there.
+            if way != "reload" { app.agent.page_said = "" }
+            ryt_turn(mut app, mux, FWT_S + 9u64 * FLT_S)
+            let text: str = match app.agent.reviews.open[0u64].desk.editor { .Some(ed) => ed.text.clone(), .None => ryt_notes(app) }
+            assert "${way} ${ryt_lacks(text, "half, and ${way}")}" == "${way} "
+            assert "${way} ${app.wins[0u64].model.files[0u64].shown}" == "${way} z.txt" && ryt_text(app) == "z\n"
+        }
+        // And to another file.
+        let last: u64 = rwt_editor(app)
+        app.agent.page_said = "{\"id\":${last},\"text\":\"all of it\"}"
+        assert last > 0u64 && ryt_goes(mut app, "README.md", mux) == "" && ryt_notes(app) == "z.txt:1=all of it" && ryt_kept(app, state) == "z.txt | 2"
+        app.agent.page_said = ""
+    } }
+}
+
+test "the first note of a script on the file on show brings its copy into the page, with the changes shown too" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("git init -q; printf 'one\\ntwo\\n' > a.txt; echo b > b.txt; echo c > c.txt; git add .; git commit -qm x; printf 'one\\n2\\n' > a.txt")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_goes(mut app, "b.txt", mux) == ""
+        std.sys.write_text("${dir}/b.txt", "changed\n")?
+        assert ryt_note(mut app, id, "b.txt", "1", "why", mux).contains("\"ok\":true")
+        ryt_turn(mut app, mux)
+        assert ryt_copied(app) && ryt_text(app) == "changed\n"
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        assert rwt_editor(app) > 0u64
+        ryt_does(mut app, id, "undo", ",\"id\":${rwt_editor(app)}", mux)
+        // A file without changes shows itself.
+        assert ryt_goes(mut app, "c.txt", mux) == "" && ryt_lacks(flt_diff(mut app, "on", mux), "on") == "" && !flt_page(app).patch
+        assert ryt_note(mut app, id, "c.txt", "1", "and this", mux).contains("\"ok\":true")
+        ryt_turn(mut app, mux, FWT_S + 9u64 * FLT_S)
+        assert ryt_copied(app) && ryt_text(app) == "c\n" && flt_turn(mut app, mux, FWT_S + 10u64 * FLT_S) == 0u64
+        // The changes of one that has a copy are not made anew each time.
+        assert ryt_note(mut app, id, "a.txt", "1", "one", mux).contains("\"ok\":true") && ryt_goes(mut app, "a.txt", mux) == "" && flt_page(app).patch
+        let load: u64 = flt_page(app).load
+        for k in 4u64..7u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+        assert flt_page(app).patch && flt_page(app).load == load
+    } }
+}
+
+test "a file whose last note goes shows what is on the disk again, with the changes shown too" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("git init -q; echo one > a.txt; echo b > b.txt; git add .; git commit -qm x; echo two > a.txt")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_note(mut app, id, "a.txt", "1", "why", mux).contains("\"ok\":true")
+        fgt_run(dir, "echo one > a.txt")
+        assert ryt_goes(mut app, "a.txt", mux) == "" && ryt_lacks(flt_diff(mut app, "on", mux), "on") == ""
+        ryt_turn(mut app, mux, FWT_S + 9u64 * FLT_S)
+        assert ryt_text(app) == "two\n" && ryt_note(mut app, id, "a.txt", "1", "", mux).contains("\"ok\":true")
+        for k in 3u64..5u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+        assert ryt_text(app) == "one\n" && ryt_kept(app, state) == " | 1"
+        assert flt_turn(mut app, mux, FWT_S + 21u64 * FLT_S) == 0u64
+    } }
+}
+
+test "a review goes where the user or a script went last, also when its folder comes back or a link is refused" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir("git init -q; ${RYT_TREE}; mkdir plans; echo '[p](#p) [o](/etc/hosts)' > plans/x.md; echo plans > .gitignore")?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        std.sys.write_text("${state}/cards.json", "[{\"kind\":\"question\",\"text\":\"Go?\",\"path\":\"src/main.c\",\"lines\":\"2\"},{\"kind\":\"remark\",\"text\":\"Last\",\"path\":\"z.txt\",\"lines\":null},{\"kind\":\"remark\",\"text\":\"Plan\",\"path\":\"plans/x.md\",\"lines\":null}]")?
+        let id: str = ""
+        {
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            defer ts_end(move app)
+            id = ts_field(ryt_open(mut app, dir, ",\"cards\":\"${state}/cards.json\"", mux), "id")
+            // The file of the first card has no row, for git ignores it. The page stays at it after what leads nowhere.
+            assert app.wins[0u64].model.files[0u64].shown == "plans/x.md" && ryt_row(app, "plans/x.md") == "none"
+            let .Some(at) = rw_shown(app, id) else { assert false; return }
+            for link in ["#p", "/etc/hosts"] { fv_follow(mut app, at, link, FWT_S + 2u64 * FLT_S) }
+            assert ryt_lacks(ryt_goes(mut app, "none.txt", mux), "no such file") == ""
+            for k in 1u64..3u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+            assert app.wins[0u64].model.files[0u64].shown == "plans/x.md"
+            assert ryt_goes(mut app, "src/main.c", mux) == "" && app.wins[0u64].model.files[0u64].shown == "src/main.c"
+        }
+        std.sys.Fs.rename(dir, "${dir}.away")?
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        rw_hold(mut app, 0u64)
+        // A script that asks before anything is known of the folder gets its file, not the one of the first card.
+        rwt_turn(mut app, mux, 0u64)
+        assert ryt_goes(mut app, "z.txt", mux) == "" && app.wins[0u64].model.files[0u64].shown == "z.txt" && app.wins[0u64].model.files[0u64].alone > 0u64
+        std.sys.Fs.rename("${dir}.away", dir)?
+        // The user goes on while the folder comes back.
+        let asks: Vec<FhAsk> = ryt_asked(mut app, FWT_S + 30u64 * FLT_S)
+        fv_on(mut app, 0u64, 0u64, |mut f| { ft_reveal(mut f.tree, "src/main.c") })
+        fv_go(mut app, 0u64, 0u64, 0u64, FWT_S + 30u64 * FLT_S)
+        for ask in asks { fv_answer(mut app, fh_answer(ask), mux, FWT_S + 30u64 * FLT_S) }
+        for k in 7u64..9u64 { ryt_turn(mut app, mux, FWT_S + k * 5u64 * FLT_S) }
+        assert app.wins[0u64].model.files[0u64].shown == "src/main.c" && app.wins[0u64].model.files[0u64].alone == 0u64
+    } }
+}
+
+test "what the user begins to write while the reader is slow is kept, and so is the file that comes" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        defer ts_end(move app)
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        assert ryt_goes(mut app, "z.txt", mux) == ""
+        // On the file on show, while another is on its way.
+        fv_on(mut app, 0u64, 0u64, |mut f| { ft_reveal(mut f.tree, "README.md") })
+        fv_go(mut app, 0u64, 0u64, 0u64, FWT_S + 2u64 * FLT_S)
+        let asks: Vec<FhAsk> = ryt_asked(mut app, FWT_S + 3u64 * FLT_S)
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        ryt_does(mut app, id, "typed", ",\"id\":${rwt_editor(app)},\"text\":\"quick\"", mux)
+        for ask in asks { fv_answer(mut app, fh_answer(ask), mux, FWT_S + 3u64 * FLT_S) }
+        ryt_turn(mut app, mux, FWT_S + 4u64 * FLT_S)
+        assert ryt_notes(app) == "z.txt:1=quick" && ryt_text(app) == "# Read\n"
+        ryt_does(mut app, id, "write", ",\"first\":1,\"last\":1", mux)
+        assert rwt_editor(app) > 0u64 && ryt_kept(app, state) == "z.txt | 2"
+        // On a file that a script writes on at the same time, which changed since it shows.
+        ryt_does(mut app, id, "undo", ",\"id\":${rwt_editor(app)}", mux)
+        std.sys.write_text("${dir}/README.md", "# New\n")?
+        app.agent.asking = 7u64
+        let _ = ts_do(mut app, "review.note", "", "\"review\":{\"id\":\"${id}\",\"anchor\":{\"path\":\"README.md\",\"lines\":{\"first\":1,\"last\":1}},\"text\":\"theirs\"}", mux)
+        app.agent.asking = 0u64
+        let asked: Vec<FhAsk> = std.mem.replace(mut app.agent.folders.asks, Vec.new<FhAsk>())
+        ryt_does(mut app, id, "write", "", mux)
+        ryt_does(mut app, id, "typed", ",\"id\":${rwt_editor(app)},\"text\":\"mine\"", mux)
+        for ask in asked { fv_answer(mut app, fh_answer(ask), mux, FWT_S + 5u64 * FLT_S) }
+        assert flt_said(mut app).contains("\"ok\":true") && ryt_goes(mut app, "z.txt", mux) == ""
+        assert ryt_notes(app) == "README.md=mine README.md:1=theirs z.txt:1=quick" && ryt_goes(mut app, "README.md", mux) == "" && ryt_text(app) == "# Read\n"
+    } }
+}
+
+test "a script whose folder does not answer hears that, and a copy that comes later stays nowhere" {
+    provide { TsReal } { provide { FgSys } {
+        for ended in [false, true] {
+            let (dir, state): (str, str) = (fgt_dir(RYT_TREE)?, ts_short_dir()?)
+            defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = ryt_app(state) else { assert false; return }
+            defer ts_end(move app)
+            let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+            app.agent.asking = 7u64
+            let _ = ts_do(mut app, "review.note", "", "\"review\":{\"id\":\"${id}\",\"anchor\":{\"path\":\"z.txt\"},\"text\":\"late\"}", mux)
+            app.agent.asking = 0u64
+            let asks: Vec<FhAsk> = std.mem.replace(mut app.agent.folders.asks, Vec.new<FhAsk>())
+            assert asks.len() == 1u64 && app.agent.folders.notes.len() == 1u64 && (fv_due_ms(app, 0u64) is .Some(ms)) && ms <= RY_WAIT_NS / 1_000_000u64
+            ry_tick(mut app, RY_WAIT_NS + FLT_S)
+            assert ryt_lacks(flt_said(mut app), FH_SILENT) == "" && app.agent.folders.notes.is_empty()
+            if ended { assert ryt_ask(mut app, "review.cancel", id, "", mux).contains("\"ok\":true") }
+            for ask in asks { fv_answer(mut app, fh_answer(ask), mux, FWT_S) }
+            if ended { assert !rv_is_folder("${state}/reviews/${id}/files") } else { assert ryt_notes(app).is_empty() && ryt_kept(app, state) == " | 0" }
+        }
+    } }
+}
+
+priv const RYT_MEDIA: str = r#"printf '\211PNG\r\n\032\n....' > p.png; printf '%%PDF-1.4' > d.pdf; echo no > fake.pdf; echo '# T ![one](p.png)' > a.md; echo '<script>' > t.txt"#
+
+test "pictures, a PDF and the pictures of a text are kept as copies, and every document has its policy" {
+    provide { TsReal } { provide { FgSys } {
+        let (dir, state): (str, str) = (fgt_dir(RYT_MEDIA)?, ts_short_dir()?)
+        defer { let _ = ts_gone(state); let _ = ts_gone(dir) }
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ryt_app(state) else { assert false; return }
+        let id: str = ts_field(ryt_open(mut app, dir, "", mux), "id")
+        let files: [(str, str, str); 5] = [
+            ("p.png", LI_POLICY, "<img class=agv-lone alt=\"\" src=\"data:image/png;base64,"), ("d.pdf", RY_PDF_POLICY, "<embed class=agv-pdf type=\"application/pdf\" src=\"data:application/pdf;base64,"),
+            ("fake.pdf", LI_POLICY, "Not what its name says"), ("a.md", LI_POLICY, "data:image/png;base64,"), ("t.txt", LI_POLICY, "&lt;script&gt;"),
+        ]
+        for (path, _, _) in files { assert ryt_note(mut app, id, path, "", "n", mux).contains("\"ok\":true") }
+        assert ryt_kept(app, state).ends_with("| 4") && ryt_ask(mut app, "review.show", id, ",\"content\":true,\"path\":\"a.md\"", mux).contains("\"pictures\":true")
+        for v in app.agent.reviews.open[0u64].files.all { if v.file.problem.is_empty() { assert rvt_mode("${state}/reviews/${id}/files/${v.file.version}/content") == 0o600u16 } }
+        for again in [false, true] {
+            if again {
+                assert ctt_broken(app) == ""
+                ts_end(move app)
+                fgt_run(dir, "rm *")
+                let .Some(next) = ryt_app(state) else { assert false; return }
+                app = move next
+                rw_hold(mut app, 0u64)
+                ryt_turn(mut app, mux)
+            }
+            for (path, policy, part) in files {
+                app.agent.page_loads = []
+                assert "${path} ${ryt_goes(mut app, path, mux)}" == "${path} "
+                let page: str = if app.agent.page_loads.is_empty() { "" } else { app.agent.page_loads[app.agent.page_loads.len() - 1u64].2.clone() }
+                assert "${again} ${path} ${page.starts_with(policy)} ${page.contains(part)} ${page.split("<embed").len()}" == "${again} ${path} true true ${if path == "d.pdf" { 2u64 } else { 1u64 }}"
+            }
+        }
+        ts_end(move app)
+    } }
+}
