@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -70,6 +71,32 @@ void agb_nap(uint64_t ms) {
     struct pollfd p = {.fd = g_wake[0], .events = POLLIN};
     char junk[64];
     if (poll(&p, 1, (int)(ms > 60000 ? 60000 : ms)) > 0) while (read(g_wake[0], junk, sizeof junk) > 0) {}
+}
+
+static void *reap(void *pid) {
+    while (waitpid((pid_t)(intptr_t)pid, NULL, 0) < 0 && errno == EINTR) {}
+    return NULL;
+}
+
+/// Takes the end of the child `pid`, whenever it comes, so that no zombie is left. The caller waits only when the system has no
+/// thread to give.
+void agb_reap(uint64_t pid) {
+    // 0 and 1 are no child, and `waitpid` takes 0 for any.
+    if (pid < 2 || pid > INT32_MAX) return;
+    pthread_attr_t a;
+    pthread_t t;
+    sigset_t all, was;
+    // Signals stay with the threads that look for them.
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &was);
+    bool begun = false;
+    if (pthread_attr_init(&a) == 0) {
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        begun = pthread_create(&t, &a, reap, (void *)(intptr_t)pid) == 0;
+        pthread_attr_destroy(&a);
+    }
+    pthread_sigmask(SIG_SETMASK, &was, NULL);
+    if (!begun) reap((void *)(intptr_t)pid);
 }
 
 /// A wall-clock second in the time zone of this computer: the day since 1970, the month from 0, its day, the weekday

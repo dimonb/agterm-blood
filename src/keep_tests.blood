@@ -572,3 +572,66 @@ test "windows that are over do not keep a new one out of a shell" {
         std.os.close_quiet(move h)
     }
 }
+
+/// Runs a program of this machine and returns what it prints.
+priv fn kpt_said(program: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = [a.clone() for a in args]
+    cmd.timeout_ns = 10_000_000_000u64
+    std.sys.Process.run(cmd)?.stdout.clone()
+}
+
+/// The children of this process that ended and that nobody asked about.
+priv fn kpt_zombies() -> u64 needs { std.sys.Process } {
+    let own: str = "${std.sys.Process.pid()}"
+    let said: str = kpt_said("/bin/ps", ["-A", "-o", "ppid=,stat="]) catch { _ => { return 999u64 } }
+    let n: u64 = 0u64
+    for line in said.split("\n") {
+        let words: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if words.len() == 2u64 && words[0u64] == own && words[1u64].starts_with("Z") { n += 1u64 }
+    }
+    n
+}
+
+test "a program started apart has its environment, no input, a group of its own and its errors in the log" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let log: str = "${dir}/log"
+        std.sys.write_text(log, "before\n")?
+        let script: str = "cat >\"$$1/in\"; pwd >\"$$1/pwd\"; echo seen; echo wrong >&2; echo \"$$A|$$2|$$PPID|$$(ps -o pgid= -p $$$$)\" >\"$$1/new\"; mv \"$$1/new\" \"$$1/out\""
+        assert kp_detach([("A", "a b\nc")], ["/bin/sh", "-c", script, "x", dir.clone(), "it's \"$$HOME\""], log)
+        assert ts_until(10_000u64) { fo_kind("${dir}/out") is .Some(_) }
+        let out: Vec<str> = [w.clone() for w in std.sys.Fs.read_text("${dir}/out")?.trim().split("|")]
+        assert out.len() == 4u64 && out[0u64] == "a b\nc" && out[1u64] == "it's \"$$HOME\""
+        // Not a child of this process, nor in its group: it goes on when this one ends.
+        let group: str = kpt_said("/bin/ps", ["-o", "pgid=", "-p", "${std.sys.Process.pid()}"])?.trim().clone()
+        assert out[2u64] != "${std.sys.Process.pid()}" && !out[3u64].trim().is_empty() && out[3u64].trim() != group
+        assert std.sys.Fs.read_text("${dir}/in")? == "" && std.sys.Fs.read_text(log)? == "before\nwrong\n"
+        assert std.sys.Fs.read_text("${dir}/pwd")?.trim() == kpt_said("/bin/pwd", ["-P"])?.trim()
+
+        // One that is not there is told in the log alone.
+        assert kp_detach([], ["${dir}/none"], log)
+        assert ts_until(10_000u64) { (std.sys.Fs.read_text(log) catch { _ => "" }).contains("${dir}/none") }
+        // More than the system takes is an error at once.
+        assert !kp_detach([("A", "x".repeat(4_000_000u64))], ["/bin/sh", "-c", ":"], log)
+        assert ts_until(10_000u64) { kpt_zombies() == 0u64 }
+    }
+}
+
+test "nothing here waits for a program that is started apart, and it is taken for no shell of a pane" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        // The shell in between stands still at a log that nobody reads.
+        let (log, mark): (str, str) = ("${dir}/log", "${dir}/mark")
+        let _ = kpt_said("/usr/bin/mkfifo", [log.clone()])?
+        let held: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", "sleep 60; :"], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        defer { let _ = pty.Pty.kill_and_close(move held) }
+        assert kp_detach([], ["/usr/bin/touch", mark.clone()], log)
+        assert fo_kind(mark) is .None
+        if std.os.target() is .MacOs { assert NvSys.child(0u64) == pty.Pty.process_id(held).raw().to_u64() }
+        let _ = kpt_said("/bin/sh", ["-c", "exec 3<>\"$$1\"; until [ -e \"$$2\" ]; do sleep 0.01; done", "x", log, mark.clone()])?
+        assert ts_until(10_000u64) { fo_kind(mark) is .Some(_) && kpt_zombies() == 0u64 }
+    }
+}
