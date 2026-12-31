@@ -47,7 +47,9 @@ priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux
     // Rather than a review without what was asked for.
     let kind: str = ca_str(open, "kind") ?? "document"
     let diff: bool = kind == "diff"
-    if kind != "document" && kind != "html" && !diff { fail .Why("${cmd}: only a text, markdown or HTML file or a diff can be reviewed, no ${kind}") }
+    let folder: bool = kind == "folder"
+    if kind != "document" && kind != "html" && !diff && !folder { fail .Why("${cmd}: only a text, markdown or HTML file, a diff or a folder can be reviewed, no ${kind}") }
+    if folder && fit { fail .Why("${cmd}: --fit takes a text, not a folder") }
     if kind == "html" && !pg_ends_as(file, .Html) { fail .Why("${cmd}: --render takes an .html or .htm file, not ${pg_file_name(file)}") }
     if kind == "html" && fit { fail .Why("${cmd}: --fit takes a text, not a rendered page") }
     let asked: str = ca_str(open, "cards") ?? ""
@@ -59,6 +61,11 @@ priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux
     let session: str = s.id.clone()
     let pane: str = match slot { .Pane(p) => tr_pane_id(app.wins[at.wi].model.tree, p), .Nowhere => fail .Why("${cmd}: pane not visible"), .Session => "" }
     if over_pane && pane.is_empty() { fail .Why("${cmd}: pane not visible") }
+    if folder {
+        let (cards, pictures): (Vec<RkCard>, Map<str, str>) = if asked.is_empty() { (Vec.new<RkCard>(), Map.new<str, str>()) } else { ro_cards(asked, .None, false, cmd)? }
+        let where_to: RvPlace = RvPlace { session, pane, window: app.wins[at.wi].model.uuid.clone(), size_percent: percent }
+        return ry_open(mut app, at.wi, slot, open, where_to, cards, pictures, now_ns)?
+    }
     let named: str = ca_str(open, "path") ?? file
     let text: str = if diff { dg_clean(ro_bytes(file, "the diff", DG_PATCH)?.view_of()) } else { ro_read(file, named)? }
     let title: str = rn_clean(ca_str(open, "title") ?? "")
@@ -68,17 +75,25 @@ priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux
     if whole.patch is .Some(p) && p.files.is_empty() { fail .Why("${cmd}: no changes to review") }
     let of_cards: Map<str, str> = Map.new<str, str>()
     if !asked.is_empty() {
-        match try ro_cards(asked, whole, rv_blocks(r)) { .Ok((cards, pictures)) => { r.cards = cards.clone(); of_cards = pictures.clone() }, .Err(no) => fail .Why("${cmd}: ${ca_why(no)}") }
+        let (cards, pictures): (Vec<RkCard>, Map<str, str>) = ro_cards(asked, .Some(whole.clone()), rv_blocks(r), cmd)?
+        r.cards = move cards
+        of_cards = move pictures
     }
     if whole.patch is .Some(p) && dg_short(text, p, rk_places(r.cards.view_of()).view_of()).len() + rk_size(r.cards.view_of()) > DG_SHOWN {
         fail .Why("${cmd}: the diff is too large to show (over ${DG_SHOWN >> 20u64} MB): name the paths to review")
     }
-    let id: str = r.id.clone()
     if rv_markdown(r) { whole.pictures = vw_gather(rs_page(whole), file, false, r.path) }
     let place: RvPlace = RvPlace { session, pane, window: app.wins[at.wi].model.uuid.clone(), size_percent: percent, fit }
     whole.card_pictures = move of_cards
     let draft: RvDraft = RvDraft { replies: rk_seeds(r.cards.view_of()) }
-    let made: Result<(), RvNo> = try rv_create(mut app.agent.reviews, RvEntry { review: r.clone(), place: place.clone(), draft, opened_ms: bt_wall_ms(), text: .Some(move whole) })
+    ro_begin(mut app, RvEntry { review: r.clone(), place: place.clone(), draft, opened_ms: bt_wall_ms(), text: .Some(move whole) }, mux, now_ns)?
+}
+
+/// Opens the review `e` over its session. When that fails nothing of it stays.
+priv fn ro_begin(mut app: BtApp, move e: RvEntry, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } fails { CaNo } {
+    let cmd: str = "review.open"
+    let (r, place, id): (RvReview, RvPlace, str) = (e.review.clone(), e.place.clone(), e.review.id.clone())
+    let made: Result<(), RvNo> = try rv_create(mut app.agent.reviews, move e)
     if made is .Err(no) { fail .Why("${cmd}: ${rv_why(no)}") }
     let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Why("${cmd}: ${RV_NONE}") }
     let why: str = rw_place(mut app, n, mux, now_ns)
@@ -96,10 +111,15 @@ priv fn ro_open(mut app: BtApp, to: str, args: std.json.DocNode, mux: view BtMux
     .Result(ro_node(app, id, false))
 }
 
-/// The cards of the file at `path` for the reviewed `text`, and their pictures.
-priv fn ro_cards(path: str, text: RvText, blocks: bool) -> (Vec<RkCard>, Map<str, str>) needs { NvSys, std.sys.Fs } fails { CaNo } {
+/// The cards of the file at `path` and their pictures. `cmd` begins what is wrong with them. Whether they have a place in the files of a
+/// folder, which has no `text`, is seen once those are copied.
+priv fn ro_cards(path: str, text: Option<RvText>, blocks: bool, cmd: str) -> (Vec<RkCard>, Map<str, str>) needs { NvSys, std.sys.Fs } fails { CaNo } {
+    match try ro_carded(path, text, blocks) { .Ok(got) => got, .Err(no) => fail .Why("${cmd}: ${ca_why(no)}") }
+}
+
+priv fn ro_carded(path: str, text: Option<RvText>, blocks: bool) -> (Vec<RkCard>, Map<str, str>) needs { NvSys, std.sys.Fs } fails { CaNo } {
     let cards: Vec<RkCard> = rk_parse(ro_read(path, "the cards file", RK_FILE)?)?
-    let why: str = rk_misplaced(cards.view_of(), text, blocks)
+    let why: str = match text { .Some(t) => rk_misplaced(cards.view_of(), t, blocks), .None => "" }
     if !why.is_empty() { fail .Why(why) }
     let pictures: Map<str, str> = rk_gather(cards.view_of(), path)?
     (cards, pictures)
@@ -118,6 +138,13 @@ priv fn ro_command(mut app: BtApp, cmd: str, target: Option<str>, args: std.json
     match cmd {
         "review.show" if ca_bool(said, "content") => {
             let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Why("${cmd}: an ended review keeps no text") }
+            let path: str = ca_str(said, "path") ?? ""
+            if rv_folded(app.agent.reviews.open[n].review) {
+                if path.is_empty() { fail .Why("${cmd}: name a file of the folder with --path") }
+                let own: (str, bool) = ry_content(mut app, n, path)?
+                return .Result(ro_node(app, id, true, .Some(own)))
+            }
+            if rf_has(said, "path") { fail .Why("${cmd}: --path is for a review of a folder") }
             if !rv_has_text(mut app.agent.reviews, n) { fail .Why("${cmd}: ${RV_LOST}") }
             return .Result(ro_node(app, id, true))
         }
@@ -125,6 +152,17 @@ priv fn ro_command(mut app: BtApp, cmd: str, target: Option<str>, args: std.json
             let .Some(a) = ro_anchor(said)? else { fail .Why("review.note requires a place and a text") }
             let .Some(text) = ca_str(said, "text") else { fail .Why("review.note requires a place and a text") }
             let .Some(n) = rv_find(app.agent.reviews, id) else { fail .Why(rv_missing(app.agent.reviews, id)) }
+            if rv_folded(app.agent.reviews.open[n].review) {
+                // Of what is there now, which is the new side.
+                if a.side == "new" { a.side = "" }
+                let e: view RvEntry = app.agent.reviews.open[n]
+                let first: bool = !a.path.is_empty() && a.side.is_empty() && (rx_held(e, a.path) is .None) && !rk_blank(rv_breaks(text))
+                if first {
+                    let long: str = rv_long(text)
+                    if !long.is_empty() { fail .Why(long) }
+                    return ry_note(mut app, n, a, text, now_ns)?
+                }
+            }
             let done: Result<bool, RvNo> = try rv_note(mut app.agent.reviews, n, a, text)
             if done is .Err(no) { fail .Why(rv_why(no)) }
             app.agent.reviews.open[n].desk.foreign = app.agent.reviews.open[n].draft.revision
@@ -178,7 +216,7 @@ priv fn ro_anchor(said: std.json.DocNode) -> Option<RvAnchor> fails { CaNo } {
     let .Some(a) = said.get("anchor") else { return .None }
     let (path, side): (str, str) = (ca_str(a, "path") ?? "", ca_str(a, "side") ?? "")
     // One that names nothing is no note on the whole file.
-    if rf_has(a, "path") && path.is_empty() { fail .Why("path must name a file of the diff") }
+    if rf_has(a, "path") && path.is_empty() { fail .Why("path must name a file of the diff or folder") }
     if rf_has(a, "side") && side != "old" && side != "new" { fail .Why("side must be old or new") }
     let .Some(lines) = a.get("lines") else { return .Some(RvAnchor { path, side }) }
     if lines.is_null() { return .Some(RvAnchor { path, side }) }
@@ -188,8 +226,9 @@ priv fn ro_anchor(said: std.json.DocNode) -> Option<RvAnchor> fails { CaNo } {
     .Some(RvAnchor { path, side, first, last })
 }
 
-/// The review `id` as the commands answer with it: its draft while it is open, its answer after that.
-priv fn ro_node(app: BtApp, id: str, content: bool) -> str {
+/// The review `id` as the commands answer with it: its draft while it is open, its answer after that. `own` is the text of a file of a
+/// folder, and whether there are pictures.
+priv fn ro_node(app: BtApp, id: str, content: bool, own: Option<(str, bool)> = .None) -> str {
     ca_object(|mut w| {
         w.field_str("id", id)
         w.key("review")
@@ -251,7 +290,10 @@ priv fn ro_node(app: BtApp, id: str, content: bool) -> str {
             w.end_object()
             w.end_object()
             if !e.unsaved.is_empty() { w.field_bool("unsaved", true) }
-            if content && e.text is .Some(t) {
+            if own is .Some((text, pictures)) {
+                w.field_str("content", text)
+                w.field_bool("pictures", pictures)
+            } else if content && e.text is .Some(t) {
                 // Of a diff it is what matters: the changes, and what the cards and notes are on.
                 w.field_str("content", match t.patch { .Some(p) => dg_short(t.text, p, rv_places(e).view_of()), .None => t.text.clone() })
                 w.field_bool("pictures", !t.pictures.is_empty() || !t.card_pictures.is_empty())
@@ -309,7 +351,9 @@ priv fn ro_nodes(app: BtApp) -> Map<str, str> {
         let node: str = ca_object(|mut w| {
             w.field_str("id", e.review.id)
             w.field_str("title", e.review.title)
-            w.field_str("kind", e.review.kind)
+            // As agterm has it in this place.
+            w.field_str("kind", if rv_folded(e.review) { "document" } else { e.review.kind })
+            if rv_folded(e.review) { w.field_bool("folder", true) }
             if !pane.is_empty() { w.field_str("pane", pane) }
             // The questions without an answer.
             w.field_u64("open", rk_unanswered(e.review, e.draft).len())
