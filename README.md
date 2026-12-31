@@ -1027,8 +1027,9 @@ kept, up to 4 MB, apart from the 4096 of all other kinds, so that neither pushes
 late that events after its cursor are gone hears `event cursor expired`, with `--kind page` only for those of pages, and with
 other kinds only for the rest. A web address, a page of the sidebar and a frame inside a page have no `agterm.emit`.
 
-A page over a session that [another Mac](#sessions-on-other-macs) shows sends its events to the Mac that opened it. They are recorded there, once,
-and nowhere else, so listen on that Mac. `page` is the `pageID` that `overlay open` answered there. `instance` is given there
+A page over a session that [another Mac](#sessions-on-other-macs) shows sends its events to the Mac that opened it. They are
+recorded there, once, and nowhere else, so listen on that Mac. Only the document that was opened can send them there, not one
+it leads to, as with `agterm.request`. `page` is the `pageID` that `overlay open` answered there. `instance` is given there
 too, another one for each Mac that shows the page and after each lost connection. The promise is kept once the event is recorded
 there. When the connection is lost before the answer, or none comes in 30 seconds, it is broken, and the app sends nothing again by
 itself. The event may have been recorded all the same, so put a revision or an id in the data if the page tries again. Wait for the
@@ -1036,8 +1037,10 @@ promise before the page closes or loads another document: what is still on its w
 requests under way, and all pages of a Mac together send 20 events in a second; the Mac that opened it counts and checks them once more.
 A page session or page companion of another Mac has no `agterm.emit` where it is attached, only on its own Mac.
 
-`overlay open --companion` on a session of another Mac makes the page there and a row here. Its answer has the id of that page, which
-its events on that Mac have, as `originPageID` and as `pageID`.
+`overlay open --companion` on a session attached from another Mac makes the page there and a row here. Its answer has the id of
+that page, which its events on that Mac have, as `originPageID` and as `pageID`. In a window of another Mac it is `pageID`
+alone. How such a page ended is known on its own Mac: `overlay result --page` with that id answers there, and here it and
+`--block` say that the page is on the other Mac.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
 names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.

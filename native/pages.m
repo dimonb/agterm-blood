@@ -1269,8 +1269,9 @@ void agb_reply(uint64_t rid, const uint8_t *line, size_t line_len) {
     if (!reply) return;
     [g_replies removeObjectForKey:@(rid)];
     NSDictionary *r = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:line_len] options:0 error:nil];
-    if (![r isKindOfClass:NSDictionary.class]) return reply(nil, @"invalid reply");
-    if (![r[@"ok"] boolValue]) return reply(nil, r[@"error"] ?: @"refused");
+    // It can be another Mac's, which may write anything.
+    if (![r isKindOfClass:NSDictionary.class] || ![r[@"ok"] isKindOfClass:NSNumber.class]) return reply(nil, @"invalid reply");
+    if (![r[@"ok"] boolValue]) return reply(nil, [r[@"error"] isKindOfClass:NSString.class] ? r[@"error"] : @"refused");
     reply(r[@"result"] ?: @{}, nil);
 }
 

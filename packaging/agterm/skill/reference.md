@@ -1622,7 +1622,8 @@ error keeps those names for compatibility.
   command `session.companion.page`, target the parent (a companion target means its parent); the parent's
   own overlay slot is never touched. Returns `result.id` (the new companion; the human output prints it),
   `result.parent`, and `result.pageID` for `session overlay result --page`. With a parent attached from another Mac there is also
-  `result.originPageID`, the page's id on that Mac, which its events there have. Here it is the same as `result.pageID`.
+  `result.originPageID`, the page's id on that Mac, which its events there have. Here it is the same as `result.pageID`,
+  and only that Mac answers `session overlay result --page` for it: `--block` opens the page and exits 1.
   On a parent attached from another Mac, that Mac opens the page as its own companion (a `--html` path is a
   path there) and it is shown here under the row, through its own channel; closing it here ends only this
   view, and closing it there closes every view. Each view has its own browser state, and the page's own
@@ -2792,6 +2793,7 @@ For a page that another Mac shows, the promise also rejects when the connection 
 sent again by itself, and the event may have been recorded before the reply was lost: include an ID or revision so that listeners can
 ignore duplicates on retry. Await it before the page closes or loads another document. All pages that one Mac shows of another send at most
 20 events a second together, and each page has at most 16 events and requests under way.
+On another Mac only the document that was opened can emit, not one it leads to.
 URL pages, sidebar panels, frames inside a page and attached page rows of another Mac have no `agterm.emit`. Keep private text out of events,
 which all readers and matching hooks can see. A hook gets the event as JSON on its standard input, and nothing of it in a variable.
 

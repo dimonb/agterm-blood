@@ -2,7 +2,7 @@
 """Has a page that another Mac shows send events, on macOS: python3 tools/try-emits.py build/agterm-blood build/agbloodctl
 
 Two hidden apps stand for the two Macs, and a script for ssh, which runs the command as the other one. The connection is cut while an event is
-on its way, and a page floods it. Each app has a home, settings, state and socket of its own in a temporary folder and is stopped by its
+on its way, a page floods it, and once the other Mac answers with what is no answer. Each app has a home, settings, state and socket of its own in a temporary folder and is stopped by its
 own process, so a running app is not touched. Every wait has a limit.
 """
 import importlib.machinery
@@ -16,9 +16,11 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
+sys.dont_write_bytecode = True  # what it loads from this folder leaves nothing behind
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -61,10 +63,16 @@ const out = {taken: 0, broken: [], why: []}
 for (let i = 0; ; i++) {
   const said = await what(() => agterm.emit('test.tick', {i}))
   if (said === 'taken') out.taken++
-  else { if (out.broken.length < 20) out.broken.push(i); if (!out.why.includes(said)) out.why.push(said) }
+  else { out.broken.push(i); if (!out.why.includes(said)) out.why.push(said) }
   document.title = JSON.stringify(out)
   await pause(150)
 }
+</script>"""
+
+GOES = """<!doctype html><title>Loading</title><script>location.href = 'goes2.html'</script>"""
+
+GOES2 = """<!doctype html><title>Loading</title><script type="module">""" + COMMON + """
+document.title = JSON.stringify([await what(() => agterm.emit('test.other')), await what(() => post({event: 'test.other'}))])
 </script>"""
 
 # WebKit halts a page that nobody sees some 7 s after its last sign of life, at home as well. So this one ends before that, and changes no
@@ -101,6 +109,9 @@ class Mac(App):
                 return items
             after = batch["result"]["events"]["next"]
 
+    def title(self):
+        return next((p.get("title", "") for p in self.pages().values()), "")
+
     def out(self):
         """What the page says in its title. KeyError while it has said nothing."""
         for p in self.pages().values():
@@ -109,8 +120,21 @@ class Mac(App):
         raise KeyError("no title yet")
 
 
-def waits(mac, seconds):
-    """How long a request takes, in ms, one after the other: it waits for the main thread as a key does."""
+def waits(macs, seconds):
+    """How long a request takes on each of them, in ms, one after the other: it waits for the main thread as a key does."""
+    out = [None] * len(macs)
+
+    def one(i):
+        out[i] = waited(macs[i], seconds)
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(len(macs))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out
+
+
+def waited(mac, seconds):
     out, end = [], time.monotonic() + seconds
     while time.monotonic() < end:
         since = time.monotonic()
@@ -122,7 +146,8 @@ def waits(mac, seconds):
 
 
 def play(host, here, folder):
-    for name, text in {"first.html": FIRST, "ticks.html": TICKS, "flood.html": FLOOD}.items():
+    os.makedirs(host.home + "/site")
+    for name, text in {"first.html": FIRST, "ticks.html": TICKS, "flood.html": FLOOD, "site/goes.html": GOES, "site/goes2.html": GOES2}.items():
         with open(f"{host.home}/{name}", "w") as f:
             f.write(text)
     for mac in (host, here):
@@ -131,13 +156,20 @@ def play(host, here, folder):
     host.until("the session in the list", lambda: session in here.run("zmx", "tree", "studio", "--json")[1])
     row = here.ask("zmx", "attach", "studio", session, "--json")["id"]
 
-    def show(name):
+    def show(name, *more):
         def led():
             here.run("session", "lead", "--target", row)
-            return host.ask("session", "overlay", "open", "--html", f"{host.home}/{name}", "--js", "--target", session, "--json")
+            return host.ask("session", "overlay", "open", "--html", f"{host.home}/{name}", "--js", *more, "--target", session, "--json")
         page = led()["pageID"]
         here.until(f"{name} on the other Mac", lambda: any(p.get("replica") for p in here.pages().values()))
         return page
+
+    def cut(still):
+        with open(folder + "/follow") as f:
+            follow = int(f.read().split()[-1])
+        os.kill(follow, signal.SIGSTOP)
+        time.sleep(still)
+        os.kill(follow, signal.SIGKILL)
 
     def close():
         host.ask("session", "overlay", "close", "--target", session, "--json")
@@ -157,21 +189,24 @@ def play(host, here, folder):
     assert len({p["instance"] for p in got}) == 1 and all(e["session"] == session for e in of(page)) and here.events() == [], got
     close()
 
+    # The document that a page goes to is not the one that was opened there.
+    page = show("site/goes.html", "--cwd", host.home + "/site", "--navigation")
+    here.until("the second document", here.out)
+    assert here.out() == ["the page closed or loaded another document"] * 2 and not of(page), (here.out(), of(page))
+    close()
+
     # An event that is on its way when the connection goes: the far end stands still, takes nothing more, and is gone.
     page = show("ticks.html")
     here.until("some events", lambda: here.out()["taken"] > 5)
-    with open(folder + "/follow") as f:
-        follow = int(f.read().split()[-1])
-    os.kill(follow, signal.SIGSTOP)
-    time.sleep(1)
-    os.kill(follow, signal.SIGKILL)
+    cut(1)
     here.until("the page hears of it", lambda: any("was lost" in why for why in here.out()["why"]))
     before = here.out()["taken"]
     here.until("events on the new connection", lambda: here.out()["taken"] > before + 5)
     out = here.out()
     numbers = [e["payload"]["data"]["i"] for e in of(page)]
     assert len(numbers) == len(set(numbers)) and numbers == sorted(numbers), numbers
-    assert not set(numbers) & set(out["broken"]), (numbers, out)
+    # Only of the one under way at the cut the answer alone can have been lost.
+    assert set(numbers) & set(out["broken"]) <= {out["broken"][0]}, (numbers, out)
     assert set(range(out["taken"] + len(out["broken"]))) - set(out["broken"]) <= set(numbers), (numbers, out)
     instances = [e["payload"]["instance"] for e in of(page)]
     assert len(set(instances)) == 2 and len([1 for a, b in zip(instances, instances[1:]) if a != b]) == 1, instances
@@ -180,12 +215,13 @@ def play(host, here, folder):
 
     # Past the page's own script, without end.
     host.ask("session", "status", "blocked", "--target", session, "--json")
-    rest = [waits(mac, 2) for mac in (host, here)]
+    rest = waits((host, here), 2)
     page = show("flood.html")
-    for name, mac, (still, _) in zip(("the Mac that opened it", "the Mac that shows it"), (host, here), rest):
-        flooded, median = waits(mac, 1.5)
-        print(f"{name}, ms: at rest {still}; in a flood {flooded}", flush=True)
-        assert median < 100, median
+    flooded = waits((host, here), 2)
+    assert here.title() == "Loading", "the flood ended before the measurement"
+    for name, (still, usual), (busy, median) in zip(("the Mac that opened it", "the Mac that shows it"), rest, flooded):
+        print(f"{name}, ms: at rest {still}; in a flood {busy}", flush=True)
+        assert median < 2 * usual + 5, (median, usual)
     here.until("the end of the flood", here.out)
     flood = here.out()
     assert len(of(page)) == flood["taken"] <= 40 + 10 * 6 and flood["refused"] > flood["taken"], (len(of(page)), flood)
@@ -197,7 +233,23 @@ def play(host, here, folder):
     made = here.ask("session", "overlay", "open", "--companion", "--html", f"{host.home}/first.html", "--js", "--target", row, "--json")
     assert made["pageID"] in here.pages() and made["originPageID"] in host.pages(), made
     host.until("its events there", lambda: len(of(made["originPageID"])) == 2)
+    # How it ends only that Mac knows, and nobody is told here that it was dismissed.
+    there = host.session(made["originPageID"])
+    def ended(mac):
+        return "".join(mac.run("session", "overlay", "result", "--page", made["pageID"], "--json")[1:])
+    assert "alone knows how it ended" in ended(here), ended(here)
+    host.ask("session", "overlay", "submit", "--target", there, "--value", "yes", "--json")
+    here.until("the end of its row", lambda: made["pageID"] not in here.pages())
+    assert "submitted" in ended(host) and "no such page" in ended(here), (ended(host), ended(here))
     print("a companion:", sorted(made), flush=True)
+
+    # A Mac that answers with what is no answer does nothing to this one.
+    page = show("ticks.html")
+    here.until("some events", lambda: here.out()["taken"] > 2)
+    open(folder + "/lies", "w").close()
+    cut(0)
+    here.until("an answer that is none", lambda: "invalid reply" in here.out()["why"])
+    print("a Mac that lies:", json.dumps(here.out()["why"]), flush=True)
 
 
 def main():
@@ -208,10 +260,19 @@ def main():
     with open(ssh, "w") as f:
         f.write(f"""#!/bin/sh
 for last; do :; done
-case "$last" in *__follow*) echo $$ >> {folder}/follow;; esac
+case "$last" in *__follow*)
+    echo $$ >> {folder}/follow
+    [ -e {folder}/lies ] && {{ {folder}/lies.sh "$last"; exit; }};;
+esac
 exec /usr/bin/env -i HOME={host_home} PATH=/usr/bin:/bin SHELL=/bin/sh TERM="$TERM" AGTERM_BLOOD_STATE_DIR={host_home}/state /bin/sh -c "$last"
 """)
     os.chmod(ssh, 0o700)
+    lies = folder + "/lies.sh"
+    with open(lies, "w") as f:
+        f.write(f"""#!/bin/sh
+/usr/bin/env -i HOME={host_home} PATH=/usr/bin:/bin SHELL=/bin/sh AGTERM_BLOOD_STATE_DIR={host_home}/state /bin/sh -c "$1" | sed -l 's/{{\\\\"ok\\\\":true}}/{{\\\\"ok\\\\":null}}/g'
+""")
+    os.chmod(lies, 0o700)
     macs, code = [], 1
 
     def stopped(number, _):
