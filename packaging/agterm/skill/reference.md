@@ -1345,8 +1345,9 @@ error keeps those names for compatibility.
   Relative paths resolve against your shell's directory. A page that styles nothing takes the
   terminal theme's background, text color and light/dark scheme (`--background-color` replaces the
   background); any CSS the page sets wins. Every page also gets the theme as CSS variables,
-  `--agterm-background` (the overlay's backing), `--agterm-foreground` and `--agterm-color-0`..`15` (the ANSI
-  palette by slot); a theme change reloads a file page and reaches a URL page at its next load. Build
+  `--agterm-background` (the overlay's backing), `--agterm-foreground`, `--agterm-sidebar-background` (the sidebar's
+  color with its tint, whatever `--background-color` says) and `--agterm-color-0`..`15` (the ANSI
+  palette by slot); a changed theme or sidebar tint reaches a page at its next load, and a review at once. Build
   generated pages from them, with a fallback at each use, and never declare them in the page. The page's
   own JavaScript is off unless `--js` is passed; agterm's theme script runs either way, and images and
   stylesheets load. Prefer static HTML, CSS and SVG, and pass `--js` only when the requested interaction or
@@ -1428,9 +1429,8 @@ error keeps those names for compatibility.
   its origin: same-origin navigations and redirects load in place; a clicked link elsewhere, or a clicked
   link's redirect elsewhere, goes through the confirmation above and leaves the page loaded; a redirect to another
   origin during a load nobody clicked (open, reload) fails it with `navigation blocked: URL`. A URL
-  page keeps browser styling: an opaque browser canvas and no theme text color or scheme, only the
-  theme variables, which apply nothing unless the page uses them; `--background-color` therefore only
-  changes `--agterm-background`, never the browser canvas. Each
+  page gets the same variables and look as an `--html` page: where it sets none of its own, the terminal's background,
+  or that of `--background-color`, and its text color. Each
   overlay gets its own in-memory browser storage, gone when it closes. With `--persistent` the page instead
   uses one saved store shared by every `--persistent` page of this agterm state directory, so cookies,
   `localStorage` and IndexedDB survive the overlay and an app restart; `--html` and a program refuse the
@@ -2640,7 +2640,8 @@ it replaces the selection, and an HTML page gets `beforeinput` and `input`, so a
   to `session type` or `session paste` on 1 or 2: the target may be stale. Exit 64: usage. Each refusal names its
   check; the texts are in the [command reference](https://agterm.com/commands#insert).
 - `--submit` (pages only, refused with `--ask`) presses Return in the field once it holds the text, on an HTML page after the window,
-  page and focus checks pass again: a chat box sends, a form submits, a plain textarea gets a line break. Exit 0 then also means Return was
+  page and focus checks pass again: a chat box sends, a form submits, a plain textarea gets a line break. In a review's note, reply or answer it presses
+  Command-Return, which saves that text and leaves the review open. Exit 0 then also means Return was
   pressed, not what the page did with it. Exit 3: the field holds the text but Return was not pressed, `ok: false` with
   `result.insert = "unsubmitted"`; never send the text again. Exit 2 after a lost reply can include the Return. An app
   too old for it refuses and types nothing.

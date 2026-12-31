@@ -57,6 +57,13 @@ enum : uint64_t {
     NV_KEYS_TAKE = 2,
 };
 
+/// What `agb_insert` presses once the text is in the field.
+enum : uint64_t {
+    NV_SUBMIT_NONE = 0,
+    NV_SUBMIT_RETURN = 1,
+    NV_SUBMIT_REVIEW = 2,
+};
+
 /// What `agb_window_do` does.
 enum : uint64_t {
     NV_WIN_ZOOM = 0,

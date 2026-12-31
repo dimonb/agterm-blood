@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Calls methods of a page in a hidden app on macOS, has pages send events, and reviews one that tries to get out: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
+"""Calls methods of a page in a hidden app on macOS, has pages send events, gives them another tint, inserts text into a note, and reviews a page that tries to get out: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
 
 The tests of Blood have no web view, so what runs in the page is tried here. The app has a home, settings, state and socket of its own
 in a temporary folder and is stopped by its own process, so a running app is not touched. Every wait has a limit.
@@ -321,15 +321,23 @@ AWAY = """<!doctype html><html><head><meta http-equiv=refresh content='0;url=AT/
 <object data=AT/object></object><embed src=AT/embed><video autoplay src=AT/video></video><form action=AT/form><input autofocus></form></body></html>"""
 
 
-def green(path):
-    """How much of a picture is pure green, in percent."""
+def dots(path):
+    """Dots all over a picture, as blue, green and red."""
     subprocess.run(["sips", "-s", "format", "bmp", path, "--out", path + ".bmp"], check=True, capture_output=True)
     with open(path + ".bmp", "rb") as f:
         data = f.read()
     start, wide, high, bits = struct.unpack_from("<I", data, 10)[0], *struct.unpack_from("<ii", data, 18), struct.unpack_from("<H", data, 28)[0] // 8
-    row, dots = (wide * bits + 3) // 4 * 4, [(x, y) for x in range(0, wide, 16) for y in range(0, abs(high), 16)]
-    seen = [data[start + y * row + x * bits :][:3] for x, y in dots]
-    return 100 * sum(b < 90 and g > 200 and r < 140 for b, g, r in seen) // len(dots)
+    row = (wide * bits + 3) // 4 * 4
+    return [tuple(data[start + y * row + x * bits :][:3]) for x in range(0, wide, 16) for y in range(0, abs(high), 16)]
+
+
+def picture(app, page):
+    """The dots of a page as it is drawn."""
+    with socket.socket(socket.AF_UNIX) as wire:
+        wire.connect(app.home + "/state/agterm.sock")
+        wire.sendall(json.dumps({"cmd": "window.screenshot", "args": {"path": app.home + "/page.png", "page": page}}).encode() + b"\n")
+        assert json.loads(wire.makefile().readline())["ok"], "no picture"
+    return dots(app.home + "/page.png")
 
 
 def try_review(app):
@@ -358,11 +366,8 @@ def try_review(app):
     time.sleep(2)
 
     def look(when):
-        with socket.socket(socket.AF_UNIX) as wire:
-            wire.connect(app.home + "/state/agterm.sock")
-            wire.sendall(json.dumps({"cmd": "window.screenshot", "args": {"path": app.home + "/review.png", "page": page}}).encode() + b"\n")
-            assert json.loads(wire.makefile().readline())["ok"], "no picture"
-        drawn = green(app.home + "/review.png")
+        seen = picture(app, page)
+        drawn = 100 * sum(b < 90 and g > 200 and r < 140 for b, g, r in seen) // len(seen)
         assert drawn > 50, f"the page is not drawn {when}: {drawn} % of it"
 
     look("at first")
@@ -507,6 +512,115 @@ def try_events(app):
     same("the end of them", [app.run(*line)[0] for line in (("sidebar", "panel", "close"), *(("session", "close", "--target", app.session(p)) for p in (page, other, away)))], [0] * 4)
 
 
+DRESS = """<!doctype html><title>Loading</title><script type="module">
+await agterm.expose('d', {side: () => getComputedStyle(document.documentElement).getPropertyValue('--agterm-sidebar-background'), ground: () => getComputedStyle(document.documentElement).backgroundColor,
+  sheets: () => document.querySelectorAll('style').length,
+  mark() { window.marked = 1; return true }, marked: () => window.marked ?? 0})
+document.title = 'Ready'
+</script>"""
+
+
+def try_dress(app):
+    """A new tint of the sidebar is in an open page at its next load, and in a review at once."""
+    app.until("an answer", lambda: app.ask("tree", "--json"))
+    with open(app.home + "/dress.html", "w") as f:
+        f.write(DRESS)
+    with open(app.home + "/side.html", "w") as f:
+        f.write("<body style='background:var(--agterm-sidebar-background)'>")
+    page = app.open("dress.html", "--js", "--cwd", app.home)
+    app.until("its methods", lambda: app.pages()[page].get("title") == "Ready")
+    review = app.ask("review", "open", app.home + "/side.html", "--render", "--json")["id"]
+    shown = next(i for i, p in app.pages().items() if p.get("review") == review)
+    app.until("the review", lambda: app.pages()[shown]["state"] == "loaded")
+    call = lambda method: app.call(page, "d." + method)
+    seen, drawn = [call("side")], []
+
+    def paints():
+        """The color that most of the review has. The screen's profile moves it a little, so it is only compared with others."""
+        all = picture(app, shown)
+        return max(set(all), key=all.count)
+
+    time.sleep(1)
+    drawn.append(paints())
+    assert re.fullmatch("#[0-9a-f]{6}", seen[0]), seen
+    for tint in (9, 1):
+        with open(app.home + "/config.toml", "w") as f:
+            f.write(f"sidebar_tint = {tint}\n")
+        call("mark")
+        app.ask("config", "reload", "--json")
+        app.until("the review to have the tint", lambda: paints() != drawn[-1])
+        drawn.append(paints())
+        same("the page meanwhile", (call("side"), call("marked")), (seen[-1], 1))
+        app.run("session", "overlay", "reload", "--target", app.session(page))
+        app.until("the page again", lambda: call("marked") == 0)
+        seen.append(call("side"))
+        same("one look at a time", call("sheets"), 1)
+    same("the colors", len(set(seen)), 3)
+    for told, (b, g, r) in zip(seen, drawn):
+        near = [sum(abs(x - y) for x, y in zip(bytes.fromhex(c[1:]), (r, g, b))) for c in seen]
+        same(f"what the review drew for {told}, of {seen}: {drawn}", seen[near.index(min(near))], told)
+
+    # Another theme does the same.
+    dark = lambda color: sum(color) < 384
+    ground = lambda: dark([int(n) for n in re.findall(r"\d+", call("ground"))])
+    same("dark at first", (dark(drawn[-1]), ground()), (True, True))
+    for name, want in (("Blood Light", False), ("Blood Dark", True)):
+        with open(app.home + "/config.toml", "w") as f:
+            f.write(f'theme = "{name}"\n')
+        call("mark")
+        app.ask("config", "reload", "--json")
+        app.until(f"the review in {name}", lambda: dark(paints()) == want)
+        same("the page meanwhile", (ground(), call("marked")), (not want, 1))
+        app.run("session", "overlay", "reload", "--target", app.session(page))
+        app.until("the page again", lambda: call("marked") == 0)
+        same(f"the page in {name}", ground(), want)
+    app.ask("review", "cancel", review, "--json")
+    app.ask("session", "close", "--target", app.session(page), "--json")
+
+
+def try_insert(app):
+    """`insert --submit` saves the note of a review, which stays open, picks a row in the filter of a list, and presses Return elsewhere."""
+    window = app.ask("window", "list", "--json")["windows"][0]["id"]
+    with open(app.home + "/field.html", "w") as f:
+        f.write("""<!doctype html><title>Loading</title><textarea autofocus></textarea><script type="module">
+const said = []; addEventListener('keydown', e => said.push([e.key, e.metaKey, e.ctrlKey]))
+await agterm.expose('d', {said: () => [said, document.querySelector('textarea').value]})
+document.title = 'Ready'
+</script>""")
+    field = app.open("field.html", "--js", "--follow")
+    app.until("its methods", lambda: app.pages()[field].get("title") == "Ready")
+    app.until("a common page to take the text", lambda: app.run("insert", "two\nlines", "--window", window, "--page", field, "--submit")[0] == 0)
+    app.until("its Return", lambda: app.call(field, "d.said") == [[["Enter", False, False]], "two\nlines\n"])
+    app.ask("session", "close", "--target", app.session(field), "--json")
+
+    os.makedirs(app.home + "/notes")
+    with open(app.home + "/notes/b.md", "w") as f:
+        f.write("# One\n\n## Two\n")
+    with open(app.home + "/notes/a.txt", "w") as f:
+        f.write("one\n")
+    # `t` in the tree opens the list of headings, and `A` a note on the file.
+    for name, letter, text, notes in (("b.md", "t", "Two", []), ("a.txt", "A", "two\nlines", ["two\nlines"])):
+        review = app.ask("review", "open", "--folder", app.home + "/notes", "--json")["id"]
+        page = next(i for i, p in app.pages().items() if p.get("review") == review)
+        app.ask("session", "overlay", "open-file", name, "--target", app.session(page), "--json")
+        app.until("the review", lambda: app.pages()[page]["state"] == "loaded")
+        with socket.socket(socket.AF_UNIX) as wire:
+            wire.connect(app.home + "/state/agterm.sock")
+            wire.sendall(json.dumps({"cmd": "window.input", "args": {"kind": "commit", "text": letter}}).encode() + b"\n")
+            assert json.loads(wire.makefile().readline())["ok"], "no key"
+        insert = lambda: app.run("insert", text, "--window", window, "--page", page, "--submit")
+
+        def types():
+            said = insert()
+            assert said[0] != 2, said
+            return said[0] == 0
+
+        app.until(f"the field of {name} to take the text", types)
+        app.until(f"the notes of {name}", lambda: [n["text"] for n in app.ask("review", "show", review, "--json")["review"]["draft"]["notes"]] == notes)
+        app.until(f"the field of {name} to be gone", lambda: insert()[0] == 1)
+        app.ask("review", "cancel", review, "--json")
+
+
 def main():
     exe, ctl = (os.path.abspath(p) for p in sys.argv[1:3])
     home = tempfile.mkdtemp(prefix="agc", dir="/tmp")
@@ -514,9 +628,11 @@ def main():
     try:
         try_events(app)
         try_review(app)
+        try_dress(app)
+        try_insert(app)
         try_all(app)
         code = 0
-        print("ok: events and calls of pages, and a page under review", flush=True)
+        print("ok: events and calls of pages, a page under review, a new tint, and text for a note", flush=True)
     except BaseException:
         code = 1
         app.log.flush()

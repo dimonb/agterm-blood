@@ -172,6 +172,7 @@ paste or submit something, each argument that the command would pass over. Neith
 | `scratchCwd` `progress` | Also of a scratch terminal out of sight; `progress` has overlays too |
 | `quickVisible` | The same in every window |
 | `overlayWidth` `overlayHeight` | Points that the program or page of a floating overlay has, without a page's strip |
+| `overlaySession` | Of a session with [a panel](#another-session-in-a-panel) over it: the `session` shown, its `panes` with the `id` that `session lead --pane-id` takes and their `lead`, which is `focused`, `axis`, `ratio`, and `titleBar` when it has one |
 | `zoomedSurface` | `quick` in every window while the quick terminal fills its screen |
 | `pickPending`, `askPending` | The picker open in the window, and its question of the `gui` style. A session has `pick` and `ask` for what is bound to it |
 | `canGoBack` `canGoForward` `idleMs` | Of the window; `idleMs` only once there was a key or a click |
@@ -336,7 +337,7 @@ Settings ▸ Appearance, or `config.toml`:
 | `background_blur` | `0` to `100` | Shows the desktop blurred this much, in place of the glass. It needs a `background_opacity` below `1.0` or `glass`, and has no effect in full screen |
 | `ignore_reduce_transparency` | `false`, `true` | While System Settings ▸ Accessibility ▸ Display has "Reduce transparency" on, windows are opaque, whatever the three settings above say. With `true` they stay as set, save that macOS then has no glass: the bare desktop shows in its place, and `background_blur` softens it |
 | `sidebar_tint` | `0` to `10` | `5` is the usual shade, a little off the terminal. Below it the sidebar is lighter than the terminal, above it darker |
-| `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
+| `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not. The tree of a [Files page](#files) and the list of files in a review of a diff have this size too, that list at a page zoom of 100% |
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane and backdrop opacity": how much is left of the panes of a split beside the one in focus, and of the whole session behind a floating overlay |
 
@@ -974,6 +975,11 @@ a web address gets no such bridge. A page may not send what is for the user's ow
 helpers or for another Mac: its row in `src/commands.blood` says so. Links leaving the page open in the browser after a question, which only a press
 of the user brings up, not a script. A page gets the keyboard from a click or from the app, never by asking for it.
 
+Every page has the colors around it as CSS variables, a web address too: `--agterm-background`, which is that of the page when
+it was opened with one, `--agterm-foreground`, `--agterm-color-0` to `--agterm-color-15`, and `--agterm-sidebar-background`, the
+sidebar as an opaque window shows it, with its tint. A page that styles nothing has the first two as its look. After another
+theme or tint a review has the new colors at once, and any other page at its next load: none loads again for it.
+
 An HTML file opened with `--js` can offer functions to scripts, so that a page on screen changes without a reload:
 
     <script type="module">
@@ -1225,7 +1231,7 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 | Space, a click | pick the choice or take it back; elsewhere Space goes by a screen |
 | Return, a click on a card | reply in words |
 | `u`, `i` | the next question without an answer; the list of questions and remarks, the open ones first, where a pick opens the reply |
-| ⌘Return, `q` | submit; in the note or reply being written ⌘Return saves it |
+| ⌘Return, ⌃Return, `q` | submit; ⌘Return and ⌃Return save the note or reply being written first, and the review stays open |
 | `L` | over another session: answer later, back in the review's own one |
 | Esc, `Q`, ⌘W | cancel the review; in the note or reply being written Esc takes back what was typed since it opened, and on a card it goes back to its line first |
 
@@ -1287,8 +1293,32 @@ without the review, which `tree` gives meanwhile as `reportedStatus` and `report
 blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
-note or reply that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
+note or reply that is open, and with `--submit` it saves that one, as ⌘Return does, and the review stays open. `tree` lists the open reviews of a session as
 `reviews`; the events are `review.opened`, `review.changed`, `review.later` and `review.ended`.
+
+## Another session in a panel
+
+    agbloodctl session overlay open --session ID
+
+shows the running panes of session ID over the session that this is called in, or over that of `--target`: look after an agent, or
+type a word to it, without leaving your place. ID is an id, the beginning of one, or `active`, and its session can be in any
+window. Both panes of a split are there with a divider between them, or the one in use when the split is put away. The panel
+takes 95% of the session, or what `--size-percent`, `--width` and `--height` say. `--title-bar` puts the title of that session and
+a × above it, and `--follow` selects the session under it. No other option goes with `--session`.
+
+- The shells stay where they are, and the panel is one more view of them. While it has them, their own place says `In use in a
+  panel on this Mac`. A click or a key there, or `session lead`, takes a pane back, and then the panel says that it is in use
+  elsewhere. When the panel closes, the panes have their own size again.
+- ⌃1 and ⌃2, `session focus` and `session resize` act on the panes of the panel while it is in front, and its divider can be
+  dragged. The split of the session itself stays as it was. `overlay copy` and `text` read the pane in focus, and zoom,
+  `overlay close`, `resize`, `hide`, `show` and ⌘W do what they do for a program.
+- What you type there counts as typed in the session shown: its status, its unread count. Bells, notifications and progress
+  are told once, by that session.
+- A pane whose shell ends or is started anew leaves the panel, which closes with its last one. Closing the panel ends no shell. It is not
+  there any more after a restart of the app, and `overlay result` says that it has none.
+- It is refused for a session over itself, for one without a running shell or with a page, for a session of another Mac, and
+  when shells do not [outlive the app](#shells-outlive-the-app), as with `AGTERM_BLOOD_HOLD=0`: there is then nothing that a second
+  view could connect to. A place that has an overlay already is refused too.
 
 ## Dashboard
 
@@ -1470,6 +1500,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 - In a review: opening one from here over a session of another Mac (open it there), and one of a folder on another Mac
   than its own.
+- [Another session in a panel](#another-session-in-a-panel) from or on another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to

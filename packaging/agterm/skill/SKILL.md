@@ -56,6 +56,11 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Every shell has a holder process of its own, so there is no shared zmx and no session host. `zmx reset` is refused and there is no
 >   **Reset Live Sessions…**; `tree` has no `liveAttribution`, `liveHostStale` or `liveReset`, and `zmx list` no `outdated`. To renew one
 >   shell use `session restart`. What troubleshooting.md says of an earlier session host is about agterm.
+> - A `--url` page has the look of an `--html` page: one that styles nothing gets the background and the text color of the
+>   terminal, or the `--background-color` it was opened with, not the browser's.
+> - `session overlay open --session ID` shows the running panes of another session over the target, as agterm has it since: with a size,
+>   `--title-bar` and `--follow` only. `tree` has it as `overlaySession`, whose pane `id` is for `session lead --pane-id`. Not for a session of
+>   another Mac.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
 >   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows, and such a
@@ -839,8 +844,9 @@ the batch in one step. Mail is in memory only and is dropped when the pane close
 HTML page (`htmlOverlays[].id`) or a question (`ask` id), as typing does, only while that window is key, the page or
 question is on top and its field has the keyboard. On the Mac showing the field, `W` comes from `window list` and the page or ask id
 from `tree --window W --json`. Exit 1: refused, nothing typed; exit 2: unconfirmed, the field
-may hold the text, so check before retrying. `--submit` (pages only) then presses Return in the field; exit 3: the text
-is in, Return was not pressed, so never send the text again. Never fall back to `session type`/`session paste`: the target may be
+may hold the text, so check before retrying. `--submit` (pages only) then presses Return in the field, or
+Command-Return in a review's note or answer, which saves it; exit 3: the text is in, Return was not
+pressed, so never send the text again. Never fall back to `session type`/`session paste`: the target may be
 stale. See [reference.md](reference.md#insert).
 
 **font** — `font inc|dec|reset [--pane left|right|scratch]` — change a session pane's font size (omitted/`left` = main pane, `right` = the split pane, `scratch` = the scratch terminal). Read the resulting size back from `tree` (`fontSize`/`splitFontSize`/`scratchFontSize` per pane). A pane under an HTML overlay changes the page instead (one size for text viewers and reviews, another for web pages, pictures and PDFs), read back as `htmlOverlays[].zoom`.
@@ -1283,7 +1289,8 @@ agtermctl session overlay open --url http://localhost:5173/ --js --target "$AGTE
 - Pass `--esc close` or `--esc hide` to let the user leave the page with Esc. The site gets the key first and keeps
   it by cancelling the event, as with `preventDefault()`. Without the flag Esc stays with the page. `tree` reports `esc` when set.
 
-Every page gets the terminal theme as CSS variables: `--agterm-background`, `--agterm-foreground` and
+Every page gets the terminal theme as CSS variables: `--agterm-background`, `--agterm-foreground`,
+`--agterm-sidebar-background` (the sidebar's color, its tint included) and
 `--agterm-color-0` to `--agterm-color-15`, the theme's ANSI palette by slot (1 red, 2 green, 3 yellow, 4 blue,
 5 magenta, 6 cyan; 8 to 15 their bright forms). A file page also gets the theme's text color and light or
 dark scheme by default, over the theme background. Use the variables at the point of use with a fallback,
@@ -1296,9 +1303,8 @@ body { background: var(--agterm-background, Canvas); color: var(--agterm-foregro
         border: 1px solid color-mix(in srgb, var(--agterm-foreground, CanvasText) 15%, transparent); }
 ```
 
-Never declare `--agterm-*` yourself, on `:root` or anywhere: your value would replace the theme's. A theme
-change reloads a file page and reaches a `--url` page at its next load. A `--url` page keeps browser styling: it gets the variables, which apply nothing
-unless the page uses them, and none of the default look.
+Never declare `--agterm-*` yourself, on `:root` or anywhere: your value would replace the theme's. A changed
+theme or sidebar tint reaches a page at its next load, and a review at once. A `--url` page gets the same variables and look.
 
 reference.md has the full detail under `session overlay open --html`: slot conflicts and the refusals.
 Outside agterm (see [Am I inside agterm?](#am-i-inside-agterm)) `open <file>` is the fallback.

@@ -276,7 +276,7 @@ priv fn ca_pane(m: BtWinModel, si: u64, args: std.json.DocNode, bare: CaBare) ->
     }
     let id: Option<str> = ca_str(args, "paneID")
     // agterm knows no overlay by an id.
-    if id is .Some(id) { for c in s.covers { if c.kind != .Page && tr_same_id(c.id, id) { return c.pane } } }
+    if id is .Some(id) { for c in s.covers { if c.kind != .Page && tr_cover_named(c, id) is .Some(pane) { return pane } } }
     ca_terminal(m, si, ca_named(s, id, ca_str(args, "pane"), false), bare)?
 }
 
@@ -307,7 +307,7 @@ priv fn ca_terminal(m: BtWinModel, si: u64, named: CaNamed, bare: CaBare) -> Pan
             let front: PaneId = ca_terminal(m, si, .None, .OnScreen)?
             let found: Option<PaneId> = .None
             for p in m.panes {
-                let mine: bool = panes.any(|x| x == p.id) || s.covers.any(|c| c.pane == p.id)
+                let mine: bool = panes.any(|x| x == p.id) || tr_cover_at(s, p.id) is .Some(_)
                 if mine && (p.state.overlay is ui.terminal.Overlay.Find(_)) && (found is .None || p.id == front) { found = .Some(p.id) }
             }
             found ?? front
@@ -436,10 +436,12 @@ priv fn ca_write_session(mut w: std.json.Writer, mut m: BtWinModel, i: u64, arou
             w.field_str("kind", kind)
             w.field_bool("active", seen && (c.base is .None || c.base == .Some(tab.focused)))
             w.field_bool("visible", seen)
-            w.field_str("paneID", c.id)
-            ca_mail(mut w, "pendingMessages", around, c.id)
-            le_node(mut w, m, c.pane)
-            rh_pane_node(mut w, m, s, c.pane)
+            let pane: PaneId = pv_pane(m, c)
+            let pid: str = tr_pane_id(t, pane)
+            w.field_str("paneID", pid)
+            ca_mail(mut w, "pendingMessages", around, pid)
+            le_node(mut w, m, pane)
+            rh_pane_node(mut w, m, s, pane)
             w.end_object()
         }
         w.end_array()
@@ -942,9 +944,12 @@ priv fn ca_split(
 priv fn ca_resize(
     mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64,
 ) -> CaRes needs { BtPaneHost } fails { CaNo } {
-    let .Some(ti) = tr_tab_index(app.wins[at.wi].model.ws, app.wins[at.wi].model.tree.sessions[at.i].tab) else { fail .Why("session not realized") }
+    // A panel over the session has a split of its own, which is what the user sees.
+    let over: Option<u64> = pv_over(app.wins[at.wi].model.tree.sessions[at.i])
+    let tab: TabId = match over { .Some(k) => app.wins[at.wi].model.tree.sessions[at.i].covers[k].tab, .None => app.wins[at.wi].model.tree.sessions[at.i].tab }
+    let .Some(ti) = tr_tab_index(app.wins[at.wi].model.ws, tab) else { fail .Why("session not realized") }
     let root: u64 = app.wins[at.wi].model.ws.tabs[ti].root
-    let .Split { id, ratio, .. } = app.wins[at.wi].model.ws.tabs[ti].nodes[root] else { fail .Why("session has no split") }
+    let .Split { id, ratio, .. } = app.wins[at.wi].model.ws.tabs[ti].nodes[root] else { fail .Why(if over is .Some(_) { PV_ONE } else { "session has no split" }) }
     let next: f64 = match ca_f64(args, "ratio") {
         .Some(r) => r,
         .None => ratio.to_f64() + (ca_f64(args, "ratioDelta") ?? 0.0f64),
@@ -1685,6 +1690,7 @@ priv fn ca_session(
         "session.companion.duplicate" => xt_copy(mut app, at, args, mux, now_ns)?,
         "session.resize" => ca_resize(mut app, at, args, mux, now_ns)?,
         "session.focus" => {
+            if pv_over(app.wins[wi].model.tree.sessions[at.i]) is .Some(k) { return pv_focus(mut app, at, k, args, mux, now_ns)? }
             let named: str = ca_str(args, "pane") ?? "other"
             let .Some(ti) = tr_tab_index(app.wins[wi].model.ws, app.wins[wi].model.tree.sessions[at.i].tab) else { fail .Why("session not realized") }
             let panes: Vec<PaneId> = ly_tab_panes(app.wins[wi].model.ws.tabs[ti])
@@ -1801,7 +1807,7 @@ priv fn ov_finish(mut agent: BtAgent, opening: str, code: Option<u64>, why: str)
 priv fn ov_outcome(app: BtApp, opening: str) -> CaRes fails { CaNo } {
     let runs: bool = app.agent.remote.away.any(|a| tr_same_id(a.opening, opening) && a.state != .Over)
     // One that ended runs on for as long as its last screen is held, as by its place.
-    for w in app.wins { for s in w.model.tree.sessions { for c in s.covers { if tr_same_id(c.id, opening) && c.page is .None && (c.kind == .Overlay || c.kind == .Pane) { runs = true } } } }
+    for w in app.wins { for s in w.model.tree.sessions { for c in s.covers { if tr_same_id(c.id, opening) && c.page is .None && c.panel is .None && (c.kind == .Overlay || c.kind == .Pane) { runs = true } } } }
     if runs { fail .Why("overlay still running") }
     let .Some(k) = app.agent.overlay_done.find_index(|d| tr_same_id(d.id, opening)) else { fail .Why("no overlay result") }
     let done: OvDone = app.agent.overlay_done[k].clone()
@@ -1843,7 +1849,12 @@ priv fn ca_overlay(
     let percent: u64 = ca_u64(args, "sizePercent") ?? 0u64
     let points: TrPoints = ov_points(args)
     let spec: Option<PgPage> = .None
-    if cmd == "session.overlay.open" {
+    let shows_panes: bool = cmd == "session.overlay.open" && (rf_has(args, "session") || ca_bool(args, "titleBar"))
+    if shows_panes {
+        let over: TrSlot = own ?? (if ca_str(args, "pane") is .Some(_) { .Nowhere } else { .Session })
+        ca_none(pv_refused(args, over))?
+    }
+    if cmd == "session.overlay.open" && !rf_has(args, "session") {
         spec = ca_ok(pg_spec(args))?
         if ca_str(args, "color") is .Some(c) && !bk_is_color(c) { fail .Why("invalid color: ${c} (#rrggbb)") }
     }
@@ -1859,6 +1870,8 @@ priv fn ca_overlay(
     }
     let over_pane: bool = !(slot is .Session)
     if cmd == "session.overlay.open" || cmd == "session.overlay.resize" { ca_none(ov_refused(cmd, args, over_pane))? }
+    // Here also when another Mac has the session.
+    if shows_panes { return pv_open(mut app, at, args, mux, now_ns)? }
     let have: Option<u64> = tr_cover_in(app.wins[at.wi].model.tree.sessions[at.i], slot)
     let hud: bool = !over_pane && app.wins[at.wi].model.tree.sessions[at.i].hud is .Some(_)
     let place: str = aw_slot_pane(app.wins[at.wi].model, slot)
@@ -1912,6 +1925,7 @@ priv fn ca_overlay(
         "session.overlay.result" => {
             if ca_str(args, "page") is .Some(page) { return pg_outcome(app, page)? }
             if pg_cover(app.wins[at.wi].model.tree.sessions[at.i], slot) is .Some(k) {
+                if app.wins[at.wi].model.tree.sessions[at.i].covers[k].panel is .Some(_) { fail .Why("session.overlay.result: a session panel has no result") }
                 fail .Why(if app.wins[at.wi].model.tree.sessions[at.i].covers[k].page is .Some(_) { "no overlay result: the slot holds an html page" } else { "overlay still running" })
             }
             let failed: str = if slot is .Nowhere { "" } else { aw_failed(app.agent, id, place) }
@@ -1995,8 +2009,12 @@ priv fn ca_overlay(
         "session.overlay.text" | "session.overlay.copy" => {
             let .Some(k) = pg_cover(app.wins[at.wi].model.tree.sessions[at.i], slot) else { fail .Why(if hud { "no overlay to read: the slot holds a hud" } else { "no overlay" }) }
             if app.wins[at.wi].model.tree.sessions[at.i].covers[k].page is .Some(_) { fail .Why("no overlay to read: the slot holds an html page") }
-            let pane: PaneId = app.wins[at.wi].model.tree.sessions[at.i].covers[k].pane
+            let pane: PaneId = pv_pane(app.wins[at.wi].model, app.wins[at.wi].model.tree.sessions[at.i].covers[k])
             let .Some(pi) = bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), pane) else { fail .Why("overlay not realized") }
+            if app.wins[at.wi].model.panes[pi].second {
+                ca_none(le_refused(app.wins[at.wi].model, pane) ?? "")?
+                if pv_blank(app.wins[at.wi].model.panes[pi]) { fail .Why("overlay not realized") }
+            }
             if cmd == "session.overlay.text" { return ca_one("text", ca_pane_text(app.wins[at.wi].model.panes[pi], args)) }
             let picked: str = app.wins[at.wi].model.panes[pi].state.term.selected_text()
             return if picked.is_empty() { fail .Why("no selection") } else { ca_one("text", picked) }
