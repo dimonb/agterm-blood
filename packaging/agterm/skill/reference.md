@@ -1695,7 +1695,8 @@ error keeps those names for compatibility.
   readable after the page and its session are gone, up to the 32 most recent finished outcomes (a page still
   open is never evicted; an aged-out id answers `no such page`): `result.pageOutcome` `{pageID, outcome, value?}` with
   `outcome` `pending`, `submitted` (with its `value`, possibly empty) or `dismissed`. Prints that JSON and
-  exits 0 submitted, 2 dismissed, 1 still pending or on error. Errors `no such page`, `invalid page id`;
+  exits 0 submitted, 2 dismissed, 1 still pending or on error. Errors `no such page`, `invalid page id`,
+  `the page is on HOST, which alone knows how it ended` for a companion of another Mac while its row is here;
   `--page cannot be combined with --pane`.
 - `session overlay submit --value TEXT [--pane left|right] [--target] [--window W]` — answer an HTML page
   with TEXT (empty is a real answer) and close it, as its `session.overlay.submit` control does; a

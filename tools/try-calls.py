@@ -158,8 +158,8 @@ class App:
         self.until(name, lambda: self.pages()[page]["state"] == "loaded")
         return page
 
-    def until(self, what, check):
-        end, why = time.monotonic() + 30, ""
+    def until(self, what, check, seconds=30):
+        end, why = time.monotonic() + seconds, ""
         while time.monotonic() < end:
             assert self.process.poll() is None, f"the app ended with {self.process.returncode} before: {what}"
             try:
@@ -168,7 +168,7 @@ class App:
             except (AssertionError, KeyError) as e:  # not there yet
                 why = e
             time.sleep(0.1)
-        raise AssertionError(f"not within 30 s: {what} {why}")
+        raise AssertionError(f"not within {seconds} s: {what} {why}")
 
 
 def same(what, got, want):

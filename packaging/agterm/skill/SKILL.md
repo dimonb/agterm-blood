@@ -69,8 +69,9 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   there for an address on the loopback, and of another web address `tree` on the session's own Mac has no `title` and
 >   `page`. A page that no other Mac can show opens on the session's own Mac; on a host with `--serve` it ends as `dismissed`.
 >   A followed log shows its end as it was when it opened there.
-> - A page session or companion of another Mac has no `agterm.request` and no `agterm.emit` where it is attached. With such a parent
->   `session overlay open --companion --block` opens the page and exits 1: ask the page's own Mac with `session overlay result --page`.
+> - A page session or companion of another Mac has no `agterm.request` and no `agterm.emit` where it is attached.
+>   With a parent attached from another Mac `session overlay open --companion --block` opens the page and exits 1: ask that Mac with
+>   `session overlay result --page`.
 > - A program opens on the session's own Mac when no other Mac has shown it for 30 seconds, or could not show; on a
 >   host with `--serve` it ends as `launch-failed`. `session progress` does not reach a program that another Mac
 >   shows. A `--sound` plays on the session's own Mac, and `--follow` selects no row and raises no window on another

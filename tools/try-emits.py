@@ -239,7 +239,8 @@ def play(host, here, folder):
         return "".join(mac.run("session", "overlay", "result", "--page", made["pageID"], "--json")[1:])
     assert "alone knows how it ended" in ended(here), ended(here)
     host.ask("session", "overlay", "submit", "--target", there, "--value", "yes", "--json")
-    here.until("the end of its row", lambda: made["pageID"] not in here.pages())
+    # It goes 20 s after the first word of that at the soonest, and with what that Mac says every 10 s.
+    here.until("the end of its row", lambda: made["pageID"] not in here.pages(), 60)
     assert "submitted" in ended(host) and "no such page" in ended(here), (ended(host), ended(here))
     print("a companion:", sorted(made), flush=True)
 
@@ -248,7 +249,7 @@ def play(host, here, folder):
     here.until("some events", lambda: here.out()["taken"] > 2)
     open(folder + "/lies", "w").close()
     cut(0)
-    here.until("an answer that is none", lambda: "invalid reply" in here.out()["why"])
+    here.until("answers that are none", lambda: {"invalid reply", "refused"} <= set(here.out()["why"]))
     print("a Mac that lies:", json.dumps(here.out()["why"]), flush=True)
 
 
@@ -270,7 +271,7 @@ exec /usr/bin/env -i HOME={host_home} PATH=/usr/bin:/bin SHELL=/bin/sh TERM="$TE
     lies = folder + "/lies.sh"
     with open(lies, "w") as f:
         f.write(f"""#!/bin/sh
-/usr/bin/env -i HOME={host_home} PATH=/usr/bin:/bin SHELL=/bin/sh AGTERM_BLOOD_STATE_DIR={host_home}/state /bin/sh -c "$1" | sed -l 's/{{\\\\"ok\\\\":true}}/{{\\\\"ok\\\\":null}}/g'
+/usr/bin/env -i HOME={host_home} PATH=/usr/bin:/bin SHELL=/bin/sh AGTERM_BLOOD_STATE_DIR={host_home}/state /bin/sh -c "$1" | sed -l -e 's/\\("n":[0-9]*[02468],"line":"\\){{\\\\"ok\\\\":true}}/\\1{{\\\\"ok\\\\":false,\\\\"error\\\\":7}}/g' -e 's/{{\\\\"ok\\\\":true}}/{{\\\\"ok\\\\":null}}/g'
 """)
     os.chmod(lies, 0o700)
     macs, code = [], 1
