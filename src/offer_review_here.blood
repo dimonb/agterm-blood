@@ -147,15 +147,9 @@ priv fn al_close(mut app: BtApp, at: PgAt, cmd: str, now_ns: u64) -> Option<CaRe
     let job: RmJob = rm_job(mut app.agent, .Review, 0u64, host, v.session)
     job.cmd = cmd.clone()
     job.row = v.row.clone()
+    let id: str = match v.web.page { .Some(p) => p.review.clone(), .None => "" }
     job.until_ns = now_ns + AL_CLOSE_NS
-    let side: str = match at { .Cover { wi, i, k: c } => al_side(app.wins[wi].model.tree.sessions[i], c), _ => "" }
-    .Some(rm_send(mut app.agent, move job, rq(cmd, .Some(v.session.clone()), |mut w| { if !side.is_empty() { w.field_str("pane", side) } }))?)
-}
-
-/// The side of the pane that the cover `c` lies over, "" for the whole session.
-priv fn al_side(s: TrSession, c: u64) -> str {
-    let .Some(base) = s.covers[c].base else { return "" }
-    match s.panes.find_index(|p| p.pane == base) { .Some(n) => tr_side_name(n), .None => "" }
+    .Some(rm_send(mut app.agent, move job, rq(cmd, .Some(v.session.clone()), |mut w| w.field_str("review", id)))?)
 }
 
 // ---- Its text
@@ -180,6 +174,7 @@ priv fn al_read(p: PgPage, folder: str) -> Result<(RvEntry, bool), str> needs { 
     let r: RvReview = RvReview { title: p.title.clone(), path: p.source.clone(), ..given.review.clone() }
     if r.id != p.review || rv_diff(r) != p.patch || rv_html(r) != p.drawn || rv_markdown(r) != (p.kind == .Markdown) { return .Err(bad) }
     if text.len() > (if rv_diff(r) { DG_PATCH } else { 2u64 * RV_TEXT }) || al_weight(r.cards.view_of()) > RK_FILE { return .Err(bad) }
+    if r.cards.any(|c| c.text.len() > RV_NOTE) { return .Err(bad) }
     // Their ids go into the page as they are.
     for i in 0..r.cards.len() { if r.cards[i].id != "A${i + 1u64}" || !["question", "remark", "change"].any(|k| k == r.cards[i].kind) { return .Err(bad) } }
     let t: RvText = if rv_diff(r) { rv_patch(text) } else { rv_text(text, al_pictures("${folder}/pictures.json")) }
@@ -215,7 +210,8 @@ priv fn al_cheap(t: RvText, cards: [RvAnchor], notes: [RvAnchor]) -> bool {
             match t.patch {
                 .Some(p) => {
                     let (from, to): (u64, u64) = dg_named(p, a.path)
-                    work += to - from
+                    // Each step of the search and each file of that name compares the path.
+                    work += (to - from + 20u64) * (1u64 + a.path.len() / 64u64)
                     // All the lines from the first to the last show.
                     if dg_at(p, a) is .Some((_, .Some(rows))) { work += rows.1 - rows.0 }
                 }
@@ -359,8 +355,8 @@ priv fn al_leaves(mut app: BtApp, at: PgAt, k: u64, keyed: bool, now_ns: u64) ne
 priv fn al_away(host: str) -> str { "No connection to ${ch_truncate_utf8(host, 120u64)}" }
 
 priv fn al_look(mut app: BtApp, at: PgAt, k: u64, now_ns: u64) {
-    let link: AlView = app.agent.remote.views[k].web.link.clone()
-    app.agent.remote.views[k].web.link.sight = rw_sight(app, at, if link.told.is_empty() { (0u64, 0u64) } else { (link.told_view, link.told_load) }, link.sight, now_ns)
+    let (told, was): ((u64, u64), RdSight) = { let l: view AlView = app.agent.remote.views[k].web.link; (if l.told.is_empty() { (0u64, 0u64) } else { (l.told_view, l.told_load) }, l.sight) }
+    app.agent.remote.views[k].web.link.sight = rw_sight(app, at, told, was, now_ns)
 }
 
 priv fn al_early(mut app: BtApp, at: PgAt, k: u64, clicked: bool, now_ns: u64) -> bool {
@@ -410,8 +406,26 @@ priv fn al_out(mut app: BtApp, k: u64, now_ns: u64) {
     al_send(mut app, k, now_ns)
 }
 
+/// Why nothing can be typed in the page of view `k` now, "" when it can.
+priv fn al_pause(app: BtApp, k: u64, host: str) -> str {
+    let link: view AlView = app.agent.remote.views[k].web.link
+    if !al_linked(app, host) { al_away(host) } else if link.holds.is_empty() { link.paused.clone() } else { link.holds.clone() }
+}
+
+/// Whether the page of view `k` has been told all there is.
+priv fn al_drawn(app: BtApp, k: u64, p: PgPage, host: str) -> bool {
+    let link: view AlView = app.agent.remote.views[k].web.link
+    if link.state.is_empty() { return true }
+    // A page that failed is not asked for text.
+    if !rw_draws(p) { return link.told_view == 0u64 && link.told == link.state }
+    link.told_view == p.view && link.told_load == p.load && link.calls.is_empty() && !(link.ends > 0u64 && link.heard >= link.ends)
+        && link.told_why == al_pause(app, k, host) && link.told == link.state && link.seen == link.revision
+}
+
 /// Tells the page what to draw, when that is another thing than it was told last.
 priv fn al_draw(mut app: BtApp, k: u64, at: PgAt, p: PgPage, host: str, now_ns: u64) needs { NvSys } {
+    // Mostly there is nothing to do, and what is to draw can be long, so it is not copied for that.
+    if al_drawn(app, k, p, host) { return }
     let link: AlView = app.agent.remote.views[k].web.link.clone()
     if link.state.is_empty() { return }
     if !rw_draws(p) {
@@ -423,7 +437,7 @@ priv fn al_draw(mut app: BtApp, k: u64, at: PgAt, p: PgPage, host: str, now_ns: 
     }
     let fresh: bool = link.told_view != p.view || link.told_load != p.load
     let done: bool = link.ends > 0u64 && link.heard >= link.ends
-    let why: str = if !al_linked(app, host) { al_away(host) } else if link.holds.is_empty() { link.paused.clone() } else { link.holds.clone() }
+    let why: str = al_pause(app, k, host)
     if fresh { vw_send(mut app, at, "R.start({fit:${app.agent.remote.views[k].web.fit},whole:${link.whole},path:${vw_quote(p.look.path)},y:${p.look.y},far:true,waits:${link.ends > 0u64 && !done},typed:{id:${link.editor},text:${vw_quote(link.typed)}}})") }
     // An object of the host is only read as one here, never run.
     if fresh || link.told != link.state { vw_send(mut app, at, "R.state(JSON.parse(${vw_quote(link.state)}))") }

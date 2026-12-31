@@ -62,11 +62,12 @@ priv fn aet_copies(mut host: BtApp, mut here: BtApp, id: str, mux: view BtMux) -
     pg_show(mut here, at).is_empty()
 }
 
-/// Opens the review here and shows it there. Returns its id.
-priv fn aet_open(mut host: BtApp, mut here: BtApp, mux: view BtMux) -> str needs { BtHost } {
+/// Opens the review here and shows it there, with `visits` one of another session. Returns its id.
+priv fn aet_open(mut host: BtApp, mut here: BtApp, mux: view BtMux, visits: bool = false) -> str needs { BtHost } {
     aet_turn(mut host, mut here, mux, 0u64)
-    let id: str = rwt_open(mut host, "/plan.md", WKT_SESSION, "", mux)
+    let id: str = rwt_open(mut host, "/plan.md", if visits { WKT_OTHER } else { WKT_SESSION }, "", mux)
     assert ms_is_uuid(id)
+    if visits { assert ts_run(mut host, "{\"cmd\":\"review.move\",\"target\":\"${WKT_SESSION}\",\"args\":{\"review\":{\"id\":\"${id}\"}}}", mux).contains("\"ok\":true") }
     aet_turns(mut host, mut here, mux, WKT_S)
     assert aet_files(mut host, mut here, id, mux)
     aet_turns(mut host, mut here, mux, 2u64 * WKT_S)
@@ -450,6 +451,13 @@ test "looking up the places of a review of another Mac has an end, however many 
     let all: RvAnchor = RvAnchor { path: "a", side: "new", first: 1u64, last: 50_000u64 }
     assert dg_misplaced(diff.patch ?? DgPatch {}, all).is_empty()
     assert al_cheap(diff, [], Vec.filled<RvAnchor>(100u64, all.clone()).view_of()) && !al_cheap(diff, [], Vec.filled<RvAnchor>(1_000u64, all.clone()).view_of())
+    // Many narrow ones in one file are a list that is made once.
+    let small: RvText = rv_patch("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+x\n")
+    let many: Vec<RvAnchor> = Vec.filled<RvAnchor>(200_000u64, RvAnchor { path: "a", side: "new", first: 1u64, last: 1u64 })
+    assert al_cheap(small, [], many.view_of()) && dg_spots(small.patch ?? DgPatch {}, many.view_of()).get_cloned(0u64) is .Some(rows) && rows.len() == 200_000u64
+    // A long path takes longer to find.
+    let long: RvAnchor = RvAnchor { path: "a".repeat(8_192u64), side: "new", first: 1u64, last: 1u64 }
+    assert !al_cheap(small, [], Vec.filled<RvAnchor>(20_000u64, long).view_of())
     // No honest file of cards has as many as this.
     let card: RkCard = RkCard { id: "A1", kind: "question", text: "", options: Vec.new<RkOption>() }
     assert al_weight(Vec.filled<RkCard>(30_000u64, card.clone()).view_of()) > RK_FILE
@@ -596,6 +604,62 @@ test "a note over the limit says so to a submit, however often" {
     }
 }
 
+/// Closes the review `id`, as the other Mac asks for it.
+priv fn aet_close(id: str) -> str { "{\"cmd\":\"session.overlay.close\",\"target\":\"${WKT_SESSION}\",\"args\":{\"review\":\"${id}\"}}" }
+
+test "a close of a review from another session waits for the last text, and leaves it there when that does not come" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(host) = aet_host() else { assert false; return }
+        defer ts_end(move host)
+        let .Some(here) = aet_here(host) else { assert false; return }
+        defer ts_end(move here)
+        let id: str = aet_open(mut host, mut here, mux, true)
+        let editor: u64 = aet_types(mut host, mut here, "half", mux)
+        // The caller saw another one there.
+        let other: str = "11111111-2222-4333-8444-555555555555"
+        assert ca_line(aet_asks(mut host, aet_close(other), mux, 9u64 * WKT_S)).contains("no such review") && ae_item(host, id) is .Some(_)
+        // Nobody answers. Two who ask at once hear so at the same time.
+        assert aet_asks(mut host, aet_close(id), mux, 10u64 * WKT_S) is .Later
+        host.agent.asking = 8u64
+        assert ca_run(mut host, aet_cmd("review.submit", id), mux, 10u64 * WKT_S) is .Later
+        host.agent.asking = 0u64
+        rwt_turn(mut host, mux, 13u64 * WKT_S)
+        assert host.agent.remote.holds.is_empty() && host.agent.remote.replies.any(|r| r.0 == 8u64 && r.1.contains("did not answer in time"))
+        assert aet_answer(mut host).contains("not closed, the text being typed is not saved") && ae_item(host, id) is .Some(_)
+        // It answers: the review is at home with all of it.
+        aet_turns(mut host, mut here, mux, 15u64 * WKT_S)
+        here.agent.page_said = "{\"id\":${editor},\"text\":\"half and more\"}"
+        assert aet_asks(mut host, aet_close(id), mux, 20u64 * WKT_S) is .Later
+        aet_turns(mut host, mut here, mux, 20u64 * WKT_S)
+        assert aet_answer(mut host).contains("\"ok\":true") && ae_item(host, id) is .None && aet_text(host) == "half and more" && rv_at(host.agent.reviews.open[0u64]).session == WKT_OTHER
+        // It is no more where that caller saw it.
+        assert ca_line(aet_asks(mut host, aet_close(id), mux, 21u64 * WKT_S)).contains("somewhere else")
+    }
+}
+
+test "two submits that wait for a silent Mac are both answered after three seconds" {
+    provide { TsMem } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(host) = aet_host() else { assert false; return }
+        defer ts_end(move host)
+        let .Some(here) = aet_here(host) else { assert false; return }
+        defer ts_end(move here)
+        let id: str = aet_open(mut host, mut here, mux)
+        let _ = aet_types(mut host, mut here, "half", mux)
+        for conn in [8u64, 9u64] {
+            host.agent.asking = conn
+            assert ca_run(mut host, aet_cmd("review.submit", id), mux, 10u64 * WKT_S) is .Later
+        }
+        host.agent.asking = 0u64
+        rwt_turn(mut host, mux, 13u64 * WKT_S)
+        assert host.agent.remote.holds.is_empty() && host.agent.remote.replies.len() == 2u64 && host.agent.remote.replies.all(|r| r.1.contains("did not answer in time"))
+        assert host.agent.remote.away[0u64].web.link.last == .No && host.agent.remote.resumes.is_empty()
+    }
+}
+
 test "a page hears at once that it cannot close the window, and a lead that comes back leaves the page as it was" {
     provide { TsMem } {
         let mux: BtMux = BtMux.None
@@ -631,6 +695,15 @@ test "a Mac that asks and never does what it is told fills no memory of the host
         for n in 1u64..200u64 { ay_asked(mut host, a.id, a.to.offer, a.web.asked + n, "{\"do\":\"leave\"}", mux, (10u64 + n) * WKT_S) }
         assert host.agent.remote.away[0u64].web.link.out.len() <= AE_QUEUE + 1u64 && host.agent.remote.away[0u64].web.asked < a.web.asked + 20u64
         assert rwt_state(host, id) == "waiting"
+        // Nor do questions for its last text, over and over.
+        let _ = rwt_ask(mut host, "review.note", id, ",\"anchor\":{\"lines\":{\"first\":5,\"last\":5}},\"text\":\"n\"", mux, 300u64 * WKT_S)
+        for n in 0u64..100u64 {
+            if host.agent.remote.away.is_empty() || host.agent.remote.away[0u64].state != .Runs { break }
+            ae_last(mut host, 0u64, "why", (310u64 + n) * WKT_S)
+            ae_resume(mut host, 0u64)
+            ae_draw(mut host, 0u64, 0u64, (310u64 + n) * WKT_S)
+        }
+        assert host.agent.remote.away.is_empty() || host.agent.remote.away[0u64].state != .Runs
     }
 }
 
@@ -685,20 +758,19 @@ test "a review of another Mac is closed there, and the command hears what came o
         defer ts_end(move here)
         let id: str = aet_open(mut host, mut here, mux)
         here.agent.jobs.exe = "/usr/bin/true"
+        // One that was changed and changed back is a newer one, though there is nothing to draw.
+        here.agent.remote.views[0u64].web.link.revision += 1u64
+        rwt_turn(mut here, mux, 9u64 * WKT_S)
+        assert here.agent.remote.views[0u64].web.link.seen == here.agent.remote.views[0u64].web.link.revision
         let row: str = here.wins[0u64].model.tree.sessions[0u64].id.clone()
         let line: str = "{\"cmd\":\"session.overlay.close\",\"target\":\"${row}\",\"args\":{}}"
         assert aet_asks(mut here, line, mux, 10u64 * WKT_S) is .Later && here.agent.remote.jobs.len() == 1u64
         let job: u64 = here.agent.remote.jobs[0u64].id
         // Its Mac does it, and answers with the name that the session has there.
-        assert ts_run(mut host, "{\"cmd\":\"session.overlay.close\",\"target\":\"${here.agent.remote.jobs[0u64].session}\",\"args\":{}}", mux).contains("\"ok\":true")
+        assert ts_run(mut host, "{\"cmd\":\"session.overlay.close\",\"target\":\"${here.agent.remote.jobs[0u64].session}\",\"args\":{\"review\":\"${id}\"}}", mux).contains("\"ok\":true")
         assert rwt_state(host, id) == "cancelled by control"
         let _ = ca_run(mut here, mn_request("remote.done", "", [("id", "${job}"), ("state", "ok"), ("text", "{\"ok\":true,\"result\":{\"id\":\"${WKT_SESSION}\"}}")]), mux, 11u64 * WKT_S)
         assert aet_answer(mut here).contains("\"id\":\"${row}\"")
-        // Over a pane it names the side.
-        let s: TrSession = here.wins[0u64].model.tree.sessions[0u64].clone()
-        assert al_side(s, 0u64) == ""
-        s.covers[0u64].base = .Some(s.panes[0u64].pane)
-        assert al_side(s, 0u64) == "left"
         // Without an answer, or with one that is too large.
         assert aet_asks(mut here, line, mux, 12u64 * WKT_S) is .Later
         rm_expire(mut here, mux, 21u64 * WKT_S)
