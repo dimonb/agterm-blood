@@ -1,0 +1,299 @@
+/// Tests of panes whose holder is on its way, with the real worker. The program that is started as the holder does nothing, and the
+/// test listens in its place, or does not.
+namespace bterm
+
+priv const HWT_NAME: str = "0123456789abcdef"
+
+/// `b`, whose pane has a holder's name, is shown for the first time.
+priv fn hwt_show(mut app: BtApp, mux: view BtMux) needs { BtHost } {
+    snt_go(mut app, "b")
+    bt_realize_active(mut app, 1u64, mux, std.sys.Clock.now())
+}
+
+/// How many holders start now.
+priv fn hwt_starting(app: BtApp) -> u64 {
+    let n: u64 = 0u64
+    for h in app.holders.list { if h.at is .Starts { n += 1u64 } }
+    n
+}
+
+/// Turns until `so`, for `ms` at most.
+priv fn hwt_until(mut app: BtApp, mux: view BtMux, ms: u64, so: (BtApp) -> bool) -> bool needs { BtHost, ui.terminal.KittyTransferSys } {
+    let since: u64 = std.sys.Clock.now()
+    while !so(app) {
+        if dm_elapsed_ns(since, std.sys.Clock.now()) > ms * 1_000_000u64 { return false }
+        rlt_turn(mut app, mux)
+    }
+    true
+}
+
+/// The frames of a connection that is dropped by the app, but for the sizes.
+priv fn hwt_all(mut w: HdWire) -> Vec<(u8, str)> needs { std.os.Libc, std.sys.Clock } {
+    let _ = ts_until(3_000u64) { let _ = hd_recv(mut w); w.gone }
+    let out: Vec<(u8, str)> = Vec.new<(u8, str)>()
+    while hd_frame(w.rx.view_of(), w.rx_off) is .Some(f) {
+        if f.kind == 0u8 { break }
+        if f.kind != HD_SIZE { out.push((f.kind, if f.kind == HD_HELLO { "" } else { std.text.from_utf8_lossy(w.rx.view_of()[f.start..f.end]) })) }
+        hd_take(mut w, f.end)
+    }
+    out
+}
+
+priv fn hwt_close(mut app: BtApp, mux: view BtMux, undoable: bool) needs { BtHost } {
+    assert ca_line(ca_run(mut app, "{\"cmd\":\"session.close\",\"target\":\"b\",\"args\":{\"undoable\":${undoable}}}", mux, std.sys.Clock.now())).contains("\"ok\":true")
+    bt_sync_tree(mut app, mux, std.sys.Clock.now())
+    bt_reap_kept(mut app, std.sys.Clock.now())
+}
+
+/// The pane is there before its holder, and what is typed for it arrives once, in order, behind a hello with its size of then.
+priv fn hwt_typed(mut app: BtApp, mux: view BtMux, dir: str, moves: bool) needs { BtHost, ui.terminal.KittyTransferSys } {
+    hwt_show(mut app, mux)
+    let p: view BtPaneEntry = app.wins[0u64].model.panes[mtt_pane(app)]
+    assert p.running && p.held && p.have == .All && p.holder == 0u64 && app.agent.kept == [HWT_NAME.clone()] && app.holders.list.len() == 1u64
+    let mux_id: u64 = p.mux_id
+    // Nothing on the way changes on a look alone.
+    assert !hw_step(mut app, mux, std.sys.Clock.now() + 1_000_000_000u64) && hw_due_ms(app, std.sys.Clock.now()) is .Some(_)
+    assert ts_do(mut app, "session.type", "b", "\"text\":\"one\\n\"", mux).contains("\"ok\":true") && ts_do(mut app, "session.text", "b", "", mux).contains("\"ok\":true")
+    for text in ["\x1b[200~two\x1b[201~", "three"] { bt_send_pty_bytes(mux_id, rlt_bytes(text), mux) }
+    let cols: u64 = app.wins[0u64].model.panes[mtt_pane(app)].state.term.cols() - 10u64
+    ts_columns(mut app, "b", cols, mux, std.sys.Clock.now())
+    for _ in 0..20u64 { rlt_turn(mut app, mux) }
+    if moves {
+        // The pane's place in the window, in the list and in its tab changes, and a second pane takes the front.
+        assert ts_do(mut app, "session.move", "b", "\"to\":\"top\"", mux).contains("\"ok\":true")
+        assert ts_do(mut app, "session.split", "b", "\"command\":\"/bin/cat\"", mux).contains("\"ok\":true") && ts_do(mut app, "session.swap", "b", "", mux).contains("\"ok\":true")
+        assert app.holders.list.len() == 2u64 && bt_mux_at(app, mux_id) is .Some(_)
+    }
+    let .Some(h) = rlt_listen(dir) else { assert false; return }
+    let .Some(w) = rlt_accept(mut app, mux, h, 2_000u64) else { assert false; return }
+    let heard: Vec<(u8, Vec<u8>)> = rlt_heard(mut w, 4u64)
+    heard.retain(|f| f.0 != HD_SIZE)
+    while heard.len() < 4u64 { let more: Vec<(u8, Vec<u8>)> = rlt_heard(mut w, 1u64); if more.is_empty() { break }; for f in more { if f.0 != HD_SIZE { heard.push((f.0, f.1.clone())) } } }
+    assert heard.len() == 4u64 && heard[0u64].0 == HD_HELLO && hd_parse_wish(heard[0u64].1.view_of()) == (HD_CLAIMS, HWT_NAME.clone()) && hd_parse_how(heard[0u64].1.view_of()) == 0u8
+    assert moves || (hd_parse_size(heard[0u64].1.view_of()) is .Some((size, _)) && size.cols == cols)
+    for (k, text) in [(1u64, "one\r"), (2u64, "\x1b[200~two\x1b[201~"), (3u64, "three")] { assert heard[k].0 == HD_INPUT && std.bytes.eq(heard[k].1.view_of(), std.bytes.of_str(text)) }
+    assert hw_find(app, HWT_NAME) is .None && bt_mux_at(app, mux_id) is .Some((wi, pi)) && app.wins[wi].model.panes[pi].running
+    if std.os.target_os() == 1u8 { assert bt_mux_at(app, mux_id) is .Some((wi, pi)) && app.wins[wi].model.panes[pi].holder != 0u64 }
+    // It is one connection, and what comes over it shows.
+    hd_send_output(mut w, std.bytes.of_str("hello"))
+    hd_flush(mut w)
+    assert hwt_until(mut app, mux, 2_000u64, |a| match bt_mux_at(a, mux_id) { .Some((wi, pi)) => hd_plain(a.wins[wi].model.panes[pi].state.term, 0u64, .None) == "hello", .None => false })
+    if ts_caller(h) is .Some(x) { ts_drop(move x); assert false }
+    assert ctt_broken(app) == ""
+    ts_drop(move w)
+    std.os.close_quiet(move h)
+}
+
+/// Closed for good, the holder ends as soon as it listens. While the close can be undone the shell starts and gets what was typed,
+/// with the pane there again or not.
+priv fn hwt_closed(mut app: BtApp, mux: view BtMux, dir: str, way: str) needs { BtHost, ui.terminal.KittyTransferSys } {
+    hwt_show(mut app, mux)
+    let mux_id: u64 = app.wins[0u64].model.panes[mtt_pane(app)].mux_id
+    bt_send_pty_bytes(mux_id, rlt_bytes("typed"), mux)
+    hwt_close(mut app, mux, way != "final" && way != "anew")
+    for _ in 0..10u64 { rlt_turn(mut app, mux) }
+    assert app.holders.list.len() == 1u64 && app.agent.kept.is_empty() == (way == "final" || way == "anew")
+    if way == "undone" {
+        assert ts_do(mut app, "session.undo", "b", "", mux).contains("\"ok\":true")
+        assert bt_mux_at(app, mux_id) is .Some(_) && app.holders.list.len() == 1u64
+    }
+    if way == "anew" {
+        assert ca_line(ca_run(mut app, "{\"cmd\":\"recent.open\",\"target\":\"b\"}", mux, std.sys.Clock.now())).contains("\"ok\":true") && bt_mux_at(app, mux_id) is .None
+        bt_send_pty_bytes(app.wins[0u64].model.panes[mtt_pane(app)].mux_id, rlt_bytes("new"), mux)
+    }
+    let .Some(h) = rlt_listen(dir) else { assert false; return }
+    let .Some(w) = rlt_accept(mut app, mux, h, 3_000u64) else { assert false; return }
+    match way {
+        "undone" => {
+            let heard: Vec<(u8, Vec<u8>)> = rlt_heard(mut w, 2u64)
+            if !heard.any(|f| f.0 == HD_INPUT) { for f in rlt_heard(mut w, 1u64) { heard.push((f.0, f.1.clone())) } }
+            assert heard[0u64].0 == HD_HELLO && heard.any(|f| f.0 == HD_INPUT && std.bytes.eq(f.1.view_of(), std.bytes.of_str("typed")))
+            assert app.holders.list.is_empty() && app.wins[0u64].model.panes[mtt_pane(app)].running
+        }
+        "gone" => assert hwt_all(mut w) == [(HD_HELLO, ""), (HD_INPUT, "typed")] && app.holders.list.is_empty() && app.agent.kept.contains(HWT_NAME),
+        "final" => {
+            assert hwt_all(mut w) == [(HD_KILL, "\0")] && !app.holders.list.is_empty()
+            dm_unlink(kp_socket(dir, HWT_NAME))
+            assert hwt_until(mut app, mux, 2_000u64, |a| a.holders.list.is_empty())
+        }
+        _ => {
+            // The pane opened since waits for another one, and has nothing of what was typed before.
+            assert hwt_all(mut w) == [(HD_KILL, "\x01")] && hwt_starting(app) == 0u64
+            dm_unlink(kp_socket(dir, HWT_NAME))
+            std.os.close_quiet(move h)
+            assert hwt_until(mut app, mux, 3_000u64, |a| hwt_starting(a) == 1u64)
+            let .Some(next) = rlt_listen(dir) else { assert false; return }
+            let .Some(second) = rlt_accept(mut app, mux, next, 2_000u64) else { assert false; return }
+            let heard: Vec<(u8, Vec<u8>)> = rlt_heard(mut second, 2u64)
+            if !heard.any(|f| f.0 == HD_INPUT) { for f in rlt_heard(mut second, 1u64) { heard.push((f.0, f.1.clone())) } }
+            assert heard[0u64].0 == HD_HELLO && heard.any(|f| f.0 == HD_INPUT && std.bytes.eq(f.1.view_of(), std.bytes.of_str("new")))
+            ts_drop(move w)
+            ts_drop(move second)
+            std.os.close_quiet(move next)
+            return
+        }
+    }
+    if ts_caller(h) is .Some(x) { ts_drop(move x); assert false }
+    ts_drop(move w)
+    std.os.close_quiet(move h)
+}
+
+/// Without its holder the pane runs a program of its own, which gets what was typed. A holder that comes up later ends.
+priv fn hwt_alone(mut app: BtApp, mux: view BtMux, dir: str) needs { BtHost, ui.terminal.KittyTransferSys } {
+    let .Some((si, _)) = bt_find_pane_session(app.wins[0u64].model, app.wins[0u64].model.ws.tabs[1u64].focused) else { assert false; return }
+    app.wins[0u64].model.tree.sessions[si].panes[0u64].again.made = "/bin/sh"
+    app.wins[0u64].model.tree.sessions[si].panes[0u64].cwd = dir.clone()
+    app.agent.restore_launch = "live"
+    app.agent.restore_mode = "live"
+    let since: u64 = std.sys.Clock.now()
+    hwt_show(mut app, mux)
+    let mux_id: u64 = app.wins[0u64].model.panes[mtt_pane(app)].mux_id
+    for text in ["echo a >> '${dir}/out'\r", "echo b >> '${dir}/out'\r"] { bt_send_pty_bytes(mux_id, rlt_bytes(text), mux) }
+    assert hwt_until(mut app, mux, 20_000u64, |a| !a.wins[0u64].model.panes[mtt_pane(a)].held) && dm_elapsed_ns(since, std.sys.Clock.now()) >= KP_START_NS
+    assert ts_until(20_000u64) { rlt_turn(mut app, mux); srt_read("${dir}/out") == "a\nb\n" }
+    let p: view BtPaneEntry = app.wins[0u64].model.panes[mtt_pane(app)]
+    assert p.running && p.mux_id == mux_id && p.holder == 0u64 && app.agent.kept.is_empty()
+    let .Some(h) = rlt_listen(dir) else { assert false; return }
+    let .Some(w) = rlt_accept(mut app, mux, h, 3_000u64) else { assert false; return }
+    assert hwt_all(mut w) == [(HD_KILL, "\0")]
+    dm_unlink(kp_socket(dir, HWT_NAME))
+    assert hwt_until(mut app, mux, 3_000u64, |a| a.holders.list.is_empty()) && app.wins[0u64].model.panes[mtt_pane(app)].running
+    ts_drop(move w)
+    std.os.close_quiet(move h)
+    let pi: u64 = mtt_pane(app)
+    bt_drop_terminal(mut app, 0u64, pi, mux)
+}
+
+/// A holder that has to end first gets its time, and nothing starts or connects before that.
+priv fn hwt_after(mut app: BtApp, mux: view BtMux, dir: str) needs { BtHost, ui.terminal.KittyTransferSys } {
+    let .Some(old) = rlt_listen(dir) else { assert false; return }
+    hw_end(mut app, HWT_NAME, mux, std.sys.Clock.now())
+    assert ts_ended(old, 2_000u64) == .Some(1u8)
+    // The background does not take it for a shell that lives.
+    assert !mt_dial(mut app, "0123456789abcdef-b", std.sys.Clock.now()) && app.meeting.is_empty()
+    hwt_show(mut app, mux)
+    bt_send_pty_bytes(app.wins[0u64].model.panes[mtt_pane(app)].mux_id, rlt_bytes("typed"), mux)
+    for _ in 0..200u64 { rlt_turn(mut app, mux) }
+    if ts_caller(old) is .Some(x) { ts_drop(move x); assert false }
+    assert hwt_starting(app) == 0u64 && app.holders.list.len() == 1u64 && app.wins[0u64].model.panes[mtt_pane(app)].running
+    dm_unlink(kp_socket(dir, HWT_NAME))
+    std.os.close_quiet(move old)
+    assert hwt_until(mut app, mux, 3_000u64, |a| hwt_starting(a) == 1u64)
+    let .Some(h) = rlt_listen(dir) else { assert false; return }
+    let .Some(w) = rlt_accept(mut app, mux, h, 2_000u64) else { assert false; return }
+    let heard: Vec<(u8, Vec<u8>)> = rlt_heard(mut w, 2u64)
+    if !heard.any(|f| f.0 == HD_INPUT) { for f in rlt_heard(mut w, 1u64) { heard.push((f.0, f.1.clone())) } }
+    assert heard[0u64].0 == HD_HELLO && heard.any(|f| f.0 == HD_INPUT)
+    ts_drop(move w)
+    std.os.close_quiet(move h)
+}
+
+/// A script's many sessions start a few holders at a time, and the listing for another Mac waits for them.
+priv fn hwt_many(mut app: BtApp, mux: view BtMux, dir: str) needs { BtHost, ui.terminal.KittyTransferSys } {
+    for _ in 0..HW_AT_ONCE + 2u64 { assert ca_line(ca_run(mut app, "{\"cmd\":\"session.new\",\"args\":{\"noSelect\":true}}", mux, std.sys.Clock.now())).contains("\"ok\":true") }
+    assert app.holders.list.len() == HW_AT_ONCE + 2u64
+    for _ in 0..10u64 { rlt_turn(mut app, mux) }
+    assert hwt_starting(app) == HW_AT_ONCE
+    app.agent.asking = 7u64
+    assert ca_run(mut app, "{\"cmd\":\"zmx.tree\"}", mux, std.sys.Clock.now()) is .Later
+    app.agent.asking = 0u64
+    let first: str = app.holders.list[0u64].name.clone()
+    let h: std.os.Fd = match try ts_holder(dir, first) { .Ok(l) => move l, .Err(_) => { assert false; return } }
+    let .Some(w) = rlt_accept(mut app, mux, h, 1_500u64) else { assert false; return }
+    rlt_turn(mut app, mux)
+    assert hwt_starting(app) == HW_AT_ONCE && app.holders.list.len() == HW_AT_ONCE + 1u64 && hw_find(app, first) is .None && app.agent.remote.replies.is_empty()
+    // None of the rest comes up: each pane has a program of its own then, and the listing goes out.
+    assert hwt_until(mut app, mux, 15_000u64, |a| !a.agent.remote.replies.is_empty())
+    assert app.agent.remote.replies[0u64].0 == 7u64 && app.agent.remote.replies[0u64].1.contains("\"ok\":true") && !app.holders.list.any(hw_starts)
+    ts_drop(move w)
+    std.os.close_quiet(move h)
+    while app.wins[0u64].model.panes.len() > 1u64 { bt_drop_terminal(mut app, 0u64, 1u64, mux) }
+}
+
+/// Plays one story in an app with a folder and a worker of its own.
+priv fn hwt_play(story: str) needs { BtHost, ui.terminal.KittyTransferSys, DmHostPostSys, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir: str = ts_short_dir()?
+    defer { let _ = ts_gone(dir) }
+    std.sys.Fs.make_dir_all(kp_dir(dir))?
+    let .Some(app) = mtt_app(dir) else { assert false; return }
+    defer bt_consume_app(move app)
+    app.agent.holder = "/usr/bin/true"
+    app.is_demo = false
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let waker: std.sys.Waker = poller.waker(bt_MUX_WAKER_TOKEN)?
+    defer std.sys.Waker.release(move waker)
+    let shared: BtMuxHub = bt_hub_new(bt_wait_new(move poller))
+    let parent_tid: u64 = std.perf.thread_id()
+    scope {
+        let worker = fork { bt_mux_worker_main(parent_tid, bt_hub_share(shared)) }
+        assert !bt_mux_no_thread(shared)
+        let mux: BtMux = BtMux.Active { shared: bt_hub_share(shared), waker: waker.share() }
+        match story {
+            "typed" | "moved" => hwt_typed(mut app, mux, dir, story == "moved"),
+            "alone" => hwt_alone(mut app, mux, dir),
+            "after" => hwt_after(mut app, mux, dir),
+            "many" => hwt_many(mut app, mux, dir),
+            _ => hwt_closed(mut app, mux, dir, story),
+        }
+        bt_mux_release(move mux)
+        bt_mux_signal_shutdown(shared, waker)
+        std.tasks.Task.join_ok(move worker)
+    }
+    bt_hub_release(move shared)
+}
+
+test "a pane is there before its holder, and what is typed goes to it once, in order, at the size of then" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("typed")? } }
+}
+
+test "a pane that is moved and swapped before its holder is there keeps it, and its neighbour does not take it" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("moved")? } }
+}
+
+test "a session that comes back before its holder is there takes what was typed over" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("undone")? } }
+}
+
+test "a session that can still come back has its shell started, and what was typed reaches it" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("gone")? } }
+}
+
+test "a session closed for good before its holder is there leaves none" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("final")? } }
+}
+
+test "a session closed for good and opened again gets a new shell, and nothing that was typed for the old one" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("anew")? } }
+}
+
+test "a pane whose holder does not start runs a program of its own, which gets what was typed" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("alone")? } }
+}
+
+test "a holder starts when the one before it is gone, and not before" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("after")? } }
+}
+
+test "of many panes a few start at a time, and the listing for another Mac waits for them" {
+    provide { TsReal } { provide { DmHostPostSys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } { hwt_play("many")? } }
+}
+
+test "who waits for a holder waits for its program too, but not for one that ended or that never came" {
+    provide { TsReal } {
+        let .Some(app) = ctt_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        // This process runs no program as its first child, and one with its number that began at another time is gone.
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let h: std.os.Fd = ts_holder(dir)?
+        let .Some(fd) = kp_connect(kp_socket(dir, HWT_NAME)) else { assert false; return }
+        let me: KpHolder = kp_holder(fd.borrow().raw_fd())
+        std.os.close_quiet(move fd)
+        std.os.close_quiet(move h)
+        let now_ns: u64 = std.sys.Clock.now()
+        app.holders.begins = [(KpHolder { pid: me.pid, born: me.born + 1u64 }, now_ns), (KpHolder { pid: me.pid, born: 0u64 }, now_ns)]
+        assert !hw_begins(mut app, now_ns) && app.holders.begins.is_empty()
+        app.holders.begins = [(me, now_ns)]
+        assert hw_begins(mut app, now_ns) == (std.os.target() is .MacOs) && !hw_begins(mut app, now_ns + KP_START_NS)
+    }
+}
