@@ -2085,13 +2085,16 @@ def a_review_of_a_folder_goes_from_file_to_file(open):
              {"kind": "question", "text": "Why ninety?", "path": "sub/c.txt", "lines": "90"}, {"kind": "remark", "text": "All of b", "path": "b.md", "lines": None}]
     p = open(FILES, page=Folder, cards=cards)
     same("the file of the first card", (p.file(), p.js(MARKED), p.text(".agv-card .agv-text")), ("a one", "A1", ["Why two?"]))
+    wrapped = "document.body.classList.contains('wrap')"
+    same("its lines wrap from the start", p.js(wrapped), True)
     p.later(1000)  # no key counts in the first half second
     # The tree has folders where their names put them.
     p.key("u")
-    same("the next question is in another file", (p.file(), p.js(MARKED)), ("c 1", "A2"))
+    same("the next question is in another file", (p.file(), p.js(MARKED), p.js(wrapped)), ("c 1", "A2", True))
     p.spot(".agv-cur")
     p.key("u")
     same("and around", (p.file(), p.js(MARKED)), ("a one", "A1"))
+    p.key("w")
     p.click(line(3))
     p.type("three")
     p.key("Meta+Enter")
@@ -2102,7 +2105,7 @@ def a_review_of_a_folder_goes_from_file_to_file(open):
     p.key("Meta+Enter")
     same("the notes", p.notes(), [("a.txt", 3, "three"), ("b.md", 0, "the whole")])
     p.key("n")
-    same("the next note", (p.file(), p.js(MARKED)), ("a one", "3:a.txt"))
+    same("the next note", (p.file(), p.js(MARKED), p.js(wrapped)), ("a one", "3:a.txt", False))
     p.key("p")
     same("and back", p.file(), "B")
     p.click("button[title^='Your notes']")
