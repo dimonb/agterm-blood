@@ -337,7 +337,7 @@ Settings ▸ Appearance, or `config.toml`:
 | `background_blur` | `0` to `100` | Shows the desktop blurred this much, in place of the glass. It needs a `background_opacity` below `1.0` or `glass`, and has no effect in full screen |
 | `ignore_reduce_transparency` | `false`, `true` | While System Settings ▸ Accessibility ▸ Display has "Reduce transparency" on, windows are opaque, whatever the three settings above say. With `true` they stay as set, save that macOS then has no glass: the bare desktop shows in its place, and `background_blur` softens it |
 | `sidebar_tint` | `0` to `10` | `5` is the usual shade, a little off the terminal. Below it the sidebar is lighter than the terminal, above it darker |
-| `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not |
+| `sidebar_font_size` | `9` to `20` | Points. The rows grow with it, the icons do not. The tree of a [Files page](#files) and the list of files in a review of a diff have this size too, that list at a page zoom of 100% |
 | `interface_font_size` | `9` to `20` | The same for palettes, pickers, the ⌃Tab switcher and the lists of the title bar, whose panels grow too |
 | `unfocused_split_opacity` | `0.1` to `1.0` | "Inactive pane and backdrop opacity": how much is left of the panes of a split beside the one in focus, and of the whole session behind a floating overlay |
 
@@ -975,6 +975,11 @@ a web address gets no such bridge. A page may not send what is for the user's ow
 helpers or for another Mac: its row in `src/commands.blood` says so. Links leaving the page open in the browser after a question, which only a press
 of the user brings up, not a script. A page gets the keyboard from a click or from the app, never by asking for it.
 
+Every page has the colors around it as CSS variables, a web address too: `--agterm-background`, which is that of the page when
+it was opened with one, `--agterm-foreground`, `--agterm-color-0` to `--agterm-color-15`, and `--agterm-sidebar-background`, the
+sidebar as an opaque window shows it, with its tint. A page that styles nothing has the first two as its look. After another
+theme or tint a review has the new colors at once, and any other page at its next load: none loads again for it.
+
 An HTML file opened with `--js` can offer functions to scripts, so that a page on screen changes without a reload:
 
     <script type="module">
@@ -1208,7 +1213,7 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 | Space, a click | pick the choice or take it back; elsewhere Space goes by a screen |
 | Return, a click on a card | reply in words |
 | `u`, `i` | the next question without an answer; the list of questions and remarks, the open ones first, where a pick opens the reply |
-| ⌘Return, `q` | submit; in the note or reply being written ⌘Return saves it |
+| ⌘Return, ⌃Return, `q` | submit; ⌘Return and ⌃Return save the note or reply being written first, and the review stays open |
 | `L` | over another session: answer later, back in the review's own one |
 | Esc, `Q`, ⌘W | cancel the review; in the note or reply being written Esc takes back what was typed since it opened, and on a card it goes back to its line first |
 
@@ -1270,7 +1275,7 @@ without the review, which `tree` gives meanwhile as `reportedStatus` and `report
 blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
-note or reply that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
+note or reply that is open, and with `--submit` it saves that one, as ⌘Return does, and the review stays open. `tree` lists the open reviews of a session as
 `reviews`; the events are `review.opened`, `review.changed`, `review.later` and `review.ended`.
 
 ## Another session in a panel

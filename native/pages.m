@@ -361,6 +361,8 @@ static void set_arrow(NSView *shell) {
 @property uint64_t load;
 @property uint64_t flags;
 @property(strong) AgbBox *box;
+/// The ground and the ink that the next document brings, nil once it has.
+@property(strong) NSArray<NSColor *> *look;
 @property(strong) NSView *strip;
 @property(strong) NSTextField *label, *source;
 @property(strong) NSButton *back, *forward;
@@ -429,6 +431,8 @@ static uint64_t host_kind(NSURL *url) {
     NSData *host = [url.host.lowercaseString dataUsingEncoding:NSUTF8StringEncoding];
     return agb_host_kind(host.bytes, host.length);
 }
+
+static void show_branch(AgbPage *p);
 
 @implementation AgbPage
 /// Tells the app how the load `number` ended: with `why` it failed.
@@ -499,7 +503,21 @@ static uint64_t host_kind(NSURL *url) {
     self.own = !(n && objc_getAssociatedObject(n, kNote));
     if ((self.flags & NV_AWAY) && (self.flags & NV_BRIDGE)) emit(self, @"left", nil);
     self.shown = w.URL;
+    [self wearLook];
     [self report];
+}
+
+/// Gives the strip and the ground the colors that came with the last look.
+- (void)wearLook {
+    NSColor *ground = self.look.firstObject, *ink = self.look.lastObject, *quiet = [ink colorWithAlphaComponent:0.55];
+    if (!ground) return;
+    self.look = nil;
+    self.box.layer.backgroundColor = ground.CGColor;
+    self.web.underPageBackgroundColor = ground;
+    self.label.textColor = ink;
+    self.source.textColor = self.compared.textColor = self.alone.textColor = quiet;
+    if (self.box.window) self.strip.appearance = [NSAppearance appearanceNamed:self.box.window.effectiveAppearance.name];
+    if (self.branch) show_branch(self);
 }
 
 - (BOOL)allows:(NSURL *)url {
@@ -731,6 +749,13 @@ static void add_script(WKUserContentController *ucc, NSString *source, WKContent
     [ucc addUserScript:[[WKUserScript alloc] initWithSource:source injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:world]];
 }
 
+/// The look of the documents of a page, first of its scripts. The app's scripts there find the sheet as `agtermStyle`.
+static NSString *style_script(NSString *css) {
+    NSData *quoted = [NSJSONSerialization dataWithJSONObject:@[ css ] options:0 error:nil];
+    return [NSString stringWithFormat:@"{const s=globalThis.agtermStyle=document.createElement('style');s.textContent=%@[0];"
+        "(document.head||document.documentElement).prepend(s)}", [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding]];
+}
+
 /// `file` is the one the page was opened with, none for a web address or one of another Mac. `script` is there in every
 /// document of a page with `NV_VIEWER`, before its own text, in the world where `agb_page_run` and `agb_page_send` call it.
 uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t ident, uint64_t flags,
@@ -753,11 +778,8 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         // A file that names no encoding is UTF-8, as it is when shown without a folder grant.
         @try { [cfg.preferences setValue:@"UTF-8" forKey:@"defaultTextEncodingName"]; } @catch (NSException *e) { }
         WKUserContentController *ucc = cfg.userContentController;
-        NSData *quoted = [NSJSONSerialization dataWithJSONObject:@[ str(css, css_len) ] options:0 error:nil];
-        NSString *style = [NSString stringWithFormat:@"{const s=document.createElement('style');s.textContent=%@[0];"
-            "(document.head||document.documentElement).prepend(s)}", [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding]];
         WKContentWorld *own = own_world(), *theirs = WKContentWorld.pageWorld;
-        add_script(ucc, style, own);
+        add_script(ucc, style_script(str(css, css_len)), own);
         agb_insert_track(ucc);
         if (flags & NV_VIEWER) {
             [ucc addScriptMessageHandlerWithReply:p contentWorld:own name:@"agterm"];
@@ -860,6 +882,22 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         g_pages[@(ident)] = p;
     }
     return 1;
+}
+
+/// Another look for the next loads of a page, as it was opened with one. The strip changes with the document, and with `now` at once.
+void agb_page_dress(uint64_t ident, uint64_t now, const uint8_t *css, size_t css_len, const uint8_t *bg, size_t bg_len,
+                    const uint8_t *fg, size_t fg_len) {
+    AGB_POOL;
+    AgbPage *p = g_pages[@(ident)];
+    if (!p) return;
+    WKUserContentController *ucc = p.web.configuration.userContentController;
+    // WebKit's list is emptied with the scripts, and a `copy` of it is the same list.
+    NSArray<WKUserScript *> *scripts = [NSArray arrayWithArray:ucc.userScripts];
+    [ucc removeAllUserScripts];
+    add_script(ucc, style_script(str(css, css_len)), own_world());
+    for (NSUInteger i = 1; i < scripts.count; i++) [ucc addUserScript:scripts[i]];
+    p.look = @[ agb_color(str(bg, bg_len), NSColor.windowBackgroundColor), agb_color(str(fg, fg_len), NSColor.labelColor) ];
+    if (now) [p wearLook];
 }
 
 /// The page's strip: its title, where it comes from, dimmed, and that in full for the tooltip.
