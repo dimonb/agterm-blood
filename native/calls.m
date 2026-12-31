@@ -12,8 +12,7 @@
 
 /// The `expose` and `emit` of a page and the function that calls what it offers, as agterm has them. The token of a registration keeps a late
 /// call from a handler that took the place of the one it was for. `encode` bounds an answer and refuses what JSON cannot
-/// carry, other than undefined. `emit` holds back a page that sends too much by mistake, so that this costs nobody but the page; the
-/// app counts for itself. The page can change what these scripts stand on, so nothing they send is trusted here.
+/// carry, other than undefined. The page can change what these scripts stand on, so nothing they send is trusted here.
 static NSString *const kMembers = @"(()=>{"
     "const handler=webkit.messageHandlers.agtermCalls,methods=new Map(),groups=new Map(),waiting=new Map(),MOST=%llu;"
     "const oversized=new Error(`the answer is larger than ${MOST} bytes`);"
@@ -65,6 +64,10 @@ static NSString *const kMembers = @"(()=>{"
     "if(waiting.size>=%llu)return{code:'busy',error:'the page has %llu calls unfinished'};"
     "const answer=invoke(token,method,params),done=()=>waiting.delete(answer);"
     "waiting.set(answer,now+wait);answer.then(done,done);return answer}});"
+    "%@return{expose,emit}})()";
+
+/// `emit` holds back a page that sends too much by mistake, so that this costs nobody but the page; the app counts for itself.
+static NSString *const kEmit = @""
     "const tooLarge=new Error('emit: the event name and data are larger than %llu bytes'),tooMany=new Error('emit: the page sends too many events, more than %llu in a second');"
     "let room=%llu,since=performance.now();"
     "const emit=async(event,data)=>{"
@@ -75,21 +78,26 @@ static NSString *const kMembers = @"(()=>{"
     "if(body.data.length>%llu)throw tooLarge}"
     "const now=performance.now();room=Math.min(%llu,room+(now-since)*%llu/1000);since=now;"
     "if(room<1)throw tooMany;room-=1;"
-    "await handler.postMessage(body)};"
-    "return{expose,emit}})()";
+    "await handler.postMessage(body)};";
+
+/// Of a page that another Mac shows: what it offers is for nobody there, but its script goes on as at home.
+static NSString *const kAway = @"(()=>{const handler=webkit.messageHandlers.agtermCalls,expose=async()=>async()=>{};%@return{expose,emit}})()";
 
 /// The most characters of an error of a page, and of the token of a registration.
 static const NSUInteger kMostError = 1000, kMostToken = 64;
 
 BOOL agb_calls_taken(uint64_t flags) {
-    return (flags & NV_SCRIPT) && (flags & NV_BRIDGE) && !(flags & (NV_PANEL | NV_VIEWER | NV_AWAY));
+    return agb_calls_heard(flags) && !(flags & NV_AWAY);
 }
 
+BOOL agb_calls_heard(uint64_t flags) { return (flags & NV_SCRIPT) && (flags & NV_BRIDGE) && !(flags & (NV_PANEL | NV_VIEWER)); }
+
 NSString *agb_calls_script(uint64_t flags) {
-    // The script of a page of another Mac goes on there as at home, and what it offers is for nobody.
-    if (!agb_calls_taken(flags)) return (flags & NV_AWAY) ? @"{expose:async()=>async()=>{}}" : @"{}";
-    return [NSString stringWithFormat:kMembers, (uint64_t)NV_MOST_ANSWER, (uint64_t)NV_MOST_CALLS, (uint64_t)NV_MOST_CALLS, (uint64_t)NV_MOST_EVENT,
-                                      (uint64_t)NV_EVENT_RATE, (uint64_t)NV_EVENT_BUNCH, (uint64_t)NV_MOST_EVENT, (uint64_t)NV_EVENT_BUNCH, (uint64_t)NV_EVENT_RATE];
+    if (!agb_calls_heard(flags)) return @"{}";
+    NSString *emit = [NSString stringWithFormat:kEmit, (uint64_t)NV_MOST_EVENT, (uint64_t)NV_EVENT_RATE, (uint64_t)NV_EVENT_BUNCH, (uint64_t)NV_MOST_EVENT,
+                                                (uint64_t)NV_EVENT_BUNCH, (uint64_t)NV_EVENT_RATE];
+    if (flags & NV_AWAY) return [NSString stringWithFormat:kAway, emit];
+    return [NSString stringWithFormat:kMembers, (uint64_t)NV_MOST_ANSWER, (uint64_t)NV_MOST_CALLS, (uint64_t)NV_MOST_CALLS, emit];
 }
 
 NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why) {

@@ -666,7 +666,7 @@ static void show_branch(AgbPage *p);
     emit(self, @"offers", offer);
 }
 
-/// An event of `agterm.emit`. The app answers once it is recorded.
+/// An event of `agterm.emit`. The app answers once it is recorded, here or on the Mac that the page is from.
 - (void)emits:(WKScriptMessage *)m reply:(void (^)(id, NSString *))reply {
     // A second's more than the page's own script lets through, whose clock is another one.
     CFTimeInterval now = CACurrentMediaTime();
@@ -679,7 +679,8 @@ static void show_branch(AgbPage *p);
         return;
     }
     self.room -= 1;
-    if (!self.fresh) return reply(nil, @"the page closed or loaded another document");
+    // Of a page of another Mac only the document that the app itself loaded, as for its requests.
+    if (!self.fresh || ((self.flags & NV_AWAY) && !self.given)) return reply(nil, @"the page closed or loaded another document");
     NSString *why;
     NSMutableDictionary *event = [agb_calls_emit(m, &why) mutableCopy];
     if (!event) return reply(nil, why);
@@ -695,7 +696,9 @@ static void show_branch(AgbPage *p);
     if ([m.name isEqual:@"agtermCalls"]) {
         // Before anything is counted, or a site in a frame could use up what the page may send.
         if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
-        return agb_calls_emits(m) ? [self emits:m reply:reply] : [self offers:m reply:reply];
+        if (agb_calls_emits(m)) return [self emits:m reply:reply];
+        // What a page of another Mac offers nobody can call.
+        return agb_calls_taken(self.flags) ? [self offers:m reply:reply] : reply(nil, @"invalid registration");
     }
     if ([m.name isEqual:@"agtermFiles"]) {
         if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
@@ -828,7 +831,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
             add_script(ucc, kTagScript, own);
             if (flags & NV_SCRIPT) {
                 [ucc addScriptMessageHandlerWithReply:p contentWorld:theirs name:@"agterm"];
-                if (agb_calls_taken(flags)) [ucc addScriptMessageHandlerWithReply:p contentWorld:theirs name:@"agtermCalls"];
+                if (agb_calls_heard(flags)) [ucc addScriptMessageHandlerWithReply:p contentWorld:theirs name:@"agtermCalls"];
                 add_script(ucc, [NSString stringWithFormat:kRequestScript, agb_calls_script(flags)], theirs);
             }
         }
@@ -1266,8 +1269,9 @@ void agb_reply(uint64_t rid, const uint8_t *line, size_t line_len) {
     if (!reply) return;
     [g_replies removeObjectForKey:@(rid)];
     NSDictionary *r = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:line_len] options:0 error:nil];
-    if (![r isKindOfClass:NSDictionary.class]) return reply(nil, @"invalid reply");
-    if (![r[@"ok"] boolValue]) return reply(nil, r[@"error"] ?: @"refused");
+    // It can be another Mac's, which may write anything.
+    if (![r isKindOfClass:NSDictionary.class] || ![r[@"ok"] isKindOfClass:NSNumber.class]) return reply(nil, @"invalid reply");
+    if (![r[@"ok"] boolValue]) return reply(nil, [r[@"error"] isKindOfClass:NSString.class] ? r[@"error"] : @"refused");
     reply(r[@"result"] ?: @{}, nil);
 }
 

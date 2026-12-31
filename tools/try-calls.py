@@ -121,13 +121,13 @@ NO_PAGE = "550e8400-e29b-41d4-a716-446655440000"
 
 
 class App:
-    def __init__(self, exe, ctl, home):
+    def __init__(self, exe, ctl, home, more={}):
         self.ctl, self.home = ctl, home
         os.makedirs(home + "/state", 0o700)
         open(home + "/config.toml", "w").close()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGTERM_", "BLOOD_", "XDG_"))}
         self.env.update(HOME=home, SHELL="/bin/sh")
-        env = dict(self.env, AGTERM_BLOOD_STATE_DIR=home + "/state", AGTERM_BLOOD_HIDDEN="1", AGTERM_BLOOD_HOLD="0")
+        env = dict(self.env, AGTERM_BLOOD_STATE_DIR=home + "/state", AGTERM_BLOOD_HIDDEN="1", **{"AGTERM_BLOOD_HOLD": "0", **more})
         self.log = open(home + "/log", "w+")
         self.process = subprocess.Popen([exe, "--config", home + "/config.toml"], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
 
@@ -158,8 +158,8 @@ class App:
         self.until(name, lambda: self.pages()[page]["state"] == "loaded")
         return page
 
-    def until(self, what, check):
-        end, why = time.monotonic() + 30, ""
+    def until(self, what, check, seconds=30):
+        end, why = time.monotonic() + seconds, ""
         while time.monotonic() < end:
             assert self.process.poll() is None, f"the app ended with {self.process.returncode} before: {what}"
             try:
@@ -168,7 +168,7 @@ class App:
             except (AssertionError, KeyError) as e:  # not there yet
                 why = e
             time.sleep(0.1)
-        raise AssertionError(f"not within 30 s: {what} {why}")
+        raise AssertionError(f"not within {seconds} s: {what} {why}")
 
 
 def same(what, got, want):
