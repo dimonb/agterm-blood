@@ -1095,7 +1095,7 @@ narrower, on every page at once: at least 140 points and at most half of the pag
 Rest the pointer on a row to see its whole path.
 
 A click picks the row that the button went down on, also while an input method has unfinished text in the filter; that text is
-dropped, as in the palettes, and so it is by a right click on a folder.
+dropped, as in the palettes, and so it is by a right click on a folder while nothing is filtered yet.
 
 The strip of the page names the branch. Where the repository has other worktrees it is a menu of them: pick one, and the page shows that
 one, with the same folders open. A worktree that is gone is not in the menu, nor is a bare repository; one that is locked is marked so,

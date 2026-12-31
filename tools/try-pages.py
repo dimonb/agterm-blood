@@ -772,6 +772,40 @@ def a_pick_closes_the_reply_of_another_card(open):
     same("the open field", (p.editor(), p.replies()["A2"][0]), (["both!!", True], ["b"]))
 
 
+@case
+def a_click_in_a_list_picks_the_row_under_the_mouse(open):
+    p = open(LINES)
+    for n, text in ((1, "alpha"), (5, "beta"), (9, "gamma")):
+        p.ask("review.note", anchor={"lines": {"first": n, "last": n}}, text=text)
+    typed = "text => { V.filter.value = text; V.filter.dispatchEvent(new InputEvent('input')) }"
+    rows = lambda: p.text(".agv-row .agv-name")
+    # An input method may end its text while the button is down, and first take back what is unfinished.
+    for how in ("picks", "beside", "elsewhere"):
+        p.key("m")
+        same("the rows", rows(), ["alpha", "beta", "gamma"])
+        box = p.tab.locator(".agv-row").nth(1).bounding_box()
+        p.tab.mouse.move(box["x"] + 60, box["y"] + box["height"] / 2)
+        p.tab.mouse.down()
+        for text in ("", "gam"):
+            p.tab.evaluate(typed, text)
+        same("the rows while the button is down", rows(), ["alpha", "beta", "gamma"])
+        if how == "beside":
+            p.tab.mouse.move(box["x"] + 60, box["y"] + 400)
+        if how == "elsewhere":
+            # The page never hears that the button is up, only that it is not down any more.
+            p.tab.evaluate("dispatchEvent(new MouseEvent('mousemove', {buttons: 0}))")
+        else:
+            p.tab.mouse.up()
+        if how == "picks":
+            p.settle()
+            same("the picked note", (p.js("V.menu.hidden"), ["beta" in t for t in p.text(".agv-item.agv-cur")]), (True, [True]))
+        else:
+            p.tab.wait_for_function("document.querySelectorAll('.agv-row').length === 1")
+            same("filtered after it", (rows(), p.js("V.menu.hidden")), (["gamma"], False))
+            p.tab.mouse.up()
+            p.key("Escape")
+
+
 def patch(*files):
     """A patch of `files`: each its path, the number of its lines, and those that changed."""
     text = ""
