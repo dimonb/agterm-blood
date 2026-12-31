@@ -8,8 +8,10 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 - Look for a ready component in `ui` before drawing or parsing by hand
 
 ## Checks
-- `blood check` (~30 s cold), `make test` (~1 min), `make build` (~40 s), `make app` (~25 s warm); test and build can run in parallel
+- `blood check` (~30 s cold), `make test` (~1 min warm, up to 10 min cold or on a busy Mac), `make build` (~40 s), `make app` (~25 s warm); test and build can run in parallel
 - `ctl/` is a package of its own, `agbloodctl`: `make check`, `make test` and `make lint` cover both; its installs write to `$HOME`, so try them only with a temporary one
+- A cold `make test` writes up to 9 GB into `~/.cache/blood`: have 10 GB free, else `blood cache prune --max-gb 3`. `failed=0` is no pass: `refused=N` counts tests that did not build (`No space left on device`), so go by the exit code
+- Key delay under load outranks CPU savings: this is why the app exists. A change to how the main loop waits, or to the path of a key, needs real key presses in a visible window on a busy Mac before it lands; a hidden one never waits for a frame of the screen
 - `make test-deep` - the suite under guard, asan and ubsan, and the seeded tests on 64 more seeds; run it after changes to `hold`, `keep`, `layout`, `tree` or input
 - `blood test --seeds A:N` runs only tests with `(seed: u64)` and skips all others: never use it as the whole check
 - `make test-tsan` reports races in `ui_metal_render_frame` (library `ui`) in one window-drag test on `master` too; only other reports matter
@@ -26,6 +28,9 @@ A clone of agterm in the Blood language. Main branch: `master`. Commands: `Makef
 ## See a change without touching the running app
 - `AGTERM_BLOOD_STATE_DIR=<short dir> AGTERM_BLOOD_HIDDEN=1 AGTERM_BLOOD_HOLD=0 ./build/agterm-blood` - own state, settings and socket, no visible window
 - Send one JSON line per connection to `<dir>/agterm.sock`: `{"cmd":"window.screenshot","args":{"path":"/abs.png"}}`; also `window.resize`, `window.input` (`kind`: key/mods/down/move/up, scroll by `x` and `y` over the last move, drop with `things`: `f`, `u`, `t` or `i` before a file, link, text or picture file, or hang to hold them there without a drop; `clip` sets or reads its own clipboard, menu with `menu` and `item`, or without `item` to read the menus, folder with `path` for the folder dialog, save with `path` for the dialog of a file of another Mac (`""` for Cancel, without `path` to read it), layout with `focus` and `to` for its made-up keyboard layouts, open with paths or `agterm://` links in `things`, outside for what a click would have given to the browser or Finder, dialog with an optional `button`, or with `picked` to answer the welcome dialog: `0` for Later, `1` for the skill, `2` for the hooks, `3` for both, `compose` with `text` and the bytes `from` and `to` it is at, and `commit` with `text`, for an input method, appearance with `to`: `light`, `dark` or nothing for the system's), `palette.open` (`list`: `themes` for the theme list), `pick.open`
+- From a shell inside the app unset all `AGTERM_*` first, and give `agbloodctl` `--socket <dir>/agterm.sock` every time: without it a command reaches the user's app
+- Type with `{"kind":"commit","text":"ls"}` and press keys by number: `{"kind":"key","key":13}` is Return, 27 Escape
+- `no picture of <page>` may only mean a busy Mac: a page has 5 seconds for its picture, so try again before looking for a bug
 - Screenshots are 2x: halve pixels to get `window.input` coordinates
 - It cannot check a real keyboard, IME or window focus: ask the user to try those
 
