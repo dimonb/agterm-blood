@@ -1997,6 +1997,7 @@ def a_review_of_a_folder_goes_from_file_to_file(open):
              {"kind": "question", "text": "Why ninety?", "path": "sub/c.txt", "lines": "90"}, {"kind": "remark", "text": "All of b", "path": "b.md", "lines": None}]
     p = open(FILES, page=Folder, cards=cards)
     same("the file of the first card", (p.file(), p.js(MARKED), p.text(".agv-card .agv-text")), ("a one", "A1", ["Why two?"]))
+    p.later(1000)  # no key counts in the first half second
     # The tree has folders where their names put them.
     p.key("u")
     same("the next question is in another file", (p.file(), p.js(MARKED)), ("c 1", "A2"))
@@ -2017,12 +2018,11 @@ def a_review_of_a_folder_goes_from_file_to_file(open):
     p.key("p")
     same("and back", p.file(), "B")
     p.click("button[title^='Your notes']")
-    same("the list", p.text(".agv-row"), ["3\na.txt  three", "file\nb.md  the whole"])
+    same("the list", p.text(".agv-row"), ["3\na.txt three", "file\nb.md the whole"])
     p.click(".agv-row:nth-child(1)")
-    same("a pick opens the note there", (p.file(), p.editor()), ("a one", ["three", True]))
-    p.key("Escape")
+    same("a pick goes to the note there", (p.file(), p.js(MARKED), p.editor()), ("a one", "3:a.txt", None))
     p.click("button[title^='Questions']")
-    same("the questions", [t.split("\n")[1] for t in p.text(".agv-row")], ["a.txt  Why two?", "sub/c.txt  Why ninety?", "b.md  All of b"])
+    same("the questions", [t.split("\n")[1] for t in p.text(".agv-row")], ["a.txt Why two?", "sub/c.txt Why ninety?", "b.md All of b"])
     p.key("Escape")
     p.key("q", "q")
     same("a submit goes to what is open", (p.file(), p.js(MARKED)), ("a one", "A1"))
