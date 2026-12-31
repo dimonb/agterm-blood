@@ -17,6 +17,8 @@ namespace bterm
 /// How much of the session a panel takes that is opened without a size.
 priv const PV_PERCENT: u64 = 95u64
 priv const PV_NONE: str = "session.overlay.open: that session has no running Live panes to show"
+priv const PV_RESULT: str = "session.overlay.result: a session panel has no result"
+priv const PV_FULL: str = "the Mac that leads this session shows too many overlays already"
 priv const PV_ONE: str = "panel has one pane"
 /// The size of the button that closes a panel.
 priv const PV_BUTTON_PT: f32 = 22.0
@@ -146,7 +148,8 @@ priv fn pv_connect(app: BtApp, at: CaAt) -> Option<PvFound> needs { std.sys.Unix
     let (out, links): (Vec<TrShown>, Vec<std.os.Fd>) = (Vec.new<TrShown>(), Vec.new<std.os.Fd>())
     for pane in panes {
         let (id, far): (str, str) = match tr_pane_at(s, pane) { .Some(k) => (s.panes[k].id.clone(), s.panes[k].far.clone()), .None => ("", "") }
-        let there: bool = match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => pv_runs(m.panes[pi], !far.is_empty()), .None => false }
+        // After a start of the app a pane has no terminal for a while. Then its holder alone says whether it is there.
+        let there: bool = match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => pv_runs(m.panes[pi], !far.is_empty()), .None => far.is_empty() }
         if id.is_empty() || !there || host.is_empty() != far.is_empty() { pv_hang_up(move links); return .None }
         if far.is_empty() {
             let .Some(fd) = kp_connect(kp_socket(app.agent.state_dir, kp_name(id))) else { pv_hang_up(move links); return .None }
@@ -177,12 +180,15 @@ priv fn pv_open(mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMu
     let PvFound { panes, links } = move found
     // It opens where the user works in the session under it.
     let to: Option<WkRoute> = match of_next(app, at.wi, at.i, .None, OfTo {}, .None) { .Offer(r) => .Some(r), _ => .None }
+    // It does not come home instead.
+    let full: bool = to is .None && wk_route(app, at.wi, at.i, .None) is .Some(_)
     // The server has no window to show one in.
-    let nowhere: bool = app.serving && to is .None
+    let nowhere: bool = app.serving && to is .None && !full
     if nowhere || !taken.is_empty() || aw_at(app.agent, id, "") is .Some(_) {
         pv_hang_up(move links)
         fail .Why(if nowhere { "no connected Mac to show the overlay" } else { "overlay already open" })
     }
+    if full { pv_hang_up(move links); fail .Why(PV_FULL) }
     let panel: TrPeek = {
         let m: view BtWinModel = app.wins[shown.wi].model
         let s: view TrSession = m.tree.sessions[shown.i]
@@ -229,7 +235,7 @@ priv fn pv_begin(
     let shown: Vec<TrShown> = panel.panes.clone()
     // As for a program: its place is a panel's now, and what was the status of the last one there is gone.
     aw_record(mut app, at.wi, at.i, "", .None, "")
-    let _ = ec_yield(mut app.wins[at.wi].model.tree.sessions[at.i])
+    let aside: Option<TrHud> = ec_yield(mut app.wins[at.wi].model.tree.sessions[at.i])
     for c in 0..app.wins[at.wi].model.tree.sessions[at.i].covers.len() { app.wins[at.wi].model.tree.sessions[at.i].covers[c].above = false }
     let cover: TrCover = TrCover { percent, points, panel: .Some(move panel), run: run.clone(), ..bt_new_cover(app.wins[at.wi].model.tree.sessions[at.i], .Overlay, tab, first, "", false, .None, .None) }
     app.wins[at.wi].model.tree.sessions[at.i].covers.push(move cover)
@@ -242,7 +248,11 @@ priv fn pv_begin(
     for x in shown {
         if x.far.is_empty() { continue }
         let started: bool = bt_spawn_pane(mut app, win_id, x.pane, bt_pane_grid(app, at.wi, ti, x.pane), "", "", false, mux, now_ns)
-        if !started { pv_close(mut app, win_id, tab, mux, now_ns); return false }
+        if !started {
+            pv_close(mut app, win_id, tab, mux, now_ns)
+            app.wins[at.wi].model.tree.sessions[at.i].hud = aside
+            return false
+        }
         if bt_find_pane_idx(app.wins[at.wi].model.panes.view_of(), x.pane) is .Some(pi) { app.wins[at.wi].model.panes[pi].second = true }
     }
     pv_settle(mut app)
@@ -286,6 +296,7 @@ priv fn pv_ended(mut app: BtApp, wi: u64, pi: u64, status: pty.ExitStatus, mux: 
     if lost && rm_pane(app.wins[wi].model.tree, pane) is .Some((host, _)) && tr_find_cover(app.wins[wi].model.tree, pane) is .Some((si, k)) {
         let (tab, run): (TabId, Option<TrRun>) = (app.wins[wi].model.tree.sessions[si].covers[k].tab, app.wins[wi].model.tree.sessions[si].covers[k].run.clone())
         if !ah_came(app, wi, pane) { ah_refused(mut app, wi, pi, host, run) }
+        pv_rob(mut app, win_id, tab, now_ns)
         pv_close(mut app, win_id, tab, mux, now_ns)
         return
     }
@@ -306,7 +317,17 @@ priv fn pv_lost(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtPaneHost
             }
         }
     }
-    for g in gone { pv_close(mut app, g.0, g.1, mux, now_ns) }
+    for g in gone {
+        pv_rob(mut app, g.0, g.1, now_ns)
+        pv_close(mut app, g.0, g.1, mux, now_ns)
+    }
+}
+
+/// The panel at `tab` is about to close, not by the user. What they type in it goes to no other terminal for a moment, as after a
+/// page that another Mac took away: under it can be a shell of this Mac.
+priv fn pv_rob(mut app: BtApp, win_id: u64, tab: TabId, now_ns: u64) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if tr_tab_index(app.wins[wi].model.ws, tab) == .Some(app.wins[wi].model.ws.active) { app.wins[wi].model.follow.robbed_ns = std.num.max(now_ns, 1u64) }
 }
 
 /// A pane's shell ended, or is not to be reached any more: the pane leaves the panel, which closes with its last one.

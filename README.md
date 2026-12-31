@@ -761,13 +761,16 @@ palette, or use the CLI:
   has its place, and with `replica` on the other one while it waits. `waiting` means that it is not open yet.
 - [Another session in a panel](#another-session-in-a-panel) (`overlay open --session`) for such a session opens on the same Mac too, which
   connects to the shells itself. It stays there when the lead moves, and ends when it is closed on either Mac, when the link to
-  the session's own Mac is lost, or when nobody has shown it for 30 seconds; it never opens on the session's own Mac instead. Unlike
-  for a program `--follow` selects the row there, once you have not typed for a second and a half. Its title follows the
+  the session's own Mac is lost, or when nobody has shown it for 30 seconds, also with `--serve`; it never opens on the session's own Mac instead. Unlike
+  for a program `--follow` selects the row there, once you have not typed for a second and a half, are in no
+  page and have nothing open over the window. Its title follows the
   session on its own Mac, and what is hidden in it is a setting of the Mac that shows it. What you type there ends the status and the
-  unread count of the shown session as typing on its own Mac does; that Mac is told that something was typed, never what. From
+  unread count of the shown session as typing on its own Mac does; that Mac is told that something was typed, never what, and a
+  key within a second after a new status can go uncounted. From
   the session's own Mac `overlay close` and `resize` work. `copy`, `text`, `hide`, `show` and `toggle`, and `session focus` and `session
   resize` of the session under it, answer `overlay is shown on another Mac`. `remoteOverlays` names the `session` shown. A
-  panel that would show a session of a third Mac is refused, and with `--serve` one is refused while no other Mac leads.
+  panel that would show a session of a third Mac is refused, and so is one when the other Mac has 16 overlays, or with `--serve`
+  when no attached Mac shows the session.
 - The page of `overlay open --html`, `--url`, `--markdown`, `--text`, `--image` and `--pdf` for such a session shows on
   the same Mac. Unlike a program it follows the lead: when another Mac takes the pane, or you do, the page goes there and
   loads again. Its id stays, so `overlay result --page` and a caller that blocks get the answer wherever it was given. A
@@ -1308,11 +1311,12 @@ a × above it, and `--follow` selects the session under it. No other option goes
 - A pane whose shell ends or is started anew leaves the panel, which closes with its last one. Closing the panel ends no shell. It is not
   there any more after a restart of the app, and `overlay result` says that it has none.
 - A session of another Mac can be shown too, while its panes are attached here. The panel has connections of its own to that Mac.
-  When one is lost, or the row closes, the panel closes. The row stays, but the other Mac's own window may have the lead then;
-  a key or a click in the row takes it. A click on a file in it opens nothing.
+  A click on a file in the panel opens nothing. When a connection is lost, or the row closes, the panel closes, and what you type in the next
+  second and a half goes to no terminal; a click ends that. After a lost connection the row stays, but the other Mac's own
+  window may have the lead then: a key or a click in the row takes it.
 - Over a session that another Mac leads the panel opens there, see [Sessions on other Macs](#sessions-on-other-macs).
-- It is refused for a session over itself, for one without a running shell or with a page, and when shells do not [outlive the app](#shells-outlive-the-app), as with `AGTERM_BLOOD_HOLD=0`: there is then nothing that a second
-  view could connect to. A place that has an overlay already is refused too.
+- It is refused for a session over itself, for one without a running shell or with a page, and when shells do not
+  [outlive the app](#shells-outlive-the-app), as with `AGTERM_BLOOD_HOLD=0`: there is then nothing that a second view could connect to. A place that has an overlay already is refused too.
 
 ## Dashboard
 
