@@ -236,10 +236,13 @@ class Folder(Page):
 
     more = {"reads": True}
 
-    def __init__(self, app, browser, files, cards=None):
+    def __init__(self, app, browser, files, cards=None, git=False):
         self.folder = tempfile.mkdtemp(prefix="f", dir=app.home)
         for path, text in files.items():
             self.write(path, text)
+        if git:
+            for args in (("init", "-q"), ("add", "."), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")):
+                subprocess.run(["git", "-C", self.folder, *args], check=True)
         more = {}
         if cards:
             more["cards"] = "/cards.json"
@@ -2094,10 +2097,46 @@ def names_of_files_are_text_in_a_review_of_a_folder(open):
     p.key("Meta+Enter")
     p.goes_to("z.txt")
     p.click("button[title^='Your notes']")
-    row = p.js("document.querySelector('.agv-row').innerHTML")
-    same("the row", ("<img" in row, "\u202e" in p.js("document.querySelector('.agv-row').textContent"), "\n<" in row), (False, False, False))
+    same("the row", p.text(".agv-row"), ["1\na <img src=x onerror=alert(1)>\\u{202e}txt.b note"])
+    same("no element of it", p.js("document.querySelectorAll('.agv-row img').length"), 0)
     p.click(".agv-row")
     same("the file", (p.file(), p.notes()), ("odd", [(odd, 1, "note")]))
+
+
+@case
+def letters_of_the_tree_work_in_the_file(open):
+    p = open(FILES, page=Folder)
+    p.goes_to("a.txt")
+    p.js("R.key('j')")
+    p.settle()
+    p.js("R.key('A')")
+    p.settle()
+    p.type("from the tree")
+    same("a note on the file", p.editor(), ["from the tree", True])
+    p.js("R.key('Enter', true)")
+    p.settle()
+    same("Command-Return there saves it", p.notes(), [("a.txt", 0, "from the tree")])
+
+
+@case
+def changes_in_a_review_of_a_folder_take_no_note(open):
+    p = open(FILES, page=Folder, git=True)
+    p.write("a.txt", "a one\na 2\na three\n")
+    p.later(5000)
+    p.goes_to("a.txt")
+    p.click(line(1))
+    p.type("mine")
+    p.key("Meta+Enter")
+    p.later(5000)
+    said = p.ask("session.overlay.diff", {"mode": "on"})
+    same("the changes", (said["ok"], said.get("error")), (True, None))
+    p.later(5000)
+    same("what shows", (p.text(".agv-file .d"), p.text(".agv-file .a")), (["a two"], ["a 2"]))
+    p.click(".agv-file .a")
+    p.key("a")
+    same("no note opens there", (p.editor(), p.notes()), (None, [("a.txt", 1, "mine")]))
+    p.key("n")
+    same("the way to a note leads to the text", (p.file(), p.js(MARKED)), ("a one", "1:a.txt"))
 
 
 def run(cases, app, browser):

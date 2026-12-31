@@ -1478,7 +1478,9 @@ error keeps those names for compatibility.
 - `session overlay open --folder DIR [--size-percent N [--width PT] [--height PT]] [--background-color #rrggbb] [--follow] [--pane left|right] [--target] [--window W]`
   - show a folder as a tree with the picked file beside it, read-only. DIR is shown exactly as named, a worktree or the main
   checkout. Refused: `/`, the home folder, a missing or unreadable one, the page flags, `--block`, `--page`, `--companion`, a
-  session of another Mac, and any request from a page. Wire `folder`. Read back `htmlOverlays[].fileTree`: `{root, path?, kind?,
+  session of another Mac (send it there: `a folder of this Mac cannot be shown over a session of another Mac; open it on the Mac of the session`),
+  and any request from a page. On a session that another Mac presents it opens there, reads this Mac's folder, and `open-file` and
+  `diff` go on working from here; the entry then has `remote`. Wire `folder`. Read back `htmlOverlays[].fileTree`: `{root, path?, kind?,
   narrowed?, ignored?, diff?, base?, error?}`, `narrowed` the folder that the user shows alone, `path` and `kind` (`file`, `folder`, `repository`) the selected row, `diff` while the Diff switch
   is on, for a file without changes too, `base` the branch the marks and the diff compare with or `HEAD`, `error` why the picked file is not shown; the shown file is the page's `page`, with `text` or
   `markdownView`. `search`, `wrap`, `files`, `changes` and `expand` act on that file. The user opens the same page with File ▸

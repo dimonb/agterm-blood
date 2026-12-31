@@ -32,6 +32,8 @@ priv struct RxVersion {
     priv roomy: bool = true,
     /// A card or a note is on it, and `review.json` says so.
     priv copy: bool = false,
+    /// It was a copy until its last note went.
+    priv was_copy: bool = false,
     priv saved: bool = false,
 }
 
@@ -125,12 +127,12 @@ priv fn rx_take(mut s: RvStore, move made: RxMade) needs { std.sys.Fs } {
     if rx_at(s.open[at].files, file.version) is .None { s.open[at].files.all.push(RxVersion { file: move file, text: move text, roomy }) }
 }
 
-/// Whether it was there and is gone. What stays goes with the review's folder, or at the next start.
+/// Whether nothing is there any more. What stays goes with the review's folder, or at the next start.
 priv fn rx_remove(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove_tree(path)?
         true
-    } catch { std.sys.IoError { .. } => false }
+    } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
 }
 
 /// Lets go of what nothing needs any more.
@@ -147,6 +149,13 @@ priv fn rx_sweep(mut s: RvStore, at: u64) needs { std.sys.Fs } {
 priv fn rx_show(mut s: RvStore, at: u64, version: u64) needs { std.sys.Fs } {
     s.open[at].files.shown = version
     rx_sweep(mut s, at)
+}
+
+/// The files that have a copy.
+priv fn rx_paths(f: RxFiles) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for v in f.all { if v.copy { out.push(v.file.path.clone()) } }
+    out
 }
 
 /// The copies as `review.json` has them.
@@ -199,6 +208,8 @@ priv fn rx_misplaced(v: RxVersion, a: RvAnchor) -> str {
 priv fn rx_note(mut s: RvStore, at: u64, a: RvAnchor, text: str, version: u64) -> bool needs { std.sys.Fs } fails { RvNo } {
     if a.path.is_empty() { fail .Refused("a folder needs the path of a file in it") }
     if !a.side.is_empty() { fail .Refused("side is for a diff") }
+    let long: str = rv_long(text)
+    if !long.is_empty() { fail .Refused(long) }
     let kept: str = rv_breaks(text)
     // Nothing is copied for a note that is none.
     if rk_blank(kept) && rv_note_at(s.open[at].draft, a).is_empty() { return false }
@@ -208,7 +219,6 @@ priv fn rx_note(mut s: RvStore, at: u64, a: RvAnchor, text: str, version: u64) -
     rx_has_text(mut s, at, n)
     let why: str = rx_misplaced(s.open[at].files.all[n], a)
     if !why.is_empty() { fail .Refused(why) }
-    if kept.len() > RV_NOTE { fail .Refused("text is over ${RV_NOTE / 1024u64} KB") }
     let d: RvDraft = s.open[at].draft.clone()
     let changed: bool = rv_put_note(mut d, a, kept, .None)
     if !s.open[at].files.all[n].copy && !rk_blank(kept) {
@@ -218,10 +228,12 @@ priv fn rx_note(mut s: RvStore, at: u64, a: RvAnchor, text: str, version: u64) -
     s.open[at].draft = move d
     for k in 0..s.open[at].files.all.len() {
         let path: str = s.open[at].files.all[k].file.path.clone()
-        if !s.open[at].draft.notes.any(|x| x.anchor.path == path) && !s.open[at].review.cards.any(|c| c.path == path) { s.open[at].files.all[k].copy = false }
+        if s.open[at].files.all[k].copy && !s.open[at].draft.notes.any(|x| x.anchor.path == path) && !s.open[at].review.cards.any(|c| c.path == path) {
+            s.open[at].files.all[k].copy = false
+            s.open[at].files.all[k].was_copy = true
+        }
     }
-    if changed || !s.open[at].unsaved.is_empty() { rv_save(mut s, at) }
-    if !s.open[at].unsaved.is_empty() { fail .NotSaved(s.open[at].unsaved.clone()) }
+    rv_stored(mut s, at, changed)?
     changed
 }
 
@@ -254,12 +266,11 @@ priv fn rx_lost(cards: [RkCard], f: RxFiles) -> str {
 // ---- What the reader does
 
 /// The version `r` of the file `path` on the disk, with its pictures. What does not fit into the room is not written.
-priv fn rx_write(keep: RxKeep, path: str, r: FhRead, pictures: Map<str, str>) -> Result<RxMade, str> needs { std.sys.Fs } {
+priv fn rx_write(keep: RxKeep, path: str, r: FhRaw, pictures: Map<str, str>) -> Result<RxMade, str> needs { std.sys.Fs } {
     let file: RxFile = RxFile { path: path.clone(), version: keep.version }
     if !r.why.is_empty() { return .Ok(RxMade { review: keep.review.clone(), file: RxFile { problem: r.why.clone(), ..file } }) }
     let beside: str = if pictures.is_empty() { "" } else { std.json.encode(pictures) }
-    let media: bool = pg_is(r.kind).media
-    let text: Option<RvText> = if media { .None } else { .Some(rv_text(r.text, Map.new<str, str>())) }
+    let text: Option<RvText> = if rx_media(path) { .None } else { .Some(rv_text(std.text.from_utf8_lossy(r.data.view_of()), Map.new<str, str>())) }
     let bytes: u64 = (if text is .Some(t) { t.text.len() } else { r.data.len() }) + beside.len()
     let made: RxMade = RxMade { review: keep.review.clone(), file: RxFile { bytes, pictures: !pictures.is_empty(), ..file }, text: move text, roomy: bytes <= keep.room }
     if !made.roomy { return .Ok(move made) }
@@ -274,48 +285,49 @@ priv fn rx_write(keep: RxKeep, path: str, r: FhRead, pictures: Map<str, str>) ->
 }
 
 /// A copy as it was read, with its pictures.
-priv fn rx_read(dir: str, file: RxFile) -> (FhRead, Map<str, str>) needs { std.sys.Fs } {
-    let (kind, from): (PgKind, str) = (fh_kind(file.path), "${dir}/files/${file.version}")
-    let lost: str = "The review's copy of the file cannot be read"
-    if !file.problem.is_empty() { return (FhRead { kind, why: file.problem.clone() }, Map.new<str, str>()) }
-    if pg_is(kind).media { return (match rv_read_bytes("${from}/content") { .Some(data) => FhRead { kind, data: move data }, .None => FhRead { kind, why: lost } }, Map.new<str, str>()) }
-    (match rv_read("${from}/content") { .Some(text) => FhRead { kind, text: move text }, .None => FhRead { kind, why: lost } }, if file.pictures { rv_pictures("${from}/pictures.json") } else { Map.new<str, str>() })
+priv fn rx_read(dir: str, file: RxFile) -> (FhRaw, Map<str, str>) needs { std.sys.Fs } {
+    let from: str = "${dir}/files/${file.version}"
+    if !file.problem.is_empty() { return (FhRaw { why: file.problem.clone() }, Map.new<str, str>()) }
+    let data: Option<Vec<u8>> = if rx_media(file.path) { rv_read_bytes("${from}/content") } else { match rv_read("${from}/content") { .Some(text) => .Some(std.bytes.of_str(text).view_of().to_vec()), .None => .None } }
+    (match move data { .Some(got) => FhRaw { data: move got }, .None => FhRaw { why: "The review's copy of the file cannot be read" } }, if file.pictures { rv_pictures("${from}/pictures.json") } else { Map.new<str, str>() })
 }
 
-/// The pictures of a markdown file as its text is now.
-priv fn rx_pictures(root: str, named: str, path: str, r: FhRead) -> Map<str, str> needs { FgSys } {
-    if r.kind != .Markdown || !r.why.is_empty() { return Map.new<str, str>() }
-    let p: PgPage = fh_page(root, path)
-    fh_pictures(p, named, path, mf_page(r.text))
-}
+/// The pictures of a markdown file as it was just read.
+priv fn rx_pictures(root: str, path: str, r: FhRaw) -> Map<str, str> { if r.beside.is_empty() { Map.new<str, str>() } else { fh_pictures(fh_page(root, path), r.made, r.beside.view_of()) } }
 
-/// The file `path` of the folder `root` for the page of a review: the version it has to show in, or else a new one of what is there now.
-/// The document is not sealed, as the cards go before it.
-priv fn rx_doc(root: str, named: str, path: str, known: u64, keep: RxKeep) -> FhDoc needs { FgSys, std.sys.Fs } {
+/// The file `path` of the folder `root` for the page of a review, or with `of` what changed in it: the version that it has to show in,
+/// or else a new one of what is there now. The document is not sealed, as the cards go before it.
+priv fn rx_doc(root: str, named: str, path: str, known: u64, of: Option<FcOf>, keep: RxKeep) -> FhDoc needs { FgHost } {
+    let kind: PgKind = fh_kind(path)
+    if of is .None && (keep.copy is .Some(c)) && keep.has == c.version { return FhDoc { kind, mark: known, same: true } }
+    let r: FhRaw = if of is .None && (keep.copy is .Some(_)) { FhRaw {} } else { fh_raw(root, named, path, known, of) }
+    if r.same { return FhDoc { kind, mark: r.mark, same: true } }
+    if r.patch && r.lines is .Some(lines) { return FhDoc { kind: .Text, mark: r.mark, note: r.note.clone(), html: pg_marked(fc_html(dg_clean(r.data.view_of()), lines)), patch: true } }
+    // Without changes to show it is the file itself, which takes notes.
     if keep.copy is .Some(c) {
-        if keep.has == c.version { return FhDoc { kind: fh_kind(path), mark: known, same: true } }
-        let (r, pictures): (FhRead, Map<str, str>) = rx_read(keep.dir, c)
-        return FhDoc { kind: r.kind, html: rx_html(root, path, r, pictures), why: r.why, version: c.version }
+        let (own, pictures): (FhRaw, Map<str, str>) = rx_read(keep.dir, c)
+        return FhDoc { kind, mark: r.mark, note: r.note.clone(), html: rx_html(root, path, own, pictures), why: own.why.clone(), version: c.version }
     }
-    let r: FhRead = fh_look(root, named, path, known)
-    if r.same { return FhDoc { kind: r.kind, mark: r.mark, same: true } }
-    let pictures: Map<str, str> = rx_pictures(root, named, path, r)
+    if of is .Some(o) && !ft_refusal(o.kind, o.mark).is_empty() { return FhDoc { kind: .Text, mark: r.mark, note: r.note.clone(), why: r.why.clone() } }
+    let pictures: Map<str, str> = rx_pictures(root, path, r)
     match rx_write(keep, path, r, pictures) {
-        .Ok(made) => FhDoc { kind: r.kind, mark: r.mark, html: rx_html(root, path, r, pictures), why: r.why, version: made.file.version, made: .Some(move made) },
-        .Err(why) => FhDoc { kind: r.kind, mark: r.mark, why },
+        .Ok(made) => FhDoc { kind, mark: r.mark, note: r.note.clone(), html: rx_html(root, path, r, pictures), why: r.why.clone(), version: made.file.version, made: .Some(move made) },
+        // Without a mark it is tried again.
+        .Err(why) => FhDoc { kind, why },
     }
 }
 
 /// What shows of a file under its cards.
-priv fn rx_html(root: str, path: str, r: FhRead, pictures: Map<str, str>) -> str {
+priv fn rx_html(root: str, path: str, r: FhRaw, pictures: Map<str, str>) -> str {
     if !r.why.is_empty() { return "" }
     // With a review in it a patch is one text, see `vw_form`.
     let p: PgPage = PgPage { review: "-", ..fh_page(root, path) }
-    match r.kind {
-        .Pdf => std.text.join(["<embed class=agv-pdf type=\"application/pdf\" src=\"data:application/pdf;base64,", std.enc.base64_str(r.data.view_of(), .Standard), "\">"], ""),
-        .Image => std.text.join(["<img class=agv-lone alt=\"\" src=\"", vw_address(fh_magic(r.data.view_of())), std.enc.base64_str(r.data.view_of(), .Standard), "\">"], ""),
-        .Markdown => pg_marked(vw_with_pictures(rs_page(rv_text(r.text, Map.new<str, str>())), p.source, pictures)),
-        _ => pg_marked(vw_lines(rv_breaks(r.text), 0u64, 0u64, vw_form(p), p.source)),
+    let data: view [u8] = r.data.view_of()
+    match p.kind {
+        .Pdf => std.text.join(["<embed class=agv-pdf type=\"application/pdf\" src=\"data:application/pdf;base64,", std.enc.base64_str(data, .Standard), "\">"], ""),
+        .Image => std.text.join(["<img class=agv-lone alt=\"\" src=\"", vw_address(fh_magic(data)), std.enc.base64_str(data, .Standard), "\">"], ""),
+        .Markdown => pg_marked(vw_with_pictures(rs_page(rv_text(std.text.from_utf8_lossy(data), Map.new<str, str>())), p.source, pictures)),
+        _ => pg_marked(vw_lines(rv_breaks(std.text.from_utf8_lossy(data)), 0u64, 0u64, vw_form(p), p.source)),
     }
 }
 
@@ -337,12 +349,13 @@ priv fn rx_gather(want: RxWant) -> Result<RxGot, str> needs { FgHost } {
         let lead: str = if who.is_empty() { "" } else { "${who}: " }
         if got.made.any(|m| m.file.path == path) { continue }
         let node: u64 = if ft_plain(path) { ft_find(nodes, path) } else { 0u64 }
-        if node == 0u64 || nodes.nodes[node].kind == .Folder { return .Err("${lead}no file ${rx_named(path)} in the folder's tree") }
-        let r: FhRead = fh_look(got.spot.root, got.spot.named, path, 0u64)
+        // A link that leads out is nothing of the folder, whatever is there.
+        if node == 0u64 || nodes.nodes[node].kind == .Folder || !fh_inside(got.spot.root, got.spot.named, path) { return .Err("${lead}no file ${rx_named(path)} in the folder's tree") }
+        if nodes.nodes[node].mark == .Deleted { return .Err("${lead}${rx_named(path)} cannot be read") }
         let gone: str = ft_refusal(nodes.nodes[node].kind, nodes.nodes[node].mark)
-        if !gone.is_empty() { r = FhRead { kind: r.kind, why: gone } }
+        let r: FhRaw = if gone.is_empty() { fh_file(got.spot.root, got.spot.named, path, 0u64) } else { FhRaw { why: gone } }
         let keep: RxKeep = RxKeep { version: want.keep.version + got.made.len(), room: left, ..want.keep.clone() }
-        match rx_write(keep, path, r, rx_pictures(got.spot.root, got.spot.named, path, r)) {
+        match rx_write(keep, path, r, rx_pictures(got.spot.root, path, r)) {
             .Err(why) => return .Err("${lead}${why}"),
             .Ok(made) => {
                 if !made.roomy { return .Err("${lead}${RX_FULL}") }

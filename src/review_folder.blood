@@ -3,7 +3,8 @@
 /// those of the review (`review_files.blood`), and here is only what the one has to know of the other.
 ///
 /// The page goes to another file only by `ry_leaves`, which saves the open note or reply first, and the text on show stays while one is
-/// open. `pinned` holds the page at a file that the tree has no row for, such as one that is gone and lives on in its copy.
+/// open. A file that is gone and lives on in its copy has a row as a deleted one, also when the whole folder is. `pinned` holds the page at a
+/// file that the tree has no row for, such as one that is hidden, until there is one.
 namespace bterm
 
 /// How long a script waits for its folder: files for the cards are copied before.
@@ -47,7 +48,7 @@ priv fn ry_open(mut app: BtApp, wi: u64, slot: TrSlot, open: std.json.DocNode, p
     let folder: str = ca_str(open, "file") ?? ""
     if !folder.starts_with("/") { fail .Why("${cmd}: the folder must be named by an absolute path") }
     folder = fv_plain(folder)
-    let barred: str = fv_barred(app, wi)
+    let barred: str = fv_barred(app)
     if !barred.is_empty() { fail .Why("${cmd}: ${barred}") }
     let dir: str = app.agent.reviews.dir.clone()
     if dir.is_empty() { fail .Why("${cmd}: there is no place to keep copies of the files in") }
@@ -108,13 +109,65 @@ priv fn ry_begun(mut app: BtApp, move e: RvEntry, move got: Result<RxGot, str>, 
     res
 }
 
-/// The page starts at the file of the first card, until something is written: then at the one that was left.
+/// The page starts at the file of the first card in the order of the tree, until something is written: then at the one that was left.
+/// A script that waits for its file still does.
 priv fn ry_first(mut app: BtApp, wi: u64, n: u64, now_ns: u64) {
     let .Some(r) = ry_review(app, wi, n) else { return }
     let e: view RvEntry = app.agent.reviews.open[r]
     if e.draft.revision != 0u64 || e.review.cards.is_empty() { return }
     let c: RkCard = e.review.cards[0u64].clone()
+    for x in e.review.cards { if ft_order(x.path, c.path) == .Less || (x.path == c.path && x.anchor.first < c.anchor.first) { c = x.clone() } }
+    let waits: Option<FvCall> = std.mem.replace(mut app.wins[wi].model.files[n].call, .None)
     ry_go(mut app, wi, n, RyJump { path: c.path.clone(), key: c.id.clone() }, now_ns)
+    app.wins[wi].model.files[n].call = move waits
+}
+
+// ---- The copies
+
+/// The files that the review of the page `n` has copies of.
+priv fn ry_copies(app: BtApp, wi: u64, n: u64) -> Vec<str> { match ry_review(app, wi, n) { .Some(r) => rx_paths(app.agent.reviews.open[r].files), .None => Vec.new<str>() } }
+
+/// The folder cannot be read, for the reason `why`. A page that never had a listing of it shows the review's copies, which are still there
+/// to answer on. `false` for any other page.
+priv fn ry_alone(mut app: BtApp, wi: u64, n: u64, why: str, now_ns: u64) -> bool needs { NvSys, std.sys.Fs } {
+    let paths: Vec<str> = ry_copies(app, wi, n)
+    let begins: bool = !app.wins[wi].model.files[n].listed
+    if if begins { paths.is_empty() } else { app.wins[wi].model.files[n].alone == 0u64 } { return false }
+    let was: bool = fv_target(app.wins[wi].model.files[n]) == app.wins[wi].model.files[n].shown
+    let entries: Vec<FtEntry> = Vec.new<FtEntry>()
+    for path in paths { entries.push(FtEntry { path: path.clone(), mark: .Deleted }) }
+    let sum: u64 = fg_sum(entries.view_of(), "")
+    if sum != app.wins[wi].model.files[n].alone {
+        app.wins[wi].model.files[n].take += 1u64
+        ft_take(mut app.wins[wi].model.files[n].tree, ft_nodes(move entries), true)
+    }
+    // `key` stays empty: what is done here is not remembered for the folder. And the first listing that comes counts, whatever it is.
+    fv_on(mut app, wi, n, |mut f| {
+        f.trouble = ""
+        f.note = why.clone()
+        f.sum = 0u64
+        f.place = .None
+        f.listed = true
+        f.alone = sum
+        if begins { f.reveal = true; f.center = true }
+    })
+    if app.wins[wi].model.files[n].call is .Some(c) && !c.found && !paths.contains(c.path) { fv_reply(mut app, wi, n, .Fail(why.clone())) }
+    if begins && app.wins[wi].model.files[n].lost { ry_first(mut app, wi, n, now_ns) }
+    ry_pin(mut app, wi, n, was)
+    fv_found(mut app, wi, n, now_ns)
+    fv_settle(mut app, wi, n, now_ns)
+    app.wins[wi].model.dirty = true
+    true
+}
+
+/// Whether the page has to get the file on show anew though it did not change: it has another text of it than the review's copy, one that is
+/// a copy no more, or one that found no room among the copies and has some now.
+priv fn ry_stale(app: BtApp, wi: u64, n: u64, keep: RxKeep) -> bool {
+    if keep.has == 0u64 { return false }
+    if keep.copy is .Some(c) { return c.version != keep.has }
+    let .Some(r) = ry_review(app, wi, n) else { return false }
+    let f: view RxFiles = app.agent.reviews.open[r].files
+    rx_at(f, keep.has) is .Some(at) && (f.all[at].was_copy || (!f.all[at].roomy && f.all[at].file.bytes <= keep.room))
 }
 
 // ---- A file and its notes
@@ -198,7 +251,8 @@ priv fn ry_pin(mut app: BtApp, wi: u64, n: u64, was: bool) {
     let held: bool = (rx_held(e, to) is .Some(_)) || ry_written(e) == to
     fv_on(mut app, wi, n, |mut f| {
         f.pinned = if there || !held { "" } else { to.clone() }
-        if there && fv_target(f) != to { ft_reveal(mut f.tree, to); f.reveal = true }
+        // Also when the selected row is not there, and may come back.
+        if there && (fv_target(f) != to || ft_at(f.tree) is .None) { ft_reveal(mut f.tree, to); f.reveal = true }
     })
 }
 
@@ -346,7 +400,7 @@ priv fn ry_around(e: RvEntry, a: RvAnchor) -> (u64, u64) {
 // ---- Keys
 
 /// The letters of a review that its tree has no use for, and those that bring the keys to the file.
-priv const RY_LETTERS: str = "aAnp{}miu"
+priv const RY_LETTERS: str = "aAnp{}mtiu"
 priv const RY_STILL: str = "se"
 
 /// A letter in the tree that is one of the review's, whose page does it. `false` for any other, which still takes back a question that waits for the same key again.
