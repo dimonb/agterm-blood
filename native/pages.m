@@ -388,6 +388,12 @@ static void set_arrow(NSView *shell) {
 @property BOOL ended;
 /// Whether it ended because the page went where it may not. The page can still go somewhere else then.
 @property BOOL refused;
+/// Whether the document on screen may send events: it came with the last load, or stayed when that was broken off. One that is about
+/// to be replaced may not.
+@property BOOL fresh;
+/// How many events the page may send now, and when that was so.
+@property double room;
+@property CFTimeInterval roomed;
 /// Of a review: its frame has loaded, in which it shows an HTML page. Nothing in there goes anywhere after that.
 @property BOOL framed;
 /// The request that the next files answer, and which one it is. While `saving`, the app saves a picture for it.
@@ -501,6 +507,7 @@ static void show_branch(AgbPage *p);
     if (self.flags & NV_ACCEPT) [self endFiles:@"document changed"];
     self.given = n && objc_getAssociatedObject(n, kGiven) != nil;
     self.own = !(n && objc_getAssociatedObject(n, kNote));
+    self.fresh = load_of(self, n).unsignedLongLongValue == self.load;
     if ((self.flags & NV_AWAY) && (self.flags & NV_BRIDGE)) emit(self, @"left", nil);
     self.shown = w.URL;
     [self wearLook];
@@ -608,6 +615,7 @@ static void show_branch(AgbPage *p);
 - (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n {
     number_load(n, load_of(self, n).unsignedLongLongValue);
     if (self.refused) self.refused = self.ended = NO;
+    self.fresh = NO;
 }
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self end:load_of(self, n) why:nil]; [self report]; }
 /// WebKit broke the load off when the page stopped it, when another one took its place, or when the answer is nothing it can
@@ -618,7 +626,9 @@ static void show_branch(AgbPage *p);
     BOOL off = ([e.domain isEqual:NSURLErrorDomain] && e.code == NSURLErrorCancelled) || ([e.domain isEqual:@"WebKitErrorDomain"] && e.code == 102);
     if (off) {
         // The one that took its place has an end of its own, and an address that was refused has said why.
-        if (number.unsignedLongLongValue != self.load || self.ended || self.web.isLoading) return;
+        if (number.unsignedLongLongValue != self.load || self.web.isLoading) return;
+        self.fresh = self.own;
+        if (self.ended) return;
         if (self.own) { [self end:number why:nil]; [self report]; return; }
     }
     [self end:number why:e.localizedDescription ?: @"load failed"];
@@ -629,7 +639,7 @@ static void show_branch(AgbPage *p);
     if (agb_calls_taken(self.flags)) emit(self, @"document", nil);
     [self endFiles:@"page closed"];
     self.shown = nil;
-    self.given = self.own = NO;
+    self.given = self.own = self.fresh = NO;
     if ((self.flags & NV_AWAY) && (self.flags & NV_BRIDGE)) emit(self, @"left", nil);
     [self report];
     [self end:@(self.load) why:@"the page's process ended"];
@@ -656,9 +666,37 @@ static void show_branch(AgbPage *p);
     emit(self, @"offers", offer);
 }
 
+/// An event of `agterm.emit`. The app answers once it is recorded.
+- (void)emits:(WKScriptMessage *)m reply:(void (^)(id, NSString *))reply {
+    // A second's more than the page's own script lets through, whose clock is another one.
+    CFTimeInterval now = CACurrentMediaTime();
+    self.room = self.roomed ? MIN(NV_EVENT_BUNCH + NV_EVENT_RATE, self.room + (now - self.roomed) * NV_EVENT_RATE) : NV_EVENT_BUNCH + NV_EVENT_RATE;
+    self.roomed = now;
+    if (self.room < 1) {
+        // Nothing of it gets to the app. The answer takes its time, so that a page that sends the next one after it is held up too.
+        NSString *why = [NSString stringWithFormat:@"emit: the page sends too many events, more than %llu in a second", (uint64_t)NV_EVENT_RATE];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ reply(nil, why); });
+        return;
+    }
+    self.room -= 1;
+    if (!self.fresh) return reply(nil, @"the page closed or loaded another document");
+    NSString *why;
+    NSMutableDictionary *event = [agb_calls_emit(m, &why) mutableCopy];
+    if (!event) return reply(nil, why);
+    uint64_t rid = g_next_reply++;
+    g_replies[@(rid)] = reply;
+    event[@"reply"] = @(rid);
+    event[@"load"] = @(self.load);
+    emit(self, @"emits", event);
+}
+
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)m
     replyHandler:(void (^)(id, NSString *))reply {
-    if ([m.name isEqual:@"agtermCalls"]) return [self offers:m reply:reply];
+    if ([m.name isEqual:@"agtermCalls"]) {
+        // Before anything is counted, or a site in a frame could use up what the page may send.
+        if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
+        return agb_calls_emits(m) ? [self emits:m reply:reply] : [self offers:m reply:reply];
+    }
     if ([m.name isEqual:@"agtermFiles"]) {
         if (!m.frameInfo.isMainFrame) return reply(nil, @"requests from frames are refused");
         [self endFiles:@"document changed"];
@@ -1056,7 +1094,7 @@ uint64_t agb_page_load(uint64_t ident, uint64_t number, uint64_t kind, const uin
     AgbPage *p = g_pages[@(ident)];
     if (!p) return 0;
     p.load = number;
-    p.ended = p.framed = NO;
+    p.ended = p.framed = p.fresh = NO;
     __weak AgbPage *page = p;
     p.web.onSwitch = (p.flags & NV_FILES) && kind == NV_LOAD_READ ? ^{ if (page) emit(page, @"diff", nil); } : nil;
     NSString *text = str(source, source_len);
@@ -1161,7 +1199,7 @@ uint64_t agb_page_reload(uint64_t ident, uint64_t number) {
     AgbPage *p = g_pages[@(ident)];
     if (!p.web.backForwardList.currentItem) return 0;
     p.load = number;
-    p.ended = p.framed = NO;
+    p.ended = p.framed = p.fresh = NO;
     if (p.given) give_load([p.web reload], number); else number_load([p.web reload], number);
     return 1;
 }

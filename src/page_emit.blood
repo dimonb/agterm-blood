@@ -1,0 +1,99 @@
+/// `agterm.emit`: an HTML page of a session tells scripts that something happened, as an event of the kind `page`. The checks and
+/// words are agterm's. What runs in the page and what counts how much it sends is in `native/calls.m` and `native/pages.m`.
+///
+/// All of it is text of a stranger: it is checked here, whatever the script of the page did, and lies whole within `payload`, so
+/// that nothing of it passes for the app's own words. Nor does it get on a command line, see `jb_start`.
+///
+/// A page can send without end. Beyond a bunch, and `NV_EVENT_RATE` in a second after it, nothing of it gets as far as here, and its
+/// events have a room of their own in the history, see `bt_keep`.
+namespace bterm
+
+/// How deep the data may lie.
+priv const PE_MOST_DEPTH: u64 = 64u64
+
+priv const PE_BAD_NAME: str = "emit: the event name must be group.event, without spaces or colons"
+priv const PE_BAD_DATA: str = "emit: the data must be JSON nested at most 64 levels deep"
+
+/// Half of a pair of surrogates, by the four digits at `at` of `\uXXXX`: 1 for the first one, 2 for the second.
+priv fn pe_half(text: str, at: u64) -> u64 {
+    if at + 4u64 > text.len() || (text.byte(at) != 'd' && text.byte(at) != 'D') { return 0u64 }
+    match text.byte(at + 1u64) { '8' | '9' | 'a' | 'b' | 'A' | 'B' => 1u64, 'c' | 'd' | 'e' | 'f' | 'C' | 'D' | 'E' | 'F' => 2u64, _ => 0u64 }
+}
+
+/// `text` as it is, but on one line. `None` when something in it lies too deep, or a string of it is none that all who read events can
+/// take. Whether it is JSON is still to be seen.
+priv fn pe_line(text: str) -> Option<str> {
+    let (depth, i): (u64, u64) = (0u64, 0u64)
+    let (quoted, broken): (bool, bool) = (false, false)
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        i += 1u64
+        if quoted {
+            if c < ' ' { return .None }
+            if c == '"' { quoted = false }
+            if c != '\\' { continue }
+            i += 1u64
+            if i > text.len() || text.byte(i - 1u64) != 'u' { continue }
+            let half: u64 = pe_half(text, i)
+            if half == 0u64 { continue }
+            if half == 2u64 || i + 6u64 > text.len() || text.byte(i + 4u64) != '\\' || text.byte(i + 5u64) != 'u' || pe_half(text, i + 6u64) != 2u64 { return .None }
+            i += 10u64
+            continue
+        }
+        match c {
+            ' ' => {},
+            '\n' | '\r' | '\t' => broken = true,
+            '[' | '{' => { depth += 1u64; if depth > PE_MOST_DEPTH + 1u64 { return .None } }
+            ']' | '}' => depth = depth.saturating_sub(1u64),
+            _ => { if depth > PE_MOST_DEPTH { return .None }; quoted = c == '"' }
+        }
+    }
+    .Some(if broken { text.replace("\n", " ").replace("\r", " ").replace("\t", " ") } else { text.clone() })
+}
+
+/// Where an event comes from: what its session is called, the page, and the view that shows it. All of it is the app's word.
+priv struct PeFrom { priv session: str, priv page: str, priv instance: str }
+
+/// The payload of an event `name`, or why it is refused. `data` is JSON as the page wrote it.
+priv fn pe_payload(from: PeFrom, name: str, data: Option<str>) -> Result<str, str> {
+    let size: u64 = name.len() + (match data { .Some(d) => d.len(), .None => 0u64 })
+    if size > NV_MOST_EVENT { return .Err("emit: the event name and data are larger than ${NV_MOST_EVENT} bytes") }
+    if !pc_is_method(name) { return .Err(PE_BAD_NAME.clone()) }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", from.session)
+    w.field_str("page", from.page)
+    w.field_str("instance", from.instance)
+    w.field_str("event", name)
+    if data is .Some(text) {
+        let .Some(line) = pe_line(text) else { return .Err(PE_BAD_DATA.clone()) }
+        w.key("data")
+        // It is looked through once more here, and no tree is made of it: a page can send many of these at a time.
+        try { w.raw(line)? } catch { std.json.Bad { .. } => return .Err(PE_BAD_DATA.clone()) }
+    }
+    w.end_object()
+    .Ok(std.json.Writer.finish(move w))
+}
+
+/// Records what the page over a session at `at` sent in its view `instance`. Returns why not, for the page.
+priv fn pe_record(mut app: BtApp, at: PgAt, instance: str, name: str, data: Option<str>) -> str needs { std.sys.Clock } {
+    let .Cover { wi, i, k } = at else { return PC_GONE.clone() }
+    let payload: Result<str, str> = {
+        let m: view BtWinModel = app.wins[wi].model
+        pe_payload(PeFrom { session: sb_session_label(m, m.tree.sessions[i]), page: m.tree.sessions[i].covers[k].id.clone(), instance: instance.clone() }, name, data)
+    }
+    match payload {
+        .Ok(p) => { bt_emit_of(mut app, wi, i, AG_PAGE, p); "" }
+        .Err(why) => why.clone(),
+    }
+}
+
+/// The document that came with the load `load` of the view `view` sends an event. One that a failed load left there sends none; one
+/// that still loads does, but for the first after a link that failed, which waits until it has loaded. One that is about to be replaced
+/// is refused before it gets here, see `fresh` in `native/pages.m`.
+priv fn pe_sent(mut app: BtApp, view: u64, load: u64, name: str, data: Option<str>) -> str needs { std.sys.Clock } {
+    let .Some(at) = pg_find(app, view) else { return PC_GONE.clone() }
+    let .Some(p) = pg_get(app, at) else { return PC_GONE.clone() }
+    if view == 0u64 || !pc_takes(at, p) || p.load != load || p.note || (p.state is .Failed(_)) { return PC_GONE.clone() }
+    pe_record(mut app, at, p.instance, name, data)
+}
