@@ -1054,8 +1054,8 @@ Markdown shows png, jpg, gif and webp pictures from the file's own folder, and l
 picture is its description. Its `<details>` sections fold (`src/folds.blood`); other raw HTML shows as text, and a comment
 that stands by itself not at all. With over 128 KB of raw HTML in a file all of it shows as text. Find, the list and `[` and
 `]` open the sections they lead into. A text shows as it is written, with a line that says so, when the addresses it repeats
-at its links and pictures would add over 8 MB, or over 32 times the text and 64 KB, or when its page would be over 128 MB;
-so does such a text of a card of a review.
+at its links and pictures would add over 8 MB, or over 32 times the text and 64 KB, or when its HTML would be over 96 MB
+without the pictures; so does such a text of a card of a review.
 
 A link in a markdown page opened with `--navigation`, or by a click in a terminal, opens another markdown file in the same page
 (`src/trail.blood`): one named relative to the file on screen, and really in the folder of the first file or below it. Back and
