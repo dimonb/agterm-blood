@@ -1,8 +1,8 @@
 # Following agterm
 
 agterm-blood repeats the behavior of [agterm](https://github.com/umputun/agterm) but shares no code with it, so there
-is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm` and agterm's own theme in
-`tools/themes.py`: its changes are read, sorted and turned into issues here.
+is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm`, now those of `922c52d0`, and
+agterm's own theme in `tools/themes.py`: its changes are read, sorted and turned into issues here.
 
 ## Where we are
 
@@ -47,13 +47,23 @@ installed agterm's own `agtermctl` may drive this app too.
 | New feature or changed behavior | Search the issues, closed ones too. Update the one that covers it, else open a new one |
 | Bug fix | Check whether we have the same bug, see below |
 | Command, option, help or exit code of `agtermctl` | An issue for `ctl/`: its table is `ctl/src/table.blood` |
-| Agent skill or status scripts (`plugins/agterm/skills`, `agterm/Resources/agent-status`) | Take them into `packaging/agterm`, keep our changes, and update the commit in `NOTICE.md` |
+| Agent skill or status scripts (`plugins/agterm/skills`, `agterm/Resources/agent-status`) | Take them into `packaging/agterm` as below, and update the commit in `NOTICE.md` and at the top of this file |
 | Its theme, or the ghostty it is built with | Take the release of the themes that this ghostty has into `tools/themes.py`, run it, and update `NOTICE.md` |
 | iPhone app, push relay | Skip |
 | Refactoring, tests, CI, docs, site, release | Skip, unless behavior changed along the way |
 
 Write the outcome next to the commit in the tracking issue: an issue number, "works here", or "skipped" with the reason.
 One commit may give several issues, one per thing that can be done on its own.
+
+The skill has changes of our own all over, so merge its files with the commit named in `NOTICE.md` as the common ancestor:
+
+    P=plugins/agterm/skills/agterm/SKILL.md
+    git show $OLD:$P > old.md; git show $NEW:$P > new.md      # in the clone of agterm
+    git merge-file --diff3 packaging/agterm/skill/SKILL.md old.md new.md
+
+Then try each command and flag of the new text with `agbloodctl` in a hidden instance. What this app refuses or answers
+otherwise is changed where the text says it, or named in the block at the top of `SKILL.md`; what is here by now leaves that block.
+The description in the header has to stay under 1024 characters, or agents cut or refuse it.
 
 ### 4. Check bug fixes
 
