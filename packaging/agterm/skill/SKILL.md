@@ -1000,7 +1000,9 @@ The user writes notes on lines and answers your cards; the command prints them. 
 In a diff or a folder a card also names its file, `"path": "src/main.go"`, and in a diff `side` (`old` or `new`) when it has lines. `remark` and `change` cards pin a comment and take no `options`. The id is printed on stderr. Run the wait in the background
 when your tool calls have a time limit; `review result ID --wait` picks it up again. The session reads `blocked` until the
 review ends, so set no status for it. When you edited the text for the user's notes, a next round can say what changed in
-`change` cards. A submit is feedback, never permission to push, post or merge. Formats: [reference.md](reference.md#review).
+`change` cards. A submit is feedback, never permission to push, post or merge. Over a session of another Mac open the review on that
+Mac; one of a folder shows only on the Mac that has the folder, and is refused while another Mac presents the session. Formats:
+[reference.md](reference.md#review).
 
 ## Showing a folder's files
 
@@ -1120,8 +1122,8 @@ Long lines of a text, log or diff page run off its right edge until wrapped:
 agtermctl session overlay wrap on --target "$AGTERM_SESSION_ID"   # off unwraps, toggle flips; prints the state
 ```
 
-The user wraps with the bar's Wrap button or `w`. A page opens unwrapped, a review of a folder too, a review of a file or a diff
-wrapped, and keeps its choice until it closes. Read back `text.wrap`, true while wrapped and omitted otherwise.
+The user wraps with the bar's Wrap button or `w`. A page opens unwrapped, a review wrapped, one of a folder
+included, and keeps its choice until it closes. Read back `text.wrap`, true while wrapped and omitted otherwise.
 
 A `.jsonl` or `.ndjson` file opens as written, one record per line, colored as JSON. To lay every record out over
 indented rows, numbered by its line in the file:

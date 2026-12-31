@@ -1589,7 +1589,7 @@ error keeps those names for compatibility.
   it cannot be saved.
 - `session overlay wrap on|off|toggle [--pane left|right] [--target] [--window W]`
   - wrap the long lines of the text, log or diff page in the addressed slot, unwrap them, or toggle; returns
-  `result.text` `wrapped` or `unwrapped`. A page opens unwrapped, a review of a folder too, a review of a file or a diff wrapped, and keeps
+  `result.text` `wrapped` or `unwrapped`. A page opens unwrapped, a review wrapped, one of a folder included, and keeps
   its choice until it closes. Refused `no text page` for any other page, and, from a presenting agterm too old for live text pages, `remote page: wrap it
   on the Mac that shows it`. Wire `mode`. Read back `htmlOverlays[].text.wrap`, true while wrapped and omitted
   otherwise. The page's Wrap button and `w` toggle the same state.
@@ -2285,8 +2285,8 @@ innermost element there. No script of the page runs, nothing is loaded for it an
 `--folder DIR` shows exactly DIR as a tree, a worktree included, and takes neither `--fit` nor `--render`. A card names its file by
 `path`, relative to DIR, without `side`. A file with a card or a note is kept as the user saw it, at most 64 MB for one review; the
 others follow the disk. A picture, a PDF or a file that cannot be shown takes notes and cards on the whole file only. Every note and
-reply in the answer has a `path`. It shows only on the Mac that has the folder: while another Mac presents the session, `open` and
-`move` to it are refused with that reason, but for a move back to the review's own session.
+reply in the answer has a `path`. It shows only on the Mac that has the folder: while another Mac presents the session (or the
+pane, when `--pane` names one), `open` and `move` to it are refused with that reason, but for a move back to the review's own session.
 
 - `--wait` prints the id on stderr, waits, prints the answer. Exit 0 submitted, 2 cancelled, 1 error, 64 a wrong
   command line. It waits while agterm restarts if its own shell lives; after 10 minutes without agterm it exits 1.
