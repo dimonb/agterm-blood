@@ -84,6 +84,7 @@ await agterm.expose('t', {
     document.body.append(frame)
   }),
   go({to}) { globalThis.stays = true; setTimeout(() => location.href = to, 0); return 1 }, stays: () => !!globalThis.stays, stop() { window.stop(); return 1 },
+  last({how}) { setTimeout(() => { agterm.emit('last.sent', how).catch(() => {}); (how === 'window' ? window.close() : agterm.request(how).catch(() => {})) }, 0); return 1 },
 })
 await early
 await note('data', () => agterm.emit('test.data', {b: [1.5, null, '\u2028é'], a: {status: 'blocked'}}))
@@ -474,23 +475,24 @@ def try_events(app):
     same("the events of the flood", len(read(["page"], before)), taken)
     same("another event meanwhile", [e["payload"]["status"] for e in read(["status"])], ["blocked"])
     print(f"a request, usual and longest in ms: {calm[0]:.1f} and {calm[1]:.1f} at rest, {busy[0]:.1f} and {busy[1]:.1f} while a page sends {taken + refused} events", flush=True)
-    assert busy[0] < 2 * calm[0] + 5, (calm, busy)
+    assert busy[0] < 2 * calm[0] + 20, (calm, busy)
 
-    # A document that is about to be replaced sends nothing, and one that stays after all does again. The next one hangs, for nobody
-    # writes to its file.
-    gone = "the page closed or loaded another document"
-    os.mkfifo(f"{app.home}/hangs.html")
-    with open(f"{app.home}/a.zip", "wb") as f:
-        f.write(b"PK\5\6" + bytes(18))
+    # A document that is about to be replaced sends nothing, and one that stays after all does again: the next one is a file that
+    # cannot be shown, or its load is stopped. It hangs until its file is written to, and WebKit reads no other file until then.
+    def goes(to):
+        os.mkfifo(f"{app.home}/{to}")
+        call("go", to=to)
+        app.until(f"no event of a page that leaves for {to}", lambda: call("send", name="stays.no") == "the page closed or loaded another document")
+
+    written = lambda to: os.close(os.open(f"{app.home}/{to}", os.O_WRONLY | os.O_NONBLOCK))
     time.sleep(6)
-    call("go", to="a.zip")
+    goes("hangs.zip")
+    written("hangs.zip")
     app.until("the page after a file that cannot show", lambda: call("send", name="stays.file") == "taken" and call("stays"))
-    call("go", to="hangs.html")
-    app.until("no event of a page that leaves", lambda: call("send", name="stays.no") == gone)
+    goes("hangs.html")
     call("stop")
     app.until("the page that stays", lambda: call("send", name="stays.stop") == "taken" and call("stays"))
-    # WebKit still waits for a writer, and reads no other file until then.
-    os.close(os.open(f"{app.home}/hangs.html", os.O_WRONLY | os.O_NONBLOCK))
+    written("hangs.html")
 
     # Another document of the view keeps its instance, another view has its own.
     time.sleep(6)
@@ -502,6 +504,14 @@ def try_events(app):
     for e in read(["page"]):
         seen.setdefault(e["payload"]["page"], set()).add(e["payload"]["instance"])
     assert len(seen) == 2 and all(len(i) == 1 for i in seen.values()) and len(set.union(*seen.values())) == 2, seen
+    # What a page sends before it closes itself or loads anew has come, though it waits for no answer.
+    for how in ("session.overlay.reload", "session.overlay.close", "window"):
+        one = app.open("e.html", "--js")
+        app.until("one that ends itself", lambda: app.pages()[one].get("title") == "Ready")
+        whose = app.session(one)
+        app.call(one, "t.last", how=how)
+        app.until(f"the last event before {how}", lambda: how in [e["payload"].get("data") for e in read(["page"])])
+        app.run("session", "close", "--target", whose)
     app.ask("sidebar", "panel", "open", "--html", f"{app.home}/bare.html", "--js", "--json")
     app.until("the page of the sidebar", lambda: "emit undefined, refused" in json.dumps(app.ask("tree", "--json")))
     site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=app.home))

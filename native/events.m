@@ -48,21 +48,32 @@ uint64_t agb_take(uint8_t *out, size_t cap) {
 // MARK: - events
 
 static NSMutableArray<NSData *> *g_events;
-/// The window that each of them woke, and with what.
+/// The window that each of them woke, with what, and the page it is of, 0 for none.
 static NSMutableArray<NSArray<NSNumber *> *> *g_wakes;
-/// How many at the end of the queue are of `agterm.emit`. All others go before them: a click must not wait for what a page sends.
-static NSUInteger g_emits;
+/// How many at the end of the queue wait their turn: those of `agterm.emit`, and what came later of the same pages. All others go before
+/// them, for a click must not wait for what a page sends.
+static NSUInteger g_late;
+
+/// Whether an event waits its turn at the end. A page that sends an event and then closes itself has sent it first. A click into it
+/// or on its Hide does not wait, for the next key goes by that; one on Close does, or what waits would be lost.
+static BOOL late(NSString *kind, NSNumber *page) {
+    if ([kind isEqual:@"emits"]) return YES;
+    if (!page.unsignedLongLongValue || [kind isEqual:@"focus"] || [kind isEqual:@"hide"]) return NO;
+    for (NSUInteger i = g_wakes.count - g_late; i < g_wakes.count; i++) if ([g_wakes[i][2] isEqual:page]) return YES;
+    return NO;
+}
 
 /// Queues an event and wakes the app with `wake` on `host`.
 void agb_post(uint64_t host, uint64_t wake, NSDictionary *event) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
     if (!data) return;
     if (!g_events) { g_events = [NSMutableArray new]; g_wakes = [NSMutableArray new]; }
+    NSNumber *page = event[@"page"] ?: @0;
     NSUInteger at = g_events.count;
-    if ([event[@"kind"] isEqual:@"emits"]) g_emits++;
-    else at -= g_emits;
+    if (late(event[@"kind"], page)) g_late++;
+    else at -= g_late;
     [g_events insertObject:data atIndex:at];
-    [g_wakes insertObject:@[ @(host), @(wake) ] atIndex:at];
+    [g_wakes insertObject:@[ @(host), @(wake), page ] atIndex:at];
     if (host) blood_ui_post_event(host, wake, 0, 0, 0);
 }
 
@@ -75,7 +86,7 @@ size_t agb_event(uint8_t *out, size_t cap) {
     if (!e) return 0;
     size_t n = copy_out(e, out, cap);
     if (n > cap) return n;
-    if (g_emits == g_events.count) g_emits--;
+    if (g_late == g_events.count) g_late--;
     [g_events removeObjectAtIndex:0];
     [g_wakes removeObjectAtIndex:0];
     return n;
