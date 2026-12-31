@@ -2309,6 +2309,7 @@ pane, when `--pane` names one), `open` and `move` to it are refused with that re
   `review submit ID --revision N --answers JSON` answers and submits in one step; refused, it leaves none of these answers behind.
 - `--tag TEXT` is the opener's own word for the review, given back as `tag` by `review show` and `tree`.
 - `review submit ID`, `review cancel ID`: end it. The user ends their own review: submit one only when they asked.
+  `review submit` is refused while a question has no answer and no note on the whole file (`A1 not answered: …`).
   A submit is refused once when the last text typed may be missing; the same command again sends the review as it is.
 - `review move ID --target SESSION`: shows an open review over another session of its window, with all that is written so far. It
   takes that session's whole-session overlay slot. The review still belongs to its own session, which stays `blocked`; name that one as
