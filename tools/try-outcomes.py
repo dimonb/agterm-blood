@@ -118,6 +118,18 @@ def play(host, here, folder):
         assert code == 0 and json.loads(out)["value"] == "slow", (code, out)
         print(f"other requests, ms: at rest {usual[0]}; while one waits {busy[0]}", flush=True)
         assert busy[1] < 2 * usual[1] + 5, (busy, usual)
+        off("slow")
+
+        # A companion made there comes here by itself, and `tree` has its id. Nobody asks for it before its row here is gone, 20 s after its end.
+        asked = questions()
+        made = host.ask("session", "overlay", "open", "--companion", "--html", f"{host.home}/one.html", "--target", session, "--json")
+        here.until("its row", lambda: made["pageID"] in here.pages())
+        host.ask("session", "overlay", "submit", "--target", host.session(made["pageID"]), "--value", "unasked", "--json")
+        here.until("the end of its row", lambda: made["pageID"] not in here.pages(), 60)
+        assert questions() == asked, "it was asked for"
+        assert result(here, made["pageID"])[0] == 1 or questions() == asked + 1
+        here.until("its outcome", lambda: result(here, made["pageID"]) == (0, {"pageID": made["pageID"], "outcome": "submitted", "value": "unasked"}))
+        print("a page that no script here made: its outcome after its row was gone", flush=True)
     finally:
         for caller in waiting:
             if caller.poll() is None:

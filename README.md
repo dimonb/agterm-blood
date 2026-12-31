@@ -1043,8 +1043,9 @@ alone. `zmx attach` of a page answers with both too. With that id `overlay resul
 waits here: the outcome is `pending` until the page has ended on its Mac, and then what that Mac says, with the value. Closing
 the row of a page here ends nothing there, but for scripts here it is dismissed. When the other Mac cannot be asked, or the
 connection to it is lost, you get an error with the reason, never `dismissed`; `--block` ends with it and exit code 1. Ask again
-with `overlay result --page` when that Mac is back. It remembers its last 32 outcomes until its app quits, and the app here asks for
-one by itself as soon as it sees that the page is gone.
+with `overlay result --page` when that Mac is back. It remembers its last 32 outcomes until its app quits. For a page that a script
+here opened, attached or asked about, the app here gets the outcome by itself as soon as it sees that the page is gone. If two Macs
+name a page with the same id, you get an error, for one of them may lie. Two names of one Mac count as two Macs.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
 names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.
