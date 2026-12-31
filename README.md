@@ -1408,6 +1408,8 @@ kind of event; a file that is there is never touched.
 `vi`, as your login shell sets them, over the session on screen, and the end of the editor applies it. `agtermctl keymap reload`
 and `hooks reload` apply an edit made elsewhere. `keymap list`, `hooks list` and Settings ▸ Key Mapping show a diagnostic for every line that
 was not taken; `hooks list` also has the process of a hook that runs, as `runningPid`.
+Commands and hooks run in the background, each hook one run at a time. The app waits neither for their start nor for their
+end, so many events at once do not hold up what you type.
 In `keymap.conf` a `#` after a blank starts a comment, outside quotes. When two lines ask for the same keys the last one
 gets them, and `keymap list` names both. A line there wins over a built-in key; one that binds nothing leaves the
 default key. A key is a name, `f1` to `f20`, or any one character that a keyboard types, such as `cmd+é`. Unlike in agterm, a
