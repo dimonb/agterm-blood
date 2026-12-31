@@ -24,6 +24,8 @@ priv struct AhView {
     priv row: str = "",
     /// Instead of a program: see offer_page.blood.
     priv web: AyView = AyView {},
+    /// Or the panes of another session there: see offer_panel_here.blood.
+    priv panel: Option<PxPanel> = .None,
 }
 
 priv fn ah_holder(run: Option<TrRun>) -> str { match run { .Some(r) => kp_name(r.id), .None => "" } }
@@ -36,14 +38,17 @@ priv fn ah_heard(mut app: BtApp, h: u64, remote: Option<std.json.DocNode>, mux: 
     let next: Vec<AhView> = Vec.new<AhView>()
     let had: Vec<(str, u64, bool)> = Vec.new<(str, u64, bool)>()
     for v in app.agent.remote.views { if v.host == host { had.push((v.id.clone(), v.offer, of_over(v.state))) } }
-    for s in of_list(list, had.view_of(), |e| ca_str(e, "kind") == .Some("run") || (ca_str(e, "kind") == .Some("page") && ay_view(e, host) is .Some(_))) {
+    for s in of_list(list, had.view_of(), |e| ca_str(e, "kind") == .Some("run") || (ca_str(e, "kind") == .Some("page") && ay_view(e, host) is .Some(_)) || (ca_str(e, "kind") == .Some("panel") && px_read(e, host) is .Some(_))) {
         let .Some(e) = list.at(s.at) else { continue }
-        let (percent, points): (u64, TrPoints) = (std.num.min(ca_u64(e, "sizePercent") ?? 0u64, 100u64), ov_points(e))
+        let percent: u64 = std.num.min(ca_u64(e, "sizePercent") ?? 0u64, 100u64)
+        // One that covers the pane has no other size.
+        let points: TrPoints = if percent == 0u64 { TrPoints {} } else { ov_points(e) }
         if app.agent.remote.views.find_index(|v| v.host == host && v.id == s.id && v.offer == s.offer) is .Some(k) {
             // Only its size changes.
             let was: AhView = app.agent.remote.views[k].clone()
             let now: AhView = AhView { percent, points, ..was.clone() }
             ay_heard(mut now, e)
+            px_heard(mut app, mut now, e)
             if was.state is .Shown && (was.percent != percent || was.points != points || was.web.fit != now.web.fit) { ah_resize(mut app, host, now, mux, now_ns) }
             next.push(move now)
             continue
@@ -53,7 +58,7 @@ priv fn ah_heard(mut app: BtApp, h: u64, remote: Option<std.json.DocNode>, mux: 
         next.push(AhView {
             host: host.clone(), id: s.id.clone(), offer: s.offer, session: s.session.clone(), daemon: s.daemon.clone(), hold: ca_bool(e, "wait"), percent, points,
             color: if bk_is_color(color) { color } else { "" }, state: if s.refused { .Refused } else { .Waits },
-            web: web ?? AyView {},
+            web: web ?? AyView {}, panel: if ca_str(e, "kind") == .Some("panel") { px_read(e, host) } else { .None },
         })
     }
     for v in mut app.agent.remote.views {
@@ -90,9 +95,10 @@ priv fn ah_close(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { BtHost } 
     for g in gone {
         // A host that takes them back before the login is done gets the next one no sooner than after a login that failed.
         if bt_find_win_idx(app.wins.view_of(), g.0) is .Some(wi) && (rm_host(app.agent, g.2) is .Some(h)) { app.agent.remote.hosts[h].view_fails = if ah_came(app, wi, g.1) { 0u64 } else { app.agent.remote.hosts[h].view_fails + 1u64 } }
+        let panel: Option<TabId> = px_tab(app, g.0, g.1)
         // Its session shows what is under it. Without that the tab used last comes up, which can be of another session.
         if bt_find_win_idx(app.wins.view_of(), g.0) is .Some(wi) && (tr_find_cover(app.wins[wi].model.tree, g.1) is .Some((si, k))) { wv_hide(mut app, wi, si, k, true, mux, now_ns) }
-        bt_close_pane_force(mut app, g.0, g.1, mux, now_ns)
+        match panel { .Some(tab) => pv_close(mut app, g.0, tab, mux, now_ns), .None => bt_close_pane_force(mut app, g.0, g.1, mux, now_ns) }
     }
     // What opens in the same turn waits for the keys of a page that closed, too.
     if !gone.is_empty() { wv_note(mut app, now_ns); wv_rob(mut app, had.view_of(), now_ns) }
@@ -217,6 +223,10 @@ priv fn ah_open(mut app: BtApp, host: str, v: AhView, mux: view BtMux, now_ns: u
     let .Some((wi, si, pane)) = of_row(app, host, v.session, v.daemon) else { return .Some(false) }
     let over: Option<PaneId> = if v.daemon.is_empty() { .None } else { .Some(pane) }
     if !ah_may(app, wi, si, over, host, now_ns) { return .None }
+    if v.panel is .Some(p) {
+        if p.follow && px_disturbs(app, wi, now_ns) { return .None }
+        return .Some(px_open(mut app, wi, si, v, p, mux, now_ns))
+    }
     let aside: Option<TrHud> = if over is .None { ec_yield(mut app.wins[wi].model.tree.sessions[si]) } else { .None }
     let (win_id, run): (u64, TrRun) = (app.wins[wi].model.win_id, TrRun { id: v.id.clone(), offer: v.offer })
     let back: Option<TrBack> = bk_plain(v.color)
@@ -244,12 +254,19 @@ priv fn ah_untaken(mut app: BtApp, wi: u64, pane: PaneId) -> bool {
     let .Some((host, _)) = rm_pane(app.wins[wi].model.tree, pane) else { return false }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return true }
     if ah_came(app, wi, pane) { return false }
-    for v in mut app.agent.remote.views { if v.host == host && v.id == run.id && v.offer == run.offer && !of_over(v.state) { v.state = .Refused } }
-    let .Some(h) = rm_host(app.agent, host) else { return true }
-    app.agent.remote.hosts[h].view_fails += 1u64
-    // Declined by the user: nothing asks again before they do something with that Mac.
-    if rh_login_refused(app.wins[wi].model.panes[pi].state.term) { app.agent.remote.hosts[h].conn.quiet = true }
+    ah_refused(mut app, wi, pi, host, .Some(run))
     true
+}
+
+/// The login of pane `pi` failed, before anything showed there. The host hears that `run`, an overlay of it, was not shown.
+priv fn ah_refused(mut app: BtApp, wi: u64, pi: u64, host: str, run: Option<TrRun>) {
+    let h: Option<u64> = rm_host(app.agent, host)
+    if run is .Some(r) {
+        for v in mut app.agent.remote.views { if v.host == host && v.id == r.id && v.offer == r.offer && !of_over(v.state) { v.state = .Refused } }
+        if h is .Some(at) { app.agent.remote.hosts[at].view_fails += 1u64 }
+    }
+    // Declined by the user: nothing asks again before they do something with that Mac.
+    if h is .Some(at) && rh_login_refused(app.wins[wi].model.panes[pi].state.term) { app.agent.remote.hosts[at].conn.quiet = true }
 }
 
 /// What the host `h` is told of its overlays.
@@ -264,6 +281,7 @@ priv fn ah_say(mut w: std.json.Writer, app: BtApp, h: u64) {
             w.begin_object()
             of_say(mut w, v.id, v.offer, v.state)
             ay_say(mut w, v, mut room)
+            px_say(mut w, v)
             w.end_object()
         }
     }

@@ -199,6 +199,14 @@ enum : uint64_t {
     NV_MOST_NAME = 200,
 };
 
+/// The limits of `agterm.emit`, see `src/page_emit.blood`: the bytes of the name and the data of an event together, how many a page may
+/// send in a bunch, and how many in a second after that.
+enum : uint64_t {
+    NV_MOST_EVENT = 16384,
+    NV_EVENT_BUNCH = 40,
+    NV_EVENT_RATE = 10,
+};
+
 uint64_t agb_host_kind(const uint8_t *host, size_t len);
 uint64_t agb_file_save(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t replaces);
 
@@ -299,6 +307,10 @@ NSString *agb_calls_script(uint64_t flags);
 NSString *agb_whole(NSString *text);
 /// What a page says it offers, as the event for the app. nil when it is refused, and `why`.
 NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why);
+/// Whether a message of the page is an event of `agterm.emit`.
+BOOL agb_calls_emits(WKScriptMessage *m);
+/// What a page emits, as the event for the app. nil when it is refused, and `why`.
+NSDictionary *agb_calls_emit(WKScriptMessage *m, NSString **why);
 
 // pages.m
 WKWebView *agb_page_web(uint64_t ident);

@@ -7,8 +7,8 @@ description: >
   post HUD/caption/notification/sidebar line/progress bar/HTML panel; message panes; show picker/question/input; get files/diffs/folders reviewed; show file trees/images/markdown/code/JSONL/PDF; type
   into a pane by id or a page/question field, restart a pane, copy selection, clipboard, paste files/images, search scrollback; manage windows/font size/
   theme; reload/edit keymap/event hooks/agterm-scoped ghostty config; run custom command/renderer; read
-  a closed window's screen; subscribe to status/lifecycle/selection/
-  pane/tree/launch events; wait on agent status.
+  a closed window's screen; follow status/lifecycle/selection/
+  pane/tree/launch/page events; wait on agent status.
   Covers addressing, session links, AGTERM_* variables,
   other Macs' sessions/windows, agterm-server hosts, iPhone pairing, cookbook recipes, upgrades, troubleshooting,
   bug/feature reports.
@@ -59,11 +59,12 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - A `--url` page has the look of an `--html` page: one that styles nothing gets the background and the text color of the
 >   terminal, or the `--background-color` it was opened with, not the browser's.
 > - `session overlay open --session ID` shows the running panes of another session over the target, as agterm has it since: with a size,
->   `--title-bar` and `--follow` only. `tree` has it as `overlaySession`, whose pane `id` is for `session lead --pane-id`. Not for a session of
->   another Mac.
+>   `--title-bar` and `--follow` only. `tree` has it as `overlaySession`, whose pane `id` is for `session lead --pane-id`. Over a session that
+>   another Mac leads it opens there, and `remoteOverlays` has the shown `session`; from here only `close` and `resize` work then.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
->   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
+>   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows, and such a
+>   page has no `agterm.emit`. Only the document that was
 >   opened has `agterm.request` there, not one it leads to, with 20 requests in a second for all pages of a Mac together,
 >   and 64 KB for each and its answer. It waits while its session has another page open there. `--persistent` does nothing
 >   there for an address on the loopback, and of another web address `tree` on the session's own Mac has no `title` and
@@ -400,8 +401,9 @@ the socket are ready), `message` (mail queued for a pane; carries `paneID`, `fro
 `pane` (`left`, `right`, `scratch`, `overlay`, `overlay-left` or `overlay-right`), `transition`,
 `state`, an optional `percent` and a clear's `reason`; a percent-only change and a set/indeterminate switch emit nothing,
 so read `progress` on the tree for those; a clear carries no exit status), `review.opened`, `review.changed`, `review.later` and
-`review.ended` (carry `review`, `title`, `revision`, and at the end `outcome` and `by`); resume with paired `--run RUN --after SEQ`; and set
-page size with `--limit 1...1000`. The app retains 4,096 events for one process run. Cursor run changes,
+`review.ended` (carry `review`, `title`, `revision`, and at the end `outcome` and `by`),
+`page` (a session file page called `agterm.emit`, carrying `name`, `page`, `instance`, `event` and optional `data`); resume with paired `--run RUN --after SEQ`; and set
+page size with `--limit 1...1000`. The app retains 4,096 events for one process run, and 4,096 more of the kind `page`, up to 4 MB. Cursor run changes,
 expiry, and ahead-of-tail errors are fatal and are never silently rebaselined. Once the stream holds a
 cursor, a refused connection is retried with that cursor for about 30 s before the stream exits.
 Without a cursor, a refused connection exits at once. There is no
@@ -1334,6 +1336,11 @@ A button outside a form needs `type="button"`.
   registered them run one with `agtermctl call "${page}:comments.reply" --args JSON`, `page` being the full
   `result.pageID` from open. For a page you did not open, find the ID by `htmlOverlays[].methods` in each open window's
   `tree --json`, and ask the user when several match. Local file pages of a session only. Error codes and when a retry can repeat work: "Call a file page" in reference.md.
+- A session page opened with `--html --js` can tell a waiting script about a save. Check for
+  `agterm.emit` before calling `await agterm.emit("comments.changed", {revision: 3})`.
+  Follow `agtermctl events --kind page --json` on the Mac that opened the page, match `payload.page` against `result.pageID` from open
+  and check `payload.event` for the event name. Any event reader can see `payload.data`. Emit only on changes: beyond 40 at once and
+  10 a second it is refused. "Send a page event" in reference.md.
 - A page that should take files dropped or pasted on it (an inbox, an attachment picker) opens with
   `--js --accept-files`. agterm turns each drop or paste of files, or of an image offered alone, into paths,
   like a pane paste, and fires `agterm:files` on `window` with `{paths, kind: "drop"|"paste", x?, y?}`

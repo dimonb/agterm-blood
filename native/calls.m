@@ -1,5 +1,6 @@
-// What a page offers with `agterm.expose`, and the calls of it. The app keeps the list and the time, see `src/page_calls.blood`;
-// here is what runs in the page. Nothing waits for a call: what came of it is an event.
+// What a page offers with `agterm.expose`, the calls of it, and what it tells scripts with `agterm.emit`. The app keeps the list and the
+// time, see `src/page_calls.blood` and `src/page_emit.blood`; here is what runs in the page. Nothing waits for a call: what came of it
+// is an event.
 #import "agb.h"
 #import <WebKit/WebKit.h>
 
@@ -9,9 +10,10 @@
              withUserGesture:(BOOL)gesture completionHandler:(void (^)(id, NSError *))done;
 @end
 
-/// The `expose` of a page and the function that calls what it offers, as agterm has them. The token of a registration keeps a late
+/// The `expose` and `emit` of a page and the function that calls what it offers, as agterm has them. The token of a registration keeps a late
 /// call from a handler that took the place of the one it was for. `encode` bounds an answer and refuses what JSON cannot
-/// carry, other than undefined. The page can change what these scripts stand on, so nothing they send is trusted here.
+/// carry, other than undefined. `emit` holds back a page that sends too much by mistake, so that this costs nobody but the page; the
+/// app counts for itself. The page can change what these scripts stand on, so nothing they send is trusted here.
 static NSString *const kMembers = @"(()=>{"
     "const handler=webkit.messageHandlers.agtermCalls,methods=new Map(),groups=new Map(),waiting=new Map(),MOST=%llu;"
     "const oversized=new Error(`the answer is larger than ${MOST} bytes`);"
@@ -63,7 +65,18 @@ static NSString *const kMembers = @"(()=>{"
     "if(waiting.size>=%llu)return{code:'busy',error:'the page has %llu calls unfinished'};"
     "const answer=invoke(token,method,params),done=()=>waiting.delete(answer);"
     "waiting.set(answer,now+wait);answer.then(done,done);return answer}});"
-    "return{expose}})()";
+    "const tooLarge=new Error('emit: the event name and data are larger than %llu bytes'),tooMany=new Error('emit: the page sends too many events, more than %llu in a second');"
+    "let room=%llu,since=performance.now();"
+    "const emit=async(event,data)=>{"
+    "if(typeof event!=='string')throw new TypeError('emit: pass an event name, such as comments.changed');"
+    "const body={event};"
+    "if(data!==undefined){body.data=JSON.stringify(data);"
+    "if(body.data===undefined)throw new TypeError('emit: the data is not JSON');"
+    "if(body.data.length>%llu)throw tooLarge}"
+    "const now=performance.now();room=Math.min(%llu,room+(now-since)*%llu/1000);since=now;"
+    "if(room<1)throw tooMany;room-=1;"
+    "await handler.postMessage(body)};"
+    "return{expose,emit}})()";
 
 /// The most characters of an error of a page, and of the token of a registration.
 static const NSUInteger kMostError = 1000, kMostToken = 64;
@@ -75,12 +88,11 @@ BOOL agb_calls_taken(uint64_t flags) {
 NSString *agb_calls_script(uint64_t flags) {
     // The script of a page of another Mac goes on there as at home, and what it offers is for nobody.
     if (!agb_calls_taken(flags)) return (flags & NV_AWAY) ? @"{expose:async()=>async()=>{}}" : @"{}";
-    return [NSString stringWithFormat:kMembers, (uint64_t)NV_MOST_ANSWER, (uint64_t)NV_MOST_CALLS, (uint64_t)NV_MOST_CALLS];
+    return [NSString stringWithFormat:kMembers, (uint64_t)NV_MOST_ANSWER, (uint64_t)NV_MOST_CALLS, (uint64_t)NV_MOST_CALLS, (uint64_t)NV_MOST_EVENT,
+                                      (uint64_t)NV_EVENT_RATE, (uint64_t)NV_EVENT_BUNCH, (uint64_t)NV_MOST_EVENT, (uint64_t)NV_EVENT_BUNCH, (uint64_t)NV_EVENT_RATE];
 }
 
 NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why) {
-    *why = @"requests from frames are refused";
-    if (!m.frameInfo.isMainFrame) return nil;
     *why = @"invalid registration";
     NSDictionary *body = [m.body isKindOfClass:NSDictionary.class] ? m.body : nil;
     NSString *token = body[@"token"];
@@ -93,6 +105,23 @@ NSDictionary *agb_calls_offer(WKScriptMessage *m, NSString **why) {
     if (names.count > NV_MOST_METHODS) return nil;
     for (NSString *name in names) if (name.length > NV_MOST_NAME) return nil;
     return @{ @"under" : token, @"names" : names };
+}
+
+BOOL agb_calls_emits(WKScriptMessage *m) { return [m.body isKindOfClass:NSDictionary.class] && m.body[@"event"] != nil; }
+
+NSDictionary *agb_calls_emit(WKScriptMessage *m, NSString **why) {
+    NSString *name = m.body[@"event"], *data = m.body[@"data"];
+    *why = @"emit: the event name must be group.event, without spaces or colons";
+    if (![name isKindOfClass:NSString.class]) return nil;
+    *why = @"emit: the data must be JSON nested at most 64 levels deep";
+    if (data && ![data isKindOfClass:NSString.class]) return nil;
+    // The app counts the bytes, of which there are no fewer. What is far too large does not get there.
+    *why = [NSString stringWithFormat:@"emit: the event name and data are larger than %llu bytes", (uint64_t)NV_MOST_EVENT];
+    if (name.length + data.length > NV_MOST_EVENT) return nil;
+    // An event cannot carry half of a pair of surrogates, and in JSON there is none.
+    *why = @"emit: the data must be JSON nested at most 64 levels deep";
+    if (data && ![agb_whole(data) isEqual:data]) return nil;
+    return data ? @{ @"name" : agb_whole(name), @"data" : data } : @{ @"name" : agb_whole(name) };
 }
 
 NSString *agb_whole(NSString *text) {
