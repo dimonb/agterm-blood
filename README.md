@@ -172,6 +172,7 @@ paste or submit something, each argument that the command would pass over. Neith
 | `scratchCwd` `progress` | Also of a scratch terminal out of sight; `progress` has overlays too |
 | `quickVisible` | The same in every window |
 | `overlayWidth` `overlayHeight` | Points that the program or page of a floating overlay has, without a page's strip |
+| `overlaySession` | Of a session with [a panel](#another-session-in-a-panel) over it: the `session` shown, its `panes` with the `id` that `session lead --pane-id` takes and their `lead`, which is `focused`, `axis`, `ratio`, and `titleBar` when it has one |
 | `zoomedSurface` | `quick` in every window while the quick terminal fills its screen |
 | `pickPending`, `askPending` | The picker open in the window, and its question of the `gui` style. A session has `pick` and `ask` for what is bound to it |
 | `canGoBack` `canGoForward` `idleMs` | Of the window; `idleMs` only once there was a key or a click |
@@ -1277,6 +1278,30 @@ A page can neither read, write nor end a review, and `session overlay submit` do
 note or reply that is open, and with `--submit` it saves that one, as ⌘Return does, and the review stays open. `tree` lists the open reviews of a session as
 `reviews`; the events are `review.opened`, `review.changed`, `review.later` and `review.ended`.
 
+## Another session in a panel
+
+    agbloodctl session overlay open --session ID
+
+shows the running panes of session ID over the session that this is called in, or over that of `--target`: look after an agent, or
+type a word to it, without leaving your place. ID is an id, the beginning of one, or `active`, and its session can be in any
+window. Both panes of a split are there with a divider between them, or the one in use when the split is put away. The panel
+takes 95% of the session, or what `--size-percent`, `--width` and `--height` say. `--title-bar` puts the title of that session and
+a × above it, and `--follow` selects the session under it. No other option goes with `--session`.
+
+- The shells stay where they are, and the panel is one more view of them. While it has them, their own place says `In use in a
+  panel on this Mac`. A click or a key there, or `session lead`, takes a pane back, and then the panel says that it is in use
+  elsewhere. When the panel closes, the panes have their own size again.
+- ⌃1 and ⌃2, `session focus` and `session resize` act on the panes of the panel while it is in front, and its divider can be
+  dragged. The split of the session itself stays as it was. `overlay copy` and `text` read the pane in focus, and zoom,
+  `overlay close`, `resize`, `hide`, `show` and ⌘W do what they do for a program.
+- What you type there counts as typed in the session shown: its status, its unread count. Bells, notifications and progress
+  are told once, by that session.
+- A pane whose shell ends or is started anew leaves the panel, which closes with its last one. Closing the panel ends no shell. It is not
+  there any more after a restart of the app, and `overlay result` says that it has none.
+- It is refused for a session over itself, for one without a running shell or with a page, for a session of another Mac, and
+  when shells do not [outlive the app](#shells-outlive-the-app), as with `AGTERM_BLOOD_HOLD=0`: there is then nothing that a second
+  view could connect to. A place that has an overlay already is refused too.
+
 ## Dashboard
 
 ⌘⇧G, or `agtermctl dashboard`, lays a grid of up to nine live terminals over the window. Arrows move the
@@ -1457,6 +1482,7 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 - In a review: opening one from here over a session of another Mac (open it there), and one of a folder on another Mac
   than its own.
+- [Another session in a panel](#another-session-in-a-panel) from or on another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
