@@ -1083,17 +1083,6 @@ from`, a binary one, or `too large to compare` above 4 MB. The file comes back w
 A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page
 of a web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read,
 unless you went there in the menu of worktrees and the link leads to a worktree of the same repository.
-In a session of another Mac, **File ▸ Files** shows the folder of the pane there, with its marks, its diff and its pictures, and a
-folder that a script opens there shows on the Mac that has the lead of the session. It takes the lead: while another Mac has it, or
-the connection is down, the action says so. That Mac opens the page and reads the folder, and it remembers how you left it; here
-nothing of it is kept. It goes by what it has opened itself: this Mac can ask for files in that folder or in a worktree of the
-same repository, by the same rules as at home, and for nothing else. Each page has a connection of its own through ssh while it is
-in sight, so nothing is asked for one that is not, and a login that wants a touch or a password asks again when the page comes back.
-A Mac reads up to 8 folders for others at once. When the connection is lost, the page stays as it is, says so under the tree, and
-goes on when it is back. A listing above 32 MB is cut, and only as many open folders are asked for as fit in 32 KB. What the
-other Mac may read is up to the permissions that macOS gives to programs started through its Remote Login. A script here cannot
-put a folder of this Mac over a session of another one, and `navigate browser` and `finder` do not work for these pages.
-
 Nor is git asked about a file whose path, or whose old path, goes through a link by now: **Diff** says `git could not compare it`.
 A thread of its own reads the folder and runs git (`src/folder_hub.blood`), so a slow disk stops neither the window nor the quit;
 the page then says `the folder does not answer`. Git runs without hooks, `fsmonitor`, external diffs, `textconv`, and without any
@@ -1106,6 +1095,18 @@ pointers when the change is committed or staged and the file was not touched sin
 on the disk. No setting for how git prints a diff changes one here; those for what counts as a change do, as for the marks: line
 endings (`core.autocrlf`), rights (`core.fileMode`) and a driver that calls a file binary. The list ends after 20,000 entries, or
 100,000 files in a git repository, and the page says so.
+
+In a session of another Mac, **File ▸ Files** shows the folder of the pane there, with its marks, its diff and its pictures, and a
+folder that a script opens there shows on the Mac that has the lead of the session. The action needs the lead: while another Mac has
+it, or the connection is down, it says so. That Mac opens the page and reads the folder, and it remembers how you left it; here
+nothing of it is kept. It goes by what it has opened itself: this Mac can ask for files in that folder or in a worktree of the
+same repository, by the same rules as at home, and for nothing else. Each page has a connection of its own through ssh while it is
+in sight, so nothing is asked for one that is not, and a login that wants a touch or a password asks again when the page comes back.
+After one that you declined the page asks again with **Reload**. A Mac reads up to 8 folders for others at once. When the connection
+is lost, the page stays as it is, says so under the tree, and goes on when it is back. A listing above 32 MB is cut. Outside git, and
+of the files that git ignores, only as many open folders are read as fit in 160 KB of names, and the page says when that is not all.
+What the other Mac may read is up to the permissions that macOS gives to programs started through its Remote Login. A script here
+cannot put a folder of this Mac over a session of another one, and `navigate browser` and `finder` do not work for these pages.
 
 ## Reviews
 

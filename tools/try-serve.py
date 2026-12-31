@@ -2,19 +2,21 @@
 """Tries a built app as a server without windows, on Linux and macOS: python3 tools/try-serve.py build/agterm-blood
 
 It uses a shell in it over the control socket, stops it and starts it again with what it saved, finds a shell again that went on
-meanwhile, and checks that a system with one thread gets a message and exit code 1. Each server has a home, settings and state of its own in a temporary folder and is
-stopped by its own process, so a running app is not touched. Every wait has a limit; when something fails, what the server said
-is printed.
+meanwhile, reads a folder of it as a Files page on another Mac does, and checks that a system with one thread gets a message and
+exit code 1. Each server has a home, settings and state of its own in a temporary folder and is stopped by its own process, so a
+running app is not touched. Every wait has a limit; when something fails, what the server said is printed.
 """
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 WAIT_S = 30
 
@@ -42,11 +44,11 @@ class Server:
                     said += f.read()
         return said
 
-    def ask(self, cmd, **args):
+    def ask(self, cmd, target=None, **args):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(WAIT_S)
             s.connect(self.socket)
-            s.sendall(json.dumps({"cmd": cmd, "args": args}).encode() + b"\n")
+            s.sendall(json.dumps({"cmd": cmd, "args": args, **({"target": target} if target else {})}).encode() + b"\n")
             line = s.makefile("rb").readline()
         answer = json.loads(line)
         assert answer["ok"], f"{cmd}: {answer}"
@@ -138,6 +140,140 @@ def end_shells(folder):
                 pass  # no socket, or its shell is gone
 
 
+class Folder:
+    """`__folder` of a page that the server has offered, and what it says: see src/far_wire.blood."""
+
+    def __init__(self, server, item, offer, first=b""):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("AGTERM_", "BLOOD_", "XDG_"))}
+        env.update(HOME=server.home, AGTERM_BLOOD_STATE_DIR=server.home + "/state")
+        # What it is asked first is there before it starts, as behind a slow ssh.
+        ours, its = os.pipe()
+        os.write(its, first)
+        self.asks = os.fdopen(its, "wb", buffering=0)
+        self.process = subprocess.Popen([server.exe, "__folder", item, str(offer)], env=env, cwd=server.home, stdin=ours,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        os.close(ours)
+        self.came, self.beats = b"", 0
+
+    def more(self, seconds):
+        """Whether something came in this time."""
+        if not select.select([self.process.stdout], [], [], seconds)[0]:
+            return False
+        new = os.read(self.process.stdout.fileno(), 65536)
+        assert new, "the end of __folder"
+        self.came += new
+        return True
+
+    def take(self, size):
+        end = time.monotonic() + WAIT_S
+        while len(self.came) < size:
+            assert time.monotonic() < end, "__folder says nothing"
+            self.more(1)
+        out, self.came = self.came[:size], self.came[size:]
+        return out
+
+    def line(self):
+        """The next line that is more than a sign of life."""
+        while True:
+            line = b""
+            while not line.endswith(b"\n"):
+                line += self.take(1)
+            if line != b"{}\n":
+                return json.loads(line)
+            self.beats += 1
+
+    def ask(self, **question):
+        self.asks.write(json.dumps(question).encode() + b"\n")
+
+    def answer(self):
+        """The number of the next whole answer, its JSON and the rest of it."""
+        while True:
+            head, data = self.line(), b""
+            assert "sizes" in head, head
+            while len(data) < sum(head["sizes"]):
+                piece = self.line()
+                if "drop" in piece:
+                    break
+                data += self.take(piece["piece"])
+            else:
+                return head["n"], json.loads(data[:head["sizes"][0]]), data[head["sizes"][0]:]
+
+    def close(self):
+        self.asks.close()
+        self.process.kill()
+        self.process.wait()
+        self.process.stdout.close()
+
+
+def folder_from_afar(first):
+    # What another Mac shows of a server needs shells of their own.
+    first.process.kill()
+    first.process.wait()
+    server = Server(first.exe, first.home, hold="1")
+    try:
+        read_from_afar(server)
+    finally:
+        server.process.kill()
+        server.process.wait()
+        server.log.close()
+        end_shells(server.home + "/state/hold")
+
+
+def read_from_afar(server):
+    root = os.path.realpath(server.home) + "/files"
+    os.makedirs(root + "/in")
+    for name, text in [("a.txt", "one\n"), ("in/b.txt", "two\n"), ("big.txt", "x" * 3_000_000)]:
+        with open(f"{root}/{name}", "w") as f:
+            f.write(text)
+    with open(server.home + "/secret", "w") as f:
+        f.write("secret")
+    os.symlink("../secret", root + "/out")
+    server.until("a session in the tree", lambda: any(w["sessions"] for w in server.ask("tree")["tree"]["workspaces"]))
+    session = [s["id"] for w in server.ask("tree")["tree"]["workspaces"] for s in w["sessions"]][0]
+    viewer, says = str(uuid.uuid4()), {"rows": [{"session": session, "leads": [], "since": 1}]}
+    seen = lambda: server.ask("zmx.tree", viewer=viewer, says=json.dumps(says))
+    seen()
+    server.ask("session.overlay.open", session, folder=root)
+    page = seen()["remote"]["views"][0]
+    assert page["kind"] == "page", page
+    helpers = []
+
+    def start(*args, **more):
+        helpers.append(Folder(server, *args, **more))
+        return helpers[-1]
+
+    try:
+        # Why there is no answer is said, also to one that has asked already.
+        refused = start(page["id"], page["offer"] + 1, first=b'{"n":1,"do":"list","root":"/"}\n')
+        assert refused.line() == {"error": "this page is closed"}, "another reason"
+        far = start(page["id"], page["offer"])
+        far.ask(n=1, do="list", root=root, open=["in"])
+        n, said, names = far.answer()
+        assert n == 1 and said["root"] == root and b"f--in/b.txt\0" in names, (said, names)
+        far.ask(n=2, do="file", root=root, path="big.txt")
+        assert len(far.answer()[2]) == 3_000_000, "not the whole file"
+        for path, place in [("out", root), ("../secret", root), ("secret", server.home), ("a.txt", "/")]:
+            far.ask(n=3, do="file", root=place, path=path)
+            n, said, data = far.answer()
+            assert n == 3 and said.get("why") and not data, (path, place, said, data)
+        # A question for a file goes before a list, which comes after it.
+        far.ask(n=4, do="list", root=root, anew=True)
+        far.ask(n=5, do="file", root=root, path="a.txt")
+        assert sorted([far.answer()[0], far.answer()[0]]) == [4, 5]
+        # With nothing to do it says that it lives, and little else.
+        far.beats, end = 0, time.monotonic() + 3
+        while time.monotonic() < end:
+            seen()
+            far.more(0.2)
+        assert far.came.count(b"\n") <= 2, f"{far.came.count(bytes([10]))} lines in 3 s with nothing to say"
+        server.ask("session.overlay.close", session)
+        assert far.line() == {"error": "this page is closed"}, "another reason"
+        assert far.process.wait(WAIT_S) == 0
+    finally:
+        for h in helpers:
+            h.close()
+
+
 def one_thread(server):
     code = server.process.wait(WAIT_S)
     assert code == 1, f"with one thread the server ended with {code}"
@@ -149,7 +285,7 @@ def main():
         sys.exit(__doc__.splitlines()[0])
     exe = os.path.abspath(sys.argv[1])
     for name, check, threads in [("a shell over the socket", use_a_shell, None), ("a second start", start_again, None),
-                                 ("a shell that goes on", shell_goes_on, None), ("one thread", one_thread, "1")]:
+                                 ("a shell that goes on", shell_goes_on, None), ("a folder from afar", folder_from_afar, None), ("one thread", one_thread, "1")]:
         # Not in $TMPDIR: the path of a socket has to be short.
         home = tempfile.mkdtemp(prefix="serve-", dir="/tmp")
         try:
