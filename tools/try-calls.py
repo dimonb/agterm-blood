@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Calls methods of a page in a hidden app on macOS, and reviews one that tries to get out: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
+"""Calls methods of a page in a hidden app on macOS, gives pages another tint, inserts text into a note, and reviews a page that tries to get out: python3 tools/try-calls.py build/agterm-blood build/agbloodctl
 
 The tests of Blood have no web view, so what runs in the page is tried here. The app has a home, settings, state and socket of its own
 in a temporary folder and is stopped by its own process, so a running app is not touched. Every wait has a limit.
@@ -260,15 +260,23 @@ AWAY = """<!doctype html><html><head><meta http-equiv=refresh content='0;url=AT/
 <object data=AT/object></object><embed src=AT/embed><video autoplay src=AT/video></video><form action=AT/form><input autofocus></form></body></html>"""
 
 
-def green(path):
-    """How much of a picture is pure green, in percent."""
+def dots(path):
+    """Dots all over a picture, as blue, green and red."""
     subprocess.run(["sips", "-s", "format", "bmp", path, "--out", path + ".bmp"], check=True, capture_output=True)
     with open(path + ".bmp", "rb") as f:
         data = f.read()
     start, wide, high, bits = struct.unpack_from("<I", data, 10)[0], *struct.unpack_from("<ii", data, 18), struct.unpack_from("<H", data, 28)[0] // 8
-    row, dots = (wide * bits + 3) // 4 * 4, [(x, y) for x in range(0, wide, 16) for y in range(0, abs(high), 16)]
-    seen = [data[start + y * row + x * bits :][:3] for x, y in dots]
-    return 100 * sum(b < 90 and g > 200 and r < 140 for b, g, r in seen) // len(dots)
+    row = (wide * bits + 3) // 4 * 4
+    return [tuple(data[start + y * row + x * bits :][:3]) for x in range(0, wide, 16) for y in range(0, abs(high), 16)]
+
+
+def picture(app, page):
+    """The dots of a page as it is drawn."""
+    with socket.socket(socket.AF_UNIX) as wire:
+        wire.connect(app.home + "/state/agterm.sock")
+        wire.sendall(json.dumps({"cmd": "window.screenshot", "args": {"path": app.home + "/page.png", "page": page}}).encode() + b"\n")
+        assert json.loads(wire.makefile().readline())["ok"], "no picture"
+    return dots(app.home + "/page.png")
 
 
 def try_review(app):
@@ -297,11 +305,8 @@ def try_review(app):
     time.sleep(2)
 
     def look(when):
-        with socket.socket(socket.AF_UNIX) as wire:
-            wire.connect(app.home + "/state/agterm.sock")
-            wire.sendall(json.dumps({"cmd": "window.screenshot", "args": {"path": app.home + "/review.png", "page": page}}).encode() + b"\n")
-            assert json.loads(wire.makefile().readline())["ok"], "no picture"
-        drawn = green(app.home + "/review.png")
+        seen = picture(app, page)
+        drawn = 100 * sum(b < 90 and g > 200 and r < 140 for b, g, r in seen) // len(seen)
         assert drawn > 50, f"the page is not drawn {when}: {drawn} % of it"
 
     look("at first")
@@ -317,15 +322,93 @@ def try_review(app):
     app.until("a common page to ask", lambda: {"/script", "/picture", "/sheet", "/frame"} <= set(calls["page"]))
 
 
+DRESS = """<!doctype html><title>Loading</title><script type="module">
+await agterm.expose('d', {side: () => getComputedStyle(document.documentElement).getPropertyValue('--agterm-sidebar-background'), sheets: () => document.querySelectorAll('style').length,
+  mark() { window.marked = 1; return true }, marked: () => window.marked ?? 0})
+document.title = 'Ready'
+</script>"""
+
+
+def try_dress(app):
+    """A new tint of the sidebar is in an open page at its next load, and in a review at once."""
+    app.until("an answer", lambda: app.ask("tree", "--json"))
+    with open(app.home + "/dress.html", "w") as f:
+        f.write(DRESS)
+    with open(app.home + "/side.html", "w") as f:
+        f.write("<body style='background:var(--agterm-sidebar-background)'>")
+    page = app.open("dress.html", "--js", "--cwd", app.home)
+    app.until("its methods", lambda: app.pages()[page].get("title") == "Ready")
+    review = app.ask("review", "open", app.home + "/side.html", "--render", "--json")["id"]
+    shown = next(i for i, p in app.pages().items() if p.get("review") == review)
+    app.until("the review", lambda: app.pages()[shown]["state"] == "loaded")
+    call = lambda method: app.call(page, "d." + method)
+    seen, drawn = [call("side")], []
+
+    def paints():
+        """The color that most of the review has. The screen's profile moves it a little, so it is only compared with others."""
+        all = picture(app, shown)
+        return max(set(all), key=all.count)
+
+    time.sleep(1)
+    drawn.append(paints())
+    assert re.fullmatch("#[0-9a-f]{6}", seen[0]), seen
+    for tint in (9, 1):
+        with open(app.home + "/config.toml", "w") as f:
+            f.write(f"sidebar_tint = {tint}\n")
+        call("mark")
+        app.ask("config", "reload", "--json")
+        app.until("the review to have the tint", lambda: paints() != drawn[-1])
+        drawn.append(paints())
+        same("the page meanwhile", (call("side"), call("marked")), (seen[-1], 1))
+        app.run("session", "overlay", "reload", "--target", app.session(page))
+        app.until("the page again", lambda: call("marked") == 0)
+        seen.append(call("side"))
+        same("one look at a time", call("sheets"), 1)
+    same("the colors", len(set(seen)), 3)
+    for told, (b, g, r) in zip(seen, drawn):
+        near = [sum(abs(x - y) for x, y in zip(bytes.fromhex(c[1:]), (r, g, b))) for c in seen]
+        same(f"what the review drew for {told}, of {seen}: {drawn}", seen[near.index(min(near))], told)
+    app.ask("review", "cancel", review, "--json")
+    app.ask("session", "close", "--target", app.session(page), "--json")
+
+
+def try_insert(app):
+    """`insert --submit` saves the note of a review, and the review stays open."""
+    os.makedirs(app.home + "/notes")
+    with open(app.home + "/notes/a.txt", "w") as f:
+        f.write("one\n")
+    review = app.ask("review", "open", "--folder", app.home + "/notes", "--json")["id"]
+    page = next(i for i, p in app.pages().items() if p.get("review") == review)
+    app.ask("session", "overlay", "open-file", "a.txt", "--target", app.session(page), "--json")
+    app.until("the review", lambda: app.pages()[page]["state"] == "loaded")
+    window = app.ask("window", "list", "--json")["windows"][0]["id"]
+    with socket.socket(socket.AF_UNIX) as wire:
+        wire.connect(app.home + "/state/agterm.sock")
+        wire.sendall(json.dumps({"cmd": "window.input", "args": {"kind": "commit", "text": "A"}}).encode() + b"\n")  # a note on the file
+        assert json.loads(wire.makefile().readline())["ok"], "no key"
+    said = []
+
+    def types():
+        said.append(app.run("insert", "two\nlines", "--window", window, "--page", page, "--submit"))
+        assert said[-1][0] != 2, said[-1]
+        return said[-1][0] == 0
+
+    app.until("the note to take the text", types)
+    app.until("the note", lambda: [n["text"] for n in app.ask("review", "show", review, "--json")["review"]["draft"]["notes"]] == ["two\nlines"])
+    app.ask("review", "cancel", review, "--json")
+
+
 def main():
     exe, ctl = (os.path.abspath(p) for p in sys.argv[1:3])
     home = tempfile.mkdtemp(prefix="agc", dir="/tmp")
     app = App(exe, ctl, home)
     try:
         try_review(app)
+        try_dress(app)
+        try_insert(app)
         try_all(app)
         code = 0
-        print("ok: calls of pages, and a page under review", flush=True)
+        print("ok: calls of pages, a page under review, a new tint, and text for a note", flush=True)
     except BaseException:
         code = 1
         app.log.flush()

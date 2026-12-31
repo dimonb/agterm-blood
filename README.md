@@ -974,6 +974,11 @@ a web address gets no such bridge. A page may not send what is for the user's ow
 helpers or for another Mac: its row in `src/commands.blood` says so. Links leaving the page open in the browser after a question, which only a press
 of the user brings up, not a script. A page gets the keyboard from a click or from the app, never by asking for it.
 
+Every page has the colors around it as CSS variables, a web address too: `--agterm-background`, which is that of the page when
+it was opened with one, `--agterm-foreground`, `--agterm-color-0` to `--agterm-color-15`, and `--agterm-sidebar-background`, the
+sidebar as an opaque window shows it, with its tint. A page that styles nothing has the first two as its look. After another
+theme or tint a review has the new colors at once, and any other page at its next load: none loads again for it.
+
 An HTML file opened with `--js` can offer functions to scripts, so that a page on screen changes without a reload:
 
     <script type="module">

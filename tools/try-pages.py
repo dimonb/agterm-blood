@@ -31,7 +31,9 @@ BEFORE = """(() => {
   const told = []
   Object.defineProperty(window, 'webkit', {value: {messageHandlers: {agterm: {postMessage: m => { told.push(JSON.stringify(m)); return Promise.resolve(true) }}}}})
   window.taken = () => told.splice(0)
-  const look = document.createElement('style'); look.textContent = %s
+  const look = window.agtermStyle = document.createElement('style'); look.textContent = %s
+  // The app's scripts run in no frame of a page, and Playwright's in each.
+  if (window !== window.top) return
   // There is no element yet, where a WKWebView has the first one.
   new MutationObserver((_, o) => { if (document.documentElement) { o.disconnect(); (document.head || document.documentElement).prepend(look) } }).observe(document, {childList: true})
 })();"""
@@ -200,6 +202,10 @@ class Review(Page):
         answer = json.loads(got["said"])
         assert answer["ok"], f"{cmd}: {answer}"
         return answer["result"]
+
+    def tint(self, tint):
+        self.waiting += self.app.ask(tint=tint)["sent"]
+        self.settle()
 
     def move(self, to):
         """Shows the review over the session `to`, where it gets a page of its own."""
@@ -1170,6 +1176,38 @@ def over(p, at, y=None):
 def press(p, at, **how):
     p.tab.mouse.click(*over(p, at), **how)
     p.settle()
+
+
+SIDE = "getComputedStyle(document.documentElement).getPropertyValue('--agterm-sidebar-background')"
+
+
+@case
+def a_review_takes_a_new_tint_at_once(open):
+    p = open(PLAN, "/plan.md")
+    p.tint(5)
+    p.click("p")
+    p.type("half")
+    seen = []
+    for tint in (9, 1, 5):
+        p.tint(tint)
+        seen.append(p.js(SIDE))
+    same("three colors", (len(set(seen)), all(len(c) == 7 and c[0] == "#" for c in seen)), (3, True))
+    same("the open note", p.editor(), ["half", True])
+
+
+@case
+def a_reviewed_page_takes_a_new_tint_at_once(open):
+    p = drawn(open, "<p id=a>one</p><p id=b>two</p>", head="<style>#a{color:var(--agterm-sidebar-background)}</style>")
+    color = "f.defaultView.getComputedStyle(f.querySelector('#a')).color"
+    p.js("document.querySelector('iframe').contentDocument.marked = 1")
+    seen, sheets = [], []
+    for tint in (9, 1, 5):
+        p.tint(tint)
+        side = p.js(SIDE)
+        seen.append(inside(p, color))
+        same("the color in the frame", seen[-1], "rgb(%d, %d, %d)" % tuple(bytes.fromhex(side[1:])))
+        sheets.append(inside(p, "f.querySelectorAll('style').length"))
+    same("three colors, one sheet of the app, and the same document", (len(set(seen)), sheets, inside(p, "f.marked")), (3, [2, 2, 2], 1))
 
 
 NOW = "[...f.querySelectorAll('[data-agterm-cur]')].map(e => e.id)"
