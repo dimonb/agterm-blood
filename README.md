@@ -1294,7 +1294,7 @@ Return goes to one, and the same key closes the list. The shell gets ⌃P in the
 (`custom_command_palette`) the commands of `keymap.conf` alone. Every palette finds letters in order, not only side by
 side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too. A
 click picks the row that the button went down on, also while an input method has unfinished text in the field; that
-text is dropped.
+text is dropped. The list of a review or a page keeps its rows under a click in the same way.
 
 ⌃⇧I (`show_attention`) lists the sessions of every window that have a status and are not snoozed: blocked ones first,
 then those at work, then completed ones, the latest change first in each group. Return there brings the waiting pane
