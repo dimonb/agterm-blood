@@ -59,8 +59,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - A `--url` page has the look of an `--html` page: one that styles nothing gets the background and the text color of the
 >   terminal, or the `--background-color` it was opened with, not the browser's.
 > - `session overlay open --session ID` shows the running panes of another session over the target, as agterm has it since: with a size,
->   `--title-bar` and `--follow` only. `tree` has it as `overlaySession`, whose pane `id` is for `session lead --pane-id`. Not for a session of
->   another Mac.
+>   `--title-bar` and `--follow` only. `tree` has it as `overlaySession`, whose pane `id` is for `session lead --pane-id`. Over a session that
+>   another Mac leads it opens there, and `remoteOverlays` has the shown `session`; from here only `close` and `resize` work then.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
 >   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
