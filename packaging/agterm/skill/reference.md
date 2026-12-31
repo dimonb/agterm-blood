@@ -2286,7 +2286,8 @@ innermost element there. No script of the page runs, nothing is loaded for it an
 `--folder DIR` shows exactly DIR as a tree, a worktree included, and takes neither `--fit` nor `--render`. A card names its file by
 `path`, relative to DIR, without `side`. A file with a card or a note is kept as the user saw it, at most 64 MB for one review; the
 others follow the disk. A picture, a PDF or a file that cannot be shown takes notes and cards on the whole file only. Every note and
-reply in the answer has a `path`.
+reply in the answer has a `path`. It shows only on the Mac that has the folder: while another Mac presents the session, `open` and
+`move` to it are refused with that reason.
 
 - `--wait` prints the id on stderr, waits, prints the answer. Exit 0 submitted, 2 cancelled, 1 error, 64 a wrong
   command line. It waits while agterm restarts if its own shell lives; after 10 minutes without agterm it exits 1.

@@ -64,6 +64,8 @@ priv struct AyWeb {
     priv asked: u64 = 0u64,
     priv answers: Vec<(u64, str)> = Vec.new<(u64, str)>(),
     priv pace: AyPace = AyPace {},
+    /// Of a review: see offer_review.blood.
+    priv link: AeHost = AeHost {},
     /// Of a Files page, see `offer_folder.blood`. And whether the user of the other Mac asked for it: it opens there or nowhere.
     priv tree: Option<AyTree> = .None,
     priv wished: bool = false,
@@ -86,6 +88,8 @@ priv struct AyView {
     priv said: str = "",
     priv said_ns: u64 = 0u64,
     priv stale: bool = false,
+    /// Of a review: see offer_review_here.blood.
+    priv link: AlView = AlView {},
     /// Of a Files page, as it was when it came.
     priv tree: Option<AyTree> = .None,
 }
@@ -101,16 +105,21 @@ priv fn ay_paced(mut p: AyPace, most: u64, now_ns: u64) -> bool {
 priv fn ay_plain(text: str, most: u64) -> str { dm_sanitize_line_bounded(text, most, true) }
 
 /// Whether a page may go to another Mac. One that takes files is for the files of the Mac it runs its commands on, a
-/// clicked one was opened by a user here, and the notes of a review are written on the Mac that keeps it.
+/// clicked one was opened by a user here, and a review goes by `ae_leave`.
 priv fn ay_goes(p: PgPage) -> bool { !p.clicked && p.review.is_empty() && p.far is .None && p.flags & (NV_ACCEPT | NV_DROPS) == 0u64 }
 
-/// The listing's part of an item that is a page. `room` is what is left for the answers of all of them.
+/// The listing's part of an item that is a page. `room` is what is left for the answers of all of them, and for what reviews are told.
 priv fn ay_node(mut w: std.json.Writer, web: AyWeb, mut room: u64) {
     let .Some(p) = web.page else { return }
     w.key("page")
     w.begin_object()
     w.field_str("kind", pg_is(p.kind).key)
     w.field_str("source", p.source)
+    if !p.review.is_empty() {
+        w.field_str("review", p.review)
+        w.field_str("form", if p.patch { "diff" } else if p.drawn { "html" } else { "document" })
+        w.field_str("title", ay_plain(p.title, 500u64))
+    }
     if !p.grant.is_empty() { w.field_str("grant", p.grant) }
     w.field_u64("flags", p.flags & FP_FLAGS)
     if !p.color.is_empty() { w.field_str("color", p.color) }
@@ -127,6 +136,11 @@ priv fn ay_node(mut w: std.json.Writer, web: AyWeb, mut room: u64) {
     w.key("orders")
     w.begin_array()
     for o in web.orders {
+        if o.word == "review" {
+            let size: u64 = vw_quote(o.args).len()
+            if size > room { room = 0u64; break }
+            room -= size
+        }
         w.begin_object()
         w.field_u64("n", o.n)
         w.field_str("do", o.word)
@@ -153,6 +167,7 @@ priv fn ay_files(app: BtApp, id: str, args: std.json.DocNode) -> CaRes fails { C
     let offer: u64 = li_number(ca_str(args, "offer") ?? "") ?? 0u64
     let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.to.offer == offer) else { fail .Why("this page is closed") }
     let .Some(p) = app.agent.remote.away[k].web.page else { fail .Why("not a page") }
+    if !p.review.is_empty() { return ae_files(app, p.review)? }
     if p.kind == .Url || p.kind == .Folder { fail .Why("not a page of files") }
     .Result(ca_texts([("kind", pg_is(p.kind).key), ("source", p.source.clone()), ("grant", p.grant.clone()), ("log", if p.log { "1" } else { "" })]))
 }
@@ -163,6 +178,7 @@ priv fn ay_gather(id: str, offer: str) -> Result<Vec<(str, Vec<u8>)>, str> needs
     let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
     let .Ok(doc) = move parsed else { return .Err("the app gave no answer") }
     let .Some(r) = doc.root().get("result") else { return .Err(ca_str(doc.root(), "error") ?? "the app refused") }
+    if ca_str(r, "review") is .Some(review) { return ae_gather(review, ca_str(r, "given") ?? "") }
     let source: str = ca_str(r, "source") ?? ""
     if ca_str(r, "log") != .Some("1") { return fp_gather(ca_str(r, "kind") ?? "", source, ca_str(r, "grant") ?? "") }
     // One that is not there yet is a log without lines.
@@ -295,7 +311,7 @@ priv fn ay_said(mut app: BtApp, k: u64, e: std.json.DocNode, now_ns: u64) -> Vec
     app.agent.remote.away[k].web.orders = move left
     if e.get("page") is .Some(p) {
         app.agent.remote.away[k].web.page = .Some(PgPage {
-            state: pg_state(ca_str(p, "state") ?? "", ay_plain(ca_str(p, "error") ?? "", 500u64)), title: if was.kind == .Folder { was.title.clone() } else { ay_plain(ca_str(p, "title") ?? "", 500u64) }, url: ay_plain(ca_str(p, "url") ?? "", AY_MAX_PATH),
+            state: pg_state(ca_str(p, "state") ?? "", ay_plain(ca_str(p, "error") ?? "", 500u64)), title: if !was.review.is_empty() || was.kind == .Folder { was.title.clone() } else { ay_plain(ca_str(p, "title") ?? "", 500u64) }, url: ay_plain(ca_str(p, "url") ?? "", AY_MAX_PATH),
             back: ca_bool(p, "back"), forward: ca_bool(p, "forward"), look: ay_told(p.get("look"), was.look), ..was
         })
         if p.get("tree") is .Some(t) { ao_said(mut app, k, t, now_ns) }
@@ -319,14 +335,18 @@ priv fn ay_said(mut app: BtApp, k: u64, e: std.json.DocNode, now_ns: u64) -> Vec
 priv fn ay_asked(mut app: BtApp, id: str, offer: u64, n: u64, line: str, mux: view BtMux, now_ns: u64) needs { BtHost } {
     let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.to.offer == offer) else { return }
     if n <= app.agent.remote.away[k].web.asked { return }
-    app.agent.remote.away[k].web.asked = n
+    // Nothing typed in a review is left out: what comes too fast is said again until it has its turn, and in its order.
+    let review: bool = ae_is(app.agent.remote.away[k])
+    if review && (n != app.agent.remote.away[k].web.asked + 1u64 || app.agent.remote.away[k].web.link.out.len() > AE_QUEUE) { return }
     let paced: bool = ay_paced(mut app.agent.remote.away[k].web.pace, 2u64 * AY_RATE, now_ns)
+    if review && !paced { return }
+    app.agent.remote.away[k].web.asked = n
     let res: CaRes = if !paced { .Fail("too many requests") } else if line.len() > AY_MAX_LINE { .Fail("the request is too large") } else {
         // The connection of the other Mac waits for the listing, and is not the page's.
         let (asking, scripted): (u64, bool) = (app.agent.asking, app.agent.scripted)
         app.agent.asking = 0u64
         app.agent.scripted = true
-        let ran: CaRes = ca_answer(try ay_run(mut app, k, line, mux, now_ns))
+        let ran: CaRes = if !review { ca_answer(try ay_run(mut app, k, line, mux, now_ns)) } else { match try ae_does(mut app, k, line, mux, now_ns) { .Ok(_) => .Done, .Err(no) => .Fail(ca_why(no)) } }
         bt_sync_tree(mut app, mux, now_ns)
         app.agent.asking = asking
         app.agent.scripted = scripted
@@ -337,6 +357,8 @@ priv fn ay_asked(mut app: BtApp, id: str, offer: u64, n: u64, line: str, mux: vi
     let answer: str = ca_line(res)
     if answer.len() > AY_MAX_LINE { answer = ca_line(.Fail("the answer is too large for a page that another Mac shows")) }
     app.agent.remote.away[at].web.answers.push((n, answer))
+    // The listing that has this answer has what came of it, too.
+    if review && rv_find(app.agent.reviews, app.agent.remote.away[at].web.id.clone()) is .Some(r) { ae_draw(mut app, at, r, now_ns) }
 }
 
 /// Runs a page's command as one of a page here, which is not trusted with more: see `cm_page_refusal` and `pg_request`.
@@ -414,6 +436,7 @@ priv fn ay_leave(mut app: BtApp, wi: u64, si: u64, mux: view BtMux, now_ns: u64)
         let c: TrCover = app.wins[wi].model.tree.sessions[si].covers[k].clone()
         k += 1u64
         let .Some(p) = c.page else { continue }
+        if !p.review.is_empty() { if ae_leave(mut app, wi, si, k - 1u64, mux, now_ns) { k -= 1u64 }; continue }
         if c.kind == .Page || !ay_goes(p) { continue }
         let tree: Option<AyTree> = if p.folder.is_empty() { .None } else { match fv_of(app, .Cover { wi, i: si, k: k - 1u64 }) { .Some((_, n)) => ao_leaves(app.wins[wi].model.files[n]), .None => .None } }
         if !p.folder.is_empty() && tree is .None { continue }
@@ -444,6 +467,7 @@ priv fn ay_leave(mut app: BtApp, wi: u64, si: u64, mux: view BtMux, now_ns: u64)
 /// The page of a view in a host's listing. What is asked of it is held to what a page session of another Mac may do.
 priv fn ay_view(e: std.json.DocNode, host: str) -> Option<AyView> {
     let .Some(p) = e.get("page") else { return .None }
+    if ca_str(p, "review") is .Some(_) { return al_view(e, p, host) }
     let .Some(is) = pg_kind(ca_str(p, "kind") ?? "") else { return .None }
     let (source, color, esc): (str, str, str) = (ca_str(p, "source") ?? "", ca_str(p, "color") ?? "", ca_str(p, "esc") ?? "")
     let grant: str = if is == .Html { ca_str(p, "grant") ?? "" } else { "" }
@@ -508,7 +532,7 @@ priv fn ay_heard(mut v: AhView, e: std.json.DocNode) needs { NvSys } {
             if n <= v.web.heard || v.web.orders.len() >= AY_MAX_OPEN { continue }
             v.web.heard = n
             let word: str = ca_str(o, "do") ?? ""
-            v.web.orders.push(if word.len() > 32u64 || args.len() > 2u64 * AY_MAX_PATH { AyOrder { n, word: "" } } else { AyOrder { n, word, args } })
+            v.web.orders.push(if word.len() > 32u64 || args.len() > (if word == "review" { 3u64 * AE_PART } else { 2u64 * AY_MAX_PATH }) { AyOrder { n, word: "" } } else { AyOrder { n, word, args } })
         }
     }
     v.web.results.retain(|r| listed.contains(r.0))
@@ -545,6 +569,7 @@ priv fn ay_open(mut app: BtApp, wi: u64, si: u64, over: Option<PaneId>, v: AhVie
 
 /// The size in points of the overlay `v` in window `wi`. A picture that nobody gave one has it once its copy is here to be measured.
 priv fn ay_points(app: BtApp, wi: u64, v: AhView, p: PgPage) -> TrPoints needs { NvSys, ui.WindowHost } {
+    if al_is(p) { return if v.web.fit { ov_merged(v.web.link.points, v.points) } else { v.points } }
     if v.web.fit && p.far is .Some(f) && !f.file.is_empty() { ov_merged(ov_picture(app, wi, PgPage { clicked: false, ..p.clone() }, 0u64), v.points) } else { v.points }
 }
 
@@ -589,14 +614,16 @@ priv fn ay_barred(mut app: BtApp, at: Option<PgAt>, line: str, now_ns: u64) -> s
 }
 
 /// The page went to another document, or loaded again. No answer is for the new one.
-priv fn ay_left(mut app: BtApp, at: PgAt) needs { NvSys } { if ay_at(app, at) is .Some(k) { ay_flush(mut app.agent.remote.views[k], "document changed") } }
+priv fn ay_left(mut app: BtApp, at: PgAt) needs { NvSys } { if ay_at(app, at) is .Some(k) && al_at(app, at) is .None { ay_flush(mut app.agent.remote.views[k], "document changed") } }
 
 /// Does what the host wants done with view `k`, and notes how its page is.
 priv fn ay_tick(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
     if app.agent.remote.views[k].web.page is .None { return }
     let host: str = app.agent.remote.views[k].host.clone()
+    let review: bool = app.agent.remote.views[k].web.page is .Some(p) && al_is(p)
     let i: u64 = 0u64
-    while i < app.agent.remote.views[k].web.asks.len() {
+    // What was typed in a review is said for as long as it takes.
+    while !review && i < app.agent.remote.views[k].web.asks.len() {
         if dm_elapsed_ns(app.agent.remote.views[k].web.asks[i].since_ns, now_ns) < AY_ASK_NS { i += 1u64; continue }
         NvSys.reply(app.agent.remote.views[k].web.asks[i].reply, nv(ct_error_line("${host} did not answer")).view_of())
         let _ = app.agent.remote.views[k].web.asks.try_remove(i)
@@ -607,7 +634,8 @@ priv fn ay_tick(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) needs { Bt
         let o: AyOrder = app.agent.remote.views[k].web.orders[0u64].clone()
         let .Some(at) = ah_find(app, host, app.agent.remote.views[k].id, app.agent.remote.views[k].offer) else { return }
         let more: bool = app.agent.remote.views[k].web.orders[1u64..].any(|x| ao_order(x.word))
-        let .Some(res) = ay_obey(mut app, at, host, o, more, mux, now_ns) else { break }
+        let does: Option<CaRes> = if review && o.word == "review" { .Some(al_obey(mut app, k, o.args)) } else { ay_obey(mut app, at, host, o, more, mux, now_ns) }
+        let .Some(res) = does else { break }
         did = true
         let _ = app.agent.remote.views[k].web.orders.try_remove(0u64)
         app.agent.remote.views[k].web.ordered = o.n
@@ -619,6 +647,7 @@ priv fn ay_tick(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) needs { Bt
         app.agent.remote.views[k].web.results.push((o.n, good, ay_plain(text, AY_TEXT)))
     }
     let .Some((wi, si, c)) = ah_find(app, host, app.agent.remote.views[k].id, app.agent.remote.views[k].offer) else { return }
+    if review { al_tick(mut app, k, .Cover { wi, i: si, k: c }, now_ns) }
     let (tree, state): (str, PgState) = ao_told(app, wi, si, c)
     let say: str = ay_state(app.wins[wi].model.tree.sessions[si].covers[c], tree, state)
     if say == app.agent.remote.views[k].web.said { app.agent.remote.views[k].web.stale = false; return }
@@ -757,6 +786,7 @@ priv fn ay_due_ns(app: BtApp, v: AhView, now_ns: u64) -> Option<u64> {
         due = .Some(wv_waits(app.wins[wi].model, si, .Some(k), .None, now_ns) ?? now_ns)
     }
     if v.web.stale { due = .Some(std.num.min(due ?? std.u64.MAX, v.web.said_ns + AY_SAY_NS)) }
+    if v.web.page is .Some(p) && al_is(p) { if al_due_ns(v) is .Some(t) { due = .Some(std.num.min(due ?? std.u64.MAX, t)) }; return due }
     for q in v.web.asks { due = .Some(std.num.min(due ?? std.u64.MAX, q.since_ns + AY_ASK_NS)) }
     due
 }

@@ -21,6 +21,7 @@ from playwright.sync_api import sync_playwright
 
 TEST = "the pages of reviews and viewers in a web view"
 SESSION = "a"
+FAR_SESSION = "5e550000-0000-4000-8000-000000000001"
 CASES = []
 LIMIT = 120  # seconds for one case
 
@@ -59,9 +60,9 @@ class Page:
 
     more = {}  # goes with every line to the app
 
-    def __init__(self, app, browser, name, text, cmd, args, **more):
+    def __init__(self, app, browser, name, text, cmd, args, target=SESSION, **more):
         self.app, self.said, self.switched, self.waiting, self.held, self.anew, self.loads = app, [], 0, [], False, [], []
-        got = app.ask(file=name, text=text, cmd=json.dumps({"cmd": cmd, "target": SESSION, "args": args}), **more)
+        got = app.ask(file=name, text=text, cmd=json.dumps({"cmd": cmd, "target": target, "args": args}), **more)
         self.answer = json.loads(got["said"])
         self.loads = got["loads"]
         assert self.answer["ok"] and len(got["pages"]) == 1, f"{cmd}: {got['said']}, {len(got['pages'])} pages"
@@ -185,11 +186,11 @@ class Page:
 
 
 class Review(Page):
-    def __init__(self, app, browser, text, name="/try.txt", cards=None, **more):
+    def __init__(self, app, browser, text, name="/try.txt", cards=None, target=SESSION, **more):
         if cards:
             more["cards"] = "/cards.json"
             app.ask(file="/cards.json", text=json.dumps(cards))
-        super().__init__(app, browser, name, text, "review.open", {"review": {"open": {"file": name, **more}}})
+        super().__init__(app, browser, name, text, "review.open", {"review": {"open": {"file": name, **more}}}, target=target)
         self.review = self.answer["result"]["id"]
 
     def ask(self, cmd, **more):
@@ -281,6 +282,32 @@ class Folder(Page):
     def close(self):
         self.app.ask(cmd=json.dumps({"cmd": "review.cancel", "args": {"review": {"id": self.review}}}))
         super().close()
+
+
+class FarReview(Review):
+    """A review that one Mac keeps and another shows. The page is on the other one, until `lead` takes it home."""
+
+    def __init__(self, app, browser, text, **more):
+        app.ask(far=True, lead="here")
+        super().__init__(Far(app), browser, text, target=FAR_SESSION, **more)
+
+    def last(self):
+        return self.js("R.last().text")
+
+    def lead(self, who):
+        """The user goes on at the other Mac."""
+        self.anew = self.app.ask(lead=who, last=self.last())["pages"]
+        self.goes()
+
+
+class Far:
+    """The two apps, as one that is asked."""
+
+    def __init__(self, app):
+        self.app, self.home = app, app.home
+
+    def ask(self, **what):
+        return self.app.ask(far=True, **what)
 
 
 def same(what, got, want):
@@ -440,6 +467,64 @@ def a_note_being_typed_moves_with_its_review(open):
     p.key("L")
     p.goes()
     same("the notes", (p.editor(), p.notes()), (None, {3: "half and more!L"}))
+
+
+@case
+def a_review_that_another_mac_shows(open):
+    p = open(LINES, page=FarReview, cards=[{"kind": "question", "lines": "7", "text": "Why?"}])
+    p.click(line(3))
+    same("the new note", p.editor(), ["", True])
+    p.type("half")
+    p.type(" and more")
+    same("the note while it is typed", p.editor(), ["half and more", True])
+    p.key("Meta+Enter")
+    same("the saved note", (p.editor(), p.notes()), (None, {3: "half and more"}))
+    # A pick from the list closes the open note first, and the reply that opens can be typed in.
+    p.click(line(5))
+    p.type("five")
+    p.click("button[title^='Questions']")
+    p.key("Enter")
+    same("the reply", p.editor(), ["", True])
+    p.type("in words")
+    p.key("Meta+Enter")
+    same("both", (p.notes(), p.replies()["A1"]), ({3: "half and more", 5: "five"}, ([], "in words")))
+    p.click(line(3))
+    p.key("Escape")
+    same("no note open", p.editor(), None)
+
+
+@case
+def a_note_being_typed_goes_with_the_lead(open):
+    p = open(LINES, page=FarReview)
+    p.click(line(3))
+    p.type("half")
+    # Typed in the moment that the lead moves: no app has heard of it.
+    p.tab.keyboard.type(" and more")
+    p.lead("host")
+    same("the note on the review's own Mac", p.editor(), ["half and more", True])
+    p.type("!")
+    p.lead("here")
+    same("the note on the other Mac again", p.editor(), ["half and more!", True])
+    p.key("Meta+Enter")
+    same("the notes", (p.editor(), p.notes()), (None, {3: "half and more!"}))
+
+
+@case
+def a_review_without_a_connection_takes_nothing(open):
+    p = open(LINES, page=FarReview)
+    p.click(line(3))
+    p.type("half")
+    p.waiting += p.app.ask(link="down")["sent"]
+    p.settle()
+    assert "No connection to studio" in p.text(".agv-problem")[0], p.text(".agv-problem")
+    p.type(" lost")
+    same("the note without a connection", p.editor(), ["half", True])
+    p.waiting += p.app.ask(link="up")["sent"]
+    p.settle()
+    p.type(" kept")
+    p.key("Meta+Enter")
+    same("the notes", (p.editor(), p.notes()), (None, {3: "half kept"}))
+    same("the word on the connection", p.js("document.querySelector('.agv-problem').hidden"), True)
 
 
 @case

@@ -780,6 +780,24 @@ palette, or use the CLI:
   are where it shows. Of a web address, which may load with the logins of the Mac that shows it, that Mac tells no title,
   address or reason of an error, except while it is at the address that came through the forwarded port. The entry comes
   with `remote` on its own and `replica` on the other, and `remoteOverlays` has its `pageID`.
+- A [review](#reviews) over such a session, but for one of a folder, shows on the same Mac and goes with the lead as a page does. The session's own Mac
+  keeps it: the text, the notes and what the buttons do are there, and the other Mac draws the page and sends what you do in it.
+  What you type is there within half a second on a quick connection. When the lead moves, the page there says `Moving to another
+  screen`, takes no more, and gives its last text away before the next Mac shows the review with the open note as it was. When
+  the connection is lost, the page there takes nothing until it is back; after 30 seconds the review goes on on its own Mac, and
+  says `The last text you typed may be missing` when a note was open. If nobody has seen that yet, `review submit` is refused once.
+- `review submit`, `move` and `later`, `session overlay close` of a review from another session, and closing a window or
+  quitting on either Mac wait up to 3 seconds for the last text. After that the command is refused, and you are asked
+  whether to close all the same. A submit from the other Mac is refused when a command changed the review after what its
+  page showed. Closing the row there, or losing that Mac, leaves the review open; `waiting` in `tree` says that no screen
+  has it now.
+- On the Mac that shows it `review show`, `note`, `answer`, `submit`, `cancel`, `later` and `result` go to the review's own
+  Mac and answer as there, also after the end, for as long as the app runs. An answer over 1 MB, as of `review show
+  --content` with a large text, is refused with that reason. `review move` is refused there. `session overlay close` takes
+  the review home from another session, or cancels it, and waits up to 10 seconds for the answer. In a review of a diff
+  `session overlay changes` and `files` are refused while a note is open. Text and pictures together may have 32 MB, and
+  pictures that do not fit are left out. The other Mac checks all that comes before it makes the page, and a reviewed HTML
+  file has no more rights there than on its own Mac.
 - `remote.opened` and `remote.closed` come as events and for hooks when such a row appears and when it goes, with the host
   in `AGT_EVENT_HOST`. A lost link sends neither.
 - `agterm-blood --serve` runs without a window, for a Mac nobody sits at. It is the same program with the same
@@ -1034,10 +1052,12 @@ A character that changes the direction of the text around it, all that Unicode c
 Find have the text of the file, without the mark. After 20,000 of them in a page a `\u{fffd}` sign stands for each. agterm shows
 them without a mark, and leaves most of them out of the columns of csv and tsv files.
 
-Markdown shows png, jpg, gif and webp pictures from the file's own folder, and looks for up to 256 of them; any other picture
-is its description. Its `<details>` sections fold (`src/folds.blood`); other raw HTML shows as text, and a comment that stands by
-itself not at all. With over 128 KB of raw HTML in a file all of it shows as text. Find, the list and
-`[` and `]` open the sections they lead into.
+Markdown shows png, jpg, gif and webp pictures from the file's own folder, and looks for up to 256 of them; any other
+picture is its description. Its `<details>` sections fold (`src/folds.blood`); other raw HTML shows as text, and a comment
+that stands by itself not at all. With over 128 KB of raw HTML in a file all of it shows as text. Find, the list and `[` and
+`]` open the sections they lead into. A text shows as it is written, with a line that says so, when the addresses it repeats
+at its links and pictures would add over 8 MB, or over 32 times the text and 64 KB, or when its HTML would be over 96 MB
+without the pictures; so does such a text of a card of a review.
 
 A link in a markdown page opened with `--navigation`, or by a click in a terminal, opens another markdown file in the same page
 (`src/trail.blood`): one named relative to the file on screen, and really in the folder of the first file or below it. Back and
@@ -1152,10 +1172,14 @@ from file to file, in the order of the tree, and Tab goes between the tree and t
 work in the tree too, where the tree has no use of its own for them. A row says how many notes a file has and how many
 of its questions are open.
 
+It shows only on the Mac that has the folder. When another Mac has the lead of the session, or of the pane, `review open --folder` and
+`review move` say so and do nothing; one that is open stays, with all that is written, when another Mac takes the lead.
+
 The tree follows the disk. A file with a card, or from its first note on, is a copy of what you saw, and the strip says
 `copy`: it stays when the file changes, is renamed or goes, and so do the lines of its notes. A file that is gone keeps
-its row, marked as deleted, and when DIR itself cannot be read the tree has the copies. The copies of a review are in its own folder, which only you can read, and go when it ends. They may have 64 MB together; then a file without a copy takes no note, the
-page says so, and nothing written is lost. A picture, a PDF or a file that cannot be shown has no lines, so its notes are on the whole
+its row, marked as deleted, and when DIR itself cannot be read the tree has the copies. The copies of a review are in its
+own folder, which only you can read, and go when it ends. They may have 64 MB together; then a file without a copy takes no
+note, the page says so, and nothing written is lost. A picture, a PDF or a file that cannot be shown has no lines, so its notes are on the whole
 file. **Diff** shows what changed in a file, only to read, and is off while a note is being written. A script names a file from DIR:
 `review note ID --path P --lines N TEXT`, and `review show ID --content --path P` prints the copy; a path out of the folder is refused.
 
@@ -1415,7 +1439,8 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: one over a session of another Mac.
+- In a review: opening one from here over a session of another Mac (open it there), and one of a folder on another Mac
+  than its own.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
