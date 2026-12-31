@@ -153,7 +153,7 @@ class Folder:
         self.process = subprocess.Popen([server.exe, "__folder", item, str(offer)], env=env, cwd=server.home, stdin=ours,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         os.close(ours)
-        self.came, self.beats = b"", 0
+        self.came = b""
 
     def more(self, seconds):
         """Whether something came in this time."""
@@ -180,7 +180,6 @@ class Folder:
                 line += self.take(1)
             if line != b"{}\n":
                 return json.loads(line)
-            self.beats += 1
 
     def ask(self, **question):
         self.asks.write(json.dumps(question).encode() + b"\n")
@@ -247,6 +246,12 @@ def read_from_afar(server):
         refused = start(page["id"], page["offer"] + 1, first=b'{"n":1,"do":"list","root":"/"}\n')
         assert refused.line() == {"error": "this page is closed"}, "another reason"
         far = start(page["id"], page["offer"])
+        # With nothing to do it says once that it lives, and then nothing for a while.
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            seen()
+            far.more(0.2)
+        assert far.came == b"{}\n", f"{len(far.came)} bytes in 2 s with nothing to say"
         far.ask(n=1, do="list", root=root, open=["in"])
         n, said, names = far.answer()
         assert n == 1 and said["root"] == root and b"f--in/b.txt\0" in names, (said, names)
@@ -260,12 +265,6 @@ def read_from_afar(server):
         far.ask(n=4, do="list", root=root, anew=True)
         far.ask(n=5, do="file", root=root, path="a.txt")
         assert sorted([far.answer()[0], far.answer()[0]]) == [4, 5]
-        # With nothing to do it says that it lives, and little else.
-        far.beats, end = 0, time.monotonic() + 3
-        while time.monotonic() < end:
-            seen()
-            far.more(0.2)
-        assert far.came.count(b"\n") <= 2, f"{far.came.count(bytes([10]))} lines in 3 s with nothing to say"
         server.ask("session.overlay.close", session)
         assert far.line() == {"error": "this page is closed"}, "another reason"
         assert far.process.wait(WAIT_S) == 0
