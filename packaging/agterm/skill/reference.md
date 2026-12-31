@@ -2267,8 +2267,8 @@ hiding under covers, and cancellation rules.
 ## review
 
 `agtermctl review open FILE` asks the user to review a text or markdown file, or with `--render` an HTML file as it looks, and
-`agtermctl review open --diff [--staged] [REV [REV]] [-- PATH...]` what `git diff` says in the current directory. Both print the
-review id. Options: `--cards FILE`,
+`agtermctl review open --diff [--staged] [REV [REV]] [-- PATH...]` what `git diff` says in the current directory, or
+`agtermctl review open --folder DIR` the files of a folder. All print the review id. Options: `--cards FILE`,
 `--title T`, `--tag TEXT`, `--pane left|right`, `--size-percent N` or `--fit`, `--target T`, `--window W`, `--wait`. The target defaults to
 the calling pane's session; with `--window` alone, to that window's active one. `--size-percent` is 1-100; `--pane` takes no
 size. The review keeps a copy of what it shows, so editing the file moves no note.
@@ -2281,19 +2281,23 @@ lies on the disk; the command says on stderr when that matters. A file in a merg
 innermost element there. No script of the page runs, nothing is loaded for it and no link works: only styles in the file and
 `data:` pictures, fonts and media show. Not with `--diff` or `--fit`. The `kind` of such a review is `html`.
 
-agterm-blood has no `--folder` yet.
+`--folder DIR` shows exactly DIR as a tree, a worktree included, and takes neither `--fit` nor `--render`. A card names its file by
+`path`, relative to DIR, without `side`. A file with a card or a note is kept as the user saw it, at most 64 MB for one review; the
+others follow the disk. A picture, a PDF or a file that cannot be shown takes notes and cards on the whole file only. Every note and
+reply in the answer has a `path`.
 
 - `--wait` prints the id on stderr, waits, prints the answer. Exit 0 submitted, 2 cancelled, 1 error, 64 a wrong
   command line. It waits while agterm restarts if its own shell lives; after 10 minutes without agterm it exits 1.
   `review result ID --wait` goes on with it.
 - `review show ID`: cards, notes and answers so far, readable before the user submits. With `--json`, an open one has
   `draft.notes` as `[{anchor, text}]` and `draft.replies` keyed by card id as `{picks, text, none, seeded}`; an anchor is
-  `{path?, side?, lines?: {first, last}}`, on each card too. This is not the shape of the answer below.
+  `{path?, side?, lines?: {first, last}}` (`path` in a diff or a folder), on each card too. This is not the shape of the answer below.
   `review result ID [--wait]`: the answer of an ended one. agterm keeps the newest 32.
 - `review show ID --content`: the text under review instead, as opened, a diff with three lines around each change. With `--json` it is `content`, and `pictures: true`
-  says that the review holds picture files its markdown or cards name. Refused after the end.
-- `review note ID [--path P] (--file | --lines N[-M]) [--side old|new] TEXT`: writes a note; empty text removes it. In a diff
-  `--path` names the file and `--side` whose line numbers count, `new` by itself. Exits 1 with
+  says that the review holds picture files its markdown or cards name. Refused after the end. In a review of a folder `--path P` names
+  the file, which has to have a card or a note: `the review has no copy of P` otherwise.
+- `review note ID [--path P] (--file | --lines N[-M]) [--side old|new] TEXT`: writes a note; empty text removes it. In a
+  folder `--path` names the file, relative to DIR; one that is not in its tree is refused. In a diff `--path` names the file and `--side` whose line numbers count, `new` by itself. Exits 1 with
   `the review could not be saved` when the disk refuses it; the note is then in the review, but only in memory.
 - `review answer ID CARD [--pick LABEL]... [--none] [--text T] | --clear`: answers a card.
 - `review answer ID --answers '{"A1": {"picks": ["sqlite"]}, "A2": {"text": "later"}}'`: several cards, all or none; `{}` for a
@@ -2321,7 +2325,7 @@ Cards file, a JSON array; the cards get the ids `A1`, `A2`...:
 ```
 
 `kind` is `question`, `remark` or `change`; `text` is markdown; `lines` is a string or `null` for the top. In a diff a card also
-has `path`, and `side` (`old` or `new`) when it has lines. `options` belong to
+has `path`, and `side` (`old` or `new`) when it has lines, in a folder `path`. `options` belong to
 questions only, with unique labels and at most one `recommended`. `multi: true` takes several picks; `checked` preselects one of
 those and counts as an answer. A card's picture is a PNG, JPEG, GIF or WebP inside the cards file's folder.
 
@@ -2334,14 +2338,15 @@ path is absolute; in a diff it is that of the file in the repository, with `(-)`
  "replies": [{"id": "A1", "lines": "12", "picks": ["sqlite"], "text": ""}]}
 ```
 
-In a diff `path` is the git command, and each note and reply has its own `path`, and `side` when it has lines.
+In a diff `path` is the git command, and each note and reply has its own `path`, and `side` when it has lines. In a folder `path` is
+DIR, and each note and reply has its own `path` in it.
 A cancelled review prints nothing; with `--json`, the object with empty lists. A reply has `none: true` when the user picked none of
-several choices, and `deferred: true` when a note on the whole file, in a diff on the card's own, says why the question stayed open; `text` is then a fixed
+several choices, and `deferred: true` when a note on the whole file, in a diff or a folder on the card's own, says why the question stayed open; `text` is then a fixed
 sentence from agterm. `by` is `user` for the screen and `control`
 for a command or for a review that ended with its session, pane or window; it is the route, no proof. A submit is feedback
 on the text; it approves no push, post or merge.
 
-Read-back: `reviews` on the session node, `{id, title, kind, pane?, open, notes, hidden?, waiting?, tag?, shownOver?, later?}`, `shownOver` being the session id
+Read-back: `reviews` on the session node, `{id, title, kind, folder?, pane?, open, notes, hidden?, waiting?, tag?, shownOver?, later?}`, `folder` true for a review of a folder, whose `kind` reads `document` here, `shownOver` being the session id
 it is moved over (`review show` has these last two as well); the session reads
 `blocked` while one is open, hidden or not, and `reportedStatus` and `reportedStatusPane` hold the status under it, `idle`
 included. `session status` succeeds meanwhile and shows once the last review has ended. `waiting` is true
@@ -2349,7 +2354,7 @@ while no window shows it. `overlay close` cancels it at once, or sends one shown
 
 Errors: `cannot read` the cards file; a card that names a line or picture the review does not have; cards over 256 KB;
 `no such review`; `the review was already submitted` or `cancelled`; a file over 4 MB or not UTF-8; a diff over 4 MB as shown or 32 MB with its whole files (name paths); one text over 64 KB
-or at lines that the file does not have; an occupied overlay slot, where a HUD gives way; a session of another Mac.
+or at lines that the file does not have; `the review's copies of its files are full (64 MB)`; an occupied overlay slot, where a HUD gives way; a session of another Mac.
 
 ## quick
 

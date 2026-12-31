@@ -1075,8 +1075,8 @@ else with the last commit. **Diff** in the strip of the page, `d` or `session ov
 the file since that point, what is not committed included: all of its lines, with their old and new numbers, the changed words
 marked, and the first change in view. `]` and `[` go through the changes. The switch stays on for the files you pick next, and the
 strip says what they are compared with, and of a file without changed lines why there are none: `no changes`, `new file`, `renamed
-from`, a binary one, or `too large to compare` above 4 MB. The file comes back where you left it. To write notes on a diff, open a
-[review](#reviews) of it. Without git only the folders you opened are read, so the filter knows only those and says so.
+from`, a binary one, or `too large to compare` above 4 MB. The file comes back where you left it. To write notes on a diff or on the files, open a
+[review](#reviews) of them. Without git only the folders you opened are read, so the filter knows only those and says so.
 
 A page never leaves its folder: a symbolic link out of it stands in the tree and is not followed, `.git` is not shown, and a page
 of a web view cannot open a folder, nor a file in one. When a link has taken the place of the folder itself, nothing more is read,
@@ -1128,6 +1128,20 @@ The page need not be trusted. It is shown in a frame without scripts, forms and 
 its links lead anywhere, so only styles in the file and pictures, fonts and media embedded as `data:` show. If the network cannot be
 blocked, it is not shown at all, and the page says why. It has no Find.
 
+`review open --folder DIR` reviews the files of a folder: the tree of a [Files page](#files) beside the file, with notes in as many
+files as you like and one answer for all of them, each note under the path of its file from DIR. It opens at the file of the first
+card, and shows exactly DIR, so name the worktree you mean; it has no menu of worktrees. `n`, `p`, `u` and the lists go
+from file to file, in the order of the tree, and Tab goes between the tree and the text, not from card to card. The letters of the review
+work in the tree too, where the tree has no use of its own for them. A row says how many notes a file has and how many
+of its questions are open.
+
+The tree follows the disk. A file with a card, or from its first note on, is a copy of what you saw, and the strip says
+`copy`: it stays when the file changes, is renamed or goes, and so do the lines of its notes. The copies of a review
+are in its own folder, which only you can read, and go when it ends. They may have 64 MB together; then a file without a copy takes no note, the
+page says so, and nothing written is lost. A picture, a PDF or a file that cannot be shown has no lines, so its notes are on the whole
+file. **Diff** shows what changed in a file, only to read, and is off while a note is being written. A script names a file from DIR:
+`review note ID --path P --lines N TEXT`, and `review show ID --content --path P` prints the copy; a path out of the folder is refused.
+
 The review keeps a copy of the text and of its pictures, so a later change of the file moves no note. The file may have up
 to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the start; `w` turns that off.
 
@@ -1171,7 +1185,7 @@ the ids `A1`, `A2` and on:
 
 A card without lines stands above the text. `multi` lets the user pick several options, or none of them, and `checked` picks one of
 those from the start. Texts, labels and descriptions are markdown, in which HTML shows as it is written; a picture lies in the
-folder of the cards file, and a link opens after a question. `path` and `side` are for a diff.
+folder of the cards file, and a link opens after a question. `path` is for a diff and a folder, `side` for a diff alone.
 
 A question can also be answered in words, which take the place of the pick where only one is asked for; the other cards take a
 reply too. Submit goes to the first question without an answer and says how many there are, unless a note on the whole file says why
@@ -1384,12 +1398,12 @@ remote window takes no folders, as its sessions run on the other Mac.
 
 ## Not there yet
 
-- In a review: a folder to review, and a review over a session of another Mac.
+- In a review: one over a session of another Mac.
 - The iPhone app. A host running the original agterm can't be attached.
 - In a remote window: dragging a session in from another window.
 - Files and pictures pasted into or dropped on a page that another Mac shows. In a markdown page of another Mac, links to
   other files do nothing.
-- On a Files page: places to choose from, notes on the files, and a folder of a session of another Mac.
+- On a Files page: places to choose from, and a folder of a session of another Mac.
 - Italic text and bold code in an info line look like the rest:
   `ui` has no such fonts.
 - The other keys of Ghostty in `ghostty.conf`, such as fallback fonts, `selection-foreground` and `minimum-contrast`, and a

@@ -57,10 +57,13 @@ class App:
 class Page:
     """A page of the app in a tab. `late` holds back what the app answers."""
 
+    more = {}  # goes with every line to the app
+
     def __init__(self, app, browser, name, text, cmd, args, **more):
-        self.app, self.said, self.switched, self.waiting, self.held, self.anew = app, [], 0, [], False, []
+        self.app, self.said, self.switched, self.waiting, self.held, self.anew, self.loads = app, [], 0, [], False, [], []
         got = app.ask(file=name, text=text, cmd=json.dumps({"cmd": cmd, "target": SESSION, "args": args}), **more)
         self.answer = json.loads(got["said"])
+        self.loads = got["loads"]
         assert self.answer["ok"] and len(got["pages"]) == 1, f"{cmd}: {got['said']}, {len(got['pages'])} pages"
         self.browser = browser
         self.show(got["pages"][0])
@@ -75,9 +78,9 @@ class Page:
         self.tab.on("pageerror", lambda e: self.errors.append(str(e)))
         self.tab.add_init_script(BEFORE % json.dumps(page["css"]))
         self.tab.add_init_script(page["script"])
-        self.load = page["load"]
+        self.load, self.html = page["load"], page["html"]
         self.tab.route("**/*", lambda route: route.abort())  # a link in the page leads nowhere
-        self.tab.route("http://page.test/", lambda route: route.fulfill(body=page["html"], content_type="text/html; charset=utf-8"))
+        self.tab.route("http://page.test/", lambda route: route.fulfill(body=self.html, content_type="text/html; charset=utf-8"))
 
     def start(self):
         self.tab.goto("http://page.test/")
@@ -96,9 +99,14 @@ class Page:
                 if "review" in m:
                     self.said.append(m["review"])
                 self.switched += "diff" in m
-                got = self.app.ask(event="view", of={"kind": "view", "page": self.id, **m})
+                got = self.app.ask(event="view", of={"kind": "view", "page": self.id, **m}, **self.more)
                 self.waiting += got["sent"]
                 self.anew += got["pages"]
+                self.loads += got["loads"]
+            if not self.held and self.loads:
+                self.reload()
+                quiet = 0
+                continue
             run = [] if self.held else self.waiting
             if run:
                 self.waiting = []
@@ -108,6 +116,16 @@ class Page:
             quiet = 0 if told or run else quiet + 1
             self.tab.wait_for_timeout(100)
         assert not self.errors, self.errors
+
+    def reload(self):
+        """The app gave the page another document. Only the last one counts."""
+        for load in self.loads:
+            assert load["page"] == self.id, load["page"]
+            self.load, self.html = load["load"], load["html"]
+        self.loads, self.waiting = [], []
+        self.tab.goto("http://page.test/")
+        got = self.app.ask(event="loaded", of={"kind": "loaded", "page": self.id, "load": self.load}, **self.more)
+        self.waiting, self.loads = got["sent"], got["loads"]
 
     @contextlib.contextmanager
     def late(self):
@@ -203,6 +221,55 @@ class Review(Page):
     def replies(self):
         """What the app has of the cards: the picks, or None for none of them, and the text."""
         return {k: (None if r["none"] else r["picks"], r["text"]) for k, r in self.ask("review.show")["review"]["draft"]["replies"].items()}
+
+    def close(self):
+        self.app.ask(cmd=json.dumps({"cmd": "review.cancel", "args": {"review": {"id": self.review}}}))
+        super().close()
+
+
+class Folder(Page):
+    """A review of a folder of real files: {path: text}. The tree of the page is not in this, so `goes_to` does what a click there does."""
+
+    more = {"reads": True}
+
+    def __init__(self, app, browser, files, cards=None):
+        self.folder = tempfile.mkdtemp(prefix="f", dir=app.home)
+        for path, text in files.items():
+            self.write(path, text)
+        more = {}
+        if cards:
+            more["cards"] = "/cards.json"
+            app.ask(file="/cards.json", text=json.dumps(cards))
+        super().__init__(app, browser, "/none", "", "review.open", {"review": {"open": {"kind": "folder", "file": self.folder, **more}}}, reads=True)
+        self.review = self.answer["result"]["id"]
+
+    def write(self, path, text):
+        path = os.path.join(self.folder, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(text if isinstance(text, bytes) else text.encode())
+
+    def ask(self, cmd, args, later=0):
+        got = self.app.ask(cmd=json.dumps({"cmd": cmd, "target": SESSION, "args": args}), later=later, reads=True)
+        self.waiting += got["sent"]
+        self.loads += got["loads"]
+        self.settle()
+        return json.loads(got["said"])
+
+    def goes_to(self, path):
+        return self.ask("session.overlay.open.file", {"path": path})
+
+    def later(self, ms):
+        """The clock goes on, so the app looks at the folder again."""
+        self.ask("tree", {}, later=ms)
+
+    def notes(self):
+        got = self.ask("review.show", {"review": {"id": self.review}})["result"]["review"]["draft"]["notes"]
+        return [(n["anchor"]["path"], n["anchor"].get("lines", {}).get("first", 0), n["text"]) for n in got]
+
+    def file(self):
+        """The first line of the file on show."""
+        return self.js("document.querySelector('pre.agv > i, .agv-lone, h1')?.textContent")
 
     def close(self):
         self.app.ask(cmd=json.dumps({"cmd": "review.cancel", "args": {"review": {"id": self.review}}}))
@@ -1613,6 +1680,116 @@ def changes_read_again_stay_in_place(open):
     p.settle()
     p.start()
     same("at the top", p.js("scrollY"), 0)
+
+
+FILES = {"a.txt": "a one\na two\na three\n", "b.md": "# B\n\nb text\n", "sub/c.txt": "".join(f"c {n}\n" for n in range(1, 101)), "z.bin": b"\0"}
+MARKED = "document.querySelector('.agv-cur.agv-item')?.dataset.key"
+
+
+@case
+def a_review_of_a_folder_goes_from_file_to_file(open):
+    cards = [{"kind": "question", "text": "Why two?", "path": "a.txt", "lines": "2", "options": [{"label": "Yes"}, {"label": "No"}]},
+             {"kind": "question", "text": "Why ninety?", "path": "sub/c.txt", "lines": "90"}, {"kind": "remark", "text": "All of b", "path": "b.md", "lines": None}]
+    p = open(FILES, page=Folder, cards=cards)
+    same("the file of the first card", (p.file(), p.js(MARKED), p.text(".agv-card .agv-md")), ("a one", "A1", ["Why two?"]))
+    # The tree has folders where their names put them.
+    p.key("u")
+    same("the next question is in another file", (p.file(), p.js(MARKED)), ("c 1", "A2"))
+    p.spot(".agv-cur")
+    p.key("u")
+    same("and around", (p.file(), p.js(MARKED)), ("a one", "A1"))
+    p.click(line(3))
+    p.type("three")
+    p.key("Meta+Enter")
+    p.goes_to("b.md")
+    same("the markdown", (p.file(), p.text(".agv-card .agv-md")), ("B", ["All of b"]))
+    p.key("A")
+    p.type("the whole")
+    p.key("Meta+Enter")
+    same("the notes", p.notes(), [("a.txt", 3, "three"), ("b.md", 0, "the whole")])
+    p.key("n")
+    same("the next note", (p.file(), p.js(MARKED)), ("a one", "3:a.txt"))
+    p.key("p")
+    same("and back", p.file(), "B")
+    p.click("button[title^='Your notes']")
+    same("the list", p.text(".agv-row"), ["3\na.txt  three", "file\nb.md  the whole"])
+    p.click(".agv-row:nth-child(1)")
+    same("a pick opens the note there", (p.file(), p.editor()), ("a one", ["three", True]))
+    p.key("Escape")
+    p.click("button[title^='Questions']")
+    same("the questions", [t.split("\n")[1] for t in p.text(".agv-row")], ["a.txt  Why two?", "sub/c.txt  Why ninety?", "b.md  All of b"])
+    p.key("Escape")
+    p.key("q", "q")
+    same("a submit goes to what is open", (p.file(), p.js(MARKED)), ("a one", "A1"))
+
+
+@case
+def a_file_with_a_note_stays_as_it_was(open):
+    p = open(FILES, page=Folder)
+    p.goes_to("a.txt")
+    p.click(line(2))
+    p.type("half")
+    p.write("a.txt", "new\n")
+    p.later(5000)
+    same("while it is written", (p.file(), p.editor()), ("a one", ["half", True]))
+    p.key("Meta+Enter")
+    p.later(5000)
+    same("saved", (p.file(), p.notes()), ("a one", [("a.txt", 2, "half")]))
+    os.remove(os.path.join(p.folder, "a.txt"))
+    p.later(5000)
+    same("gone", (p.file(), p.text(".agv-mine")), ("a one", ["half"]))
+    # One without a note follows the disk.
+    p.goes_to("b.md")
+    p.write("b.md", "# Other\n")
+    p.later(5000)
+    same("the new text", p.file(), "Other")
+    p.key("n")
+    same("the copy of what is gone", (p.file(), p.js(MARKED)), ("a one", "2:a.txt"))
+
+
+@case
+def going_to_another_file_keeps_the_open_note(open):
+    p = open(FILES, page=Folder)
+    p.goes_to("a.txt")
+    p.click(line(1))
+    p.type("typed")
+    p.goes_to("sub/c.txt")
+    same("saved on the way", (p.file(), p.notes()), ("c 1", [("a.txt", 1, "typed")]))
+    p.click(line(5))
+    p.tab.locator(".agv-editor textarea").evaluate("a => a.setRangeText('é'.repeat(33000))")
+    p.type("!")
+    said = p.goes_to("b.md")
+    same("a refused text stays", (said["ok"], p.file(), len(p.editor()[0])), (False, "c 1", 33001))
+    p.key("Escape")
+    p.goes_to("b.md")
+    same("then it goes", p.file(), "B")
+
+
+@case
+def a_file_without_lines_takes_one_note(open):
+    p = open(FILES, page=Folder)
+    p.goes_to("z.bin")
+    same("what the page says", p.file(), "Not a text file")
+    p.key("a")
+    p.type("why is it here?")
+    p.key("Meta+Enter")
+    same("the note", (p.notes(), p.text(".agv-mine")), ([("z.bin", 0, "why is it here?")], ["why is it here?"]))
+
+
+@case
+def names_of_files_are_text_in_a_review_of_a_folder(open):
+    odd = "a\n<img src=x onerror=alert(1)>\u202etxt.b"
+    p = open({odd: "odd\n", "z.txt": "z\n"}, page=Folder)
+    p.goes_to(odd)
+    p.click(line(1))
+    p.type("note")
+    p.key("Meta+Enter")
+    p.goes_to("z.txt")
+    p.click("button[title^='Your notes']")
+    row = p.js("document.querySelector('.agv-row').innerHTML")
+    same("the row", ("<img" in row, "\u202e" in p.js("document.querySelector('.agv-row').textContent"), "\n<" in row), (False, False, False))
+    p.click(".agv-row")
+    same("the file", (p.file(), p.notes()), ("odd", [(odd, 1, "note")]))
 
 
 def run(cases, app, browser):
