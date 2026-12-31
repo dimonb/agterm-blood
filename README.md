@@ -1094,6 +1094,9 @@ or **Show the Whole Folder** in the same menu, leads back, and so does `h` on a 
 narrower, on every page at once: at least 140 points and at most half of the page. `file_list_width` in `config.toml` keeps that.
 Rest the pointer on a row to see its whole path.
 
+A click picks the row that the button went down on, also while an input method has unfinished text in the filter; that text is
+dropped, as in the palettes, and so it is by a right click on a folder while nothing is filtered yet.
+
 The strip of the page names the branch. Where the repository has other worktrees it is a menu of them: pick one, and the page shows that
 one, with the same folders open. A worktree that is gone is not in the menu, nor is a bare repository; one that is locked is marked so,
 and may be gone. The menu needs git 2.36 or newer. A page of a folder inside a checkout has no menu. A page less than 500 points wide leaves the name out.
@@ -1291,7 +1294,7 @@ Return goes to one, and the same key closes the list. The shell gets ⌃P in the
 (`custom_command_palette`) the commands of `keymap.conf` alone. Every palette finds letters in order, not only side by
 side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too. A
 click picks the row that the button went down on, also while an input method has unfinished text in the field; that
-text is dropped.
+text is dropped. The list of a review or a page keeps its rows under a click in the same way.
 
 ⌃⇧I (`show_attention`) lists the sessions of every window that have a status and are not snoozed: blocked ones first,
 then those at work, then completed ones, the latest change first in each group. Return there brings the waiting pane
