@@ -475,7 +475,8 @@ def try_events(app):
     same("the events of the flood", len(read(["page"], before)), taken)
     same("another event meanwhile", [e["payload"]["status"] for e in read(["status"])], ["blocked"])
     print(f"a request, usual and longest in ms: {calm[0]:.1f} and {calm[1]:.1f} at rest, {busy[0]:.1f} and {busy[1]:.1f} while a page sends {taken + refused} events", flush=True)
-    assert busy[0] < 2 * calm[0] + 20, (calm, busy)
+    rest = max(calm[0], pace(100)[0])  # the Mac may have got other work meanwhile
+    assert busy[0] < 2 * rest + 5, (rest, calm, busy)
 
     # A document that is about to be replaced sends nothing, and one that stays after all does again: the next one is a file that
     # cannot be shown, or its load is stopped. It hangs until its file is written to, and WebKit reads no other file until then.
@@ -484,15 +485,21 @@ def try_events(app):
         call("go", to=to)
         app.until(f"no event of a page that leaves for {to}", lambda: call("send", name="stays.no") == "the page closed or loaded another document")
 
-    written = lambda to: os.close(os.open(f"{app.home}/{to}", os.O_WRONLY | os.O_NONBLOCK))
+    def written(to):
+        try:
+            os.close(os.open(f"{app.home}/{to}", os.O_WRONLY | os.O_NONBLOCK))
+            return True
+        except OSError:  # nobody reads it yet
+            return False
+
     time.sleep(6)
     goes("hangs.zip")
-    written("hangs.zip")
+    app.until("a reader of the file", lambda: written("hangs.zip"))
     app.until("the page after a file that cannot show", lambda: call("send", name="stays.file") == "taken" and call("stays"))
     goes("hangs.html")
     call("stop")
     app.until("the page that stays", lambda: call("send", name="stays.stop") == "taken" and call("stays"))
-    written("hangs.html")
+    written("hangs.html")  # it may have no reader any more
 
     # Another document of the view keeps its instance, another view has its own.
     time.sleep(6)
