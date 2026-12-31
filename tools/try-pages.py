@@ -1996,7 +1996,7 @@ def a_review_of_a_folder_goes_from_file_to_file(open):
     cards = [{"kind": "question", "text": "Why two?", "path": "a.txt", "lines": "2", "options": [{"label": "Yes"}, {"label": "No"}]},
              {"kind": "question", "text": "Why ninety?", "path": "sub/c.txt", "lines": "90"}, {"kind": "remark", "text": "All of b", "path": "b.md", "lines": None}]
     p = open(FILES, page=Folder, cards=cards)
-    same("the file of the first card", (p.file(), p.js(MARKED), p.text(".agv-card .agv-md")), ("a one", "A1", ["Why two?"]))
+    same("the file of the first card", (p.file(), p.js(MARKED), p.text(".agv-card .agv-text")), ("a one", "A1", ["Why two?"]))
     # The tree has folders where their names put them.
     p.key("u")
     same("the next question is in another file", (p.file(), p.js(MARKED)), ("c 1", "A2"))
@@ -2007,7 +2007,7 @@ def a_review_of_a_folder_goes_from_file_to_file(open):
     p.type("three")
     p.key("Meta+Enter")
     p.goes_to("b.md")
-    same("the markdown", (p.file(), p.text(".agv-card .agv-md")), ("B", ["All of b"]))
+    same("the markdown", (p.file(), p.text(".agv-card .agv-text")), ("B", ["All of b"]))
     p.key("A")
     p.type("the whole")
     p.key("Meta+Enter")
@@ -2076,9 +2076,12 @@ def a_file_without_lines_takes_one_note(open):
     p.goes_to("z.bin")
     same("what the page says", p.file(), "Not a text file")
     p.key("a")
-    p.type("why is it here?")
+    same("there is no line", p.editor(), None)
+    p.key("A")
+    p.type("why is it here, d?")
+    same("a letter of the page is typed", p.switched, 0)
     p.key("Meta+Enter")
-    same("the note", (p.notes(), p.text(".agv-mine")), ([("z.bin", 0, "why is it here?")], ["why is it here?"]))
+    same("the note", (p.notes(), p.text(".agv-mine")), ([("z.bin", 0, "why is it here, d?")], ["why is it here, d?"]))
 
 
 @case
