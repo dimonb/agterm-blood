@@ -2,7 +2,7 @@
 """Tries a built app as a server without windows, on Linux and macOS: python3 tools/try-serve.py build/agterm-blood
 
 It uses a shell in it over the control socket, stops it and starts it again with what it saved, finds a shell again that went on
-meanwhile, reads a folder of it as a Files page on another Mac does, and checks that a system with one thread gets a message and
+meanwhile, reads a folder of it as a Files page on another Mac does, asks how its pages ended, and checks that a system with one thread gets a message and
 exit code 1. Each server has a home, settings and state of its own in a temporary folder and is stopped by its own process, so a
 running app is not touched. Every wait has a limit; when something fails, what the server said is printed.
 """
@@ -277,6 +277,19 @@ def read_from_afar(server):
             h.close()
 
 
+def pages_end(server):
+    server.until("a session in the tree", lambda: any(w["sessions"] for w in server.ask("tree")["tree"]["workspaces"]))
+    with open(server.home + "/a.html", "w") as f:
+        f.write("<p>one")
+    how = lambda page: server.ask("session.overlay.result", page=page)["pageOutcome"]
+    for cmd, args, last in [("session.overlay.submit", {"value": "yes"}, {"outcome": "submitted", "value": "yes"}), ("session.close", {}, {"outcome": "dismissed"})]:
+        made = server.ask("session.companion.page", "active", html=server.home + "/a.html")
+        page = made["pageID"]
+        assert how(page) == {"pageID": page, "outcome": "pending"}, how(page)
+        server.ask(cmd, made["id"], **args)
+        server.until("how the page ended", lambda: how(page) == {"pageID": page, **last})
+
+
 def one_thread(server):
     code = server.process.wait(WAIT_S)
     assert code == 1, f"with one thread the server ended with {code}"
@@ -288,7 +301,7 @@ def main():
         sys.exit(__doc__.splitlines()[0])
     exe = os.path.abspath(sys.argv[1])
     for name, check, threads in [("a shell over the socket", use_a_shell, None), ("a second start", start_again, None),
-                                 ("a shell that goes on", shell_goes_on, None), ("a folder from afar", folder_from_afar, None), ("one thread", one_thread, "1")]:
+                                 ("a shell that goes on", shell_goes_on, None), ("a folder from afar", folder_from_afar, None), ("how pages end", pages_end, None), ("one thread", one_thread, "1")]:
         # Not in $TMPDIR: the path of a socket has to be short.
         home = tempfile.mkdtemp(prefix="serve-", dir="/tmp")
         try:
