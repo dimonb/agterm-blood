@@ -1725,7 +1725,8 @@ error keeps those names for compatibility.
   `outcome` `pending`, `submitted` (with its `value`, possibly empty) or `dismissed`. Prints that JSON and
   exits 0 submitted, 2 dismissed, 1 still pending or on error. Errors `no such page`, `invalid page id`,
   and for a page of another Mac `HOST cannot be asked how the page ended: REASON` (its connection is lost, or ssh failed; ask
-  again later, the page may still be open or have been answered) and `HOST does not say how the page ended: REASON`;
+  again later, the page may still be open or have been answered), `HOST does not say how the page ended: REASON` and
+  `more than one Mac has a page with this id` (asking again does not help, ask on the page's own Mac);
   `--page cannot be combined with --pane`.
 - `session overlay submit --value TEXT [--pane left|right] [--target] [--window W]` — answer an HTML page
   with TEXT (empty is a real answer) and close it, as its `session.overlay.submit` control does; a

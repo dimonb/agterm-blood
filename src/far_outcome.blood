@@ -2,7 +2,7 @@
 /// too, `session.overlay.result`, by an ssh as for every other request.
 ///
 /// While its listing has the page, the page is open and nobody needs to ask. Of a page that a script knows it is asked by itself when
-/// a listing comes without the page, once on each connection, for it forgets old outcomes. Else it is asked when a script wants to
+/// a listing comes without the page, once on each connection and three times at most, for it forgets old outcomes. Else it is asked when a script wants to
 /// know. That script's answer comes later, so the main loop waits for nothing. What cannot be asked is an error here and never an
 /// outcome.
 namespace bterm
@@ -21,6 +21,8 @@ priv struct OcPage {
     priv twice: bool = false,
     /// The link on which the app asked by itself, see `RmHost.link`.
     priv link: u64 = 0u64,
+    /// How often it did.
+    priv tries: u64 = 0u64,
     /// Until then the host's last word is good: that the page is open, or `failed`.
     priv until_ns: u64 = 0u64,
     /// Why the last question came to nothing, "" when it did not.
@@ -42,6 +44,9 @@ priv const OC_AGAIN_NS: u64 = 30_000_000_000u64
 priv const OC_OPEN: u64 = 64u64
 
 priv const OC_WAITS: u64 = 16u64
+
+/// How often the app asks for a page by itself. A host can make its connection count as a new one.
+priv const OC_TRIES: u64 = 3u64
 
 priv const OC_TWICE: str = "more than one Mac has a page with this id"
 
@@ -78,22 +83,20 @@ priv fn oc_trim(mut agent: BtAgent) {
     }
 }
 
-/// The Mac whose page `id` a row here shows, whether its last listing had it, and whether such a row is attached, and not one of a
-/// remote window, which follows its host.
-priv fn oc_row(app: BtApp, id: str) -> Option<(str, bool, bool)> {
-    let out: Option<(str, bool, bool)> = .None
+/// The rows here that show the page `id` of another Mac: that Mac, whether its last listing had the page, and whether the row is
+/// attached, and not one of a remote window, which follows its host.
+priv fn oc_rows(app: BtApp, id: str) -> Vec<(str, bool, bool)> {
+    let out: Vec<(str, bool, bool)> = Vec.new<(str, bool, bool)>()
     for w in app.wins {
-        let attached: bool = w.model.tree.mirror is .None
         for s in w.model.tree.sessions {
             let .Some(f) = s.far else { continue }
-            if !s.covers.any(|c| c.kind == .Page && c.id == id && c.page is .Some(p) && p.far is .Some(_)) { continue }
-            if attached || out is .None { out = .Some((f.host.clone(), f.heard && f.gone_ns is .None, attached)) }
+            if s.covers.any(|c| c.kind == .Page && c.id == id && c.page is .Some(p) && p.far is .Some(_)) { out.push((f.host.clone(), f.heard && f.gone_ns is .None, w.model.tree.mirror is .None)) }
         }
     }
     out
 }
 
-priv fn oc_closed(app: BtApp, p: OcPage) -> bool { p.shown && !(oc_row(app, p.id) is .Some((_, _, true))) }
+priv fn oc_closed(app: BtApp, p: OcPage) -> bool { p.shown && !oc_rows(app, p.id).any(|r| r.2) }
 
 priv fn oc_unasked(host: str, why: str) -> str { "${host} cannot be asked how the page ended: ${dm_sanitize_line_bounded(why, 500u64, true)}" }
 
@@ -105,7 +108,8 @@ priv fn oc_result(mut app: BtApp, id: str, now_ns: u64) -> CaRes needs { NvSys, 
 
 priv fn oc_outcome(mut app: BtApp, id: str, now_ns: u64) -> CaRes needs { NvSys, std.sys.Env, std.sys.Process } fails { CaNo } {
     let known: bool = app.agent.remote.pages.any(|p| p.id == id)
-    if oc_row(app, id) is .Some((host, listed, attached)) { oc_know(mut app.agent, host, id, listed && !known, attached, true) }
+    // Each row counts: one of another Mac may not have been listed yet since the app started.
+    for (host, listed, attached) in oc_rows(app, id) { oc_know(mut app.agent, host, id, listed && !known, attached, true) }
     let .Some(k) = app.agent.remote.pages.find_index(|p| p.id == id) else { fail .Why(PG_NO_SUCH) }
     app.agent.remote.pages[k].wanted = true
     let p: OcPage = app.agent.remote.pages[k].clone()
@@ -122,14 +126,15 @@ priv fn oc_outcome(mut app: BtApp, id: str, now_ns: u64) -> CaRes needs { NvSys,
     if !oc_asking(app.agent, id) {
         let fresh: bool = now_ns < p.until_ns
         if !oc_closed(app, p) && ((p.listed && link == .Some(.Connected)) || (fresh && p.failed.is_empty())) { return pg_said(id, "pending", .None) }
-        if !waits && fresh && !p.failed.is_empty() { fail .Why(p.failed) }
+        if app.agent.asking == 0u64 && fresh && !p.failed.is_empty() { fail .Why(p.failed) }
         // A page may ask on and on, and may not bring back a question of the ssh agent that the user has just declined.
         if app.agent.asking == 0u64 && rh_quiet(app, p.host) { fail .Why(oc_unasked(p.host, FR_REFUSED)) }
         let why: str = oc_ask(mut app.agent, p.host, id)
         if !why.is_empty() { fail .Why(oc_unasked(p.host, why)) }
     }
     if !waits {
-        if !p.failed.is_empty() { fail .Why(p.failed) }
+        // A script for which there is no room asks again.
+        if app.agent.asking == 0u64 && !p.failed.is_empty() { fail .Why(p.failed) }
         return pg_said(id, "pending", .None)
     }
     app.agent.remote.pages[k].waits.push(app.agent.asking)
@@ -147,8 +152,8 @@ priv fn oc_ask(mut agent: BtAgent, host: str, id: str) -> str needs { NvSys, std
     match try rm_send(mut agent, move job, mn_request(OV_RESULT, "", [("page", id.clone())])) { .Ok(_) => "", .Err(no) => ca_why(no) }
 }
 
-/// A listing of `host` is in, and no row has gone by it yet. The pages of its rows are noted, however those came, for a script can
-/// read their ids in `tree`. What a script knows and the listing does not have may have ended.
+/// A listing of `host` is in, and no row has gone by it yet. The pages of its rows are noted, also of those that were saved or whose
+/// close was undone, for a script can read their ids in `tree`. What a script knows and the listing does not have may have ended.
 priv fn oc_listed(mut app: BtApp, host: str, list: std.json.DocNode) needs { NvSys, std.sys.Env, std.sys.Process } {
     for w in 0..app.wins.len() {
         let attached: bool = app.wins[w].model.tree.mirror is .None
@@ -171,10 +176,15 @@ priv fn oc_listed(mut app: BtApp, host: str, list: std.json.DocNode) needs { NvS
         let p: OcPage = app.agent.remote.pages[k].clone()
         if p.host != host || p.ended is .Some(_) { continue }
         app.agent.remote.pages[k].listed = there.contains(p.id)
-        if there.contains(p.id) { app.agent.remote.pages[k].failed = ""; continue }
+        if there.contains(p.id) {
+            app.agent.remote.pages[k].failed = ""
+            app.agent.remote.pages[k].until_ns = 0u64
+            continue
+        }
         // Each question is a login. A host that has the page now and then gets no more of them, nor does one whose login the user declined.
-        if !p.wanted || p.twice || p.link == link || quiet { continue }
+        if !p.wanted || p.twice || p.link == link || p.tries >= OC_TRIES || quiet { continue }
         app.agent.remote.pages[k].link = link
+        app.agent.remote.pages[k].tries += 1u64
         // Who wants to know asks again, and hears then why it failed.
         let _ = oc_ask(mut app.agent, host, p.id)
     }
