@@ -1011,6 +1011,9 @@ Text and markdown pages have a viewer of their own (`src/viewer.blood`), with a 
 | `G` or End, `g` or Home | in a log: go to the end and follow, go to the top and pause |
 | Esc, ⌘. | close the list, else Find, else the page |
 
+When a page gets wider or narrower and its lines wrap anew, what you read stays where it is: the first line in view, or the
+match, change, heading or note you went to last, until you scroll. A followed log stays at its end. Reviews do the same.
+
 Esc closes picture and PDF pages too. HTML pages, web addresses and page sessions keep it, but a page opened with
 `--url` and `--esc close` or `--esc hide` closes or hides on an Esc the site leaves unused. Where Esc closes or hides a
 page, ⌘. does the same, ahead of any `keymap.conf` line for it; a markdown page session keeps ⌘. for its list and Find.
