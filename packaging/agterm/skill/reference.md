@@ -1424,9 +1424,8 @@ error keeps those names for compatibility.
   its origin: same-origin navigations and redirects load in place; a clicked link elsewhere, or a clicked
   link's redirect elsewhere, goes through the confirmation above and leaves the page loaded; a redirect to another
   origin during a load nobody clicked (open, reload) fails it with `navigation blocked: URL`. A URL
-  page keeps browser styling: an opaque browser canvas and no theme text color or scheme, only the
-  theme variables, which apply nothing unless the page uses them; `--background-color` therefore only
-  changes `--agterm-background`, never the browser canvas. Each
+  page gets the same variables and look as an `--html` page: where it sets none of its own, the terminal's background,
+  or that of `--background-color`, and its text color. Each
   overlay gets its own in-memory browser storage, gone when it closes. With `--persistent` the page instead
   uses one saved store shared by every `--persistent` page of this agterm state directory, so cookies,
   `localStorage` and IndexedDB survive the overlay and an app restart; `--html` and a program refuse the

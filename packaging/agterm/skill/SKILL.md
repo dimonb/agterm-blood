@@ -56,6 +56,8 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Every shell has a holder process of its own, so there is no shared zmx and no session host. `zmx reset` is refused and there is no
 >   **Reset Live Sessions…**; `tree` has no `liveAttribution`, `liveHostStale` or `liveReset`, and `zmx list` no `outdated`. To renew one
 >   shell use `session restart`. What troubleshooting.md says of an earlier session host is about agterm.
+> - A `--url` page has the look of an `--html` page: one that styles nothing gets the background and the text color of the
+>   terminal, or the `--background-color` it was opened with, not the browser's.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
 >   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was
@@ -1297,8 +1299,7 @@ body { background: var(--agterm-background, Canvas); color: var(--agterm-foregro
 ```
 
 Never declare `--agterm-*` yourself, on `:root` or anywhere: your value would replace the theme's. A changed
-theme or sidebar tint reaches a page at its next load, and a review at once. A `--url` page keeps browser styling: it gets the variables, which apply nothing
-unless the page uses them, and none of the default look.
+theme or sidebar tint reaches a page at its next load, and a review at once. A `--url` page gets the same variables and look.
 
 reference.md has the full detail under `session overlay open --html`: slot conflicts and the refusals.
 Outside agterm (see [Am I inside agterm?](#am-i-inside-agterm)) `open <file>` is the fallback.

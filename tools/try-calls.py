@@ -323,7 +323,8 @@ def try_review(app):
 
 
 DRESS = """<!doctype html><title>Loading</title><script type="module">
-await agterm.expose('d', {side: () => getComputedStyle(document.documentElement).getPropertyValue('--agterm-sidebar-background'), sheets: () => document.querySelectorAll('style').length,
+await agterm.expose('d', {side: () => getComputedStyle(document.documentElement).getPropertyValue('--agterm-sidebar-background'), ground: () => getComputedStyle(document.documentElement).backgroundColor,
+  sheets: () => document.querySelectorAll('style').length,
   mark() { window.marked = 1; return true }, marked: () => window.marked ?? 0})
 document.title = 'Ready'
 </script>"""
@@ -368,34 +369,66 @@ def try_dress(app):
     for told, (b, g, r) in zip(seen, drawn):
         near = [sum(abs(x - y) for x, y in zip(bytes.fromhex(c[1:]), (r, g, b))) for c in seen]
         same(f"what the review drew for {told}, of {seen}: {drawn}", seen[near.index(min(near))], told)
+
+    # Another theme does the same.
+    dark = lambda color: sum(color) < 384
+    ground = lambda: dark([int(n) for n in re.findall(r"\d+", call("ground"))])
+    same("dark at first", (dark(drawn[-1]), ground()), (True, True))
+    for name, want in (("Blood Light", False), ("Blood Dark", True)):
+        with open(app.home + "/config.toml", "w") as f:
+            f.write(f'theme = "{name}"\n')
+        call("mark")
+        app.ask("config", "reload", "--json")
+        app.until(f"the review in {name}", lambda: dark(paints()) == want)
+        same("the page meanwhile", (ground(), call("marked")), (not want, 1))
+        app.run("session", "overlay", "reload", "--target", app.session(page))
+        app.until("the page again", lambda: call("marked") == 0)
+        same(f"the page in {name}", ground(), want)
     app.ask("review", "cancel", review, "--json")
     app.ask("session", "close", "--target", app.session(page), "--json")
 
 
 def try_insert(app):
-    """`insert --submit` saves the note of a review, and the review stays open."""
+    """`insert --submit` saves the note of a review, which stays open, picks a row in the filter of a list, and presses Return elsewhere."""
+    window = app.ask("window", "list", "--json")["windows"][0]["id"]
+    with open(app.home + "/field.html", "w") as f:
+        f.write("""<!doctype html><title>Loading</title><textarea autofocus></textarea><script type="module">
+const said = []; addEventListener('keydown', e => said.push([e.key, e.metaKey, e.ctrlKey]))
+await agterm.expose('d', {said: () => [said, document.querySelector('textarea').value]})
+document.title = 'Ready'
+</script>""")
+    field = app.open("field.html", "--js", "--follow")
+    app.until("its methods", lambda: app.pages()[field].get("title") == "Ready")
+    app.until("a common page to take the text", lambda: app.run("insert", "two\nlines", "--window", window, "--page", field, "--submit")[0] == 0)
+    app.until("its Return", lambda: app.call(field, "d.said") == [[["Enter", False, False]], "two\nlines\n"])
+    app.ask("session", "close", "--target", app.session(field), "--json")
+
     os.makedirs(app.home + "/notes")
+    with open(app.home + "/notes/b.md", "w") as f:
+        f.write("# One\n\n## Two\n")
     with open(app.home + "/notes/a.txt", "w") as f:
         f.write("one\n")
-    review = app.ask("review", "open", "--folder", app.home + "/notes", "--json")["id"]
-    page = next(i for i, p in app.pages().items() if p.get("review") == review)
-    app.ask("session", "overlay", "open-file", "a.txt", "--target", app.session(page), "--json")
-    app.until("the review", lambda: app.pages()[page]["state"] == "loaded")
-    window = app.ask("window", "list", "--json")["windows"][0]["id"]
-    with socket.socket(socket.AF_UNIX) as wire:
-        wire.connect(app.home + "/state/agterm.sock")
-        wire.sendall(json.dumps({"cmd": "window.input", "args": {"kind": "commit", "text": "A"}}).encode() + b"\n")  # a note on the file
-        assert json.loads(wire.makefile().readline())["ok"], "no key"
-    said = []
+    # `t` in the tree opens the list of headings, and `A` a note on the file.
+    for name, letter, text, notes in (("b.md", "t", "Two", []), ("a.txt", "A", "two\nlines", ["two\nlines"])):
+        review = app.ask("review", "open", "--folder", app.home + "/notes", "--json")["id"]
+        page = next(i for i, p in app.pages().items() if p.get("review") == review)
+        app.ask("session", "overlay", "open-file", name, "--target", app.session(page), "--json")
+        app.until("the review", lambda: app.pages()[page]["state"] == "loaded")
+        with socket.socket(socket.AF_UNIX) as wire:
+            wire.connect(app.home + "/state/agterm.sock")
+            wire.sendall(json.dumps({"cmd": "window.input", "args": {"kind": "commit", "text": letter}}).encode() + b"\n")
+            assert json.loads(wire.makefile().readline())["ok"], "no key"
+        insert = lambda: app.run("insert", text, "--window", window, "--page", page, "--submit")
 
-    def types():
-        said.append(app.run("insert", "two\nlines", "--window", window, "--page", page, "--submit"))
-        assert said[-1][0] != 2, said[-1]
-        return said[-1][0] == 0
+        def types():
+            said = insert()
+            assert said[0] != 2, said
+            return said[0] == 0
 
-    app.until("the note to take the text", types)
-    app.until("the note", lambda: [n["text"] for n in app.ask("review", "show", review, "--json")["review"]["draft"]["notes"]] == ["two\nlines"])
-    app.ask("review", "cancel", review, "--json")
+        app.until(f"the field of {name} to take the text", types)
+        app.until(f"the notes of {name}", lambda: [n["text"] for n in app.ask("review", "show", review, "--json")["review"]["draft"]["notes"]] == notes)
+        app.until(f"the field of {name} to be gone", lambda: insert()[0] == 1)
+        app.ask("review", "cancel", review, "--json")
 
 
 def main():
