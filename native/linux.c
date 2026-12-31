@@ -18,6 +18,7 @@ void agb_end_with(const void *a0, size_t a1) { (void)a0; (void)a1; }
 uint64_t agb_claim(const void *a0, size_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; return 0; }
 uint64_t agb_window_seen(uint64_t a0) { (void)a0; return 2; }
 uint64_t agb_page_open(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, const void *a5, size_t a6, const void *a7, size_t a8, const void *a9, size_t a10, const void *a11, size_t a12, const void *a13, size_t a14) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; (void)a12; (void)a13; (void)a14; return 0; }
+void agb_page_dress(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }
 void agb_page_label(uint64_t a0, const void *a1, size_t a2, const void *a3, size_t a4, const void *a5, size_t a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; }
 void agb_page_steps(uint64_t a0, uint64_t a1, uint64_t a2) { (void)a0; (void)a1; (void)a2; }
 void agb_page_switch(uint64_t a0, uint64_t a1, const void *a2, size_t a3, const void *a4, size_t a5, const void *a6, size_t a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; }

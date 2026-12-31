@@ -31,7 +31,9 @@ BEFORE = """(() => {
   const told = []
   Object.defineProperty(window, 'webkit', {value: {messageHandlers: {agterm: {postMessage: m => { told.push(JSON.stringify(m)); return Promise.resolve(true) }}}}})
   window.taken = () => told.splice(0)
-  const look = document.createElement('style'); look.textContent = %s
+  const look = window.agtermStyle = document.createElement('style'); look.textContent = %s
+  // The app's scripts run in no frame of a page, and Playwright's in each.
+  if (window !== window.top) return
   // There is no element yet, where a WKWebView has the first one.
   new MutationObserver((_, o) => { if (document.documentElement) { o.disconnect(); (document.head || document.documentElement).prepend(look) } }).observe(document, {childList: true})
 })();"""
@@ -201,6 +203,14 @@ class Review(Page):
         assert answer["ok"], f"{cmd}: {answer}"
         return answer["result"]
 
+    def tint(self, tint):
+        self.waiting += self.app.ask(tint=tint)["sent"]
+        self.settle()
+
+    def size(self, size):
+        self.waiting += self.app.ask(size=size)["sent"]
+        self.settle()
+
     def move(self, to):
         """Shows the review over the session `to`, where it gets a page of its own."""
         got = self.app.ask(cmd=json.dumps({"cmd": "review.move", "target": to, "args": {"review": {"id": self.review}}}))
@@ -356,6 +366,34 @@ def a_click_writes_a_note(open):
     p.click(".agv-item")
     p.click(".agv-bad")
     same("after Delete", (p.did(), p.notes(), p.text(".agv-item")), (["write", "undo", "write", "delete"], {}, []))
+
+
+@case
+def control_return_does_what_command_return_does(open):
+    p, notes = open(LINES), {}
+    for held, n in (("Control", 3), ("Meta", 5)):
+        p.click(line(n))
+        p.type("why?")
+        p.key(held + "+Enter")
+        notes[n] = "why?"
+        same("a note", (p.did(), p.notes(), p.editor()), (["write", "save"], notes, None))
+        # With the keyboard outside of the open note the key saves that one too, and the review stays.
+        p.click(f'{line(n)} + .agv-item')
+        p.type(" No.")
+        p.js("document.activeElement.blur()")
+        p.key(held + "+Enter")
+        notes[n] = "why? No."
+        same("from outside", (p.did(), p.notes(), p.editor()), (["write", "save"], notes, None))
+        # In the filter of a list it is Return.
+        p.key("m")
+        p.key(held + "+Enter")
+        same("in the filter of the list", (p.did(), p.js("V.menu.hidden"), p.editor()), ([], True, None))
+        p.key(held + "+Enter")
+        same("outside of a note", (p.did(), p.js("V.bar.classList.contains('agv-asks')")), (["submit"], True))
+        # Another key takes the question back.
+        p.key("j")
+        p.did()
+    same("what the tips name", p.js("document.body.innerHTML.includes('\u2303')"), False)
 
 
 @case
@@ -1068,6 +1106,33 @@ def a_note_is_on_the_run_of_changed_lines(open):
     same("the notes", places(p), [("a.c", None, None, None, "all"), ("a.c", "new", 5, 6, "one note"), ("a.c", "old", 12, 12, "a lineby key")])
 
 
+SIZES = """[...document.querySelectorAll('.agv-row')].map(e => {
+  const b = e.getBoundingClientRect(), n = e.querySelector('.agv-name'), css = getComputedStyle(n)
+  return [b.height, parseFloat(css.fontSize), n.scrollHeight <= Math.ceil(b.height), document.elementFromPoint(b.left + 60, b.top + b.height - 2)?.closest('.agv-row') === e]
+})"""
+
+
+@case
+def the_list_of_files_has_the_size_of_the_sidebar(open):
+    p = diff(open, *((f"f{n}.c", 9, [5]) for n in range(9)))
+    p.key("Tab")
+    for size in (9, 13, 20):
+        # The list is open meanwhile.
+        p.size(size)
+        same(f"the rows at {size}", p.js(SIZES), [[size + 10, size, True, True]] * 9)
+        same("the filter", p.js("[parseFloat(getComputedStyle(V.filter).fontSize), V.filter.offsetHeight]"), [size, size + 12])
+    p.key("ArrowDown", "Enter")
+    same("the file of the next row", p.js(FILE), "f1.c")
+    p.key("Tab")
+    p.click(".agv-row:nth-child(9)")
+    same("the file of the last row", p.js(FILE), "f8.c")
+    # Another list has its own size.
+    p.click(at_row("f8.c 7"))
+    p.type("mine")
+    p.key("Meta+Enter", "m")
+    same("the list of the notes", [r[:2] for r in p.js(SIZES)], [[22, 12]])
+
+
 @case
 def going_to_another_file_saves_the_open_note(open):
     p = diff(open, ("a.c", 9, [5]), ("b.c", 9, [4]))
@@ -1142,6 +1207,38 @@ def over(p, at, y=None):
 def press(p, at, **how):
     p.tab.mouse.click(*over(p, at), **how)
     p.settle()
+
+
+SIDE = "getComputedStyle(document.documentElement).getPropertyValue('--agterm-sidebar-background')"
+
+
+@case
+def a_review_takes_a_new_tint_at_once(open):
+    p = open(PLAN, "/plan.md")
+    p.tint(5)
+    p.click("p")
+    p.type("half")
+    seen = []
+    for tint in (9, 1, 5):
+        p.tint(tint)
+        seen.append(p.js(SIDE))
+    same("three colors", (len(set(seen)), all(len(c) == 7 and c[0] == "#" for c in seen)), (3, True))
+    same("the open note", p.editor(), ["half", True])
+
+
+@case
+def a_reviewed_page_takes_a_new_tint_at_once(open):
+    p = drawn(open, "<p id=a>one</p><p id=b>two</p>", head="<style>#a{color:var(--agterm-sidebar-background)}</style>")
+    color = "f.defaultView.getComputedStyle(f.querySelector('#a')).color"
+    p.js("document.querySelector('iframe').contentDocument.marked = 1")
+    seen, sheets = [], []
+    for tint in (9, 1, 5):
+        p.tint(tint)
+        side = p.js(SIDE)
+        seen.append(inside(p, color))
+        same("the color in the frame", seen[-1], "rgb(%d, %d, %d)" % tuple(bytes.fromhex(side[1:])))
+        sheets.append(inside(p, "f.querySelectorAll('style').length"))
+    same("three colors, one sheet of the app, and the same document", (len(set(seen)), sheets, inside(p, "f.marked")), (3, [2, 2, 2], 1))
 
 
 NOW = "[...f.querySelectorAll('[data-agterm-cur]')].map(e => e.id)"
@@ -1970,7 +2067,7 @@ def a_box_that_scrolls_over_a_page_keeps_its_place_and_not_that_of_the_page(open
 
 @case
 def a_box_that_fits_when_wider_does_not_move_the_page_behind_it(open):
-    p = drawn(open, "".join(f"<p style='width:400px'>{n} {WORDS}</p>\n" for n in range(100, 200)) + f"<div id=box style='position:fixed;top:0;left:20%;width:60%;height:320px;overflow:auto;background:#fff'>{WORDS * 6}</div>")
+    p = drawn(open, "".join(f"<p style='width:400px'>{n} {WORDS}</p>\n" for n in range(100, 200)) + f"<div id=box style='position:fixed;top:0;left:20%;width:60%;height:320px;overflow:auto;background:#fff;font:14px sans-serif'>{WORDS * 6}</div>")
     p.tab.mouse.move(400, 500)
     p.tab.mouse.wheel(0, 2000)
     p.settle()
