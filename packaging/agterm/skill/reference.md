@@ -1589,7 +1589,7 @@ error keeps those names for compatibility.
   it cannot be saved.
 - `session overlay wrap on|off|toggle [--pane left|right] [--target] [--window W]`
   - wrap the long lines of the text, log or diff page in the addressed slot, unwrap them, or toggle; returns
-  `result.text` `wrapped` or `unwrapped`. A page opens unwrapped, a review of text or a diff wrapped, and keeps
+  `result.text` `wrapped` or `unwrapped`. A page opens unwrapped, a review of a folder too, a review of a file or a diff wrapped, and keeps
   its choice until it closes. Refused `no text page` for any other page, and, from a presenting agterm too old for live text pages, `remote page: wrap it
   on the Mac that shows it`. Wire `mode`. Read back `htmlOverlays[].text.wrap`, true while wrapped and omitted
   otherwise. The page's Wrap button and `w` toggle the same state.
@@ -2350,8 +2350,9 @@ on the text; it approves no push, post or merge.
 A review over a session that another Mac leads shows there by itself and moves with the lead, open note included. It stays data of the
 session's own Mac. On the Mac that shows it `review show`, `note`, `answer`, `submit`, `cancel`, `later` and `result` go to that Mac and
 answer as here, an answer over 1 MB excepted; `review move` is refused, and `review open` over a session of another Mac is too: send it
-there. `submit`, `move`, `later` and a close of the overlay or window wait up to about 3 s for the last text typed on the other Mac,
-and are refused when it does not come.
+there. `submit`, `move`, `later`, an `overlay close` that sends a review home from another session, and a close of the window wait up to
+about 3 s for the last text typed on the other Mac, and are refused when it does not come. `cancel`, and `overlay close` over the
+review's own session, wait for nothing.
 
 Read-back: `reviews` on the session node, `{id, title, kind, folder?, pane?, open, notes, hidden?, waiting?, tag?, shownOver?, later?}`, `folder` true for a review of a folder, whose `kind` reads `document` here, `shownOver` being the session id
 it is moved over (`review show` has these last two as well); the session reads
