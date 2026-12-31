@@ -1,0 +1,174 @@
+/// How a page on another Mac ended, for scripts here. That Mac alone knows, so it is asked with the command that a script gives here
+/// too, `session.overlay.result`, by an ssh as for every other request.
+///
+/// While its listing has the page, the page is open and nobody needs to ask. It is asked once when a listing comes without the
+/// page, for it forgets old outcomes, and again only when a script wants to know. That script's answer comes later, so the main
+/// loop waits for nothing. What cannot be asked is an error here and never an outcome.
+namespace bterm
+
+/// A page of another Mac. It has the same id here and there.
+priv struct OcPage {
+    priv id: str,
+    priv host: str,
+    /// The host's last listing had it.
+    priv listed: bool,
+    /// An attached row has shown it here. When none does any more, the user or a script closed it here.
+    priv shown: bool,
+    /// The link over which a listing came without it, see `RmHost.link`.
+    priv link: u64 = 0u64,
+    /// Until then it counts as open, for the host has just said so.
+    priv until_ns: u64 = 0u64,
+    /// The connections that wait for the host's answer.
+    priv waits: Vec<u64> = Vec.new<u64>(),
+    /// How it ended, with the value that was submitted, `.None` for a dismissal.
+    priv ended: Option<Option<str>> = .None,
+}
+
+/// How long the host's word that a page is open is good for, when its listings do not say it.
+priv const OC_AGAIN_NS: u64 = 30_000_000_000u64
+
+/// How many open pages are known at once, and how many callers may wait. The rest hear that it is pending and ask again: they would
+/// take the places of others on the control socket.
+priv const OC_OPEN: u64 = 64u64
+
+priv const OC_WAITS: u64 = 16u64
+
+/// Notes a page of `host` whose id a script gets. An id that two Macs use stays with the first.
+priv fn oc_know(mut agent: BtAgent, host: str, id: str, listed: bool, shown: bool) {
+    if agent.remote.pages.find_index(|p| p.id == id) is .Some(k) {
+        if agent.remote.pages[k].host != host { return }
+        agent.remote.pages[k].listed = agent.remote.pages[k].listed || listed
+        agent.remote.pages[k].shown = agent.remote.pages[k].shown || shown
+        // Closed here and attached again, it is open.
+        if listed && agent.remote.pages[k].ended == .Some(.None) { agent.remote.pages[k].ended = .None }
+        return
+    }
+    agent.remote.pages.push(OcPage { id: id.clone(), host: host.clone(), listed, shown })
+    oc_trim(mut agent)
+}
+
+/// Forgets the oldest ones that are too many. One that still has a row is found by it.
+priv fn oc_trim(mut agent: BtAgent) {
+    for (ended, most) in [(true, PG_KEPT_ANSWERS), (false, OC_OPEN)] {
+        let n: u64 = 0u64
+        for p in agent.remote.pages { if p.ended is .Some(_) == ended { n += 1u64 } }
+        while n > most {
+            n -= 1u64
+            let .Some(k) = agent.remote.pages.find_index(|p| p.ended is .Some(_) == ended && p.waits.is_empty()) else { break }
+            let _ = agent.remote.pages.try_remove(k)
+        }
+    }
+}
+
+/// The Mac whose page `id` a row here shows, whether its last listing had it, and whether such a row is attached, and not one of a
+/// remote window, which follows its host.
+priv fn oc_row(app: BtApp, id: str) -> Option<(str, bool, bool)> {
+    let out: Option<(str, bool, bool)> = .None
+    for w in app.wins {
+        let attached: bool = w.model.tree.mirror is .None
+        for s in w.model.tree.sessions {
+            let .Some(f) = s.far else { continue }
+            if !s.covers.any(|c| c.kind == .Page && c.id == id && c.page is .Some(p) && p.far is .Some(_)) { continue }
+            if attached || out is .None { out = .Some((f.host.clone(), f.heard && f.gone_ns is .None, attached)) }
+        }
+    }
+    out
+}
+
+priv fn oc_closed(app: BtApp, p: OcPage) -> bool { p.shown && !(oc_row(app, p.id) is .Some((_, _, true))) }
+
+priv fn oc_unasked(host: str, why: str) -> str { "${host} cannot be asked how the page ended: ${dm_sanitize_line_bounded(why, 500u64, true)}" }
+
+/// `session.overlay.result` with the id of a page. One of this Mac comes first, so no other Mac can tell how that ended.
+priv fn oc_result(mut app: BtApp, id: str, now_ns: u64) -> CaRes needs { NvSys, std.sys.Env, std.sys.Process } fails { CaNo } {
+    match try pg_outcome(app, id) { .Ok(said) => said.clone(), .Err(_) => oc_outcome(mut app, id, now_ns)? }
+}
+
+priv fn oc_outcome(mut app: BtApp, id: str, now_ns: u64) -> CaRes needs { NvSys, std.sys.Env, std.sys.Process } fails { CaNo } {
+    let row: Option<(str, bool, bool)> = oc_row(app, id)
+    if row is .Some((host, listed, attached)) && !app.agent.remote.pages.any(|p| p.id == id) { oc_know(mut app.agent, host, id, listed, attached) }
+    let .Some(k) = app.agent.remote.pages.find_index(|p| p.id == id) else { fail .Why(PG_NO_SUCH) }
+    if row is .Some((_, _, true)) { app.agent.remote.pages[k].shown = true }
+    let p: OcPage = app.agent.remote.pages[k].clone()
+    if p.ended is .Some(value) { return pg_said(id, if value is .Some(_) { "submitted" } else { "dismissed" }, value) }
+    let link: Option<TrLink> = rh_link(app.agent, p.host)
+    if link == .Some(.Failed) || link == .Some(.Paused) {
+        let why: str = match rm_host(app.agent, p.host) { .Some(h) => app.agent.remote.hosts[h].conn.why.clone(), .None => "" }
+        fail .Why(oc_unasked(p.host, if why.is_empty() { "the connection is lost" } else { "the connection is lost (${why})" }))
+    }
+    if !oc_asking(app.agent, id) {
+        if !oc_closed(app, p) && ((p.listed && link is .Some(_)) || now_ns < p.until_ns) { return pg_said(id, "pending", .None) }
+        let why: str = oc_ask(mut app.agent, p.host, id)
+        if !why.is_empty() { fail .Why(oc_unasked(p.host, why)) }
+    }
+    let waiting: u64 = 0u64
+    for o in app.agent.remote.pages { waiting += o.waits.len() }
+    if app.agent.asking == 0u64 || waiting >= OC_WAITS { return pg_said(id, "pending", .None) }
+    app.agent.remote.pages[k].waits.push(app.agent.asking)
+    .Later
+}
+
+priv fn oc_asking(agent: BtAgent, id: str) -> bool { agent.remote.jobs.any(|j| j.kind is .Outcome { page } && page == id) }
+
+/// Asks the host how the page ended. Returns why it could not.
+priv fn oc_ask(mut agent: BtAgent, host: str, id: str) -> str needs { NvSys, std.sys.Env, std.sys.Process } {
+    if oc_asking(agent, id) { return "" }
+    let job: RmJob = rm_job(mut agent, .Outcome { page: id.clone() }, 0u64, host, "")
+    // Those who wait are with the page: there can be several.
+    job.conn = 0u64
+    match try rm_send(mut agent, move job, mn_request(OV_RESULT, "", [("page", id.clone())])) { .Ok(_) => "", .Err(no) => ca_why(no) }
+}
+
+/// A listing of `host` is in. One without a page it had before, or the first without it on a new link, tells that the page may have ended.
+priv fn oc_listed(mut app: BtApp, host: str, list: std.json.DocNode) needs { NvSys, std.sys.Env, std.sys.Process } {
+    if !app.agent.remote.pages.any(|p| p.host == host && p.ended is .None) { return }
+    let there: Set<str> = Set.new<str>()
+    for i in 0..list.len() {
+        if list.at(i) is .Some(e) && ca_str(e, "content") == .Some("page") && e.get("page") is .Some(p) && ca_str(p, "id") is .Some(id) { let _ = there.insert(id) }
+    }
+    let link: u64 = match rm_host(app.agent, host) { .Some(h) => app.agent.remote.hosts[h].link, .None => 0u64 }
+    for k in 0..app.agent.remote.pages.len() {
+        let p: OcPage = app.agent.remote.pages[k].clone()
+        if p.host != host || p.ended is .Some(_) { continue }
+        app.agent.remote.pages[k].listed = there.contains(p.id)
+        if there.contains(p.id) || (!p.listed && p.link == link) { continue }
+        app.agent.remote.pages[k].link = link
+        // Who wants to know asks again, and hears then why it failed.
+        let _ = oc_ask(mut app.agent, host, p.id)
+    }
+}
+
+/// What the host's answer says of the page `id`: how it ended, or `.None` while it is open. The answer is foreign text. As a whole
+/// it is no longer than any request here may be, see `fr_fetch_main`.
+priv fn oc_read(id: str, root: std.json.DocNode) -> Result<Option<Option<str>>, str> {
+    let bad: str = "the answer cannot be read"
+    let .Some(result) = root.get("result") else { return .Err(bad) }
+    let .Some(o) = result.get("pageOutcome") else { return .Err(bad) }
+    if ca_str(o, "pageID") != .Some(id.clone()) { return .Err(bad) }
+    match ca_str(o, "outcome") ?? "" {
+        "pending" => .Ok(.None),
+        "dismissed" => .Ok(.Some(.None)),
+        "submitted" => match ca_str(o, "value") { .Some(value) => .Ok(.Some(.Some(value))), .None => .Err(bad) },
+        _ => .Err(bad),
+    }
+}
+
+/// The host has answered, or `why` nothing came of the question; with `ok` it is the host that refused.
+priv fn oc_answered(mut app: BtApp, id: str, root: std.json.DocNode, why: str, ok: bool, now_ns: u64) {
+    let .Some(k) = app.agent.remote.pages.find_index(|p| p.id == id) else { return }
+    let waits: Vec<u64> = std.mem.replace(mut app.agent.remote.pages[k].waits, Vec.new<u64>())
+    let p: OcPage = app.agent.remote.pages[k].clone()
+    let said: Result<Option<Option<str>>, str> = if why.is_empty() { oc_read(id, root) } else { .Err(why.clone()) }
+    let res: CaRes = match said {
+        .Ok(end) => {
+            // As in agterm, one that was closed here is dismissed here, though it goes on there.
+            let ended: Option<Option<str>> = if end is .None && oc_closed(app, p) { .Some(.None) } else { end.clone() }
+            app.agent.remote.pages[k].ended = ended.clone()
+            app.agent.remote.pages[k].until_ns = now_ns + OC_AGAIN_NS
+            match ended { .None => pg_said(id, "pending", .None), .Some(.None) => pg_said(id, "dismissed", .None), .Some(value) => pg_said(id, "submitted", value) }
+        }
+        .Err(no) => .Fail(if ok { "${p.host} does not say how the page ended: ${no}" } else { oc_unasked(p.host, no) }),
+    }
+    for conn in waits { app.agent.remote.replies.push((conn, ca_line(res))) }
+    oc_trim(mut app.agent)
+}

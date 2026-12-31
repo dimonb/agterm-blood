@@ -1039,8 +1039,12 @@ A page session or page companion of another Mac has no `agterm.emit` where it is
 
 `overlay open --companion` on a session attached from another Mac makes the page there and a row here. Its answer has the id of
 that page, which its events on that Mac have, as `originPageID` and as `pageID`. In a window of another Mac it is `pageID`
-alone. How such a page ended is known on its own Mac: `overlay result --page` with that id answers there. Here it and
-`--block` say that the page is on the other Mac, and `no such page` once its row is gone.
+alone. `zmx attach` of a page answers with both too. With that id `overlay result --page` works here as there, and `--block`
+waits here: the outcome is `pending` until the page has ended on its Mac, and then what that Mac says, with the value. Closing
+the row of a page here ends nothing there, but for scripts here it is dismissed. When the other Mac cannot be asked, or the
+connection to it is lost, you get an error with the reason, never `dismissed`; `--block` ends with it and exit code 1. Ask again
+with `overlay result --page` when that Mac is back. It remembers its last 32 outcomes until its app quits, and the app here asks for
+one by itself as soon as it sees that the page is gone.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
 names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.

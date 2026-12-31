@@ -1,0 +1,239 @@
+namespace bterm
+
+priv const OCT_PAGE: str = "11111111-2222-4333-8444-555555555555"
+priv const OCT_SESSION: str = "5e550000-0000-4000-8000-0000000000a1"
+priv const OCT_ASK: str = "{\"cmd\":\"session.overlay.result\",\"args\":{\"page\":\"11111111-2222-4333-8444-555555555555\"}}"
+
+/// What the host lists: the session that the first row shows, and with `page` its page session, under that one or for itself.
+priv fn oct_list(page: bool, under: bool) -> str {
+    let all: Vec<str> = [ts_entry(TS_FAR, [TS_DAEMON_A], "")]
+    let more: str = "${if under { ",\"parent\":\"${TS_FAR}\"" } else { "" }},\"content\":\"page\",\"page\":{\"id\":\"${OCT_PAGE}\",\"kind\":\"html\",\"source\":\"/a/b.html\",\"flags\":1}"
+    if page { all.push(ts_entry(OCT_SESSION, [], more)) }
+    ts_listing(all, "")
+}
+
+/// An app with a row of the host, and one of its page that the caller 5 attached. Requests can be sent from here.
+priv fn oct_app(under: bool, mux: view BtMux) -> Option<BtApp> needs { BtHost } {
+    let .Some(app) = ts_app(["a"]) else { return .None }
+    ts_attach(mut app, .Connected)
+    app.agent.jobs.exe = "/nowhere"
+    app.agent.remote.jobs.push(RmJob { conn: 5u64, session: OCT_SESSION.clone(), select: true, ..ts_job(90u64, .Attach) })
+    let _ = rht_answer(mut app, 90u64, "ok", oct_list(true, under), mux)
+    .Some(move app)
+}
+
+/// What the caller `conn` hears at once; "" when it waits.
+priv fn oct_ask(mut app: BtApp, conn: u64, now_ns: u64, mux: view BtMux) -> str needs { BtHost } {
+    app.agent.asking = conn
+    let said: CaRes = ca_run(mut app, OCT_ASK, mux, now_ns)
+    app.agent.asking = 0u64
+    if said is .Later { "" } else { ca_line(said) }
+}
+
+/// The number of the question that is on its way, 0 without one.
+priv fn oct_asked(app: BtApp) -> u64 {
+    for j in app.agent.remote.jobs { if j.kind is .Outcome { page } && page == OCT_PAGE { return j.id } }
+    0u64
+}
+
+/// The answers to those who waited since the last look, as `conn:line`.
+priv fn oct_heard(mut app: BtApp) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for r in std.mem.replace(mut app.agent.remote.replies, Vec.new<(u64, str)>()) { out.push("${r.0}:${r.1}") }
+    std.text.join(out, " ")
+}
+
+priv fn oct_says(outcome: str) -> str { ts_answered("{\"pageOutcome\":{\"pageID\":\"${OCT_PAGE}\",${outcome}}}") }
+
+/// The user closes the page's row here.
+priv fn oct_close(mut app: BtApp, mux: view BtMux) needs { BtHost } {
+    for i in 0..app.wins[0u64].model.tree.sessions.len() {
+        if !pr_is_page(app.wins[0u64].model.tree.sessions[i]) { continue }
+        pg_shut(mut app, .Cover { wi: 0u64, i, k: 0u64 }, mux, 0u64)
+        bt_sync_tree(mut app, mux, 0u64)
+        break
+    }
+    assert app.wins[0u64].model.tree.sessions.len() == 1u64
+}
+
+test "who attaches a page is told its id, and the outcome comes from its Mac when it has ended there" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        for under in [true, false] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = oct_app(under, mux) else { assert false; return }
+            defer ts_end(move app)
+            let heard: str = oct_heard(mut app)
+            let row: str = app.wins[0u64].model.tree.sessions[1u64].id.clone()
+            assert heard.starts_with("5:") && heard.contains("\"id\":\"${row}\",\"pageID\":\"${OCT_PAGE}\",\"originPageID\":\"${OCT_PAGE}\"")
+            assert heard.contains("\"parent\":\"${app.wins[0u64].model.tree.sessions[0u64].id}\"") == under
+            // While it is listed nobody asks, and with the first list without it once.
+            assert oct_ask(mut app, 6u64, 1u64, mux).contains("\"outcome\":\"pending\"") && oct_asked(app) == 0u64
+            ts_report(mut app, oct_list(true, under), mux)
+            assert oct_asked(app) == 0u64
+            ts_report(mut app, oct_list(false, under), mux)
+            let asked: u64 = oct_asked(app)
+            ts_report(mut app, oct_list(false, under), mux)
+            assert asked != 0u64 && oct_asked(app) == asked && app.agent.remote.jobs.len() == 1u64
+            // Who asks meanwhile waits for that answer, however many they are.
+            assert oct_ask(mut app, 6u64, 1u64, mux) == "" && oct_ask(mut app, 7u64, 1u64, mux) == "" && oct_heard(mut app) == ""
+            let _ = rht_answer(mut app, asked, "ok", oct_says("\"outcome\":\"submitted\",\"value\":\"yes \\\"1\\\"\""), mux)
+            let heard: str = oct_heard(mut app)
+            assert heard.contains("6:{\"ok\":true") && heard.contains("7:{\"ok\":true") && heard.contains("\"outcome\":\"submitted\",\"value\":\"yes \\\"1\\\"\"")
+            // It stays, whatever happens to the link and the row, and is no outcome of a page of this Mac.
+            ts_lost(mut app, "failed", "no route", mux)
+            assert oct_ask(mut app, 8u64, 1u64, mux).contains("submitted") && app.agent.page_done.is_empty() && oct_asked(app) == 0u64
+        }
+    } }
+}
+
+test "how a page ended is an error while its Mac cannot be asked, and never a dismissal" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = oct_app(true, mux) else { assert false; return }
+        defer ts_end(move app)
+        let _ = oct_heard(mut app)
+        // The link is lost, or the ssh agent refused: also for a page that is most likely open.
+        for state in ["failed", "paused"] {
+            ts_lost(mut app, state, "no route", mux)
+            assert oct_ask(mut app, 6u64, 1u64, mux).contains("studio cannot be asked how the page ended: the connection is lost (no route)")
+        }
+        ts_report(mut app, oct_list(true, true), mux)
+        assert oct_ask(mut app, 6u64, 1u64, mux).contains("pending") && oct_asked(app) == 0u64
+        // It ended while the link was down, and the question fails. Those who wait hear why, and the next one has it asked again.
+        ts_lost(mut app, "failed", "no route", mux)
+        ts_report(mut app, oct_list(false, true), mux)
+        assert oct_asked(app) != 0u64 && oct_ask(mut app, 6u64, 1u64, mux) == ""
+        let _ = rht_answer(mut app, oct_asked(app), "failed", "Connection closed\u{1b}[31m", mux)
+        let heard: str = oct_heard(mut app)
+        assert heard.contains("6:{\"ok\":false") && heard.contains("studio cannot be asked how the page ended: Connection closed") && !heard.contains("u001b")
+        // By itself the app asks no more on this link, and once on the next.
+        ts_report(mut app, oct_list(false, true), mux)
+        assert oct_asked(app) == 0u64
+        ts_lost(mut app, "failed", "no route", mux)
+        ts_report(mut app, oct_list(false, true), mux)
+        let _ = rht_answer(mut app, oct_asked(app), "failed", "no answer", mux)
+        // What is no answer to the question is none.
+        for (text, why) in [
+            ("{\"ok\":false,\"error\":\"no such page\"}", "studio does not say how the page ended: no such page"), ("{\"ok\":true}", ""), ("{\"ok\":true,\"result\":{\"pageOutcome\":\"dismissed\"}}", ""),
+            (oct_says("\"outcome\":\"gone\""), ""), (oct_says("\"outcome\":7"), ""), (oct_says("\"value\":\"x\""), ""), (oct_says("\"outcome\":\"submitted\""), ""), (oct_says("\"outcome\":\"submitted\",\"value\":[1]"), ""),
+            (ts_answered("{\"pageOutcome\":{\"pageID\":\"11111111-2222-4333-8444-555555555556\",\"outcome\":\"dismissed\"}}"), ""), ("not json", "studio cannot be asked how the page ended: the answer cannot be read"),
+        ] {
+            assert oct_ask(mut app, 6u64, 1u64, mux) == "" && oct_asked(app) != 0u64
+            let _ = rht_answer(mut app, oct_asked(app), "ok", text, mux)
+            let heard: str = oct_heard(mut app)
+            assert heard.contains("6:{\"ok\":false") && heard.contains(if why.is_empty() { "studio does not say how the page ended: the answer cannot be read" } else { why })
+        }
+        // The host still has it, though not to attach: for a while that is taken at its word.
+        assert oct_ask(mut app, 6u64, 1u64, mux) == ""
+        let _ = rht_answer(mut app, oct_asked(app), "ok", oct_says("\"outcome\":\"pending\",\"value\":\"x\""), mux)
+        assert oct_heard(mut app).contains("\"outcome\":\"pending\"}") && oct_ask(mut app, 6u64, OC_AGAIN_NS - 1u64, mux).contains("pending") && oct_asked(app) == 0u64
+        assert oct_ask(mut app, 6u64, OC_AGAIN_NS, mux) == ""
+        let _ = rht_answer(mut app, oct_asked(app), "ok", oct_says("\"outcome\":\"dismissed\""), mux)
+        assert oct_heard(mut app).contains("dismissed") && oct_ask(mut app, 6u64, 1u64, mux).contains("dismissed")
+    } }
+}
+
+test "a page that is closed here is dismissed once its Mac says that it is open there" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        for (state, text, want) in [
+            ("ok", oct_says("\"outcome\":\"pending\""), "\"outcome\":\"dismissed\""), ("ok", oct_says("\"outcome\":\"submitted\",\"value\":\"v\""), "\"value\":\"v\""), ("failed", "no route", "studio cannot be asked how the page ended: no route"),
+        ] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = oct_app(true, mux) else { assert false; return }
+            defer ts_end(move app)
+            let _ = oct_heard(mut app)
+            oct_close(mut app, mux)
+            // The host lists it all the same.
+            ts_report(mut app, oct_list(true, true), mux)
+            assert oct_asked(app) == 0u64 && oct_ask(mut app, 6u64, 1u64, mux) == ""
+            let _ = rht_answer(mut app, oct_asked(app), state, text, mux)
+            assert oct_heard(mut app).contains(want)
+            // Attached again, it is open again.
+            if state == "ok" && want.contains("dismissed") {
+                app.agent.remote.jobs.push(RmJob { conn: 5u64, session: OCT_SESSION.clone(), select: true, ..ts_job(91u64, .Attach) })
+                let _ = rht_answer(mut app, 91u64, "ok", oct_list(true, true), mux)
+                assert oct_ask(mut app, 6u64, 1u64, mux).contains("pending")
+            }
+        }
+    } }
+}
+
+test "another Mac tells nothing of the pages of this one, and only so many are known and waited for" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = oct_app(true, mux) else { assert false; return }
+        defer ts_end(move app)
+        let _ = oct_heard(mut app)
+        // One of this Mac with the same id comes first, and an id stays with the Mac that had it first.
+        pg_finish(mut app, OCT_PAGE, .None)
+        ts_report(mut app, oct_list(false, true), mux)
+        let _ = rht_answer(mut app, oct_asked(app), "ok", oct_says("\"outcome\":\"submitted\",\"value\":\"forged\""), mux)
+        assert oct_ask(mut app, 6u64, 1u64, mux).contains("dismissed")
+        app.agent.page_done.clear()
+        oc_know(mut app.agent, "other", OCT_PAGE, true, false)
+        assert app.agent.remote.pages.len() == 1u64 && app.agent.remote.pages[0u64].host == TS_HOST
+        for n in 0u64..OC_OPEN + PG_KEPT_ANSWERS + 9u64 {
+            oc_know(mut app.agent, TS_HOST, "page-${n}", true, false)
+            if n < PG_KEPT_ANSWERS + 9u64 { app.agent.remote.pages[app.agent.remote.pages.len() - 1u64].ended = .Some(.None); oc_trim(mut app.agent) }
+        }
+        let (open, ended): (u64, u64) = (0u64, 0u64)
+        for p in app.agent.remote.pages { if p.ended is .None { open += 1u64 } else { ended += 1u64 } }
+        assert open == OC_OPEN && ended == PG_KEPT_ANSWERS
+        // One more than may wait is told to come again.
+        oc_know(mut app.agent, TS_HOST, OCT_PAGE, false, false)
+        for n in 0u64..OC_WAITS + 1u64 { assert oct_ask(mut app, 100u64 + n, 1u64, mux) == (if n < OC_WAITS { "" } else { ca_line(pg_said(OCT_PAGE, "pending", .None)) }) }
+        // Nobody waits forever: a helper that is gone without a word ends the question.
+        rm_expire(mut app, mux, 1u64)
+        rm_expire(mut app, mux, 1u64 + rm_most_ns(.Outcome { page: OCT_PAGE.clone() }))
+        assert app.agent.remote.replies.len() == OC_WAITS && oct_heard(mut app).contains("studio cannot be asked how the page ended: no answer")
+    } }
+}
+
+test "a page made in a window of another Mac has its outcome there too" {
+    provide { TsApp } { provide { std.sys.SystemProcess } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = ts_app(["a"]) else { assert false; return }
+        defer ts_end(move app)
+        ts_attach(mut app, .Connected)
+        app.agent.jobs.exe = "/nowhere"
+        app.agent.remote.jobs.push(RmJob { conn: 5u64, session: "", ..ts_job(90u64, .Forward) })
+        let _ = rht_answer(mut app, 90u64, "ok", ts_answered("{\"id\":\"${OCT_SESSION}\",\"pageID\":\"${OCT_PAGE}\"}"), mux)
+        assert app.agent.remote.pages.len() == 1u64 && app.agent.remote.pages[0u64].id == OCT_PAGE
+        ts_report(mut app, oct_list(true, true), mux)
+        // No attached row shows it, so none is closed here.
+        assert oct_ask(mut app, 6u64, 1u64, mux).contains("pending") && oct_asked(app) == 0u64
+        ts_report(mut app, oct_list(false, true), mux)
+        assert oct_ask(mut app, 6u64, 1u64, mux) == ""
+        let _ = rht_answer(mut app, oct_asked(app), "ok", oct_says("\"outcome\":\"dismissed\""), mux)
+        assert oct_heard(mut app).contains("6:{\"ok\":true,\"result\":{\"pageOutcome\":{\"pageID\":\"${OCT_PAGE}\",\"outcome\":\"dismissed\"}}}")
+    } }
+}
+
+test "a page session of an app without windows is pending until it is submitted or closed" {
+    provide { TsApp } {
+        for submits in [true, false] {
+            let mux: BtMux = BtMux.None
+            defer bt_mux_release(move mux)
+            let .Some(app) = ts_app(["a"]) else { assert false; return }
+            // Its page has no terminal behind it.
+            defer bt_consume_app(move app)
+            let .Some(pane) = ly_new_tab(mut app.wins[0u64].model.ws) else { assert false; return }
+            bt_adopt_tabs(mut app.wins[0u64].model, TrPlace { workspace: "", parent: "", name: "" })
+            pr_put(mut app.wins[0u64].model.tree, 1u64, pane, OCT_PAGE, PgPage { kind: .Html, source: "/a/b.html" })
+            let at: PgAt = .Cover { wi: 0u64, i: 1u64, k: 0u64 }
+            // Its window shows no pages.
+            assert !pg_attach(mut app, at).is_empty() && app.agent.page_live.is_empty() && app.agent.page_bare == [OCT_PAGE]
+            pg_place(mut app)
+            assert ts_run(mut app, OCT_ASK, mux).contains("pending")
+            if submits { pg_finish(mut app, OCT_PAGE, .Some("v")) }
+            app.wins[0u64].model.tree.sessions[1u64].covers.clear()
+            pg_place(mut app)
+            assert ts_run(mut app, OCT_ASK, mux).contains(if submits { "\"value\":\"v\"" } else { "dismissed" }) && app.agent.page_bare.is_empty()
+        }
+    }
+}

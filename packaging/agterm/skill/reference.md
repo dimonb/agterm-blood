@@ -1623,7 +1623,7 @@ error keeps those names for compatibility.
   own overlay slot is never touched. Returns `result.id` (the new companion; the human output prints it),
   `result.parent`, and `result.pageID` for `session overlay result --page`. With a parent attached from another Mac there is also
   `result.originPageID`, the page's id on that Mac, which its events there have. Here it is the same as `result.pageID`,
-  and only that Mac answers `session overlay result --page` for it: `--block` opens the page and exits 1.
+  and `session overlay result --page` and `--block` give the outcome of that Mac.
   On a parent attached from another Mac, that Mac opens the page as its own companion (a `--html` path is a
   path there) and it is shown here under the row, through its own channel; closing it here ends only this
   view, and closing it there closes every view. Each view has its own browser state, and the page's own
@@ -1696,7 +1696,8 @@ error keeps those names for compatibility.
   open is never evicted; an aged-out id answers `no such page`): `result.pageOutcome` `{pageID, outcome, value?}` with
   `outcome` `pending`, `submitted` (with its `value`, possibly empty) or `dismissed`. Prints that JSON and
   exits 0 submitted, 2 dismissed, 1 still pending or on error. Errors `no such page`, `invalid page id`,
-  `the page is on HOST, which alone knows how it ended` for a companion of another Mac while its row is here;
+  and for a page of another Mac `HOST cannot be asked how the page ended: REASON` (its connection is lost, or ssh failed; ask
+  again later, the page may still be open or have been answered) and `HOST does not say how the page ended: REASON`;
   `--page cannot be combined with --pane`.
 - `session overlay submit --value TEXT [--pane left|right] [--target] [--window W]` — answer an HTML page
   with TEXT (empty is a real answer) and close it, as its `session.overlay.submit` control does; a
@@ -3282,7 +3283,8 @@ window leaves the frontmost window unchanged. `--workspace W` (id, unique prefix
 fails before anything is created. A missing workspace is created only once the row can be placed, so a refused
 attach adds none. A companion that joins its parent's row goes where that row is. `SESSION` is the
 `id` from `zmx tree`, never the name: remote names are editable and repeat across workspaces. Returns the
-new local session's `id`; read `remoteHost` and `remoteSessionID` on its tree node. The remote is resolved AGAIN before anything
+new local session's `id`, and for a page `pageID` and `originPageID` beside it, by which its events on that Mac and its
+outcome are known; read `remoteHost` and `remoteSessionID` on its tree node. The remote is resolved AGAIN before anything
 is created, so a session that has gone since the listing fails and creates nothing. A connection that
 starts and later drops is an ordinary pane exit, reported in a panel over the pane rather than as terminal text: ssh's own 255 shows a
 "Connection to HOST lost" panel over the pane and reconnects by itself, with ssh's last failed-probe message in the

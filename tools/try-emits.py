@@ -233,15 +233,6 @@ def play(host, here, folder):
     made = here.ask("session", "overlay", "open", "--companion", "--html", f"{host.home}/first.html", "--js", "--target", row, "--json")
     assert made["pageID"] in here.pages() and made["originPageID"] in host.pages(), made
     host.until("its events there", lambda: len(of(made["originPageID"])) == 2)
-    # How it ends only that Mac knows, and nobody is told here that it was dismissed.
-    there = host.session(made["originPageID"])
-    def ended(mac):
-        return "".join(mac.run("session", "overlay", "result", "--page", made["pageID"], "--json")[1:])
-    assert "alone knows how it ended" in ended(here), ended(here)
-    host.ask("session", "overlay", "submit", "--target", there, "--value", "yes", "--json")
-    # It goes 20 s after the first word of that at the soonest, and with what that Mac says every 10 s.
-    here.until("the end of its row", lambda: made["pageID"] not in here.pages(), 60)
-    assert "submitted" in ended(host) and "no such page" in ended(here), (ended(host), ended(here))
     print("a companion:", sorted(made), flush=True)
 
     # A Mac that answers with what is no answer does nothing to this one.
@@ -253,7 +244,9 @@ def play(host, here, folder):
     print("a Mac that lies:", json.dumps(here.out()["why"]), flush=True)
 
 
-def main():
+def main(play=play, done="events of a page that another Mac shows"):
+    """Runs `play` with the two apps. In its folder the files `down`, `slow` and `wrong` make ssh fail, or an answer about an outcome come late or be
+    what they hold; `questions` has a line for each time that was asked."""
     exe, ctl = (os.path.abspath(p) for p in sys.argv[1:3])
     folder = tempfile.mkdtemp(prefix="age", dir="/tmp")
     host_home = folder + "/host"
@@ -261,6 +254,12 @@ def main():
     with open(ssh, "w") as f:
         f.write(f"""#!/bin/sh
 for last; do :; done
+[ -e {folder}/down ] && {{ echo 'ssh: connect to host studio port 22: No route to host' >&2; exit 255; }}
+case "$last" in *session.overlay.result*)
+    echo x >> {folder}/questions
+    [ -e {folder}/slow ] && sleep 4
+    [ -e {folder}/wrong ] && {{ cat {folder}/wrong; exit; }};;
+esac
 case "$last" in *__follow*)
     echo $$ >> {folder}/follow
     [ -e {folder}/lies ] && {{ {folder}/lies.sh "$last"; exit; }};;
@@ -288,7 +287,7 @@ exec /usr/bin/env -i HOME={host_home} PATH=/usr/bin:/bin SHELL=/bin/sh TERM="$TE
         macs.append(Mac(exe, ctl, folder + "/here", {"AGTERM_BLOOD_SSH": ssh}))
         play(*macs, folder)
         code = 0
-        print("ok: events of a page that another Mac shows", flush=True)
+        print("ok:", done, flush=True)
     except BaseException:
         for mac in macs:
             mac.log.flush()
