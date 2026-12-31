@@ -2067,7 +2067,7 @@ def a_box_that_scrolls_over_a_page_keeps_its_place_and_not_that_of_the_page(open
 
 @case
 def a_box_that_fits_when_wider_does_not_move_the_page_behind_it(open):
-    p = drawn(open, "".join(f"<p style='width:400px'>{n} {WORDS}</p>\n" for n in range(100, 200)) + f"<div id=box style='position:fixed;top:0;left:20%;width:60%;height:320px;overflow:auto;background:#fff'>{WORDS * 6}</div>")
+    p = drawn(open, "".join(f"<p style='width:400px'>{n} {WORDS}</p>\n" for n in range(100, 200)) + f"<div id=box style='position:fixed;top:0;left:20%;width:60%;height:320px;overflow:auto;background:#fff;font:14px sans-serif'>{WORDS * 6}</div>")
     p.tab.mouse.move(400, 500)
     p.tab.mouse.wheel(0, 2000)
     p.settle()
