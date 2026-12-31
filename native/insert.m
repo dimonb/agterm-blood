@@ -35,7 +35,7 @@ static NSString *const kCheck = @"if(globalThis.agtermComposing&&globalThis.agte
     "s.timer=setTimeout(()=>drop(s),15000);globalThis.agtermInsert=s;return 'ready';";
 
 static NSString *const kVerify = @"const s=globalThis.agtermInsert;if(!s||s.token!==token)return 'lost';drop(s);"
-    "return node===s.node&&s.typed&&s.node.value===s.want?'confirmed':'changed';";
+    "return node===s.node&&s.typed&&s.node.value===s.want?node instanceof HTMLTextAreaElement?'confirmed lines':'confirmed':'changed';";
 
 void agb_insert_track(WKUserContentController *ucc) {
     [ucc addUserScript:[[WKUserScript alloc] initWithSource:kTrack injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -62,7 +62,8 @@ static NSString *lost(uint64_t ident, uint64_t win, BOOL any) {
 }
 
 /// Answers with nothing when the field holds the text, else with a letter and why: `r` nothing was typed, `u` nobody knows,
-/// `s` the text is there but Return was not pressed. Returns the size.
+/// `s` the text is there but Return was not pressed. Returns the size. With `submit` it presses Return, and with 2, for the page of a
+/// review, Command-Return in a field of several lines, which is a note or a reply: Return only adds a line there.
 uint64_t agb_insert(uint64_t ident, uint64_t win, uint64_t any, uint64_t submit, const uint8_t *text, size_t len) {
     @autoreleasepool {
         NSString *what = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] ?: @"";
@@ -75,15 +76,19 @@ uint64_t agb_insert(uint64_t ident, uint64_t win, uint64_t any, uint64_t submit,
         if (why) said = [@"r" stringByAppendingString:why];
         else {
             [(id)web insertText:what];
-            if (![ask_page(web, kVerify, @{ @"token" : token }) isEqualToString:@"confirmed"]) said = @"u";
+            NSString *holds = ask_page(web, kVerify, @{ @"token" : token });
+            if (![holds hasPrefix:@"confirmed"]) said = @"u";
             else if (submit) {
                 why = lost(ident, win, any != 0);
                 NSWindow *w = web.window;
+                NSEventModifierFlags with = submit == 2 && [holds isEqualToString:@"confirmed lines"] ? NSEventModifierFlagCommand : 0;
                 for (NSNumber *type in why ? @[] : @[ @(NSEventTypeKeyDown), @(NSEventTypeKeyUp) ]) {
-                    // Through the window, as the keyboard's own events go.
-                    [w sendEvent:[NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint modifierFlags:0
+                    NSEvent *event = [NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint modifierFlags:with
                         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
-                        characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36]];
+                        characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+                    // Through the window, as the keyboard's own events go: with Command as a key equivalent first.
+                    if (with && event.type == NSEventTypeKeyDown && [w performKeyEquivalent:event]) continue;
+                    [w sendEvent:event];
                 }
                 if (why) said = [@"s" stringByAppendingString:why];
             }

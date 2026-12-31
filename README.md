@@ -1207,7 +1207,7 @@ to 4 MB of UTF-8, a note up to 64 KB. Long lines of a text are wrapped from the 
 | Space, a click | pick the choice or take it back; elsewhere Space goes by a screen |
 | Return, a click on a card | reply in words |
 | `u`, `i` | the next question without an answer; the list of questions and remarks, the open ones first, where a pick opens the reply |
-| ⌘Return, `q` | submit; in the note or reply being written ⌘Return saves it |
+| ⌘Return, ⌃Return, `q` | submit; ⌘Return and ⌃Return save the note or reply being written first, and the review stays open |
 | `L` | over another session: answer later, back in the review's own one |
 | Esc, `Q`, ⌘W | cancel the review; in the note or reply being written Esc takes back what was typed since it opened, and on a card it goes back to its line first |
 
@@ -1269,7 +1269,7 @@ without the review, which `tree` gives meanwhile as `reportedStatus` and `report
 blocked since the review opened, without a sound or an event.
 
 A page can neither read, write nor end a review, and `session overlay submit` does not send one. `insert` types into the
-note or reply that is open, and with `--submit` it goes on there with a new line. `tree` lists the open reviews of a session as
+note or reply that is open, and with `--submit` it saves that one, as ⌘Return does, and the review stays open. `tree` lists the open reviews of a session as
 `reviews`; the events are `review.opened`, `review.changed`, `review.later` and `review.ended`.
 
 ## Dashboard

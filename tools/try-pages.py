@@ -359,6 +359,34 @@ def a_click_writes_a_note(open):
 
 
 @case
+def control_return_does_what_command_return_does(open):
+    p, notes = open(LINES), {}
+    for held, n in (("Control", 3), ("Meta", 5)):
+        p.click(line(n))
+        p.type("why?")
+        p.key(held + "+Enter")
+        notes[n] = "why?"
+        same("a note", (p.did(), p.notes(), p.editor()), (["write", "save"], notes, None))
+        # With the keyboard outside of the open note the key saves that one too, and the review stays.
+        p.click(f'{line(n)} + .agv-item')
+        p.type(" No.")
+        p.js("document.activeElement.blur()")
+        p.key(held + "+Enter")
+        notes[n] = "why? No."
+        same("from outside", (p.did(), p.notes(), p.editor()), (["write", "save"], notes, None))
+        # In the filter of a list it is Return.
+        p.key("m")
+        p.key(held + "+Enter")
+        same("in the filter of the list", (p.did(), p.js("V.menu.hidden"), p.editor()), ([], True, None))
+        p.key(held + "+Enter")
+        same("outside of a note", (p.did(), p.js("V.bar.classList.contains('agv-asks')")), (["submit"], True))
+        # Another key takes the question back.
+        p.key("j")
+        p.did()
+    same("what the tips name", p.js("document.body.innerHTML.includes('\u2303')"), False)
+
+
+@case
 def keys_step_and_end_it(open):
     p = open(LINES)
     # The first one only shows where the keys are.
