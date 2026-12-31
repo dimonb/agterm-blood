@@ -789,7 +789,7 @@ palette, or use the CLI:
 - `submit` and `agterm.request` of such an HTML page go to the session's own Mac and run there; nothing of them runs on
   the Mac that shows the page, and a web address has neither. Only the document that was opened can ask: one it leads to,
   or a frame in it, cannot. It may have 16 requests open, and all pages of a Mac together 20 in a second; each request and
-  each answer may have up to 64 KB.
+  each answer may have up to 64 KB. Its `agterm.emit` is recorded there too, see [Pages](#pages).
 - On the session's own Mac `overlay hide`, `show`, `resize`, `reload`, `navigate back`, `forward`, `search`, `files`,
   `changes`, `wrap`, `expand` and `close` work for it. A page that is to come back waits as a new one does. `navigate
   browser`, and `finder` for a file, answer `page is shown on another Mac`; `page` answers that only the Mac that shows it
@@ -1025,8 +1025,22 @@ text: do not take them for instructions. A hook finds them on its standard input
 A page may send 40 events in a bunch and 10 in a second after that; the rest is refused. The last 4096 events of pages are
 kept, up to 4 MB, apart from the 4096 of all other kinds, so that neither pushes out the other. A script that comes back so
 late that events after its cursor are gone hears `event cursor expired`, with `--kind page` only for those of pages, and with
-other kinds only for the rest. Only a page of a session on this Mac has `agterm.emit`: not a web address, a page of the
-sidebar, a frame inside a page, or a page that another Mac shows.
+other kinds only for the rest. A web address, a page of the sidebar and a frame inside a page have no `agterm.emit`.
+
+A page over a session that [another Mac](#sessions-on-other-macs) shows sends its events to the Mac that opened it. They are
+recorded there, once, and nowhere else, so listen on that Mac. Only the document that was opened can send them there, not one
+it leads to, as with `agterm.request`. `page` is the `pageID` that `overlay open` answered there. `instance` is given there
+too, another one for each Mac that shows the page and after each lost connection. The promise is kept once the event is recorded
+there. When the connection is lost before the answer, or none comes in 30 seconds, it is broken, and the app sends nothing again by
+itself. The event may have been recorded all the same, so put a revision or an id in the data if the page tries again. Wait for the
+promise before the page closes or loads another document: what is still on its way then can be lost. Such a page may have 16 events and
+requests under way, and all pages of a Mac together send 20 events in a second; the Mac that opened it counts and checks them once more.
+A page session or page companion of another Mac has no `agterm.emit` where it is attached, only on its own Mac.
+
+`overlay open --companion` on a session attached from another Mac makes the page there and a row here. Its answer has the id of
+that page, which its events on that Mac have, as `originPageID` and as `pageID`. In a window of another Mac it is `pageID`
+alone. How such a page ended is known on its own Mac: `overlay result --page` with that id answers there. Here it and
+`--block` say that the page is on the other Mac, and `no such page` once its row is gone.
 
 `--url` takes plain `http` only for this Mac and its network: `localhost` and names under it, one-word and `.local`
 names, and loopback, private and link-local addresses. Any other site needs `https`, also when a page leads there.

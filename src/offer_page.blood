@@ -9,6 +9,10 @@
 /// Nothing of it runs here, and only the document that the app itself loaded can ask. Requests and answers are numbered: a
 /// request is said until its answer is in the listing, and an answer listed until the request is said no more. What the host
 /// wants done with the page has numbers of its own.
+///
+/// An event of `agterm.emit` goes the same way, among the requests and with a number as they have. It is recorded on the host alone,
+/// which tells it from a request by the field it comes in. A request is said again when a lost connection is back. An event is not:
+/// its page hears that the connection was lost, and decides.
 namespace bterm
 
 /// The longest request and answer, and how many requests a page may have open.
@@ -26,6 +30,7 @@ priv const AY_ORDER_NS: u64 = 5_000_000_000u64
 /// A page can change its title without end. Its state is said no more often than this.
 priv const AY_SAY_NS: u64 = 250_000_000u64
 
+priv const AY_MANY: str = "emit: the page sends too many events, more than ${NV_EVENT_RATE} in a second"
 priv const AY_GONE: str = "the viewer showing this overlay is gone"
 
 /// Something the host wants done with the page: the end of a `session.overlay` command, and its arguments.
@@ -38,8 +43,19 @@ priv struct AyOrder {
     priv due_ns: u64 = 0u64,
 }
 
-/// A request of a page that has no answer yet.
-priv struct AyAsk { priv n: u64, priv line: str, priv reply: u64, priv since_ns: u64 }
+/// An event of `agterm.emit`: its name, and its data as JSON.
+priv struct AyEvent { priv name: str, priv data: Option<str> }
+
+/// A request of a page that has no answer yet, or an event of it.
+priv struct AyAsk {
+    priv n: u64,
+    priv line: str = "",
+    priv event: Option<AyEvent> = .None,
+    priv reply: u64 = 0u64,
+    priv since_ns: u64 = 0u64,
+    /// Of an event the connection it was sent on, `RmHost.link`. It is said on no other one.
+    priv link: Option<u64> = .None,
+}
 
 /// Counts what happens in a second.
 @derive(Copy)
@@ -64,6 +80,9 @@ priv struct AyWeb {
     priv asked: u64 = 0u64,
     priv answers: Vec<(u64, str)> = Vec.new<(u64, str)>(),
     priv pace: AyPace = AyPace {},
+    /// What its events say they are from, and the name of the Mac's connection that it was made for: another one gets another.
+    priv instance: str = "",
+    priv instanced: str = "",
     /// Of a review: see offer_review.blood.
     priv link: AeHost = AeHost {},
     /// Of a Files page, see `offer_folder.blood`. And whether the user of the other Mac asked for it: it opens there or nowhere.
@@ -265,6 +284,7 @@ priv fn ay_drop(mut app: BtApp, k: u64, why: str) {
     for o in std.mem.replace(mut app.agent.remote.away[k].web.orders, Vec.new<AyOrder>()) { if o.conn != 0u64 { app.agent.remote.replies.push((o.conn, ca_line(.Fail(why.clone())))) } }
     app.agent.remote.away[k].web.answers.clear()
     app.agent.remote.away[k].web.names.clear()
+    app.agent.remote.away[k].web.instanced = ""
     // The next Mac counts from the start.
     app.agent.remote.away[k].web.asked = 0u64
     app.agent.remote.away[k].web.ordered = 0u64
@@ -288,9 +308,9 @@ priv fn ay_late_ns(web: AyWeb) -> Option<u64> {
 }
 
 /// What the Mac that shows item `k` says of its page. Returns the requests that have not run yet.
-priv fn ay_said(mut app: BtApp, k: u64, e: std.json.DocNode, now_ns: u64) -> Vec<(u64, str)> {
+priv fn ay_said(mut app: BtApp, k: u64, e: std.json.DocNode, now_ns: u64) -> Vec<AyAsk> {
     let web: AyWeb = app.agent.remote.away[k].web.clone()
-    let out: Vec<(u64, str)> = Vec.new<(u64, str)>()
+    let out: Vec<AyAsk> = Vec.new<AyAsk>()
     let .Some(was) = web.page else { return move out }
     let (session, done): (str, u64) = (app.agent.remote.away[k].session.clone(), ca_u64(e, "applied") ?? 0u64)
     let left: Vec<AyOrder> = Vec.new<AyOrder>()
@@ -324,7 +344,8 @@ priv fn ay_said(mut app: BtApp, k: u64, e: std.json.DocNode, now_ns: u64) -> Vec
             let .Some(q) = list.at(i) else { continue }
             let n: u64 = ca_u64(q, "n") ?? 0u64
             open.push(n)
-            if n > web.asked { out.push((n, ca_str(q, "line") ?? "")) }
+            if n <= web.asked { continue }
+            out.push(AyAsk { n, line: ca_str(q, "line") ?? "", event: match ca_str(q, "event") { .Some(name) => .Some(AyEvent { name, data: ca_str(q, "data") }), .None => .None } })
         }
     }
     app.agent.remote.away[k].web.answers.retain(|a| open.contains(a.0))
@@ -359,6 +380,45 @@ priv fn ay_asked(mut app: BtApp, id: str, offer: u64, n: u64, line: str, mux: vi
     app.agent.remote.away[at].web.answers.push((n, answer))
     // The listing that has this answer has what came of it, too.
     if review && rv_find(app.agent.reviews, app.agent.remote.away[at].web.id.clone()) is .Some(r) { ae_draw(mut app, at, r, now_ns) }
+}
+
+/// Records event `n` of the page of an offer, once, and keeps the answer as for a request. Returns how many bytes it took to look at.
+priv fn ay_recorded(mut app: BtApp, id: str, offer: u64, n: u64, event: AyEvent, now_ns: u64) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let .Some(k) = app.agent.remote.away.find_index(|a| a.id == id && a.to.offer == offer) else { return 0u64 }
+    if n <= app.agent.remote.away[k].web.asked { return 0u64 }
+    app.agent.remote.away[k].web.asked = n
+    let .Some(p) = app.agent.remote.away[k].web.page.clone() else { return 0u64 }
+    let busy_ns: u64 = p.busy_ns
+    let fine: bool = ay_unhurried(mut busy_ns, now_ns)
+    app.agent.remote.away[k].web.page = .Some(PgPage { busy_ns, ..p })
+    let why: str = if fine { ay_record(mut app, k, event) } else { AY_MANY.clone() }
+    app.agent.remote.away[k].web.answers.push((n, ca_line(if why.is_empty() { .Done } else { .Fail(why) })))
+    if fine { event.name.len() + (match event.data { .Some(d) => d.len(), .None => 0u64 }) } else { 0u64 }
+}
+
+/// Counts an event at the rate of `native/pages.m`. A bunch may be larger than there, for on its way one catches up with another.
+priv fn ay_unhurried(mut busy_ns: u64, now_ns: u64) -> bool {
+    let each: u64 = 1_000_000_000u64 / NV_EVENT_RATE
+    let from: u64 = std.num.max(busy_ns, now_ns)
+    if from - now_ns > (NV_EVENT_BUNCH + 2u64 * NV_EVENT_RATE - 1u64) * each { return false }
+    busy_ns = from + each
+    true
+}
+
+/// Records what the Mac that shows item `k` says its page sent: the page by the id that its caller knows, and the view by one that is
+/// made here for each connection of that Mac. Of what it says only the name and the data count, and they are checked again.
+priv fn ay_record(mut app: BtApp, k: u64, event: AyEvent) -> str needs { std.sys.Clock, std.sys.Random } {
+    let bits: u64 = NV_SCRIPT | NV_BRIDGE
+    let sends: bool = match app.agent.remote.away[k].web.page { .Some(p) => p.kind == .Html && p.review.is_empty() && p.flags & bits == bits, .None => false }
+    let .Some((wi, si)) = wk_session(app, app.agent.remote.away[k].session) else { return PC_GONE.clone() }
+    if !sends { return PC_GONE.clone() }
+    let viewer: str = app.agent.remote.away[k].to.viewer.clone()
+    if app.agent.remote.away[k].web.instanced != viewer {
+        app.agent.remote.away[k].web.instance = bt_fresh_id()
+        app.agent.remote.away[k].web.instanced = viewer
+    }
+    let (id, instance): (str, str) = (app.agent.remote.away[k].web.id.clone(), app.agent.remote.away[k].web.instance.clone())
+    pe_record(mut app, wi, si, id, instance, event.name, event.data)
 }
 
 /// Runs a page's command as one of a page here, which is not trusted with more: see `cm_page_refusal` and `pg_request`.
@@ -599,8 +659,44 @@ priv fn ay_ask(mut app: BtApp, at: Option<PgAt>, reply: u64, line: str, now_ns: 
     app.agent.remote.views[k].web.asks.push(AyAsk { n: app.agent.remote.views[k].web.asked, line: line.clone(), reply, since_ns: now_ns })
 }
 
-/// Why a request does not go out, "" when it does.
-priv fn ay_barred(mut app: BtApp, at: Option<PgAt>, line: str, now_ns: u64) -> str {
+/// An event of `agterm.emit` of the document that came with the load `load` of the view `view`, which the host is to record. `false`
+/// when that is no page of another Mac. What is wrong with it the page hears at once, and the host checks it again.
+priv fn ay_emit(mut app: BtApp, view: u64, load: u64, reply: u64, name: str, data: Option<str>, now_ns: u64) -> bool needs { NvSys } {
+    let .Some(at) = pg_find(app, view) else { return false }
+    let .Some(p) = pg_get(app, at) else { return false }
+    if view == 0u64 || p.far is .None { return false }
+    let why: str = if p.kind != .Html || pe_stale(p, load) { PC_GONE.clone() } else { match pe_payload(PeFrom { session: "", page: "", instance: "" }, name, data) {
+        .Ok(_) => ay_barred(mut app, .Some(at), "", now_ns, true),
+        .Err(why) => why.clone(),
+    } }
+    if !why.is_empty() { NvSys.reply(reply, nv(ct_error_line(why)).view_of()); return true }
+    let .Some(k) = ay_at(app, at) else { return true }
+    app.agent.remote.views[k].web.asked += 1u64
+    let link: Option<u64> = ay_link(app, app.agent.remote.views[k].host)
+    app.agent.remote.views[k].web.asks.push(AyAsk { n: app.agent.remote.views[k].web.asked, event: .Some(AyEvent { name: name.clone(), data: data.clone() }), reply, since_ns: now_ns, link })
+    true
+}
+
+/// The connection to `host`, which has another number when it is made again. `.None` while there is none.
+priv fn ay_link(app: BtApp, host: str) -> Option<u64> {
+    let .Some(h) = rm_host(app.agent, host) else { return .None }
+    if app.agent.remote.hosts[h].conn.link == .Connected { .Some(app.agent.remote.hosts[h].link) } else { .None }
+}
+
+/// Tells the page of view `k` which of its events the lost connection took along. The host may have them all the same, and they are
+/// not said again.
+priv fn ay_cut(mut app: BtApp, k: u64) needs { NvSys } {
+    if !app.agent.remote.views[k].web.asks.any(|q| q.event is .Some(_)) { return }
+    let host: str = app.agent.remote.views[k].host.clone()
+    let link: Option<u64> = ay_link(app, host)
+    for q in app.agent.remote.views[k].web.asks {
+        if (q.event is .Some(_)) && q.link != link { NvSys.reply(q.reply, nv(ct_error_line("emit: the connection to ${host} was lost, and the event may not have been recorded")).view_of()) }
+    }
+    app.agent.remote.views[k].web.asks.retain(|q| (q.event is .None) || q.link == link)
+}
+
+/// Why a request does not go out, or an event, "" when it does. Neither takes the turns of the other.
+priv fn ay_barred(mut app: BtApp, at: Option<PgAt>, line: str, now_ns: u64, event: bool = false) -> str {
     let .Some(page) = at else { return "the page is closed" }
     let .Some(k) = ay_at(app, page) else { return "this page cannot ask the other Mac" }
     let v: view AhView = app.agent.remote.views[k]
@@ -610,6 +706,7 @@ priv fn ay_barred(mut app: BtApp, at: Option<PgAt>, line: str, now_ns: u64) -> s
     let host: str = v.host.clone()
     let .Some(h) = rm_host(app.agent, host) else { return "${host} is not connected" }
     if app.agent.remote.hosts[h].conn.link != .Connected { return "${host} is not connected" }
+    if event { return if ay_paced(mut app.agent.remote.hosts[h].event_pace, AY_RATE, now_ns) { "" } else { "emit: the pages of ${host} send too many events, more than ${AY_RATE} in a second" } }
     if ay_paced(mut app.agent.remote.hosts[h].pace, AY_RATE, now_ns) { "" } else { "too many requests" }
 }
 
@@ -621,6 +718,7 @@ priv fn ay_tick(mut app: BtApp, k: u64, mux: view BtMux, now_ns: u64) needs { Bt
     if app.agent.remote.views[k].web.page is .None { return }
     let host: str = app.agent.remote.views[k].host.clone()
     let review: bool = app.agent.remote.views[k].web.page is .Some(p) && al_is(p)
+    ay_cut(mut app, k)
     let i: u64 = 0u64
     // What was typed in a review is said for as long as it takes.
     while !review && i < app.agent.remote.views[k].web.asks.len() {
@@ -764,13 +862,20 @@ priv fn ay_say(mut w: std.json.Writer, v: AhView, mut room: u64) {
     w.end_array()
     w.key("asks")
     w.begin_array()
+    // The events of one page leave room for the other pages. The host takes no more of them at once either.
+    let events: u64 = 0u64
     for q in v.web.asks {
-        let size: u64 = vw_quote(q.line).len()
+        let size: u64 = match q.event { .Some(e) => vw_quote(e.name).len() + (match e.data { .Some(d) => vw_quote(d).len(), .None => 0u64 }), .None => vw_quote(q.line).len() }
+        if q.event is .Some(_) && events > 0u64 && events + size > 2u64 * NV_TURN_BYTES { break }
         if size > room { room = 0u64; break }
         room -= size
+        if q.event is .Some(_) { events += size }
         w.begin_object()
         w.field_u64("n", q.n)
-        w.field_str("line", q.line)
+        match q.event {
+            .Some(e) => { w.field_str("event", e.name); if e.data is .Some(d) { w.field_str("data", d) } }
+            .None => w.field_str("line", q.line),
+        }
         w.end_object()
     }
     w.end_array()

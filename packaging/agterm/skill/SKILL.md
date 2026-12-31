@@ -60,13 +60,15 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 >   terminal, or the `--background-color` it was opened with, not the browser's.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
->   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows, and such a
->   page has no `agterm.emit`. Only the document that was
->   opened has `agterm.request` there, not one it leads to, with 20 requests in a second for all pages of a Mac together,
->   and 64 KB for each and its answer. It waits while its session has another page open there. `--persistent` does nothing
+>   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows.
+>   Only the document that was opened has `agterm.request` and `agterm.emit` there, not one it leads to, with 20 requests and 20 events in a second for all pages
+>   of a Mac together, 16 of both under way for a page, and 64 KB for each request and its answer. It waits while its session has another page open there. `--persistent` does nothing
 >   there for an address on the loopback, and of another web address `tree` on the session's own Mac has no `title` and
 >   `page`. A page that no other Mac can show opens on the session's own Mac; on a host with `--serve` it ends as `dismissed`.
 >   A followed log shows its end as it was when it opened there.
+> - A page session or companion of another Mac has no `agterm.request` and no `agterm.emit` where it is attached.
+>   With a parent attached from another Mac `session overlay open --companion --block` opens the page and exits 1: ask that Mac with
+>   `session overlay result --page`.
 > - A program opens on the session's own Mac when no other Mac has shown it for 30 seconds, or could not show; on a
 >   host with `--serve` it ends as `launch-failed`. `session progress` does not reach a program that another Mac
 >   shows. A `--sound` plays on the session's own Mac, and `--follow` selects no row and raises no window on another
@@ -1342,8 +1344,8 @@ A button outside a form needs `type="button"`.
   `tree --json`, and ask the user when several match. Local file pages of a session only. Error codes and when a retry can repeat work: "Call a file page" in reference.md.
 - A session page opened with `--html --js` can tell a waiting script about a save. Check for
   `agterm.emit` before calling `await agterm.emit("comments.changed", {revision: 3})`.
-  Follow `agtermctl events --kind page --json` on the Mac that opened the page, match `payload.page` against `result.pageID` from open
-  and check `payload.event` for the event name. Any event reader can see `payload.data`. Emit only on changes: beyond 40 at once and
+  Follow `agtermctl events --kind page --json` on the Mac that opened the page, match `payload.page` against `result.originPageID` from
+  open when present, otherwise `result.pageID`, and check `payload.event` for the event name. Any event reader can see `payload.data`. Emit only on changes: beyond 40 at once and
   10 a second it is refused. "Send a page event" in reference.md.
 - A page that should take files dropped or pasted on it (an inbox, an attachment picker) opens with
   `--js --accept-files`. agterm turns each drop or paste of files, or of an image offered alone, into paths,
