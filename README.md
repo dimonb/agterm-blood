@@ -1173,8 +1173,9 @@ from file to file, in the order of the tree, and Tab goes between the tree and t
 work in the tree too, where the tree has no use of its own for them. A row says how many notes a file has and how many
 of its questions are open.
 
-It shows only on the Mac that has the folder. When another Mac has the lead of the session, or of the pane, `review open --folder` and
-`review move` say so and do nothing; one that is open stays, with all that is written, when another Mac takes the lead.
+It shows only on the Mac that has the folder. Where another Mac has the lead of the session, or of the pane, `review open --folder`
+opens nothing and says so, and `review move` takes no such review there from another session. One that is open stays, with all that
+is written, when another Mac takes the lead, and can always go back to its own session.
 
 The tree follows the disk. A file with a card, or from its first note on, is a copy of what you saw, and the strip says
 `copy`: it stays when the file changes, is renamed or goes, and so do the lines of its notes. A file that is gone keeps
