@@ -56,6 +56,9 @@ allowed-tools: Bash(agtermctl *) Bash(agbloodctl *)
 > - Every shell has a holder process of its own, so there is no shared zmx and no session host. `zmx reset` is refused and there is no
 >   **Reset Live Sessions…**; `tree` has no `liveAttribution`, `liveHostStale` or `liveReset`, and `zmx list` no `outdated`. To renew one
 >   shell use `session restart`. What troubleshooting.md says of an earlier session host is about agterm.
+> - `session overlay open --session ID` shows the running panes of another session over the target, as agterm has it since: with a size,
+>   `--title-bar` and `--follow` only. `tree` has it as `overlaySession`, whose pane `id` is for `session lead --pane-id`. Not for a session of
+>   another Mac.
 > - `ftp://` addresses in a `session hud` are no links, as in the terminal: macOS would mount the server.
 > - A page over a session that another Mac shows opens there, but one with `--accept-files` or `--file-drops` stays on the
 >   session's own Mac. `session overlay navigate browser` is refused for a page that another Mac shows. Only the document that was

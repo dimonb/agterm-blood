@@ -1,0 +1,390 @@
+/// `session.overlay.open --session`: the overlay of a session shows the running panes of another one. Each pane in the panel is
+/// one more connection to the holder of the shown pane, with a name of its own (`TrShown.id`), so the holder tells the two
+/// apart and one of them leads (see `lead.blood`). The panel opens with the lead. The shown session keeps its terminals, which say
+/// meanwhile where they are in use, and has its size back when the panel goes.
+///
+/// The panel is a cover like that of a program, in a layout tab of its own that holds one pane or a split of two. So its
+/// divider, its focus and its drawing are the layout's, and nothing of them is the shown session's. It holds no program: closing it
+/// ends nothing, and nothing of it is saved.
+///
+/// What a program tells the terminal is for its own pane: a bell, a notification, a title or a progress bar must not come twice.
+/// See `pv_passes`.
+namespace bterm
+
+/// How much of the session a panel takes that is opened without a size.
+priv const PV_PERCENT: u64 = 95u64
+priv const PV_NONE: str = "session.overlay.open: that session has no running Live panes to show"
+priv const PV_ONE: str = "panel has one pane"
+/// The size of the button that closes a panel.
+priv const PV_BUTTON_PT: f32 = 22.0
+
+/// The panel in front in the window: its session, and its place among the covers of that.
+priv fn pv_front(m: BtWinModel) -> Option<(u64, u64)> {
+    let .Some(si) = tr_active_session(m.tree, m.ws) else { return .None }
+    let at: TabId = m.ws.tabs[m.ws.active].id
+    let s: view TrSession = m.tree.sessions[si]
+    for k in 0..s.covers.len() { if s.covers[k].tab == at && s.covers[k].panel is .Some(_) { return .Some((si, k)) } }
+    .None
+}
+
+/// Whether the panel in front has two panes, `.None` without one.
+priv fn pv_panes(m: BtWinModel) -> Option<bool> { if pv_front(m) is .Some(_) { .Some(ly_tab_panes(m.ws.tabs[m.ws.active]).len() > 1u64) } else { .None } }
+
+/// The panel that covers the session now, on screen or not: the commands and keys for panes are about its panes.
+priv fn pv_over(s: TrSession) -> Option<u64> {
+    match tr_cover_of(s, .Overlay) { .Some(k) if s.covers[k].panel is .Some(_) && !pg_unseen(s, k) => .Some(k), _ => .None }
+}
+
+/// The terminal of a cover that a command about the cover means: in a panel the one in use.
+priv fn pv_pane(m: BtWinModel, c: TrCover) -> PaneId {
+    if c.panel is .None { return c.pane }
+    match tr_tab_index(m.ws, c.tab) { .Some(ti) => m.ws.tabs[ti].focused, .None => c.pane }
+}
+
+/// How high the bar of the panel in front is, 0 without one.
+priv fn pv_strip(m: BtWinModel) -> f32 { match pv_front(m) { .Some((si, k)) => ov_strip(m.tree.sessions[si].covers[k]), .None => 0.0 } }
+
+/// The room for panes in a place that has the bar `strip` at its top.
+priv fn pv_below(at: LyRect, strip: f32) -> LyRect { LyRect { y: at.y + strip, h: std.f32.max(1.0, at.h - strip), ..at } }
+
+/// The room that the panel of tab `tab` has for its panes when its session comes on screen, `.None` for a tab without one.
+priv fn pv_room(m: BtWinModel, tab: TabId) -> Option<LyRect> {
+    let .Some(si) = tr_find_tab(m.tree, tab) else { return .None }
+    for c in m.tree.sessions[si].covers {
+        if c.tab != tab || c.panel is .None { continue }
+        let all: LyRect = bt_full_bounds(m)
+        let (w, h): (f32, f32) = if c.percent == 0u64 { (all.w, all.h) } else { ov_panel(c, all.w, all.h) }
+        return .Some(pv_below(LyRect { w, h, ..all }, ov_strip(c)))
+    }
+    .None
+}
+
+/// Where the pane with this id is: its window, its session and its place there. A pane keeps its id wherever it goes.
+priv fn pv_source(app: BtApp, id: str) -> Option<(u64, u64, u64)> {
+    for wi in 0..app.wins.len() {
+        let t: view TrTree = app.wins[wi].model.tree
+        for si in 0..t.sessions.len() { for k in 0..t.sessions[si].panes.len() { if t.sessions[si].panes[k].id == id { return .Some((wi, si, k)) } } }
+    }
+    .None
+}
+
+/// Whether `pane` is one in a panel.
+priv fn pv_is(m: BtWinModel, pane: PaneId) -> bool { match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => m.panes[pi].second, .None => false } }
+
+/// The pane that a pane of a panel shows, as the user sees both as one: its window and itself.
+priv fn pv_shown(app: BtApp, wi: u64, pane: PaneId) -> Option<(u64, PaneId)> {
+    let t: view TrTree = app.wins[wi].model.tree
+    let .Some((i, k)) = tr_find_cover(t, pane) else { return .None }
+    let .Some(p) = t.sessions[i].covers[k].panel else { return .None }
+    let .Some(n) = tr_shown_at(t.sessions[i].covers[k], pane) else { return .None }
+    let .Some((w, si, at)) = pv_source(app, p.panes[n].source) else { return .None }
+    .Some((w, app.wins[w].model.tree.sessions[si].panes[at].pane))
+}
+
+/// Whether this comes from the program for the terminal that shows it, and not for the session it runs in. That is the shown
+/// pane's to tell of, as it hears the same.
+priv fn pv_passes(act: ui.terminal.PaneAction) -> bool {
+    match act { .Bell | .TitleChanged(_) => false, .OscExt(ext) => (ext is .PointerShape { .. }) || (ext is .Clipboard { .. }), _ => true }
+}
+
+/// Whether another view of the same shell deals with the clipboard for its program: two would ask or write twice. The one that leads
+/// does, and without one here the shown pane.
+priv fn pv_defers(e: BtPaneEntry) -> bool { if e.second { e.role != .Leads } else { e.paneled && le_covered(e) } }
+
+/// Why the request for a panel is refused by what stands in it, "" when it is in order.
+priv fn pv_refused(args: std.json.DocNode, slot: TrSlot) -> str {
+    if !rf_has(args, "session") { return if ca_bool(args, "titleBar") { "session.overlay.open: --title-bar requires --session" } else { "" } }
+    let more: bool = !(slot is .Session)
+    let it: std.json.DocFields = args.fields()
+    while it.next(args) is .Some(f) {
+        // A flag that is off asks for nothing.
+        if bk_known(["session", "sizePercent", "width", "height", "titleBar", "follow", "window"], f.key_str()) || f.value.is_null() || f.value.as_bool() == .Some(false) { continue }
+        more = true
+    }
+    if more { "session.overlay.open: --session takes only a size, --title-bar and --follow" } else { "" }
+}
+
+/// Connects to the holders of the panes that the session shows: both of a split, or the one in use of a split put away.
+/// Without all of them there is nothing to show.
+priv fn pv_connect(app: BtApp, at: CaAt) -> Option<Vec<(str, std.os.Fd)>> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let m: view BtWinModel = app.wins[at.wi].model
+    let s: view TrSession = m.tree.sessions[at.i]
+    if app.agent.holder.is_empty() || m.is_quick || pr_is_page(s) || (s.far is .Some(_)) { return .None }
+    let .Some(ti) = tr_tab_index(m.ws, s.tab) else { return .None }
+    let panes: Vec<PaneId> = match m.ws.tabs[ti].zoomed { .Some(z) => [ly_base(m.ws.tabs[ti], z)], .None => ly_tab_panes(m.ws.tabs[ti]) }
+    let out: Vec<(str, std.os.Fd)> = Vec.new<(str, std.os.Fd)>()
+    for pane in panes {
+        let id: str = match tr_pane_at(s, pane) { .Some(k) => s.panes[k].id.clone(), .None => "" }
+        let ended: bool = match bt_find_pane_idx(m.panes.view_of(), pane) { .Some(pi) => !m.panes[pi].running || !m.panes[pi].held, .None => false }
+        let link: Option<std.os.Fd> = if id.is_empty() || ended { .None } else { kp_connect(kp_socket(app.agent.state_dir, kp_name(id))) }
+        match move link {
+            .Some(fd) => out.push((id, move fd)),
+            .None => { pv_hang_up(move out); return .None }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn pv_hang_up(move links: Vec<(str, std.os.Fd)>) needs { std.os.Libc } { for l in move links { let (_, fd) = move l; std.os.close_quiet(move fd) } }
+
+/// `session.overlay.open --session`, once `ca_overlay` found the session `at` it goes over. The shown one can be in any window.
+priv fn pv_open(mut app: BtApp, at: CaAt, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtHost } fails { CaNo } {
+    let shown: CaAt = ca_resolve(app, false, ca_str(args, "session") ?? "", .None)?
+    let id: str = app.wins[at.wi].model.tree.sessions[at.i].id.clone()
+    if app.wins[shown.wi].model.tree.sessions[shown.i].id == id { fail .Why("session.overlay.open: a session cannot be shown over itself") }
+    let taken: str = ov_taken(app.wins[at.wi].model.tree.sessions[at.i], .Session)
+    if taken == "overlay hidden" { fail .Why(taken) }
+    let .Some(links) = pv_connect(app, shown) else { fail .Why(PV_NONE) }
+    if app.serving || !taken.is_empty() || aw_at(app.agent, id, "") is .Some(_) {
+        pv_hang_up(move links)
+        // The server has no window to show one in.
+        fail .Why(if app.serving { "no connected Mac to show the overlay" } else { "overlay already open" })
+    }
+    let panel: TrPeek = {
+        let m: view BtWinModel = app.wins[shown.wi].model
+        let s: view TrSession = m.tree.sessions[shown.i]
+        let name: str = sb_session_label(m, s)
+        let own: f32 = fz_first(s)
+        let font: f32 = if own > 0.0 { own } else { fz_first(app.wins[at.wi].model.tree.sessions[at.i]) }
+        let (dir, ratio): (SplitDir, f32) = match tr_tab_index(m.ws, s.tab) { .Some(ti) => pv_split_of(m.ws.tabs[ti]) ?? (.Horizontal, LY_DEFAULT_RATIO), .None => (.Horizontal, LY_DEFAULT_RATIO) }
+        TrPeek {
+            session: s.id.clone(), name, bar: ca_bool(args, "titleBar"), dir, ratio,
+            // The layout has no panes for them yet.
+            panes: links.map(|l| TrShown { pane: PaneId { raw: 0u64 }, id: bt_fresh_id(), source: l.0.clone(), font }),
+        }
+    }
+    let right: bool = {
+        let m: view BtWinModel = app.wins[shown.wi].model
+        links.len() > 1u64 && (match tr_tab_index(m.ws, m.tree.sessions[shown.i].tab) { .Some(ti) => ly_tab_panes(m.ws.tabs[ti])[0u64] != m.ws.tabs[ti].focused, .None => false })
+    }
+    let percent: u64 = ca_u64(args, "sizePercent") ?? PV_PERCENT
+    if !pv_begin(mut app, at, move panel, right, move links, percent, ov_points(args), mux, now_ns) { fail .Why("too many sessions") }
+    ca_follow(mut app, at, ca_bool(args, "follow"), mux, now_ns)
+    .Id(id)
+}
+
+/// How a tab is split, and where.
+priv fn pv_split_of(tab: LyTab) -> Option<(SplitDir, f32)> { if tab.nodes[tab.root] is .Split { dir, ratio, .. } { .Some((dir, ratio)) } else { .None } }
+
+/// Puts the panel over session `at`, with a pane for each of `links`. It comes on screen only when the session is.
+priv fn pv_begin(
+    mut app: BtApp, at: CaAt, move panel: TrPeek, right: bool, move links: Vec<(str, std.os.Fd)>, percent: u64, points: TrPoints, mux: view BtMux, now_ns: u64,
+) -> bool needs { BtHost } {
+    let win_id: u64 = app.wins[at.wi].model.win_id
+    let before: u64 = app.wins[at.wi].model.ws.active
+    let on_screen: bool = tr_active_session(app.wins[at.wi].model.tree, app.wins[at.wi].model.ws) == .Some(at.i)
+    let .Some(first) = ly_new_tab(mut app.wins[at.wi].model.ws) else { pv_hang_up(move links); return false }
+    panel.panes[0u64].pane = first
+    if links.len() > 1u64 && ly_split(mut app.wins[at.wi].model.ws, panel.dir) is .Some(pane) { panel.panes[1u64].pane = pane }
+    let ti: u64 = app.wins[at.wi].model.ws.active
+    let tab: TabId = app.wins[at.wi].model.ws.tabs[ti].id
+    if app.wins[at.wi].model.ws.tabs[ti].nodes[app.wins[at.wi].model.ws.tabs[ti].root] is .Split { id, .. } { let _ = ly_resize_split(mut app.wins[at.wi].model.ws, id, panel.ratio) }
+    app.wins[at.wi].model.ws.tabs[ti].focused = if right { panel.panes[1u64].pane } else { first }
+    let shown: Vec<TrShown> = panel.panes.clone()
+    // As for a program: its place is a panel's now, and what was the status of the last one there is gone.
+    aw_record(mut app, at.wi, at.i, "", .None, "")
+    let _ = ec_yield(mut app.wins[at.wi].model.tree.sessions[at.i])
+    for c in 0..app.wins[at.wi].model.tree.sessions[at.i].covers.len() { app.wins[at.wi].model.tree.sessions[at.i].covers[c].above = false }
+    let cover: TrCover = TrCover { percent, points, panel: .Some(move panel), ..bt_new_cover(app.wins[at.wi].model.tree.sessions[at.i], .Overlay, tab, first, "", false, .None, .None) }
+    app.wins[at.wi].model.tree.sessions[at.i].covers.push(move cover)
+    if !on_screen { let _ = ly_select_tab(mut app.wins[at.wi].model.ws, before) }
+    let n: u64 = 0u64
+    for l in move links {
+        let (_, fd) = move l
+        pv_attach(mut app, at.wi, ti, shown[n].pane, move fd, mux)
+        n += 1u64
+    }
+    pv_settle(mut app)
+    app.wins[at.wi].model.dirty = true
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    true
+}
+
+/// Makes the connection `fd` the program of `pane` in the panel at tab `ti`. It takes the lead, and starts no shell.
+priv fn pv_attach(mut app: BtApp, wi: u64, ti: u64, pane: PaneId, move fd: std.os.Fd, mux: view BtMux) needs { BtHost } {
+    let size: vt.GridSize = bt_pane_grid(app, wi, ti, pane)
+    let state: ui.terminal.PaneState = bt_pane_state(app, wi, pane, size)
+    let link: HdLink = HdLink { wire: hd_wire(move fd), secret: false, exit: .None, who: tr_holder(app.wins[wi].model.tree, pane), takes: 0u8 }
+    let hello: std.bytes.Bytes = hd_hello_payload(hd_size_payload(size, .None), link.takes, HD_LIVING)
+    hd_put(mut link.wire.tx, HD_HELLO, hd_wish_payload(move hello, HD_CLAIMS, link.who).view_of())
+    // The answer comes after the history (see `lk_hello`).
+    hd_put(mut link.wire.tx, HD_ASK, [])
+    hd_flush(mut link.wire)
+    let mux_id: u64 = app.next_mux_id
+    app.next_mux_id += 1u64
+    let holder: u64 = NvSys.peer_pid(link.wire.raw)
+    bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_link(move link) })
+    let entry: BtPaneEntry = bt_pane_entry(app.cfg, pane, mux_id, move state, "", true)
+    entry.holder = holder
+    entry.held = true
+    entry.second = true
+    mt_asked(mut entry)
+    app.wins[wi].model.panes.push(move entry)
+}
+
+/// A connection made again leads to another holder than before: the shell was started anew, and is not what the panel shows.
+priv fn pv_replaced(app: BtApp, wi: u64, pi: u64, fd: i32) -> bool needs { NvSys } {
+    app.wins[wi].model.panes[pi].second && NvSys.peer_pid(fd) != app.wins[wi].model.panes[pi].holder
+}
+
+/// A pane's shell ended, or is not to be reached any more: the pane leaves the panel, which closes with its last one.
+priv fn pv_leave(mut app: BtApp, win_id: u64, pane: PaneId, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some((si, k)) = tr_find_cover(app.wins[wi].model.tree, pane) else { return }
+    let tab: TabId = app.wins[wi].model.tree.sessions[si].covers[k].tab
+    let left: Vec<TrShown> = match app.wins[wi].model.tree.sessions[si].covers[k].panel { .Some(p) => p.panes.filter(|x| x.pane != pane), .None => Vec.new<TrShown>() }
+    if left.is_empty() { pv_close(mut app, win_id, tab, mux, now_ns); return }
+    let split: Option<(SplitDir, f32)> = match tr_tab_index(app.wins[wi].model.ws, tab) { .Some(ti) => pv_split_of(app.wins[wi].model.ws.tabs[ti]), .None => .None }
+    let rest: PaneId = left[0u64].pane
+    if app.wins[wi].model.tree.sessions[si].covers[k].panel is .Some(p) {
+        let to: TrPeek = p.clone()
+        if split is .Some((dir, ratio)) { to.dir = dir; to.ratio = ratio }
+        to.panes = move left
+        app.wins[wi].model.tree.sessions[si].covers[k].panel = .Some(move to)
+    }
+    app.wins[wi].model.tree.sessions[si].covers[k].pane = rest
+    if app.wins[wi].model.zoom is .Some(z) && z.pane == pane {
+        let to: BtZoom = z.clone()
+        to.pane = rest
+        app.wins[wi].model.zoom = .Some(move to)
+    }
+    bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
+}
+
+/// Closes the panel in tab `tab`. The shells run on in their session, which leads them again.
+priv fn pv_close(mut app: BtApp, win_id: u64, tab: TabId, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    pt_take(mut app, wi, mux, now_ns)
+    bt_close_tab_only(mut app, win_id, tab, mux, now_ns)
+}
+
+/// A click on the bar's button.
+priv fn pv_press(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { BtPaneHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if fr_modal(app.wins[wi].model) { return }
+    if pv_front(app.wins[wi].model) is .Some((si, k)) { pv_close(mut app, win_id, app.wins[wi].model.tree.sessions[si].covers[k].tab, mux, now_ns) }
+}
+
+/// Once a turn: which panes are in use in a panel here, and what the bars of the panels say. Most turns there is no panel.
+priv fn pv_settle(mut app: BtApp) {
+    let used: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
+    for wi in 0..app.wins.len() {
+        for si in 0..app.wins[wi].model.tree.sessions.len() {
+            for k in 0..app.wins[wi].model.tree.sessions[si].covers.len() {
+                let .Some(p) = app.wins[wi].model.tree.sessions[si].covers[k].panel else { continue }
+                for x in p.panes {
+                    let leads: bool = match bt_find_pane_idx(app.wins[wi].model.panes.view_of(), x.pane) { .Some(pi) => app.wins[wi].model.panes[pi].running && !le_covered(app.wins[wi].model.panes[pi]), .None => false }
+                    if leads && pv_source(app, x.source) is .Some((w, i, at)) { used.push((w, app.wins[w].model.tree.sessions[i].panes[at].pane)) }
+                }
+                if !p.bar { continue }
+                let title: TbTitle = pv_title(app, p)
+                if title == p.title { continue }
+                app.wins[wi].model.tree.sessions[si].covers[k].panel = .Some(TrPeek { title, ..p.clone() })
+                app.wins[wi].model.dirty = true
+            }
+        }
+    }
+    for wi in 0..app.wins.len() {
+        for pi in 0..app.wins[wi].model.panes.len() {
+            let on: bool = !used.is_empty() && used.contains((wi, app.wins[wi].model.panes[pi].id))
+            if app.wins[wi].model.panes[pi].paneled == on { continue }
+            app.wins[wi].model.panes[pi].paneled = on
+            app.wins[wi].model.dirty = true
+        }
+    }
+}
+
+/// What the bar of a panel says: the title of the shown session as its own window would write it in one line.
+priv fn pv_title(app: BtApp, p: TrPeek) -> TbTitle {
+    for w in app.wins { if tr_find_session(w.model.tree, p.session) is .Some(i) { return tb_title_of(w.model, .Some(i), .Compact) } }
+    TbTitle { name: p.name.clone() }
+}
+
+/// `session.focus` for a session whose panel covers it.
+priv fn pv_focus(mut app: BtApp, at: CaAt, k: u64, args: std.json.DocNode, mux: view BtMux, now_ns: u64) -> CaRes needs { BtPaneHost } fails { CaNo } {
+    let (win_id, id, tab): (u64, str, TabId) = {
+        let m: view BtWinModel = app.wins[at.wi].model
+        (m.win_id, m.tree.sessions[at.i].id.clone(), m.tree.sessions[at.i].covers[k].tab)
+    }
+    let .Some(ti) = tr_tab_index(app.wins[at.wi].model.ws, tab) else { fail .Why("session not realized") }
+    let panes: Vec<PaneId> = ly_tab_panes(app.wins[at.wi].model.ws.tabs[ti])
+    if panes.len() < 2u64 { fail .Why(PV_ONE) }
+    let to: PaneId = if ca_pane_id(args) is .Some(named) {
+        match tr_cover_named(app.wins[at.wi].model.tree.sessions[at.i].covers[k], named) { .Some(p) => p, .None => fail .Why("no pane ${named} in this session") }
+    } else {
+        let word: str = ca_str(args, "pane") ?? "other"
+        if word == "other" || word == "toggle" { panes[if app.wins[at.wi].model.ws.tabs[ti].focused == panes[0u64] { 1u64 } else { 0u64 }] }
+        else { match tr_side_parse(word) { .Some(side) => panes[side], .None => fail .Why("invalid pane: ${word}") } }
+    }
+    app.wins[at.wi].model.ws.tabs[ti].focused = to
+    app.wins[at.wi].model.dirty = true
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    .Id(id)
+}
+
+/// The panel in the node of its session in `tree`.
+priv fn pv_node(mut w: std.json.Writer, m: BtWinModel, c: TrCover) {
+    let .Some(p) = c.panel else { return }
+    let at: Option<u64> = tr_tab_index(m.ws, c.tab)
+    let (dir, ratio): (SplitDir, f32) = match at { .Some(ti) => pv_split_of(m.ws.tabs[ti]) ?? (p.dir, p.ratio), .None => (p.dir, p.ratio) }
+    w.key("overlaySession")
+    w.begin_object()
+    w.field_str("session", p.session)
+    w.key("panes")
+    w.begin_array()
+    for i in 0..p.panes.len() {
+        w.begin_object()
+        w.field_str("pane", tr_side_name(i))
+        w.field_str("id", p.panes[i].id)
+        le_node(mut w, m, p.panes[i].pane)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("focused", tr_side_name(tr_shown_at(c, pv_pane(m, c)) ?? 0u64))
+    w.field_str("axis", if dir is .Vertical { "horizontal" } else { "vertical" })
+    w.field_f64("ratio", ratio.to_f64())
+    if p.bar { w.field_bool("titleBar", true) }
+    w.end_object()
+}
+
+/// What the panes of the tab in front are drawn in, also behind the bar of a panel.
+priv fn pv_face_id(m: BtWinModel) -> ui.Id {
+    let all: LyRect = bt_full_bounds(m)
+    let face: ui.Id = if bt_float_rect(m, all.w, all.h) is .Some(_) { bt_float_face_id() } else { bt_stack_id() }
+    if pv_strip(m) > 0.0 { face.child("bt_shown").child("panes") } else { face }
+}
+
+priv fn pv_bar_id(m: BtWinModel) -> ui.Id {
+    let all: LyRect = bt_full_bounds(m)
+    (if bt_float_rect(m, all.w, all.h) is .Some(_) { bt_float_face_id() } else { bt_stack_id() }).child("bt_shown").child("bar")
+}
+
+/// Whether a point of the window is on that bar.
+priv fn pv_bar_hit(m: BtWinModel, x: f32, y: f32) -> bool {
+    let strip: f32 = pv_strip(m)
+    if strip <= 0.0 { return false }
+    let at: LyRect = bt_ws_bounds(m)
+    ly_has(LyRect { y: at.y - strip, h: strip, ..at }, x, y)
+}
+
+priv fn pv_draw_bar(m: BtWinModel, pal: ChPalette, w: f32, mut v: ui.View<BtMsg>) {
+    let .Some((si, k)) = pv_front(m) else { return }
+    let .Some(p) = m.tree.sessions[si].covers[k].panel else { return }
+    let ground: ui.Color = ch_bg(pal, 1.0)
+    v.col("bar", ui.Box { w: .Fill, h: .Fixed { pt: OV_STRIP_PT }, style: v.style(ui.Style { bg: .Some(ground), clip_children: true }) }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: OV_STRIP_PT - 1.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            tb_draw_label(p.title, pal, std.f32.max(0.0, w - PV_BUTTON_PT - 30.0), mut v)
+            ch_bar_button(mut v, "close", pal, "xmark", "Close", .ShownClose, PV_BUTTON_PT, 12.0, ground, ch_ink(pal))
+        }
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(divider_color(pal)) }) })
+        v.decorative()
+    }
+}
+
+/// The tip of the bar's button.
+priv fn pv_tip(win: BtWin) -> Option<TpTip> needs { ui.WindowHost } {
+    let (x, y): (f32, f32) = (win.pointer_x, win.pointer_y)
+    if !pv_bar_hit(win.model, x, y) { return .None }
+    let .Some(at) = win.scene.rect_of(pv_bar_id(win.model).child("line").child("close")) else { return .None }
+    if at.contains(x, y) { .Some(TpTip { key: "shown close", text: "Close", at, wide: tp_wide(win, "Close") }) } else { .None }
+}

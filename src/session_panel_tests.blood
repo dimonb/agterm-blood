@@ -1,0 +1,261 @@
+/// Tests of the panel that shows the panes of another session: `session.overlay.open --session`.
+namespace bterm
+
+priv const PVT_LEFT: str = "aaaaaaaa-0000-4000-8000-000000000001"
+priv const PVT_RIGHT: str = "bbbbbbbb-0000-4000-8000-000000000002"
+
+/// The sessions "a" on screen, "b" with two panes that holders in `dir` serve, and "c" in a window of its own.
+priv fn pvt_app(dir: str) -> Option<BtApp> needs { ui.WindowHost, std.sys.Random } {
+    let .Some(app) = ts_app(["a", "b"]) else { return .None }
+    let _ = ts_split(mut app, "b")
+    let _ = ts_window(mut app, "win2", ["c"])
+    app.agent.state_dir = dir.clone()
+    app.agent.holder = "/bin/false"
+    app.next_mux_id = 50u64
+    for (k, id) in [(0u64, PVT_LEFT), (1u64, PVT_RIGHT)] {
+        app.wins[0u64].model.tree.sessions[1u64].panes[k].id = id.clone()
+        let pi: u64 = ts_pane(app, "b", k)
+        app.wins[0u64].model.panes[pi].held = true
+        app.wins[0u64].model.panes[pi].role = .Leads
+    }
+    .Some(move app)
+}
+
+/// Listens as the holder of the pane `id` would.
+priv fn pvt_listen(dir: str, id: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(kp_dir(dir))?
+    let listener: std.os.Fd = std.sys.Unix.listen_with_mode(kp_socket(dir, kp_name(id)), 8i32, 0o600u32)?
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    move listener
+}
+
+priv fn pvt_open(mut app: BtApp, more: str, mux: view BtMux) -> str needs { BtHost } { ts_do(mut app, "session.overlay.open", "a", "\"session\":\"b\"${more}", mux) }
+
+/// The panes of the panel over "a", from the left.
+priv fn pvt_panes(app: BtApp) -> Vec<PaneId> {
+    for c in app.wins[0u64].model.tree.sessions[0u64].covers { if c.panel is .Some(p) { return p.panes.map(|x| x.pane) } }
+    Vec.new<PaneId>()
+}
+
+/// Their holders have said who leads: the panel, or the shown panes.
+priv fn pvt_lead(mut app: BtApp, here: bool) {
+    for p in pvt_panes(app) { let pi: u64 = bnt_pane(app, p); app.wins[0u64].model.panes[pi].role = if here { .Leads } else { .Follows } }
+    for k in [0u64, 1u64] { let pi: u64 = ts_pane(app, "b", k); app.wins[0u64].model.panes[pi].role = if here { .Follows } else { .Leads } }
+    pv_settle(mut app)
+}
+
+test "a panel is a second connection to each holder, which claims the lead, takes no clipboard and starts nothing" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = pvt_app(dir) else { assert false; return }
+        defer ts_end(move app)
+        let left: std.os.Fd = pvt_listen(dir, PVT_LEFT)?
+        defer std.os.close_quiet(move left)
+        let right: std.os.Fd = pvt_listen(dir, PVT_RIGHT)?
+        defer std.os.close_quiet(move right)
+        let said: str = pvt_open(mut app, "", mux)
+        assert said.contains("\"id\":\"a\"")
+        let panes: Vec<PaneId> = pvt_panes(app)
+        assert panes.len() == 2u64
+        for k in [0u64, 1u64] {
+            let .Some(w) = (if k == 0u64 { ts_caller(left) } else { ts_caller(right) }) else { assert false; return }
+            assert hd_recv(mut w)
+            let .Some(hello) = hd_frame(w.rx.view_of(), 0u64) else { assert false; return }
+            let frame: [u8] = w.rx.view_of()[hello.start..hello.end]
+            assert hello.kind == HD_HELLO && hd_parse_how(frame) == HD_LIVING && hd_parse_takes(frame) == 0u8
+            // A name of its own, or the holder would take it for the pane that came back.
+            assert hd_parse_wish(frame) == (HD_CLAIMS, kp_name(tr_pane_id(app.wins[0u64].model.tree, panes[k])))
+            assert hd_parse_wish(frame).1 != kp_name(PVT_LEFT) && hd_parse_wish(frame).1 != kp_name(PVT_RIGHT)
+            assert hd_frame(w.rx.view_of(), hello.end) is .Some(ask) && ask.kind == HD_ASK
+            ts_drop(move w)
+        }
+        assert app.agent.kept.is_empty() && app.wins[0u64].model.tree.sessions[0u64].covers[0u64].percent == PV_PERCENT
+        // Another goes in its place only when it is closed, and closing it ends no shell and asks nothing.
+        assert pvt_open(mut app, "", mux).contains("overlay already open")
+        assert ts_do(mut app, "session.overlay.hide", "a", "", mux).contains("\"ok\":true") && pvt_open(mut app, "", mux).contains("overlay hidden")
+        assert ts_do(mut app, "session.overlay.show", "a", "", mux).contains("\"ok\":true")
+        assert ts_do(mut app, "session.overlay.close", "a", "", mux).contains("\"ok\":true")
+        bt_sync_tree(mut app, mux, FWT_S)
+        assert pvt_panes(app).is_empty() && app.wins[0u64].model.panes.len() == 3u64 && app.wins[0u64].model.panes.all(|e| e.running) && app.wins[0u64].model.overlay is .None
+        assert ts_do(mut app, "session.overlay.result", "a", "", mux).contains("no overlay")
+    }
+}
+
+test "what cannot be shown is refused with a reason, and nothing changes" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = pvt_app(dir) else { assert false; return }
+        defer ts_end(move app)
+        let left: std.os.Fd = pvt_listen(dir, PVT_LEFT)?
+        defer std.os.close_quiet(move left)
+        let right: std.os.Fd = pvt_listen(dir, PVT_RIGHT)?
+        defer std.os.close_quiet(move right)
+        let of: fn(str) -> str = |more| "{\"cmd\":\"session.overlay.open\",\"target\":\"a\",\"args\":{${more}}}"
+        for (more, why) in [
+            ("\"session\":\"b\",\"command\":\"top\"", "session.overlay.open: --session takes only a size, --title-bar and --follow"),
+            ("\"session\":\"b\",\"wait\":true", "session.overlay.open: --session takes only a size, --title-bar and --follow"),
+            ("\"session\":\"b\",\"color\":\"#112233\"", "session.overlay.open: --session takes only a size, --title-bar and --follow"),
+            ("\"session\":\"b\",\"pane\":\"left\"", "session.overlay.open: --session takes only a size, --title-bar and --follow"),
+            ("\"session\":\"b\",\"url\":\"https://example.com\"", "session.overlay.open: --session takes only a size, --title-bar and --follow"),
+            ("\"command\":\"top\",\"titleBar\":true", "session.overlay.open: --title-bar requires --session"),
+            ("\"session\":\"b\",\"sizePercent\":101", "--size-percent must be 1...100"),
+            ("\"session\":\"a\"", "session.overlay.open: a session cannot be shown over itself"),
+            ("\"session\":\"nobody\"", "no such session: nobody"),
+            // No holder has its pane.
+            ("\"session\":\"c\"", "session.overlay.open: that session has no running Live panes to show"),
+        ] {
+            let said: str = ts_run(mut app, of(more), mux)
+            assert "${more}: ${said.contains(why)}" == "${more}: true"
+        }
+        // One pane of the two has ended.
+        let pi: u64 = ts_pane(app, "b", 1u64)
+        app.wins[0u64].model.panes[pi].running = false
+        assert pvt_open(mut app, "", mux).contains(PV_NONE)
+        app.wins[0u64].model.panes[pi].running = true
+        // Shells without holders.
+        app.agent.holder = ""
+        assert pvt_open(mut app, "", mux).contains(PV_NONE)
+        assert app.wins[0u64].model.ws.tabs.len() == 2u64 && app.wins[0u64].model.panes.len() == 3u64
+    }
+}
+
+test "a panel has its own split, which the commands and keys for panes act on, and tree tells of" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = pvt_app(dir) else { assert false; return }
+        defer ts_end(move app)
+        let left: std.os.Fd = pvt_listen(dir, PVT_LEFT)?
+        defer std.os.close_quiet(move left)
+        let right: std.os.Fd = pvt_listen(dir, PVT_RIGHT)?
+        defer std.os.close_quiet(move right)
+        assert pvt_open(mut app, ",\"titleBar\":true,\"width\":600", mux).contains("\"ok\":true")
+        let panes: Vec<PaneId> = pvt_panes(app)
+        let ids: Vec<str> = panes.map(|p| tr_pane_id(app.wins[0u64].model.tree, p))
+        let tree: str = ts_run(mut app, "{\"cmd\":\"tree\"}", mux)
+        assert tree.contains("\"overlaySession\":{\"session\":\"b\",\"panes\":[{\"pane\":\"left\",\"id\":\"${ids[0u64]}\"},{\"pane\":\"right\",\"id\":\"${ids[1u64]}\"}],\"focused\":\"left\",\"axis\":\"vertical\",\"ratio\":0.5,\"titleBar\":true}")
+        assert ts_do(mut app, "session.focus", "a", "\"pane\":\"right\"", mux).contains("\"ok\":true") && ly_active_pane(app.wins[0u64].model.ws) == .Some(panes[1u64])
+        assert ts_do(mut app, "session.focus", "a", "", mux).contains("\"ok\":true") && ly_active_pane(app.wins[0u64].model.ws) == .Some(panes[0u64])
+        assert ts_do(mut app, "session.focus", "a", "\"paneID\":\"${ids[1u64]}\"", mux).contains("\"ok\":true") && ly_active_pane(app.wins[0u64].model.ws) == .Some(panes[1u64])
+        assert ts_do(mut app, "session.resize", "a", "\"ratio\":0.25", mux).contains("\"ratio\":0.25")
+        // Zoomed it fills the window with both, and the focus moves there too.
+        assert ts_run(mut app, "{\"cmd\":\"surface.zoom\",\"args\":{\"mode\":\"show\"}}", mux).contains("\"ok\":true")
+        assert ly_compute_rects(app.wins[0u64].model.ws, bt_ws_bounds(app.wins[0u64].model), BT_DIVIDER_PT).panes.len() == 2u64
+        assert bt_float_rect(app.wins[0u64].model, 800.0, 600.0) is .None && pv_strip(app.wins[0u64].model) == OV_STRIP_PT
+        ld_focus_pane(mut app, 1u64, 0u64, mux, FWT_S)
+        bt_sync_tree(mut app, mux, FWT_S)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(panes[0u64]) && app.wins[0u64].model.zoom is .Some(_)
+        assert ts_run(mut app, "{\"cmd\":\"surface.zoom\",\"args\":{\"mode\":\"hide\"}}", mux).contains("\"ok\":true")
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(panes[0u64]) && bt_float_rect(app.wins[0u64].model, 800.0, 600.0) is .Some(_)
+        // The shown session keeps its own.
+        let own: LyTab = app.wins[0u64].model.ws.tabs[snt_tab(app, "b")]
+        assert pv_split_of(own) == .Some((SplitDir.Horizontal, LY_DEFAULT_RATIO)) && own.focused == ly_tab_panes(own)[0u64]
+        // Its bar has the title and a button, and the panes are below.
+        ts_draw(mut app)
+        assert cht_render_a11y(app.wins[0u64].model).1.contains("Close")
+        let .Some(close) = app.wins[0u64].scene.rect_of(pv_bar_id(app.wins[0u64].model).child("line").child("close")) else { assert false; return }
+        ts_click(mut app, mux, close)
+        bt_sync_tree(mut app, mux, FWT_S)
+        assert pvt_panes(app).is_empty() && app.wins[0u64].model.panes.len() == 3u64
+    }
+}
+
+test "a pane whose shell ended leaves the panel, which closes with its last one" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = pvt_app(dir) else { assert false; return }
+        defer ts_end(move app)
+        let left: std.os.Fd = pvt_listen(dir, PVT_LEFT)?
+        defer std.os.close_quiet(move left)
+        let right: std.os.Fd = pvt_listen(dir, PVT_RIGHT)?
+        defer std.os.close_quiet(move right)
+        assert pvt_open(mut app, "", mux).contains("\"ok\":true")
+        let panes: Vec<PaneId> = pvt_panes(app)
+        for k in [0u64, 1u64] {
+            let mux_id: u64 = app.wins[0u64].model.panes[bnt_pane(app, panes[k])].mux_id
+            let ended: Vec<BtMuxEvent> = [BtMuxEvent.Exited { mux_id, exit_status: .Unknown, status: "" }]
+            provide { DmHostPostSys } { bt_apply_mux_events(mut app, move ended, mux, FWT_S) }
+            bt_sync_tree(mut app, mux, FWT_S)
+            assert ctt_broken(app) == ""
+            if k == 1u64 { continue }
+            assert pvt_panes(app).len() == 1u64 && ly_active_pane(app.wins[0u64].model.ws) == .Some(panes[1u64]) && app.wins[0u64].model.tree.sessions[0u64].covers[0u64].pane == panes[1u64]
+            assert ts_do(mut app, "session.focus", "a", "", mux).contains(PV_ONE) && ts_do(mut app, "session.resize", "a", "\"ratio\":0.3", mux).contains(PV_ONE)
+            assert ts_do(mut app, "session.overlay.result", "a", "", mux).contains("a session panel has no result")
+        }
+        assert app.wins[0u64].model.tree.sessions[0u64].covers.is_empty() && app.wins[0u64].model.tree.sessions[0u64].overlay_exit is .None
+        assert app.wins[0u64].model.tree.sessions.len() == 2u64 && app.wins[0u64].model.panes.len() == 3u64
+    }
+}
+
+test "the shown panes say where they are in use, and typing in the panel is typing in their session" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = pvt_app(dir) else { assert false; return }
+        defer ts_end(move app)
+        let left: std.os.Fd = pvt_listen(dir, PVT_LEFT)?
+        defer std.os.close_quiet(move left)
+        let right: std.os.Fd = pvt_listen(dir, PVT_RIGHT)?
+        defer std.os.close_quiet(move right)
+        assert ts_do(mut app, "session.overlay.open", "c", "\"session\":\"b\",\"sizePercent\":50", mux).contains("\"ok\":true")
+        assert ts_do(mut app, "session.overlay.close", "c", "", mux).contains("\"ok\":true")
+        bt_sync_tree(mut app, mux, FWT_S)
+        assert pvt_open(mut app, "", mux).contains("\"ok\":true")
+        pvt_lead(mut app, true)
+        let b: u64 = ts_pane(app, "b", 0u64)
+        let own: PaneId = app.wins[0u64].model.panes[b].id
+        let shown: PaneId = pvt_panes(app)[0u64]
+        assert app.wins[0u64].model.panes[b].paneled && wo_leads(app.wins[0u64].model, own)
+        assert le_cover(app.wins[0u64].model, b, true) is .Some(says) && says.title == "In use in a panel on this Mac"
+        // Typing there is for the session that it shows.
+        app.cfg.badge_reset = .FirstKey
+        assert ts_do(mut app, "session.status", "b", "\"status\":\"blocked\",\"pane\":\"left\"", mux).contains("\"ok\":true")
+        app.wins[0u64].model.tree.sessions[1u64].unseen = 3u64
+        ts_type(mut app, mux, "j")
+        assert pv_shown(app, 0u64, shown) == .Some((0u64, own))
+        assert tr_unseen(app.wins[0u64].model.tree, 1u64) == 0u64 && !(tr_mark(app.wins[0u64].model.tree.sessions[1u64]).status is .Blocked)
+        // Taken back, the panel is what is covered.
+        pvt_lead(mut app, false)
+        let pi: u64 = bnt_pane(app, shown)
+        assert !app.wins[0u64].model.panes[b].paneled && le_cover(app.wins[0u64].model, pi, true) is .Some(says) && says.title == "In use elsewhere"
+        assert ts_do(mut app, "session.overlay.text", "a", "", mux).contains("\"ok\":false")
+        assert ts_do(mut app, "session.lead", "a", "\"paneID\":\"${tr_pane_id(app.wins[0u64].model.tree, shown)}\"", mux).contains("\"ok\":true")
+    }
+}
+
+test "a program's words to the terminal come once, from the pane that is its own" {
+    provide { TsReal } {
+        let dir: str = ts_short_dir()?
+        defer { let _ = ts_gone(dir) }
+        let .Some(mux) = ts_mux() else { assert false; return }
+        defer bt_mux_release(move mux)
+        let .Some(app) = pvt_app(dir) else { assert false; return }
+        defer ts_end(move app)
+        let left: std.os.Fd = pvt_listen(dir, PVT_LEFT)?
+        defer std.os.close_quiet(move left)
+        let right: std.os.Fd = pvt_listen(dir, PVT_RIGHT)?
+        defer std.os.close_quiet(move right)
+        assert pvt_open(mut app, "", mux).contains("\"ok\":true")
+        pvt_lead(mut app, true)
+        let shown: u64 = bnt_pane(app, pvt_panes(app)[0u64])
+        let own: u64 = ts_pane(app, "b", 0u64)
+        for act in [ui.terminal.PaneAction.Bell, ui.terminal.PaneAction.TitleChanged("x")] { assert !pv_passes(act) }
+        assert pv_passes(.SendBytes(std.bytes.Bytes.new())) && pv_defers(app.wins[0u64].model.panes[own]) && !pv_defers(app.wins[0u64].model.panes[shown])
+        pvt_lead(mut app, false)
+        assert !pv_defers(app.wins[0u64].model.panes[own]) && pv_defers(app.wins[0u64].model.panes[shown])
+        assert bt_count_running_in_win(app.wins[0u64].model) == 3u64
+    }
+}
