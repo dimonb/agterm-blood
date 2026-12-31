@@ -14,6 +14,8 @@ priv const HW_AT_ONCE: u64 = 4u64
 priv const HW_LOOK_NS: u64 = 4_000_000u64
 priv const HW_MOST_NS: u64 = 50_000_000u64
 priv const HW_IDLE_NS: u64 = 500_000_000u64
+/// Who waits for a holder waits a little longer than it has to start, and so sees what the pane runs without it.
+priv const HW_WAIT_NS: u64 = 2_200_000_000u64
 
 /// What a new holder runs, and what the pane runs by itself when there is none.
 priv struct HwStart {
@@ -31,7 +33,7 @@ priv enum HwAt {
     Queued,
     /// Its process runs, and does not listen yet.
     Starts,
-    /// The same, but it was for nobody who is still there. It ends once it listens.
+    /// The same, but it was for nobody who is still there, or it could not be told to end yet. It is told once it listens.
     Stray,
     /// It was told to end.
     Ends(KpHolder),
@@ -49,20 +51,40 @@ priv struct HwHolder {
     /// Since when it is at that, or a pane waits for it.
     priv since_ns: u64,
     priv due_ns: u64,
-    /// When its process was started.
+    /// When its process was started, 0 for one that was there before.
     priv begun_ns: u64 = 0u64,
-    /// When the pane asked for it.
+    /// The pane reported `completed` meanwhile (`dn_note`).
+    priv done: bool = false,
+    /// The time of the request it is for, by which a fresh shell is known. A command that waited gives one long past, so nothing
+    /// is measured from it.
     priv asked_ns: u64 = 0u64,
     /// That of the pane when it closed.
     priv size: vt.GridSize = vt.GridSize { rows: 24u64, cols: 80u64 },
 }
 
-/// The holders on their way, and the control connections that want the listing for another Mac: it attaches to what that names.
+/// A holder that was told a moment ago to start its program.
+priv struct HwBegin {
+    priv name: str,
+    priv mux_id: u64,
+    priv holder: KpHolder,
+    priv at_ns: u64,
+    priv done: bool = false,
+}
+
+/// A control connection that wants the listing for another Mac, which attaches to what that names: `viewer` is that Mac once it is
+/// attached. It is answered when nothing starts, or at this time.
+priv struct HwAsk {
+    priv conn: u64,
+    priv viewer: str,
+    priv until_ns: u64,
+}
+
 priv struct HwWait {
     priv list: Vec<HwHolder> = Vec.new<HwHolder>(),
-    /// Those that were told a moment ago to start their program, and when.
-    priv begins: Vec<(KpHolder, u64)> = Vec.new<(KpHolder, u64)>(),
-    priv asks: Vec<u64> = Vec.new<u64>(),
+    priv begins: Vec<HwBegin> = Vec.new<HwBegin>(),
+    priv asks: Vec<HwAsk> = Vec.new<HwAsk>(),
+    /// The app ends, and nobody uses a pane any more: all start at once, and none runs a program that would end with the app.
+    priv last: bool = false,
 }
 
 priv fn hw_find(app: BtApp, name: str) -> Option<u64> { app.holders.list.find_index(|h| h.name == name) }
@@ -82,7 +104,7 @@ priv fn hw_due_ms(app: BtApp, now_ns: u64) -> Option<u64> {
 }
 
 /// Tells the holder `name` to end, for another one takes its place, and waits for nothing: that one starts when it is gone.
-priv fn hw_end(mut app: BtApp, name: str, mux: view BtMux, now_ns: u64) needs { NvSys, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.Log, pty.PtySys } {
+priv fn hw_end(mut app: BtApp, name: str, mux: view BtMux) needs { NvSys, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.Log, pty.PtySys } {
     if name.is_empty() || app.agent.holder.is_empty() { return }
     if hw_let_go(mut app, name) {
         if hw_find(app, name) is .Some(i) { hw_forget(mut app, i, mux) }
@@ -92,7 +114,10 @@ priv fn hw_end(mut app: BtApp, name: str, mux: view BtMux, now_ns: u64) needs { 
     let nobody: bool = false
     let told: Option<KpHolder> = kp_kill(path, true, mut nobody)
     if told is .None && nobody { dm_unlink(path); return }
-    app.holders.list.push(HwHolder { name: name.clone(), at: .Ends(told ?? KpHolder { pid: 0u64, born: 0u64 }), since_ns: now_ns, due_ns: now_ns + HW_LOOK_NS })
+    let at_ns: u64 = std.sys.Clock.now()
+    // One that takes no caller now has not heard it.
+    let at: HwAt = match told { .Some(holder) => .Ends(holder), .None => .Stray }
+    app.holders.list.push(HwHolder { name: name.clone(), at, since_ns: at_ns, due_ns: at_ns + HW_LOOK_NS })
 }
 
 /// Nobody wants the holder any more. `false` when it is not on its way.
@@ -132,15 +157,17 @@ priv fn hw_adopt(mut app: BtApp, wi: u64, pane: PaneId, move state: ui.terminal.
 /// worker from now on. `.None` when no process can be started.
 priv fn hw_open(mut app: BtApp, name: str, move start: HwStart, mux: view BtMux, now_ns: u64) -> Option<u64> needs { BtHost } {
     let i: u64 = hw_find(app, name) ?? app.holders.list.len()
-    if i == app.holders.list.len() { app.holders.list.push(HwHolder { name: name.clone(), at: .Queued, since_ns: now_ns, due_ns: now_ns }) }
+    let at_ns: u64 = std.sys.Clock.now()
+    if i == app.holders.list.len() { app.holders.list.push(HwHolder { name: name.clone(), at: .Queued, since_ns: at_ns, due_ns: at_ns }) }
     hw_forget(mut app, i, mux)
     app.holders.list[i].start = .Some(move start)
     app.holders.list[i].asked_ns = now_ns
+    app.holders.list[i].done = false
     if app.holders.list[i].at is .Failed { app.holders.list[i].at = .Queued }
     // One that ends has its time since it was told to.
-    if !(app.holders.list[i].at is .Ends(_)) { app.holders.list[i].since_ns = now_ns }
-    app.holders.list[i].due_ns = now_ns + HW_LOOK_NS
-    if app.holders.list[i].at is .Queued && hw_room(app) && !hw_launch(mut app, i, now_ns) { let _ = app.holders.list.try_remove(i); return .None }
+    if !(app.holders.list[i].at is .Ends(_)) { app.holders.list[i].since_ns = at_ns }
+    app.holders.list[i].due_ns = at_ns + HW_LOOK_NS
+    if app.holders.list[i].at is .Queued && hw_room(app) && !hw_launch(mut app, i, at_ns) { let _ = app.holders.list.try_remove(i); return .None }
     let mux_id: u64 = app.next_mux_id
     app.next_mux_id += 1u64
     app.holders.list[i].mux_id = mux_id
@@ -151,7 +178,7 @@ priv fn hw_open(mut app: BtApp, name: str, move start: HwStart, mux: view BtMux,
 priv fn hw_room(app: BtApp) -> bool {
     let n: u64 = 0u64
     for h in app.holders.list { if h.at is .Starts { n += 1u64 } }
-    n < HW_AT_ONCE
+    app.holders.last || n < HW_AT_ONCE
 }
 
 priv fn hw_launch(mut app: BtApp, i: u64, now_ns: u64) -> bool needs { NvSys, std.sys.Process, std.sys.Env } {
@@ -183,9 +210,22 @@ priv fn hw_step(mut app: BtApp, mux: view BtMux, now_ns: u64) -> bool needs { Bt
             for k in 0..app.holders.list.len() { if app.holders.list[k].at is .Queued { app.holders.list[k].due_ns = now_ns } }
         } else { i += 1u64 }
     }
-    if app.holders.asks.is_empty() || app.holders.list.any(hw_starts) { return did }
-    let listing: str = ca_line(.Result(rm_own_tree(mut app, rp_base(std.sys.Env.var("SHELL") ?? ""))))
-    for conn in std.mem.replace(mut app.holders.asks, Vec.new<u64>()) { app.agent.remote.replies.push((conn, listing.clone())) }
+    let starts: bool = app.holders.list.any(hw_starts)
+    let k: u64 = 0u64
+    while k < app.holders.asks.len() {
+        if starts && app.holders.asks[k].until_ns > now_ns { k += 1u64; continue }
+        let .Some(HwAsk { conn, viewer, .. }) = app.holders.asks.try_remove(k) else { break }
+        let listing: str = if viewer.is_empty() { rm_own_tree(mut app, rp_base(std.sys.Env.var("SHELL") ?? "")) } else { wk_tree(mut app, viewer) }
+        app.agent.remote.replies.push((conn, ca_line(.Result(listing))))
+        did = true
+    }
+    did
+}
+
+/// Whether the listing for another Mac has to wait, for a holder is to have heard from the app here first. It is answered from `hw_step`.
+priv fn hw_later(mut app: BtApp, viewer: str) -> bool needs { std.sys.Clock } {
+    if app.agent.asking == 0u64 || !app.holders.list.any(hw_starts) { return false }
+    app.holders.asks.push(HwAsk { conn: app.agent.asking, viewer: viewer.clone(), until_ns: std.sys.Clock.now() + HW_WAIT_NS })
     true
 }
 
@@ -194,10 +234,11 @@ priv fn hw_look(mut app: BtApp, i: u64, mux: view BtMux, now_ns: u64) -> bool ne
     let path: str = kp_socket(app.agent.state_dir, app.holders.list[i].name)
     let wanted: bool = app.holders.list[i].start is .Some(_)
     let waited_ns: u64 = dm_elapsed_ns(app.holders.list[i].since_ns, now_ns)
+    let last: bool = app.holders.last
     match app.holders.list[i].at {
         .Queued => {
             if !wanted { return true }
-            if !hw_room(app) || hw_launch(mut app, i, now_ns) { return false }
+            if !hw_room(app) || hw_launch(mut app, i, now_ns) || last { return false }
             return hw_plain(mut app, i, mux, now_ns)
         }
         .Ends(holder) => {
@@ -209,14 +250,13 @@ priv fn hw_look(mut app: BtApp, i: u64, mux: view BtMux, now_ns: u64) -> bool ne
                 app.holders.list[i].since_ns = now_ns
                 return hw_look(mut app, i, mux, now_ns)
             }
-            if !late { return false }
+            if !late || (wanted && last) { return false }
             std.Log.log(.Warn, "agterm", "a shell holder did not end", [.Str("path", path)])
             return if wanted { hw_plain(mut app, i, mux, now_ns) } else { true }
         }
         .Starts => {
             if kp_connect(path) is .Some(fd) { hw_hand_over(mut app, i, move fd, mux, now_ns); return true }
-            if waited_ns <= KP_START_NS { return false }
-            std.Log.log(.Warn, "agterm", "the shell holder did not start", [.Str("path", path)])
+            if waited_ns <= KP_START_NS || last { return false }
             // It may come up yet.
             app.holders.list[i].at = .Stray
             hw_give_up(mut app, i, mux, now_ns)
@@ -224,14 +264,17 @@ priv fn hw_look(mut app: BtApp, i: u64, mux: view BtMux, now_ns: u64) -> bool ne
         .Stray => {
             let nobody: bool = false
             if kp_kill(path, wanted, mut nobody) is .Some(holder) { hw_set(mut app.holders.list[i], .Ends(holder), now_ns); return false }
+            let begun_ns: u64 = app.holders.list[i].begun_ns
+            let was_there: bool = begun_ns == 0u64
+            if was_there && nobody { dm_unlink(path) }
             // By now one that did listen has ended by itself.
-            if dm_elapsed_ns(app.holders.list[i].begun_ns, now_ns) > HD_FIRST_HELLO_NS + KP_START_NS {
+            if (was_there && nobody) || dm_elapsed_ns(if was_there { app.holders.list[i].since_ns } else { begun_ns }, now_ns) > HD_FIRST_HELLO_NS + KP_START_NS {
                 if !wanted { return true }
                 app.holders.list[i].at = .Queued
                 app.holders.list[i].since_ns = now_ns
                 return false
             }
-            if wanted && waited_ns > KP_START_NS { hw_give_up(mut app, i, mux, now_ns) }
+            if wanted && waited_ns > KP_START_NS && !last { hw_give_up(mut app, i, mux, now_ns) }
         }
         .Failed => {}
     }
@@ -240,9 +283,18 @@ priv fn hw_look(mut app: BtApp, i: u64, mux: view BtMux, now_ns: u64) -> bool ne
 
 /// The pane goes on without the holder, which is still to be ended.
 priv fn hw_give_up(mut app: BtApp, i: u64, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    std.Log.log(.Warn, "agterm", "the shell holder did not start", [.Str("path", kp_socket(app.agent.state_dir, app.holders.list[i].name))])
     if !hw_plain(mut app, i, mux, now_ns) { return }
     app.holders.list[i].start = .None
     app.holders.list[i].mux_id = 0u64
+}
+
+/// The pane waits no longer for the holder `name` when that is still to start.
+priv fn hw_no_longer(mut app: BtApp, name: str, mux: view BtMux) needs { BtHost } {
+    let .Some(i) = hw_find(app, name) else { return }
+    if !hw_starts(app.holders.list[i]) { return }
+    if app.holders.list[i].at is .Starts { app.holders.list[i].at = .Stray }
+    hw_give_up(mut app, i, mux, std.sys.Clock.now())
 }
 
 /// The new holder listens: it starts the program at the size the pane has now, which gets what was typed. A window that closed
@@ -257,8 +309,7 @@ priv fn hw_hand_over(mut app: BtApp, i: u64, move fd: std.os.Fd, mux: view BtMux
     let link: HdLink = kp_hello(move fd, name, size, true)
     if pixels is .Some(_) { hd_put(mut link.wire.tx, HD_SIZE, hd_size_payload(size, pixels).view_of()); hd_flush(mut link.wire) }
     let holder: KpHolder = kp_holder(link.wire.raw)
-    let _ = app.holders.begins.retain(|b| dm_elapsed_ns(b.1, now_ns) < KP_START_NS)
-    app.holders.begins.push((holder, now_ns))
+    app.holders.begins.push(HwBegin { name, mux_id, holder, at_ns: now_ns, done: app.holders.list[i].done })
     bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_link(move link) })
     match at {
         .Some((wi, pi)) => { app.wins[wi].model.panes[pi].holder = holder.pid; hw_begun(mut app, i, wi, pi, now_ns) }
@@ -288,7 +339,14 @@ priv fn hw_plain(mut app: BtApp, i: u64, mux: view BtMux, now_ns: u64) -> bool n
     let opened: Option<(DmTransport, u64)> = bt_open_first(false, s.cmd, size, starts.view_of(), app.cfg.shell_integration, std.os.target_os() == 1u8, s.env.view_of(), mut app.wins[wi].model.panes[pi].state, now_ns, mut actions)
     let .Some((tr, at)) = move opened else {
         app.holders.list[i].at = .Failed
+        // As a fresh shell that ended at once, or another one would be tried without end.
+        hw_begun(mut app, i, wi, pi, now_ns)
         return false
+    }
+    if at > 0u64 {
+        // The directory went while the pane waited. What was typed or is pinned for that one could do harm at home.
+        bt_mux_send_cmd(mux, BtMuxCmd.Remove { mux_id })
+        rp_settle(mut app, wi, pane, starts[at], s.cwd)
     }
     if move tr is .Local(local) { bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: io_of_pty(move local) }) }
     app.wins[wi].model.panes[pi].shell = NvSys.child(0u64)
@@ -310,20 +368,59 @@ priv fn hw_take_failed(mut app: BtApp) -> Option<u64> {
     match app.holders.list.try_remove(i) { .Some(h) => .Some(h.mux_id), .None => .None }
 }
 
-/// Whether a holder was told to start its program and has not come to it. Linux does not say.
-priv fn hw_begins(mut app: BtApp, now_ns: u64) -> bool needs { NvSys } {
-    let _ = app.holders.begins.retain(|b| b.0.born != 0u64 && dm_elapsed_ns(b.1, now_ns) < KP_START_NS && NvSys.child(b.0.pid) == 0u64 && kp_lives(b.0, false))
-    !app.holders.begins.is_empty()
+/// Whether this child of a holder is its program by now. Until then it is a copy of the holder, which nobody may run again.
+priv fn hw_runs(child: u64) -> bool needs { NvSys } {
+    match rp_front(child, []) { .Some(f) => f.argv.len() < 2u64 || f.argv[1u64] != "__hold", .None => false }
 }
 
-/// Waits, `KP_START_NS` at most, until the holder `name` has started, or with "" all of them, and its program too: for a command that
-/// asks a holder or a program and not a pane, and for the end of the app.
-priv fn hw_wait(mut app: BtApp, name: str, mux: view BtMux) needs { BtHost } {
+/// The pane of the holder `name` reported `completed`, and its shell is not there yet.
+priv fn hw_done(mut app: BtApp, name: str) {
+    if hw_find(app, name) is .Some(i) { app.holders.list[i].done = true }
+    for i in 0..app.holders.begins.len() { if app.holders.begins[i].name == name { app.holders.begins[i].done = true } }
+}
+
+/// Goes over the holders that were told to start their program, and lets go of those that have one or never will. Linux does not say.
+/// A `completed` that came while it was on its way is kept with the shell from now on.
+priv fn hw_settle(mut app: BtApp, now_ns: u64) needs { NvSys, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let i: u64 = 0u64
+    while i < app.holders.begins.len() {
+        let h: KpHolder = app.holders.begins[i].holder
+        if !hw_runs(NvSys.child(h.pid)) && h.born != 0u64 && dm_elapsed_ns(app.holders.begins[i].at_ns, now_ns) < KP_START_NS && kp_lives(h, false) { i += 1u64; continue }
+        let .Some(b) = app.holders.begins.try_remove(i) else { return }
+        if !b.done { continue }
+        let .Some((wi, pi)) = bt_mux_at(app, b.mux_id) else { continue }
+        let .Some((si, _)) = bt_find_pane_session(app.wins[wi].model, app.wins[wi].model.panes[pi].id) else { continue }
+        let s: view TrSession = app.wins[wi].model.tree.sessions[si]
+        if s.done_by is .None && s.reported.pane == .Some(app.wins[wi].model.panes[pi].id) { dn_note(mut app, wi, si) }
+    }
+}
+
+/// Waits, `HW_WAIT_NS` at most, until the holders `names` have started, and their programs too: for a command that asks a holder or a
+/// program and not a pane.
+priv fn hw_wait(mut app: BtApp, names: Vec<str>, mux: view BtMux) needs { BtHost } {
     let since_ns: u64 = std.sys.Clock.now()
     loop {
         let now_ns: u64 = std.sys.Clock.now()
-        if !app.holders.list.any(|h| (name.is_empty() || h.name == name) && hw_starts(h)) && !hw_begins(mut app, now_ns) { return }
-        if dm_elapsed_ns(since_ns, now_ns) > KP_START_NS { return }
+        hw_settle(mut app, now_ns)
+        if !app.holders.list.any(|h| hw_starts(h) && names.contains(h.name)) && !app.holders.begins.any(|b| names.contains(b.name)) { return }
+        if dm_elapsed_ns(since_ns, now_ns) > HW_WAIT_NS { return }
         if !hw_step(mut app, mux, now_ns) { dm_sleep_backoff_ms(2u64) }
     }
+}
+
+/// The same for all holders on their way.
+priv fn hw_wait_all(mut app: BtApp, mux: view BtMux) needs { BtHost } {
+    let names: Vec<str> = app.holders.list.map(|h| h.name.clone())
+    for b in app.holders.begins { names.push(b.name.clone()) }
+    hw_wait(mut app, names, mux)
+}
+
+/// The app ends. What was typed for a shell that is about to start still reaches it, and it lives on.
+priv fn hw_leave(mut app: BtApp, mux: view BtMux) needs { BtHost } {
+    app.holders.last = true
+    for i in 0..app.holders.list.len() { if app.holders.list[i].at is .Queued { app.holders.list[i].due_ns = 0u64 } }
+    hw_wait_all(mut app, mux)
+    let left: u64 = 0u64
+    for h in app.holders.list { if hw_starts(h) { left += 1u64 } }
+    if left > 0u64 { std.Log.log(.Warn, "agterm", "the app ended before the shells of some panes started", [.Uint("panes", left)]) }
 }

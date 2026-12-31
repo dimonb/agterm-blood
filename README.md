@@ -559,8 +559,8 @@ A `completed` status comes back too, if the shell it was reported from still run
 `blocked` do not, but for the block of an open [review](#reviews).
 A new terminal is there before its shell is: what you type, paste or send with `session.type` until then waits and reaches the shell
 once, in order. When a script opens many, four shells start at a time. One whose process does not start within two seconds runs without
-it, and so ends with the app. `session.restart`, `session.companion.duplicate`, `session.status completed`, the `zmx` commands,
-`clipboard.set` and a panel over a session wait up to two seconds for a shell that is about to start; `tree` names no program of it yet.
+it, and so ends with the app. `session.restart`, `session.companion.duplicate`, `clipboard.set`, a panel over a session and
+the `zmx` commands wait up to about two seconds for a shell they are about; `tree` names no program of it yet.
 Closing a session ends its shell. A scratch terminal outlives the app too: after a start it is hidden, and shown again it
 has its history. Overlays and the quick terminal end with the app. `AGTERM_BLOOD_HOLD=0` turns this off, for scratch
 terminals as well: then a start brings none back.
