@@ -1,0 +1,339 @@
+/// Questions to another Mac and long answers to them, through one ssh for as long as they are wanted. Nothing in here knows what
+/// is asked or sent: `far_folder.blood` does.
+///
+/// On this Mac `__look` runs `__feed | ssh HOST …`. The app gives `__feed` a line for each question, and `__look` puts what comes
+/// back into files that only this user can read, and tells the app of each. The program on the host reads lines (`WrIn`) and
+/// writes answers (`WrOut`), each of these a line of JSON:
+/// - `{"n":7,"sizes":[10,200]}`: answer 7 begins, with so many bytes in each of its parts
+/// - `{"piece":512}`: its next bytes, which come right after the line
+/// - `{"drop":7}`: the rest of it does not come
+/// - `{"error":"…"}`: nothing comes any more, and why
+/// - `{}`: a sign of life
+///
+/// Nobody trusts the other end. What does not add up ends the connection, never the app, which starts another one when it wants to
+/// (`fr_delay_ms`). It ends as well with the app, with whoever wanted it (`__feed` ends then, and a second later all beside it),
+/// with ssh, and when nothing came for `fr_patience`.
+namespace bterm
+
+/// The longest line here, how many bytes come with one, and how many parts and bytes an answer has.
+priv const WR_LINE: u64 = 65_536u64
+priv const WR_PIECE: u64 = 65_536u64
+priv const WR_PARTS: u64 = 300u64
+priv const WR_MOST: u64 = 104_857_600u64
+
+/// The longest question.
+priv const WR_ASK_MOST: u64 = 200_000u64
+
+/// So much goes into a pipe that has room at all without a wait, on every system.
+priv const WR_AT_ONCE: u64 = 512u64
+
+/// How many answers in a row that nobody wants end the connection.
+priv const WR_UNWANTED: u64 = 16u64
+
+priv const WR_BAD: str = "the answer cannot be read"
+
+/// An answer that is here: its number, the size of each part, and the file with all of them.
+priv struct WrAnswer { priv n: u64, priv sizes: Vec<u64>, priv file: str }
+
+/// The first line of an answer.
+priv fn wr_head(n: u64, sizes: [u64]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("n", n)
+    w.key("sizes")
+    w.begin_array()
+    for s in sizes { w.u64(s) }
+    w.end_array()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// The number and the sizes in such a line, `.None` for one that names too much.
+priv fn wr_sizes(root: std.json.DocNode) -> Option<(u64, Vec<u64>)> {
+    let (.Some(n), .Some(list)) = (ca_u64(root, "n"), root.get("sizes")) else { return .None }
+    if list.len() > WR_PARTS { return .None }
+    let (out, sum): (Vec<u64>, u64) = (Vec.new<u64>(), 0u64)
+    for i in 0..list.len() {
+        let .Some(part) = list.at(i) else { return .None }
+        let .Some(size) = part.as_u64() else { return .None }
+        if size > WR_MOST - sum { return .None }
+        sum += size
+        out.push(size)
+    }
+    .Some((n, out))
+}
+
+priv fn wr_sum(sizes: [u64]) -> u64 {
+    let sum: u64 = 0u64
+    for s in sizes { sum += s }
+    sum
+}
+
+// ---- The program on the host
+
+/// What is on its way out. Nothing here waits for the other end, which may be gone without a word.
+priv struct WrOut {
+    /// The bytes of the lines and pieces at hand, and how many of them are out.
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv at: u64 = 0u64,
+    /// The answer that they are of, and how many of its bytes went into them.
+    priv n: u64 = 0u64,
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sent: u64 = 0u64,
+    /// When something went out last.
+    priv moved_ns: u64 = 0u64,
+}
+
+priv fn wr_busy(o: WrOut) -> bool { o.at < o.tx.len() || o.sent < o.data.len() }
+
+priv fn wr_say(mut o: WrOut, line: str) { o.tx.push_str("${line}\n") }
+
+/// Begins an answer, which is `data` after its first `from` bytes. The last one is out.
+priv fn wr_begin(mut o: WrOut, n: u64, sizes: [u64], move data: std.bytes.Bytes, from: u64) {
+    wr_say(mut o, wr_head(n, sizes))
+    o.n = n
+    o.data = move data
+    o.sent = from
+}
+
+/// Gives up the rest of the answer. `false` when all of it is on its way.
+priv fn wr_drop(mut o: WrOut) -> bool {
+    if o.sent == o.data.len() { return false }
+    o.data = std.bytes.Bytes.new()
+    o.sent = 0u64
+    wr_say(mut o, "{\"drop\":${o.n}}")
+    true
+}
+
+/// The next bytes to write.
+priv fn wr_fill(mut o: WrOut) {
+    if o.at < o.tx.len() { return }
+    o.tx.clear()
+    o.at = 0u64
+    let n: u64 = std.num.min(WR_PIECE, o.data.len() - o.sent)
+    if n == 0u64 { return }
+    wr_say(mut o, "{\"piece\":${n}}")
+    o.tx.push_bytes(o.data.view_of()[o.sent..o.sent + n])
+    o.sent += n
+}
+
+/// What a wait came to.
+@derive(Copy, Eq, Show)
+priv enum WrWait {
+    /// Nothing, or something went out.
+    Quiet,
+    /// The other end has said something, or is gone: `wr_hear` knows.
+    Heard,
+    Gone,
+}
+
+/// Writes as much as goes out without a wait, and when that is nothing waits up to `ms` for room or for the other end.
+priv fn wr_step(mut o: WrOut, ms: i32) -> WrWait needs { NvSys, std.os.Libc, std.sys.Clock } {
+    let wait: i32 = ms
+    for _ in 0u64..256u64 {
+        wr_fill(mut o)
+        let some: bool = o.at < o.tx.len()
+        let ready: u64 = NvSys.wait_two(1i32, if some { 1u64 } else { 0u64 }, wait)
+        if ready & 1u64 != 0u64 { return .Heard }
+        if ready & 4u64 == 0u64 {
+            // One bit alone can be the start of what the other one is about to say, where both ways are one socket.
+            if ready & 2u64 != 0u64 && NvSys.wait_two(1i32, 0u64, 50i32) == 2u64 { return .Gone }
+            return .Quiet
+        }
+        let end: u64 = std.num.min(o.tx.len(), o.at + WR_AT_ONCE)
+        let sent: Result<i64, std.os.Errno> = try std.os.Libc.write(1i32, o.tx.view_of()[o.at..end])
+        match sent {
+            .Ok(n) => { if n <= 0i64 { return .Gone } else { o.at += n.to_u64() } }
+            .Err(e) => { if e.code != std.os.EINTR && e.code != std.os.EAGAIN { return .Gone } }
+        }
+        o.moved_ns = std.sys.Clock.now()
+        wait = 0i32
+    }
+    .Quiet
+}
+
+/// Writes what is at hand, for as long as that goes on, at the end of the program. What the other end still asks is not heard any more.
+priv fn wr_finish(mut o: WrOut) needs { NvSys, std.os.Libc, std.sys.Clock } {
+    let i: WrIn = WrIn {}
+    o.moved_ns = std.sys.Clock.now()
+    while wr_busy(o) && dm_elapsed_ns(o.moved_ns, std.sys.Clock.now()) < FR_COMPLAINT_NS {
+        match wr_step(mut o, 100i32) {
+            .Gone => return,
+            // Unread, it would be heard again at once, and nothing would go out.
+            .Heard => { if !wr_hear(mut i) { return }; i.rx.clear() }
+            .Quiet => {}
+        }
+    }
+}
+
+/// What came from the other end and was not read yet, and when it said something last.
+priv struct WrIn { priv rx: std.bytes.Bytes = std.bytes.Bytes.new(), priv at: FrAt = FrAt {}, priv heard_ns: u64 = 0u64 }
+
+/// Reads once. `false` at the end, or when a line has no end.
+priv fn wr_hear(mut i: WrIn) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let chunk: buf<u8> = std.buf.filled(HD_CHUNK, 0u8)
+    let got: Result<i64, std.os.Errno> = try std.os.Libc.read(0i32, mut std.buf.slice_u8_mut(mut chunk, 0u64, HD_CHUNK))
+    match got {
+        .Ok(n) => { if n <= 0i64 { return false } else { i.rx.push_bytes(std.buf.slice_u8(chunk, 0u64, n.to_u64())) } }
+        .Err(e) => return e.code == std.os.EINTR || e.code == std.os.EAGAIN,
+    }
+    i.heard_ns = std.sys.Clock.now()
+    i.rx.len() <= 4u64 * WR_ASK_MOST
+}
+
+/// The next whole line that says something.
+priv fn wr_line(mut i: WrIn) -> Option<str> {
+    while fr_line(mut i.rx, mut i.at) is .Some(line) { if line.trim().starts_with("{\"") { return .Some(line.trim().clone()) } }
+    .None
+}
+
+// ---- This Mac
+
+/// What takes the answers in, and puts each into a file of its own in `folder`, called by `name` and a number.
+priv struct WrTaker {
+    priv folder: str,
+    priv name: str,
+    priv count: u64 = 0u64,
+    /// The answer at hand, 0 for none, how many bytes of it are here and are to come, and how many of these belong to the last line.
+    priv n: u64 = 0u64,
+    priv sizes: Vec<u64> = Vec.new<u64>(),
+    priv had: u64 = 0u64,
+    priv left: u64 = 0u64,
+    priv piece: u64 = 0u64,
+    /// The start of a line that is not whole yet.
+    priv held: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The other end has said something that makes sense.
+    priv lives: bool = false,
+}
+
+priv fn wr_file(t: WrTaker) -> str { "${t.folder}/${t.name}-${t.count}" }
+
+/// Takes the next bytes, and adds the answers that are whole now to `out`. Returns why nothing more is to be read, "" when all is
+/// well.
+priv fn wr_take(mut t: WrTaker, data: [u8], mut out: Vec<WrAnswer>) -> str needs { std.sys.Fs } {
+    let at: u64 = 0u64
+    while at < data.len() {
+        if t.piece > 0u64 {
+            let n: u64 = std.num.min(t.piece, data.len() - at)
+            if !bu_put(wr_file(t), t.had, data[at..at + n]) { return BU_FULL }
+            at += n
+            t.had += n
+            t.piece -= n
+            t.left -= n
+            if t.left == 0u64 { wr_whole(mut t, mut out) }
+            continue
+        }
+        let end: u64 = std.bytes.find_byte(data, at, data.len(), 0x0Au8)
+        t.held.push_bytes(data[at..end])
+        if t.held.len() > WR_LINE { return WR_BAD }
+        at = end + 1u64
+        if end == data.len() { return "" }
+        let line: str = std.text.from_utf8_lossy(t.held.view_of())
+        t.held.clear()
+        let why: str = wr_told(mut t, line, mut out)
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+priv fn wr_whole(mut t: WrTaker, mut out: Vec<WrAnswer>) {
+    out.push(WrAnswer { n: t.n, sizes: t.sizes.clone(), file: wr_file(t) })
+    t.n = 0u64
+}
+
+/// A line. What a shell on the host says before the program starts is none of it.
+priv fn wr_told(mut t: WrTaker, line: str, mut out: Vec<WrAnswer>) -> str needs { std.sys.Fs } {
+    if !line.starts_with("{") { return if t.lives { WR_BAD } else { "" } }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line)
+    let .Ok(doc) = move parsed else { return WR_BAD }
+    let root: std.json.DocNode = doc.root()
+    t.lives = true
+    if ca_str(root, "error") is .Some(why) { return dm_sanitize_line_bounded(if why.is_empty() { "the host refused" } else { why }, 500u64, true) }
+    if ca_u64(root, "piece") is .Some(n) {
+        if t.n == 0u64 || n == 0u64 || n > WR_PIECE || n > t.left { return WR_BAD }
+        t.piece = n
+        return ""
+    }
+    if ca_u64(root, "drop") is .Some(n) {
+        if n == 0u64 || n != t.n { return WR_BAD }
+        t.n = 0u64
+        return if wr_remove(wr_file(t)) { "" } else { BU_FULL }
+    }
+    if root.get("n") is .None { return "" }
+    if t.n != 0u64 { return WR_BAD }
+    let .Some((n, sizes)) = wr_sizes(root) else { return WR_BAD }
+    if n == 0u64 { return WR_BAD }
+    t.n = n
+    t.left = wr_sum(sizes.view_of())
+    t.sizes = move sizes
+    t.had = 0u64
+    t.count += 1u64
+    if !wr_make(wr_file(t)) { return BU_FULL }
+    if t.left == 0u64 { wr_whole(mut t, mut out) }
+    ""
+}
+
+/// A new file that only this user can read.
+priv fn wr_make(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wr_remove(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false } }
+
+/// `__look SOCKET ID FOLDER COMMAND`: runs the ssh command COMMAND, which gets the questions that the app has for ID, and tells the
+/// app of the answers as `remote.looked`: `waiting` once the other end lives, `ok` with an answer, and at last `failed` with why.
+priv fn wr_look_main(words: [str]) -> u8 needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    if words.len() < 4u64 { return 2u8 }
+    let .Ok(exe) = (try std.sys.Process.self_path()) else { return 1u8 }
+    let (socket, id): (str, str) = (words[0u64].clone(), words[1u64].clone())
+    let t: WrTaker = WrTaker { folder: words[2u64].clone(), name: id.clone() }
+    // An ssh that hears nothing would live on until it gives up the connection. It is alone in its group with what is named here.
+    let feed: str = "{ ${fr_quote(exe)} __feed ${fr_quote(socket)} ${fr_quote(id)}; exec >&-; sleep 1; kill 0; } 2>/dev/null"
+    let above: str = t.folder[0u64..t.folder.rfind("/") ?? 0u64].clone()
+    let why: str = if bu_root(above) && bu_root(t.folder) { wr_look("${feed} | ${words[3u64]}", socket, id, mut t) } else { BU_FULL.clone() }
+    if t.n != 0u64 { let _ = wr_remove(wr_file(t)) }
+    // An app that is busy for a moment would count on this helper for ever.
+    for _ in 0u64..30u64 {
+        if fr_tell(socket, "remote.looked", id, .Failed, why) != .Silent { break }
+        dm_sleep_backoff_ms(1_000u64)
+    }
+    0u8
+}
+
+priv fn wr_look(command: str, socket: str, id: str, mut t: WrTaker) -> str needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    try {
+        let child: std.sys.IoChild = fr_shell(command, true)?
+        let (room, said, unwanted): (std.bytes.Bytes, bool, u64) = (std.bytes.Bytes.new(), false, 0u64)
+        let why: str = ""
+        loop {
+            room.clear()
+            match fr_read(mut child, mut room, std.sys.Clock.now() + fr_patience(t.lives)) {
+                .More => {}
+                .End => break,
+                .Late => { why = "no answer for ${fr_patience(t.lives) / 1_000_000_000u64} seconds"; break }
+            }
+            let got: Vec<WrAnswer> = Vec.new<WrAnswer>()
+            why = wr_take(mut t, room.view_of(), mut got)
+            if t.lives && !said {
+                said = true
+                if fr_tell(socket, "remote.looked", id, .Waiting, "") == .Unwanted { why = FR_LATE.clone() }
+            }
+            for a in got {
+                let line: str = ca_object(|mut w| { w.field_str("file", a.file); w.key("answer"); ca_raw(mut w, wr_head(a.n, a.sizes.view_of())) })
+                let taken: FrTaken = fr_tell(socket, "remote.looked", id, .Ok, line)
+                if taken == .Wanted { unwanted = 0u64; continue }
+                let _ = wr_remove(a.file)
+                unwanted += 1u64
+                if taken == .Unwanted || unwanted > WR_UNWANTED { why = "nobody wants the answers" }
+            }
+            if !why.is_empty() { break }
+        }
+        if why.is_empty() { why = fr_reason(fr_complaint(mut child)) }
+        child.abort()
+        why
+    } catch { std.sys.IoError { .. } => FR_NO_SSH.clone() }
+}
