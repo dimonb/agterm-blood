@@ -32,6 +32,8 @@ priv struct CmState {
     priv rev: u64 = 0u64,
     /// The scene has a copy of unfinished text.
     priv shown: bool = false,
+    /// The list that had the keys when the left button went down outside its field, while it is down.
+    priv pressed: Option<CmPlace> = .None,
 }
 
 /// The unfinished text of a field, "" without one.
@@ -134,6 +136,11 @@ priv fn cm_finish(mut win: BtWin, now_ns: u64) needs { NvSys } { cm_settle(mut w
 /// Whether the button was pressed in the field that has the keys and is still down.
 priv fn cm_pressed(m: BtWinModel) -> bool { cm_read(m, fr_text(m), move false, |f| f.pointer.down) }
 
+/// Whether a mouse event is over the field of the palette.
+priv fn cm_in_field(win: BtWin, ev: ui.engine.HostEvent) -> bool {
+    win.scene.rect_of(ch_palette_field_id()) is .Some(r) && r.contains(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+}
+
 /// What an event means for unfinished text, before a field or a terminal gets it. `true` for one that ends here: unfinished
 /// text, and while there is some the keys that would end the field.
 priv fn cm_event(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, text: str, now_ns: u64) -> bool needs { NvSys } {
@@ -144,13 +151,14 @@ priv fn cm_event(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, text: str, no
         if elsewhere || !(place is .Shell) { le_forget(mut app.wins[wi].model.composed) }
         return elsewhere
     }
+    if ev.kind == ui.engine.EV_DOWN && bt_is_left_button(ev.mods) {
+        let lists: bool = app.wins[wi].model.overlay is .Palette(_) && place is .List(_) && !cm_in_field(app.wins[wi], ev)
+        app.wins[wi].compose.pressed = if lists { .Some(place.clone()) } else { .None }
+    }
     let presses: bool = ev.kind == ui.engine.EV_DOWN || (ev.kind == ui.engine.EV_MOVE && cm_pressed(app.wins[wi].model))
     if (ev.kind != ui.engine.EV_KEY && !presses) || !cm_composing(app.wins[wi].model) { return false }
     // The rows of a list stay as they are until the click on one is over, see `cm_clicked`.
-    if ev.kind == ui.engine.EV_DOWN && app.wins[wi].model.overlay is .Palette(_) {
-        let (x, y): (f32, f32) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
-        if !(app.wins[wi].scene.rect_of(ch_palette_field_id()) is .Some(r) && r.contains(x, y)) { return false }
-    }
+    if ev.kind == ui.engine.EV_DOWN && app.wins[wi].model.overlay is .Palette(_) && !cm_in_field(app.wins[wi], ev) { return false }
     if ev.kind == ui.engine.EV_KEY {
         let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
         let chord: bool = mods.ctrl || mods.super_key
@@ -183,6 +191,19 @@ priv fn cm_told(mut win: BtWin, place: CmPlace, ev: ui.engine.HostEvent, text: s
         if ends || !part.is_empty() { win.compose.settled = "" }
         return true
     }
+    if win.compose.pressed == .Some(place.clone()) && !twice {
+        // What is put into the field changes the rows, and the one under the mouse has to stay until the button is up. So finished
+        // text waits as if it were not, see `cm_clicked`. When more is begun meanwhile, it waits no longer.
+        let waits: str = if win.compose.at is .None { cm_text_at(win.model, place) } else { "" }
+        if ends {
+            win.compose.at = .None
+            win.compose.settled = ""
+            let end: i32 = (waits.len() + text.len()).to_i32()
+            cm_mark_at(mut win.model, place, "${waits}${text}", ui.engine.HostEvent { a: end, b: end, ..ev })
+            return true
+        }
+        if !part.is_empty() && !waits.is_empty() { cm_settle(mut win, place, now_ns) }
+    }
     if ends {
         win.compose.at = .None
         win.compose.settled = ""
@@ -200,9 +221,10 @@ priv fn cm_told(mut win: BtWin, place: CmPlace, ev: ui.engine.HostEvent, text: s
     true
 }
 
-/// After a click in a list. One that did not close it finishes the text now.
+/// After a click in a list. One that did not close it finishes the text now. One that did takes the text along.
 priv fn cm_clicked(mut app: BtApp, win_id: u64, now_ns: u64) needs { NvSys } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    app.wins[wi].compose.pressed = .None
     if app.wins[wi].model.overlay is .Palette(_) { cm_finish(mut app.wins[wi], now_ns) }
 }
 
@@ -216,6 +238,11 @@ priv fn cm_action(mut app: BtApp, win_id: u64, action: BtAction, now_ns: u64) ne
 
 /// Before a frame: finishes the text in a field that has lost the keys to something else.
 priv fn cm_tidy(mut win: BtWin) needs { NvSys } {
+    // Something came over a list while the button was down there.
+    if win.compose.pressed.clone() is .Some(list) && list != fr_text(win.model) {
+        win.compose.pressed = .None
+        cm_settle(mut win, list, 0u64)
+    }
     let .Some(at) = win.compose.at.clone() else { return }
     if at != fr_text(win.model) { cm_settle(mut win, at, 0u64) }
 }
@@ -225,6 +252,10 @@ priv fn cm_stale(win: BtWin) -> bool {
     let .Some(at) = win.compose.at else { return false }
     at != fr_text(win.model) || (!(at is .Shell) && !cm_composing(win.model))
 }
+
+/// After the scene was drawn. It has the input method forget its text when the field that had it is gone, also when that has only
+/// moved with its row and goes on there. Whether the text is to be forgotten is said by `cm_stale` alone.
+priv fn cm_keep(mut win: BtWin) { if win.compose.at is .Some(_) && !cm_stale(win) { win.sh.core.cancel_ime = false } }
 
 /// The input method has no text any more.
 priv fn cm_forgot(mut win: BtWin) {

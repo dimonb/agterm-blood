@@ -378,8 +378,9 @@ Two buttons at the end of the footer turn the filter of focused workspaces and t
 while there is nothing it could show.
 
 A double click on a session, or on the name of a workspace, or **Rename** in its menu, opens the name for typing in its
-place. Return, Tab, a click elsewhere or any other command keeps what was typed; Escape drops it. An empty name brings
-the automatic one of a session back. When the sidebar is hidden or has no such row, a dialog asks instead. A click on a
+place. Return, Tab, a click elsewhere or any other command keeps what was typed; Escape drops it. When the row moves,
+the typing goes on in its new place, also in the middle of a word of an input method. An empty name brings the
+automatic one of a session back. When the sidebar is hidden or has no such row, a dialog asks instead. A click on a
 workspace's icon or arrow folds it at once, one on its name half a second later, when no second click came.
 
 A session that comes on screen, or is made, in a folded workspace or under a folded parent opens it on screen, and it folds
@@ -1284,11 +1285,13 @@ the dashboard shows the terminals in theirs, and the keys change that.
 
 ## Keys, commands and hooks
 
-⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones
-too; Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere
-after `map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands, and ⌃⇧O
+⌃P, or `session_palette` in `keymap.conf`, lists the sessions by name with their workspace and status, folded ones too;
+Return goes to one, and the same key closes the list. The shell gets ⌃P in the quick terminal, and everywhere after
+`map ctrl+p unbind` or once `session_palette` has another key. ⇧⌘P opens the commands, and ⌃⇧O
 (`custom_command_palette`) the commands of `keymap.conf` alone. Every palette finds letters in order, not only side by
-side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too.
+side: `nwsp` is New Workspace. The second line of a session, with its workspace, title or directory, is searched too. A
+click picks the row that the button went down on, also while an input method has unfinished text in the field; that
+text is dropped.
 
 ⌃⇧I (`show_attention`) lists the sessions of every window that have a status and are not snoozed: blocked ones first,
 then those at work, then completed ones, the latest change first in each group. Return there brings the waiting pane
