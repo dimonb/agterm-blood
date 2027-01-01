@@ -369,6 +369,20 @@ def a_click_writes_a_note(open):
 
 
 @case
+def the_buttons_in_place_of_a_review_are_heard(open):
+    p = open(LINES)
+    p.did()
+    # As src/review_held.blood has them. The app does nothing with their words while the review shows.
+    p.html = "<button data-held=reopen>Open Again</button><button data-held=cancel>Cancel</button>"
+    p.tab.goto("http://page.test/")
+    p.js("document.querySelector('button').click()")
+    p.settle()
+    same("a click by a script", p.did(), [])
+    p.click("button[data-held=reopen]")
+    same("a click of the user", p.did(), ["reopen"])
+
+
+@case
 def control_return_does_what_command_return_does(open):
     p, notes = open(LINES), {}
     for held, n in (("Control", 3), ("Meta", 5)):
