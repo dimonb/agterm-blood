@@ -1213,6 +1213,12 @@ static void leave_pointer(AgbPage *p) {
     set_arrow(p.web.shell);
 }
 
+/// The pointer moves over a page wherever it lies, and would change its look there. The WebKit of macOS 26 (624) hears of it in a
+/// hidden page too, by agterm's account.
+static void ignore_moves(AgbPage *p, BOOL on) {
+    if ([p.web respondsToSelector:@selector(_setIgnoresMouseMoveEvents:)]) [p.web _setIgnoresMouseMoveEvents:on];
+}
+
 /// Points from the top left of the window's content. `strip` is the height of the page's strip, 0 without one, and `left` the width
 /// beside the web view that the app draws in, below the strip.
 void agb_page_place(uint64_t ident, float x, float y, float w, float h, float radius, float strip, float left, uint64_t shown, uint64_t focus) {
@@ -1231,6 +1237,7 @@ void agb_page_place(uint64_t ident, float x, float y, float w, float h, float ra
     if ((!shown || focus == NV_KEYS_TAKE) && had) [root.window makeFirstResponder:p.web.shell];
     if (!shown) leave_pointer(p);
     p.box.hidden = !shown;
+    ignore_moves(p, !shown);
     p.web.placing = YES;
     if (shown && focus == NV_KEYS_GIVE && !had) [root.window makeFirstResponder:p.web];
     p.web.placing = NO;
@@ -1247,8 +1254,7 @@ void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *hole
     // They are asked again before the next event, when the lid is as it is to be.
     for (NSView *v in p.strip.subviews) [p.box.window invalidateCursorRectsForView:v];
     if (!under && !p.box.lid) return;
-    // The pointer moves over a page wherever it lies, and would change its look there.
-    if ([p.web respondsToSelector:@selector(_setIgnoresMouseMoveEvents:)]) [p.web _setIgnoresMouseMoveEvents:under != 0];
+    ignore_moves(p, under != 0 || p.box.hidden);
     if (!under) {
         [p.box.lid removeFromSuperview];
         p.box.lid = nil;
