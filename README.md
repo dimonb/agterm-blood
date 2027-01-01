@@ -1314,6 +1314,11 @@ answers, its place and its size. It is cancelled when its session is closed and 
 pane, with its window when that is deleted, and by `session overlay close` over its own session. When the disk refuses the last change, the page
 says so, and the window and the app ask before they close. The newest 32 answers are kept.
 
+When the app stops by a crash or a force quit while it opens a review, it does not open that one at the next start, as it might stop
+again. The page says so in place of the text, with **Open Again** and **Cancel**, and is `failed` with that reason in `tree`. The notes
+are kept, and Cancel asks before they are lost. `session overlay reload` opens such a review too. What was opening at the same time is
+held back with it, each until it is opened. A review of another Mac is held back on the Mac where its page was opening.
+
 `review move ID --target SESSION` shows an open review over another session of its window, so that several can be answered in one
 place, and with its own session as the target it goes back. All that is written goes with it, an open note too. It is still the
 review of its own session: that one stays `blocked`, lists it and has its events. Over the other session it leaves a margin,

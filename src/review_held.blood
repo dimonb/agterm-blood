@@ -1,0 +1,124 @@
+/// Holds back a review that the app died opening. As agterm has it in `HeldReviews` and `HeldReviewPage`.
+///
+/// Open reviews come back with each start, so one whose text stops the app would stop it every time. A mark on the disk, an empty file
+/// in `<state>/opening-reviews` with the id of the review, is there from before its text is read until the page has been open for a
+/// moment. One that an earlier run left holds its review back: the page says so and has two buttons, and a reload opens it. Nothing of
+/// its text is read for that, and the notes are kept. A review of another Mac has its mark here, where its page is made.
+///
+/// Whoever gives a page the text of a review asks `hb_holds` and calls `hb_begin` first: `pg_begin` and `pg_show`.
+namespace bterm
+
+/// How long a page has to be open.
+priv const HB_OPEN_NS: u64 = 1_500_000_000u64
+priv const HB_WHY: str = "The app stopped while it was opening this review, and may stop again. Your notes are kept."
+
+/// A review that is being opened, and since when its page has all there is; 0 until then.
+priv struct HbOpening { priv id: str, priv since_ns: u64 = 0u64 }
+
+// ---- The marks
+
+/// Takes `dir` as the place of the marks, and holds back what an earlier run left one for.
+priv fn hb_load(mut s: RvStore, dir: str) needs { std.sys.Fs, std.Log } {
+    s.marks = dir.clone()
+    if !rv_is_folder(dir) { return }
+    for f in try { std.sys.Fs.list(dir)? } catch { err => { dm_report_io("cannot read which reviews were opening", err); return } } {
+        if (try std.Uuid.parse(f.name)) is .Ok(_) { s.held.push(f.name.clone()) }
+    }
+}
+
+priv fn hb_holds(s: RvStore, id: str) -> bool { !id.is_empty() && s.held.any(|x| x == id) }
+
+/// The review `id` is about to be opened. A disk that refuses the mark leaves it without one.
+priv fn hb_begin(mut s: RvStore, id: str) needs { std.sys.Fs } {
+    if id.is_empty() { return }
+    if s.opening.find_index(|o| o.id == id) is .Some(k) { s.opening[k].since_ns = 0u64; return }
+    s.opening.push(HbOpening { id: id.clone() })
+    let _ = s.marks.is_empty() || hb_mark(s.marks, id)
+}
+
+/// Puts a mark into `dir`. Whether the disk took it.
+priv fn hb_mark(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !rv_is_folder(dir) { std.sys.Fs.create_dir_mode(dir, 0o700u32)? }
+        rv_write("${dir}/${id}", "")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The user or a script opens the review `id` all the same.
+priv fn hb_release(mut s: RvStore, id: str) {
+    let .Some(k) = s.held.find_index(|x| x == id) else { return }
+    let _ = s.held.try_remove(k)
+    // Its old mark is still there.
+    s.opening.push(HbOpening { id: id.clone() })
+}
+
+/// The review `id` is open, or gone.
+priv fn hb_forget(mut s: RvStore, id: str) needs { std.sys.Fs, std.Log } {
+    if !hb_holds(s, id) && !s.opening.any(|o| o.id == id) { return }
+    s.held.retain(|x| x != id)
+    s.opening.retain(|o| o.id != id)
+    if !s.marks.is_empty() { dm_unlink("${s.marks}/${id}") }
+}
+
+/// The app quits, which no review made it do. What is held back stays so.
+priv fn hb_leave(mut s: RvStore) needs { std.sys.Fs, std.Log } { while !s.opening.is_empty() { hb_forget(mut s, s.opening[0u64].id.clone()) } }
+
+// ---- The page
+
+/// Whether the page at `at` stands for a review that is held back.
+priv fn hb_at(app: BtApp, at: PgAt) -> bool { pg_get(app, at) is .Some(p) && hb_holds(app.agent.reviews, p.review) }
+
+/// Says in the place of the page `p` why its review does not show.
+priv fn hb_say(mut app: BtApp, at: PgAt, p: PgPage) needs { NvSys } {
+    pg_say_html(p, "<div><p style='font-weight:600'>This review is not shown</p><p>${pg_escape(HB_WHY)}</p><p>${hb_button("reopen", "Open Again")} ${hb_button("cancel", "Cancel")}</p></div>")
+    pg_set(mut app, at, PgPage { state: .Failed(HB_WHY), note: true, ..p.clone() })
+    pg_relabel(app, at)
+}
+
+/// The script of a review takes the click.
+priv fn hb_button(what: str, name: str) -> str {
+    "<button type=button tabindex=-1 data-held=${what} style='font:inherit;color:inherit;border:0;border-radius:6px;padding:5px 14px;margin:0 3px;background:color-mix(in srgb,currentColor 18%,transparent)'>${name}</button>"
+}
+
+/// Takes in what the user did in such a page.
+priv fn hb_event(mut app: BtApp, at: PgAt, e: std.json.DocNode, mux: view BtMux, now_ns: u64) needs { BtHost } {
+    match ca_str(e, "do") ?? "" {
+        "reopen" => { let _ = pg_reload(mut app, at) }
+        "cancel" => { let _ = rw_leaves(mut app, at, ca_bool(e, "asks"), mux, now_ns) }
+        _ => {}
+    }
+    app.news = true
+}
+
+/// Whether the page has all that it shows of its review, or never gets it.
+priv fn hb_ready(app: BtApp, at: PgAt) -> bool {
+    let .Some(p) = pg_get(app, at) else { return false }
+    if p.state is .Loading(_) { return false }
+    if !ry_page(p) { return true }
+    // The page of a folder is there before the file.
+    let .Some((wi, n)) = fv_of(app, at) else { return false }
+    let f: view FvPage = app.wins[wi].model.files[n]
+    (f.listed || !f.trouble.is_empty()) && f.coming.is_empty() && f.jump is .None
+}
+
+/// Takes away the marks of the reviews that have been open for a moment, and of those whose page is gone.
+priv fn hb_tick(mut app: BtApp, now_ns: u64) needs { std.sys.Fs, std.Log } {
+    let ids: Vec<str> = Vec.new<str>()
+    for o in app.agent.reviews.opening { ids.push(o.id.clone()) }
+    for id in ids {
+        let .Some(k) = app.agent.reviews.opening.find_index(|o| o.id == id) else { continue }
+        let .Some(at) = pg_where(app, |p| p.review == id) else { hb_forget(mut app.agent.reviews, id); continue }
+        let since: u64 = app.agent.reviews.opening[k].since_ns
+        if !hb_ready(app, at) { app.agent.reviews.opening[k].since_ns = 0u64 } else if since == 0u64 {
+            app.agent.reviews.opening[k].since_ns = std.num.max(now_ns, 1u64)
+        } else if dm_elapsed_ns(since, now_ns) >= HB_OPEN_NS { hb_forget(mut app.agent.reviews, id) }
+    }
+}
+
+/// When the next mark goes.
+priv fn hb_due_ns(s: RvStore) -> Option<u64> {
+    let out: Option<u64> = .None
+    for o in s.opening { if o.since_ns > 0u64 { out = .Some(std.num.min(out ?? std.u64.MAX, o.since_ns + HB_OPEN_NS)) } }
+    out
+}
