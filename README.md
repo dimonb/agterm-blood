@@ -1103,6 +1103,9 @@ Esc closes picture and PDF pages too. HTML pages, web addresses and page session
 page, ⌘. does the same, ahead of any `keymap.conf` line for it; a markdown page session keeps ⌘. for its list and Find.
 ⌘F over any page never searches the terminal behind it.
 
+With `--js` and `--ctrl-tab` the page gets ⌃Tab and ⌃⇧Tab first, for tabs of its own, with the release of Tab and of Control. It
+keeps a press with `preventDefault()`; one it leaves opens the switcher of recent sessions as usual.
+
 A followed log shows at most the last 2 MB of its file. Its bar says `first line clipped` when all of that is the end of
 one line, `waiting for file` while the file is missing, and `unreadable data` when it is no text; the page keeps what it
 showed, over a reload too, and goes on once it can. `tree` has the same as `clipped`, `waiting` and `unreadable`.

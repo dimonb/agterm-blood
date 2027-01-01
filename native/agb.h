@@ -22,6 +22,7 @@ enum : uint64_t {
     NV_DROPS = 8192,
     NV_REVIEW = 16384,
     NV_FILES = 32768,
+    NV_TAB = 65536,
 };
 
 /// What `agb_page_switch` shows of the switch between a file and its changes.
@@ -222,6 +223,11 @@ uint64_t agb_hidden(void);
 
 /// Puts an event in the queue of the window library.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+/// Kinds of its events: a key that went down, and a change of the keys held with others.
+enum : uint64_t {
+    AGB_EV_KEY = 7,
+    AGB_EV_HELD = 14,
+};
 
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *pool);

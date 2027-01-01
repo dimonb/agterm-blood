@@ -94,10 +94,32 @@ static NSString *const kFilesScript = @"(()=>{const h=webkit.messageHandlers.agt
 @property(nonatomic) BOOL refused;
 /// The key that went down in this view and is still held, or -1.
 @property(nonatomic) NSInteger pressed;
+/// Control-Tab goes to the page first, once its document is there.
+@property(nonatomic) BOOL lends;
+/// Control is down, as the page was told.
+@property(nonatomic) BOOL control;
 @end
 
 /// The window of the page the user pressed a key or the mouse in last, until `agb_page_used` is asked about it.
 static __weak NSWindow *g_used;
+
+/// The page that was lent Control-Tab and may still give it back, and whether Control is up again. WebKit answers late and does
+/// not say for which press, so the loan ends with whatever else the user does.
+static __weak AgbWebView *g_lent;
+static BOOL g_let_go;
+/// A press of this loan is on its way to the switcher.
+static BOOL g_returned;
+
+static void end_loan(void) { g_lent = nil; g_let_go = g_returned = NO; }
+
+/// A menu, another window and another app take the release of Control.
+static void watch_loans(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (NSNotificationName name in @[ NSMenuDidBeginTrackingNotification, NSWindowDidResignKeyNotification, NSApplicationDidResignActiveNotification ])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) { end_loan(); }];
+    });
+}
 
 @implementation AgbWebView
 // A page's script could read the contents of a dropped or pasted file, where a terminal gets no more than its path. So no page
@@ -163,21 +185,68 @@ static __weak NSWindow *g_used;
 - (BOOL)canBecomeKeyView { return !self.quiet && super.canBecomeKeyView; }
 - (BOOL)becomeFirstResponder {
     if (self.quiet || ![super becomeFirstResponder]) return NO;
+    self.control = NO;
     if (self.onFocus && !self.placing) self.onFocus();
     return YES;
 }
+- (BOOL)resignFirstResponder {
+    if (g_lent == self) end_loan();
+    return [super resignFirstResponder];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return self.quiet || [super acceptsFirstMouse:event]; }
+/// Whether the press goes to the page first. It comes back as `selectNextKeyView:` when the page has no use for it.
+- (BOOL)lent:(NSEvent *)event {
+    if (event.keyCode != kVK_Tab || !(event.modifierFlags & NSEventModifierFlagControl)) {
+        if (g_lent == self && !event.isARepeat) end_loan();
+        return NO;
+    }
+    if (!self.lends || (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption))) return NO;
+    if (!agb_holds_keys(self) || self.isHiddenOrHasHiddenAncestor) return NO;
+    // One that is held since before the page had the keyboard is not its own.
+    if (event.isARepeat && self.pressed != kVK_Tab) return NO;
+    self.pressed = kVK_Tab;
+    self.control = YES;
+    if (!event.isARepeat || g_lent != self) { end_loan(); g_lent = self; }
+    return YES;
+}
+- (void)givesBack:(BOOL)backward {
+    if (g_lent != self || !agb_holds_keys(self)) return;
+    BOOL up = g_let_go;
+    blood_ui_post_event(self.host, AGB_EV_KEY, AGB_CONTROL | (backward ? AGB_SHIFT : 0), NSTabCharacter, kVK_Tab);
+    if (!up) { g_returned = YES; return; }
+    // The switcher goes on to its session, as it would have at the release. A second answer would only go back from there.
+    end_loan();
+    blood_ui_post_event(self.host, AGB_EV_HELD, 0, 0, 0);
+}
+// macOS has these for Control-Tab, and WebKit sends them here for a press that the page left.
+- (void)selectNextKeyView:(id)sender { if (self.lends) [self givesBack:NO]; else [self.window selectNextKeyView:sender]; }
+- (void)selectPreviousKeyView:(id)sender { if (self.lends) [self givesBack:YES]; else [self.window selectPreviousKeyView:sender]; }
+/// Control went down or up while the page has the keyboard.
+- (void)heldNow:(uint64_t)held {
+    BOOL down = (held & AGB_CONTROL) != 0, loan = g_lent == self;
+    if (!down && loan) {
+        if (g_returned) { end_loan(); blood_ui_post_event(self.host, AGB_EV_HELD, 0, 0, 0); }
+        else g_let_go = YES;
+    }
+    if (down == self.control) return;
+    self.control = down;
+    NSEventModifierFlags flags = (held & AGB_COMMAND ? NSEventModifierFlagCommand : 0) | (held & AGB_SHIFT ? NSEventModifierFlagShift : 0) |
+        (held & AGB_OPTION ? NSEventModifierFlagOption : 0) | (down ? NSEventModifierFlagControl : 0);
+    [self flagsChanged:[NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint modifierFlags:flags timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:self.window.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:kVK_Control]];
+}
 // Control-Tab opens the switcher of recent sessions from a page too.
 - (BOOL)switches:(NSEvent *)event {
     if (event.keyCode != kVK_Tab || !(event.modifierFlags & NSEventModifierFlagControl)) return NO;
     if (!agb_holds_keys(self)) return NO;
-    if (!event.isARepeat) self.pressed = -1;
+    if (!event.isARepeat) { self.pressed = -1; end_loan(); }
     // Command or Option held with it change nothing.
     agb_press(self.host, agb_held(event) & (AGB_CONTROL | AGB_SHIFT | AGB_REPEAT), NSTabCharacter, event);
     return YES;
 }
 // The app's own shortcuts keep working while the page has the keyboard; editing ones stay with the page.
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ([self lent:event]) return [super performKeyEquivalent:event];
     if ([self switches:event]) return YES;
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
@@ -217,6 +286,7 @@ static __weak NSWindow *g_used;
 }
 - (void)keyDown:(NSEvent *)event {
     g_used = self.window;
+    if ([self lent:event]) { [super keyDown:event]; return; }
     if ([self switches:event]) return;
     // A Tab or Esc that went down in the switcher may still be held when the page gets the keyboard.
     if (!event.isARepeat) self.pressed = event.keyCode;
@@ -443,7 +513,7 @@ static void show_branch(AgbPage *p);
 @implementation AgbPage
 /// Tells the app how the load `number` ended: with `why` it failed.
 - (void)end:(NSNumber *)number why:(NSString *)why {
-    if (number.unsignedLongLongValue == self.load) { self.ended = YES; self.refused = NO; }
+    if (number.unsignedLongLongValue == self.load) { self.ended = YES; self.refused = NO; self.web.lends = !why && (self.flags & NV_TAB); }
     if (why) emit(self, @"failed", @{ @"load" : number, @"error" : why });
     else emit(self, @"loaded", @{ @"load" : number });
 }
@@ -852,6 +922,7 @@ uint64_t agb_page_open(uint64_t win, uint64_t host, uint64_t wake, uint64_t iden
         p.web.onFocus = ^{ if (page) emit(page, @"focus", nil); };
         p.web.quiet = (flags & NV_PANEL) != 0;
         p.web.leavesDrops = (flags & NV_DROPS) != 0;
+        if (flags & NV_TAB) watch_loans();
         p.web.submits = (flags & NV_REVIEW) != 0;
         if (flags & NV_FILES) p.web.onTab = ^{ if (page) emit(page, @"tree", nil); };
         if ((flags & NV_ACCEPT) && (flags & NV_SCRIPT)) p.web.onFiles = ^BOOL(NSPasteboard *board, BOOL drop, NSPoint at) { return [page takeFiles:board drop:drop at:at]; };
@@ -1194,6 +1265,33 @@ void agb_page_under(uint64_t ident, uint64_t under, float dim, const float *hole
     }
     p.box.lid.frame = p.box.bounds;
     p.box.lid.layer.backgroundColor = [[NSColor colorWithCGColor:p.box.layer.backgroundColor] colorWithAlphaComponent:dim].CGColor;
+}
+
+static AgbWebView *keyed_page(uint64_t win) {
+    NSResponder *first = agb_window(win).firstResponder;
+    return [first isKindOfClass:AgbWebView.class] ? (AgbWebView *)first : nil;
+}
+
+void agb_page_held(uint64_t win, uint64_t held) {
+    AGB_POOL;
+    AgbWebView *web = keyed_page(win);
+    if (web.lends) [web heldNow:held];
+}
+
+uint64_t agb_page_key_test(uint64_t win, uint64_t code, uint64_t held, uint64_t up) {
+    AGB_POOL;
+    AgbWebView *web = keyed_page(win);
+    if (!agb_hidden() || !web) return 0;
+    NSEventModifierFlags flags = (held & AGB_COMMAND ? NSEventModifierFlagCommand : 0) | (held & AGB_SHIFT ? NSEventModifierFlagShift : 0) |
+        (held & AGB_OPTION ? NSEventModifierFlagOption : 0) | (held & AGB_CONTROL ? NSEventModifierFlagControl : 0);
+    NSString *typed = code == kVK_Tab ? (held & AGB_SHIFT ? @"\x19" : @"\t") : code == kVK_Return ? @"\r" : code == kVK_Escape ? @"\x1b" : @"a";
+    NSEvent *event = [NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:web.window.windowNumber context:nil characters:typed
+        charactersIgnoringModifiers:typed isARepeat:(held & AGB_REPEAT) != 0 keyCode:(unsigned short)code];
+    // Through the window, as the keyboard's own events go: with Control as a key equivalent first.
+    if (!up && (held & (AGB_CONTROL | AGB_COMMAND)) && [web.window performKeyEquivalent:event]) return 1;
+    [web.window sendEvent:event];
+    return 1;
 }
 
 /// Loads what the page shows now once more, as the load `number`. 0 when there is none, until a first load has got through.
