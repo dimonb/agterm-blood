@@ -11,8 +11,7 @@ uint64_t agb_held(NSEvent *event) {
 }
 
 void agb_press(uint64_t host, uint64_t held, int64_t key, NSEvent *event) {
-    // A key that went down.
-    blood_ui_post_event(host, 7, held, key, event.keyCode);
+    blood_ui_post_event(host, AGB_EV_KEY, held, key, event.keyCode);
 }
 
 /// The key that types `scalar` in `layout`, with Shift or without: its virtual code plus one, 0 for none.
