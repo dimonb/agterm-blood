@@ -1,19 +1,20 @@
 # Following agterm
 
 agterm-blood repeats the behavior of [agterm](https://github.com/umputun/agterm) but shares no code with it, so there
-is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm`, now those of `ae60bac8`, and
+is nothing to merge, save the agent skill and status scripts copied into `packaging/agterm`, now those of `65b07d6a`, and
 agterm's own theme in `tools/themes.py`: its changes are read, sorted and turned into issues here.
 
 ## Where we are
 
-**Base: [`ae60bac8`](https://github.com/umputun/agterm/commit/ae60bac8b92e07fc7d4ad177ac850f8bf6999caf)**
-(2026-12-30, v0.51.0 and 3 commits after it)
+**Base: [`65b07d6a`](https://github.com/umputun/agterm/commit/65b07d6a9e005c6e3eb9b2d78194514c689b9be6)**
+(2026-12-31, v0.51.1 and 6 commits after it)
 
 Everything in agterm up to the base has been looked at: it works here, has an issue, or was left out on purpose.
 It does not mean that everything up to the base is done; what is missing is in the open issues.
 
 | Base | agterm | Moved on | Tracking issue |
 |---|---|---|---|
+| `65b07d6a` | v0.51.1 + 6 | 2027-01-01 | [#597](https://github.com/dimonb/agterm-blood/issues/597) |
 | `ae60bac8` | v0.51.0 + 3 | 2026-12-31 | [#574](https://github.com/dimonb/agterm-blood/issues/574) |
 | `922c52d0` | v0.50.0 + 24 | 2026-12-29 | [#430](https://github.com/dimonb/agterm-blood/issues/430) |
 | `4b799194` | v0.49.1 + 43 | 2026-12-27 | [#302](https://github.com/dimonb/agterm-blood/issues/302), the first full comparison |
@@ -25,7 +26,7 @@ It does not mean that everything up to the base is done; what is missing is in t
 In a clone of agterm, take the head of master as it is now and keep to it until the round ends:
 
     git fetch --tags origin
-    BASE=ae60bac8 NEW=$(git rev-parse origin/master)
+    BASE=65b07d6a NEW=$(git rev-parse origin/master)
     git describe --tags $NEW
     git log --reverse --oneline $BASE..$NEW
 
